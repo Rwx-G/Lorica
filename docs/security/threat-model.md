@@ -77,7 +77,7 @@ Internet  -->  [ Stream listeners (TCP, UDP), opened per stream ]  -->  Stream b
 | A refused request reaching a shadow backend | Since 1.11.0 a route's mirror copy is set up only after every stage that can refuse the request on security grounds (IP lists, Basic auth, bot protection, the WAF), so a request the primary was protected from never reaches the mirror. Before 1.11.0 it was set up right after backend selection | Implemented |
 | A route access control stored but not enforced | Since 1.11.0 a Basic auth username without a password and an IP list entry that is not an address or a CIDR are refused on write (`400`); before, the first was shown as protected and enforced nothing, and the second was dropped, admitting the client a deny list named. A pre-1.11.0 row with a username and no password is not rewritten (`docs/security.md`, "Route access controls refuse what they cannot enforce") | Implemented |
 | Request smuggling | HTTP parsing via httparse (strict mode) | Implemented |
-| IP-based attacks | IPv4 blocklist with ~80k known malicious IPs (Data-Shield) | Implemented |
+| IP-based attacks | IP blocklist, by default the Data-Shield IPv4 feed (about 107k addresses on 2026-12-11), from a source the operator may replace; loopback, link-local and the trusted proxies are never blocked, so a hostile feed cannot cut the node off from what is in front of it | Implemented |
 
 ### T3: Management API Attacks
 

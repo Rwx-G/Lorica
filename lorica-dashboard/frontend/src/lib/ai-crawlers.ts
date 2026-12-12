@@ -74,6 +74,23 @@ export function buildVerification(state: CrawlerEditState): AiCrawlerVerificatio
   }
 }
 
+/** What the rDNS suffix field shows before anything is typed: values Save accepts. */
+export const RDNS_SUFFIX_PLACEHOLDER = '.googlebot.com\n.search.msn.com';
+
+/**
+ * Why the verification fields cannot be saved, or `null`. The API
+ * refuses an rDNS suffix without a leading dot, which is what keeps
+ * `evilgooglebot.com` from passing as `googlebot.com`; the form says
+ * so before sending.
+ */
+export function verificationError(state: CrawlerEditState): string | null {
+  if (state.kind !== 'rdns') return null;
+  const suffixes = tokenList(state.suffixes);
+  if (suffixes.length === 0) return 'Enter at least one rDNS suffix.';
+  const bad = suffixes.find((suffix) => !suffix.startsWith('.'));
+  return bad === undefined ? null : `rDNS suffix "${bad}" must start with a dot, as in .${bad}`;
+}
+
 export function editToBody(state: CrawlerEditState): CustomCrawlerBody {
   return {
     name: state.name.trim(),

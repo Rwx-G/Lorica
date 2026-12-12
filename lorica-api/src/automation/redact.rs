@@ -62,7 +62,8 @@
 //! CS certificate, and `source` and `subject`, which stay, say what a
 //! certificate is. A field that answers no caller's need is not
 //! published (the Epic 10 and 11 rule). And a certificate's
-//! [`DASHBOARD_ONLY_CERTIFICATE_FIELDS`], its IP address SANs.
+//! [`DASHBOARD_ONLY_CERTIFICATE_FIELDS`], which only the dashboard
+//! reads.
 //!
 //! The mask applies wherever the automation plane or the MCP server
 //! answers such a row: the read listings, and every write answer and
@@ -432,13 +433,26 @@ pub const ADCS_INTERNAL_FIELDS: &[&str] = &[
     "adcs_request_id",
 ];
 
-/// The certificate view's fields derived for the dashboard alone: the
-/// leaf's IP address SANs (issue #53), which it checks a route whose
+/// The certificate view's fields kept for the dashboard alone.
+///
+/// The leaf's IP address SANs (issue #53), which it checks a route whose
 /// hostname is an IP against. A grant bounds which certificates a token
 /// sees by DNS names, the `domain` and `san_domains` against
 /// `allowed_hostnames`, and says nothing of addresses, so answering them
 /// would show a token addresses no grant was checked against.
-pub const DASHBOARD_ONLY_CERTIFICATE_FIELDS: &[&str] = &["san_ips"];
+///
+/// The ACME contact address: a person's mailbox, which the operator
+/// edits on the dashboard and no token caller needs. A token may renew
+/// an ACME certificate (`POST /automation/v1/certificates/{id}/renew`),
+/// but the renewal orders with the contact stored on the row, and the
+/// automation plane has no write that sets one.
+///
+/// The last renewal attempt the node recorded: what the dashboard's
+/// Overview and certificate pages show an operator. No token caller was
+/// designed around it, and a token's own renewal answers with its
+/// outcome.
+pub const DASHBOARD_ONLY_CERTIFICATE_FIELDS: &[&str] =
+    &["san_ips", "acme_contact_email", "last_renewal"];
 
 /// A certificate row as the automation plane may answer it: without
 /// [`ADCS_INTERNAL_FIELDS`] and [`DASHBOARD_ONLY_CERTIFICATE_FIELDS`].
@@ -597,6 +611,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             acme_method: Some("http01".to_string()),
             acme_dns_provider_id: Some("dns-1".to_string()),
+            acme_contact_email: Some("admin@example.com".to_string()),
             subject: "CN=app.example.com".to_string(),
             source: lorica_config::models::CertificateSource::Acme,
             adcs: crate::certificates::AdcsCertificateFields {
@@ -605,6 +620,11 @@ mod tests {
                 adcs_template_oid: Some("1.3.6.1.4.1.311.21.7".to_string()),
                 adcs_request_id: Some("4711".to_string()),
             },
+            last_renewal: Some(crate::certificates::LastRenewal {
+                attempted_at: "2026-12-01T00:00:00Z".to_string(),
+                outcome: lorica_config::models::RenewalOutcome::Failed,
+                error_class: Some("rate_limited".to_string()),
+            }),
         };
         let mut row = serde_json::to_value(&full).expect("the view serialises");
         let serialised: std::collections::BTreeSet<String> = row

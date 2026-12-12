@@ -24,12 +24,14 @@ use std::sync::OnceLock;
 
 use lorica_metrics::prometheus::IntCounterVec;
 
+use crate::deliveries::FailureClass;
+
 /// `lorica_notification_dispatch_total{channel, outcome}`.
 ///
 /// Incremented exactly once per channel dispatch attempt. `channel` is
-/// one of `email | webhook | slack | stdout`. `outcome` is one of
-/// `ok | http_4xx | http_5xx | timeout | connect_failed`; see
-/// [`record_notification_dispatch`] and the per-channel classifiers.
+/// one of `email | webhook | slack | stdout`. `outcome` is `ok` or the
+/// word of a [`FailureClass`]; see [`record_notification_dispatch`] and
+/// the per-channel classifiers.
 fn dispatch_counter() -> &'static IntCounterVec {
     static COUNTER: OnceLock<IntCounterVec> = OnceLock::new();
     COUNTER.get_or_init(|| {
@@ -43,46 +45,43 @@ fn dispatch_counter() -> &'static IntCounterVec {
 }
 
 /// Record one notification dispatch outcome. `channel` MUST be one of
-/// `email`, `webhook`, `slack`, `stdout`; `outcome` MUST be one of `ok`,
-/// `http_4xx`, `http_5xx`, `timeout`, `connect_failed`. The counter does
-/// not constrain the strings, so the call sites (the channel `send`
-/// functions and the stdout path in `channels::NotifyDispatcher::dispatch`)
-/// enforce the value sets.
+/// `email`, `webhook`, `slack`, `stdout`; `outcome` MUST be `ok` or a
+/// [`FailureClass::as_str`] word. The counter does not constrain the
+/// strings, so the call sites (the channel `deliver` functions, through
+/// [`crate::deliveries::Undelivered`] for a failure, and the stdout path
+/// in `channels::NotifyDispatcher::dispatch`) enforce the value sets.
 pub fn record_notification_dispatch(channel: &str, outcome: &str) {
     dispatch_counter()
         .with_label_values(&[channel, outcome])
         .inc();
 }
 
-/// Classify a `reqwest` request error (webhook / slack transport) into a
-/// dispatch outcome label.
+/// Classify a `reqwest` request error (webhook / slack transport).
 ///
-/// A request that exceeded its timeout -> `timeout`. Every other
+/// A request that exceeded its timeout is a timeout. Every other
 /// transport failure (connection refused, DNS failure, TLS handshake,
-/// body / decode error) has no HTTP status and is bucketed as
-/// `connect_failed`.
-pub(crate) fn classify_reqwest_error(error: &reqwest::Error) -> &'static str {
+/// body / decode error) has no HTTP status and is `connect_failed`.
+pub(crate) fn classify_reqwest_error(error: &reqwest::Error) -> FailureClass {
     if error.is_timeout() {
-        "timeout"
+        FailureClass::Timeout
     } else {
-        "connect_failed"
+        FailureClass::ConnectFailed
     }
 }
 
-/// Classify a non-success HTTP response status (webhook / slack) into a
-/// dispatch outcome label.
+/// Classify a non-success HTTP response status (webhook / slack).
 ///
-/// 4xx -> `http_4xx`, 5xx -> `http_5xx`. A non-2xx, non-4xx, non-5xx
+/// 4xx and 5xx have their own classes. A non-2xx, non-4xx, non-5xx
 /// status (a 1xx/3xx reaching this path only with redirects disabled,
-/// which the webhook client enforces) carries no clean bucket and is
-/// reported as `connect_failed`.
-pub(crate) fn classify_response_status(status: reqwest::StatusCode) -> &'static str {
+/// which the webhook client enforces) carries no clean class and is
+/// `connect_failed`.
+pub(crate) fn classify_response_status(status: reqwest::StatusCode) -> FailureClass {
     if status.is_client_error() {
-        "http_4xx"
+        FailureClass::Http4xx
     } else if status.is_server_error() {
-        "http_5xx"
+        FailureClass::Http5xx
     } else {
-        "connect_failed"
+        FailureClass::ConnectFailed
     }
 }
 
@@ -109,15 +108,18 @@ mod tests {
 
     #[test]
     fn classify_response_status_buckets() {
-        assert_eq!(classify_response_status(StatusCode::NOT_FOUND), "http_4xx");
+        assert_eq!(
+            classify_response_status(StatusCode::NOT_FOUND),
+            FailureClass::Http4xx
+        );
         assert_eq!(
             classify_response_status(StatusCode::SERVICE_UNAVAILABLE),
-            "http_5xx"
+            FailureClass::Http5xx
         );
         // 3xx with redirects disabled has no 4xx/5xx bucket.
         assert_eq!(
             classify_response_status(StatusCode::FOUND),
-            "connect_failed"
+            FailureClass::ConnectFailed
         );
     }
 }

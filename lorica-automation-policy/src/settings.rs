@@ -189,8 +189,12 @@ pub const RETENTION_TIER_CEILING_ROWS: i64 = 1_000_000;
 /// and not harmless; the telemetry and log-sink destinations, since a
 /// redirect is not visibly wrong; `audit_log_retention_days`, because
 /// retention protecting the audit of this tier is not this tier's to
-/// shorten; and the probe and load-test budgets (`max_active_probes`
-/// and the three load-test ceilings).
+/// shorten; the probe and load-test budgets (`max_active_probes`
+/// and the three load-test ceilings); and the IP blocklist family
+/// (`ip_blocklist_*`, issue #74), because its source is a URL every
+/// process of every node fetches, which a model reading attacker-authored
+/// text must not be able to point anywhere, and its interval is how
+/// often that fetch runs.
 ///
 /// Taken out on 2026-09-28, each for a reason the first list missed:
 /// `flood_threshold_rps`, because either direction harms (lowered it
@@ -414,6 +418,22 @@ mod tests {
             assert!(
                 !setting.name.starts_with("proxy_protocol_"),
                 "{} belongs to the PROXY protocol family, which no automation token may write",
+                setting.name
+            );
+        }
+    }
+
+    #[test]
+    fn no_allowlisted_key_belongs_to_the_ip_blocklist_family() {
+        // Issue #74. The blocklist source is a URL the fleet fetches and
+        // the interval how often it does, so neither is the admin tier's
+        // to set: a model could otherwise aim every node at an address of
+        // its choosing. Held out by prefix, like the PROXY protocol
+        // family, so a later blocklist setting stays out under any name.
+        for setting in SETTINGS_ALLOWLIST {
+            assert!(
+                !setting.name.starts_with("ip_blocklist_"),
+                "{} belongs to the IP blocklist family, which no automation token may write",
                 setting.name
             );
         }

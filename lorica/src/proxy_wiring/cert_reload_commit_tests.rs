@@ -172,6 +172,7 @@ async fn handle_config_reload_commit_reloads_cert_resolver() {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         s.create_certificate(&cert).expect("seed cert");
         let route = make_route_referencing(&route_id, "test.local", &cert_id);
@@ -312,6 +313,7 @@ async fn handle_config_reload_commit_unreferenced_cert_stays_unloaded() {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         s.create_certificate(&cert).expect("seed orphan cert");
         // No route referencing this cert.
@@ -410,6 +412,7 @@ async fn handle_config_reload_commit_stale_generation_replies_error_and_skips_re
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         s.create_certificate(&cert).expect("seed cert");
         let route = make_route_referencing(&route_id, "test.local", &cert_id);

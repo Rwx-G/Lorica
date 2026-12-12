@@ -21,9 +21,9 @@ impl ConfigStore {
             "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
              issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
              acme_method, acme_dns_provider_id, adcs_authority_id, adcs_template,
-             adcs_template_oid, adcs_request_id)
+             adcs_template_oid, adcs_request_id, acme_contact_email)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-             ?17, ?18)",
+             ?17, ?18, ?19)",
             params![
                 cert.id,
                 cert.domain,
@@ -43,6 +43,7 @@ impl ConfigStore {
                 cert.adcs_template,
                 cert.adcs_template_oid,
                 cert.adcs_request_id,
+                cert.acme_contact_email,
             ],
         )?;
         Ok(())
@@ -55,7 +56,7 @@ impl ConfigStore {
                 "SELECT id, domain, san_domains, fingerprint, cert_pem, key_pem,
                  issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
                  acme_method, acme_dns_provider_id, adcs_authority_id, adcs_template,
-                 adcs_template_oid, adcs_request_id
+                 adcs_template_oid, adcs_request_id, acme_contact_email
                  FROM certificates WHERE id = ?1",
                 params![id],
                 |row| Ok(self.row_to_certificate(row)),
@@ -70,7 +71,7 @@ impl ConfigStore {
             "SELECT id, domain, san_domains, fingerprint, cert_pem, key_pem,
              issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
              acme_method, acme_dns_provider_id, adcs_authority_id, adcs_template,
-             adcs_template_oid, adcs_request_id
+             adcs_template_oid, adcs_request_id, acme_contact_email
              FROM certificates ORDER BY domain",
         )?;
         let rows = stmt.query_map([], |row| Ok(self.row_to_certificate(row)))?;
@@ -94,7 +95,7 @@ impl ConfigStore {
             "SELECT id, domain, san_domains, fingerprint, cert_pem,
              issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
              acme_method, acme_dns_provider_id, adcs_authority_id, adcs_template,
-             adcs_template_oid, adcs_request_id
+             adcs_template_oid, adcs_request_id, acme_contact_email
              FROM certificates ORDER BY domain",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -121,6 +122,7 @@ impl ConfigStore {
                     adcs_template: row.get(14)?,
                     adcs_template_oid: row.get(15)?,
                     adcs_request_id: row.get(16)?,
+                    acme_contact_email: row.get(17)?,
                 })
             })())
         })?;
@@ -141,7 +143,7 @@ impl ConfigStore {
              cert_pem=?5, key_pem=?6, issuer=?7, not_before=?8, not_after=?9,
              is_acme=?10, acme_auto_renew=?11, acme_method=?12,
              acme_dns_provider_id=?13, adcs_authority_id=?14, adcs_template=?15,
-             adcs_template_oid=?16, adcs_request_id=?17
+             adcs_template_oid=?16, adcs_request_id=?17, acme_contact_email=?18
              WHERE id=?1",
             params![
                 cert.id,
@@ -161,6 +163,7 @@ impl ConfigStore {
                 cert.adcs_template,
                 cert.adcs_template_oid,
                 cert.adcs_request_id,
+                cert.acme_contact_email,
             ],
         )?;
         if changed == 0 {
@@ -255,6 +258,7 @@ impl ConfigStore {
             adcs_template: row.get(15)?,
             adcs_template_oid: row.get(16)?,
             adcs_request_id: row.get(17)?,
+            acme_contact_email: row.get(18)?,
         })
     }
 }

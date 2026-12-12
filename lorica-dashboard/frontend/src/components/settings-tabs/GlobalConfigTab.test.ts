@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ComponentProps } from 'svelte';
 
 import GlobalConfigTab from './GlobalConfigTab.svelte';
+import { HEALTH_PROBE_MIN_INTERVAL_S } from '../../lib/health-probe';
 import { auth } from '../../lib/auth';
 import { reactive } from '../../test-reactive.svelte';
 
@@ -153,46 +154,19 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     expect(row.querySelector('[role="alert"]')?.textContent).toContain('(50)');
   });
 
-  it('refuses a header timeout of 0 before the schema loads', async () => {
+  it('holds no range of its own while the schema is not loaded, only an integer', async () => {
+    // A range typed here would be a copy of the server's, wrong the day
+    // the server's moves; the server's answer to the save names it.
     render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Header timeout (seconds)') as HTMLInputElement;
-    expect(field.min).toBe('1');
-    const row = field.parentElement as HTMLElement;
-    await fireEvent.input(field, { target: { value: '0' } });
-    expect(row.querySelector('[role="alert"]')).not.toBeNull();
-    await fireEvent.input(field, { target: { value: '10' } });
-    expect(row.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it('refuses an idle timeout of 0 before the schema loads', async () => {
-    render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText('Idle connection timeout (seconds)') as HTMLInputElement;
-    expect(field.min).toBe('1');
-    const row = field.parentElement as HTMLElement;
-    await fireEvent.input(field, { target: { value: '0' } });
-    expect(row.querySelector('[role="alert"]')).not.toBeNull();
-    await fireEvent.input(field, { target: { value: '75' } });
-    expect(row.querySelector('[role="alert"]')).toBeNull();
-  });
-
-  it.each([
-    ['Drain timeout (seconds)', 1, 3600],
-    ['Stream listening socket cap', 1, 16_384],
-  ])('holds %s to %i..%i before the schema loads, refusing one past each bound', async (label, min, max) => {
-    // The server's bounds (Story 12.2 D-e and D-f); 0 is no drain and
-    // no listening socket, which neither setting has.
-    render(GlobalConfigTab, { props: props() });
-    const field = screen.getByLabelText(label) as HTMLInputElement;
-    expect(field.min).toBe(String(min));
-    expect(field.max).toBe(String(max));
-    const row = field.parentElement as HTMLElement;
-    for (const value of [min, max]) {
-      await fireEvent.input(field, { target: { value: String(value) } });
-      expect(row.querySelector('[role="alert"]'), `${value}`).toBeNull();
-    }
-    for (const value of [min - 1, max + 1]) {
-      await fireEvent.input(field, { target: { value: String(value) } });
-      expect(row.querySelector('[role="alert"]')?.textContent, `${value}`).toContain(`${min}..${max}`);
+    for (const [label] of ADDED_FIELDS) {
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      expect(field.min, label).toBe('');
+      expect(field.max, label).toBe('');
+      const row = field.parentElement as HTMLElement;
+      await fireEvent.input(field, { target: { value: '2.5' } });
+      expect(row.querySelector('[role="alert"]')?.textContent, label).toBe('value must be an integer');
+      await fireEvent.input(field, { target: { value: '0' } });
+      expect(row.querySelector('[role="alert"]'), label).toBeNull();
     }
   });
 
@@ -213,11 +187,72 @@ describe('GlobalConfigTab, the settings backlog #89 added', () => {
     expect(settingsForm.worker_drain_timeout_s).toBe(90);
   });
 
+  // A ceiling the schema does not state is none: the form must not
+  // invent one that refuses a value the API stores.
+  it.each([
+    ['Certificate warning threshold (days)', 'cert_warning_days', 400],
+    ['Max global connections', 'max_global_connections', 2_000_000],
+    ['Flood detection threshold (RPS)', 'flood_threshold_rps', 2_000_000],
+    ['WAF auto-ban threshold', 'waf_ban_threshold', 5000],
+    ['Access log retention (entries)', 'access_log_retention', 200_000_000],
+    ['WAF event retention (entries)', 'waf_event_retention', 200_000_000],
+    ['Stream access log retention (entries)', 'stream_access_log_retention', 200_000_000],
+  ])('accepts %s at %i when the schema states no ceiling', async (label, key, value) => {
+    const schema = { [key]: { type: 'integer' as const, min: 0 } };
+    for (const s of [schema, {}]) {
+      const { unmount } = render(GlobalConfigTab, { props: props({ schema: s }) });
+      const field = screen.getByLabelText(label) as HTMLInputElement;
+      expect(field.max, label).toBe('');
+      await fireEvent.input(field, { target: { value: String(value) } });
+      expect((field.parentElement as HTMLElement).querySelector('[role="alert"]'), label).toBeNull();
+      unmount();
+    }
+  });
+
+  it('still holds a ceiling the schema publishes', async () => {
+    const schema = { cert_warning_days: { type: 'integer' as const, min: 1, max: 90 } };
+    render(GlobalConfigTab, { props: props({ schema }) });
+    const field = screen.getByLabelText('Certificate warning threshold (days)') as HTMLInputElement;
+    await fireEvent.input(field, { target: { value: '91' } });
+    expect((field.parentElement as HTMLElement).querySelector('[role="alert"]')?.textContent).toContain('1..90');
+  });
+
   it('states the WAF ban ceiling the schema publishes', () => {
     const schema = { waf_ban_duration_s: { type: 'integer' as const, min: 0, max: 2_592_000 } };
     render(GlobalConfigTab, { props: props({ schema }) });
     const row = screen.getByLabelText('WAF ban duration (seconds)').parentElement as HTMLElement;
     expect(row.textContent).toContain('max 30 days');
+  });
+});
+
+describe('GlobalConfigTab, what the runtime does with each value', () => {
+  function rowText(label: string | RegExp): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('says the global connection limit is counted per process', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText('Max global connections')).toContain('Counted per process: with workers, each worker allows this many');
+  });
+
+  it('says WAF auto-ban blocks are counted across workers, not per worker', () => {
+    render(GlobalConfigTab, { props: props() });
+    const text = rowText('WAF auto-ban threshold');
+    expect(text).toContain('counted across all of them');
+    expect(text).not.toContain('per worker');
+  });
+
+  it('says RUST_LOG pins the log filter', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText(/^Log level/)).toContain('applies only once RUST_LOG is unset');
+  });
+
+  it('names the health checker floor on the probe interval', () => {
+    render(GlobalConfigTab, { props: props() });
+    expect(rowText('Default health check interval (seconds)')).toContain(
+      `never probed more often than every ${HEALTH_PROBE_MIN_INTERVAL_S} seconds`,
+    );
   });
 });
 
@@ -258,5 +293,40 @@ describe('GlobalConfigTab, the management TLS paths', () => {
   it('says that one path alone leaves the self-signed certificate in use', async () => {
     render(GlobalConfigTab, { props: props({ settingsForm: form({ management_cert_pem_path: '/etc/c.pem' }) }) });
     expect(screen.getByText(/Only one of the two paths is set/)).toBeInTheDocument();
+  });
+});
+
+describe('GlobalConfigTab, the defaults its hints state', () => {
+  // Values no release ships, so a hint passing reads the schema and
+  // not a copy of today's default.
+  const DEFAULTS: [string, string, number, string][] = [
+    ['Idle connection timeout (seconds)', 'downstream_idle_timeout_s', 41, 'default 41'],
+    ['WAF auto-ban threshold', 'waf_ban_threshold', 7, 'default 7'],
+    ['WAF ban duration (seconds)', 'waf_ban_duration_s', 1234, 'default 1234 s'],
+    ['WAF body scan budget (bytes)', 'waf_body_scan_max_inflight_bytes', 3 * 1_048_576, 'default 3145728 = 3 MiB'],
+    ['Drain timeout (seconds)', 'worker_drain_timeout_s', 17, 'default 17'],
+    ['Stream listening socket cap', 'stream_listen_socket_cap', 999, 'default 999'],
+  ];
+
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('states each default the schema publishes', () => {
+    const schema = Object.fromEntries(
+      DEFAULTS.map(([, key, value]) => [key, { type: 'integer' as const, min: 0, max: 1_000_000_000, default: value }]),
+    );
+    render(GlobalConfigTab, { props: props({ schema }) });
+    for (const [label, , , text] of DEFAULTS) {
+      expect(hint(label), label).toContain(text);
+    }
+  });
+
+  it('states no default before the schema loads', () => {
+    render(GlobalConfigTab, { props: props() });
+    for (const [label] of DEFAULTS) {
+      expect(hint(label), label).not.toMatch(/default \d/);
+    }
   });
 });

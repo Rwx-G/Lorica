@@ -14,10 +14,19 @@
 
 //! Two-step manual DNS-01 challenge flow (init, check, confirm).
 
-use std::time::Instant;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 use axum::extract::Extension;
+use axum::http::StatusCode;
 use axum::Json;
+use chrono::{DateTime, Utc};
+use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::{Resolver, TokioResolver};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
@@ -38,10 +47,15 @@ pub(super) const PENDING_DNS_MAX_AGE: std::time::Duration = std::time::Duration:
 pub struct AcmeDnsManualRequest {
     /// Domain to provision a certificate for.
     pub domain: String,
-    /// Whether to use the staging environment.
+    /// Order from the Let's Encrypt staging directory. `true` when the
+    /// field is omitted, a deliberate fail-safe: a script that forgets it
+    /// gets an untrusted certificate rather than spending the production
+    /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
-    /// Contact email for the Let's Encrypt account.
+    /// Contact address of the ACME account, kept on the certificate.
+    /// Blank means none; on a renewal (`certificate_id`) it means the
+    /// one the certificate was issued with.
     pub contact_email: Option<String>,
     /// The manual DNS-01 certificate to renew in place: the confirm
     /// step writes the new leaf onto that row, so its id and every
@@ -112,6 +126,7 @@ pub async fn provision_dns_manual(
     }
     let primary_domain = domains[0].clone();
 
+    let mut contact_email = super::acme_contact(body.contact_email.as_deref(), "contact_email")?;
     if let Some(cert_id) = body.certificate_id.clone() {
         let renewed = db_blocking(&state.store, move |store| {
             store
@@ -124,11 +139,16 @@ pub async fn provision_dns_manual(
                 "certificate_id must name a manual DNS-01 certificate".into(),
             ));
         }
+        // A renewal started without a contact orders with the one the
+        // certificate was issued with, as the automated methods do.
+        if contact_email.is_none() {
+            contact_email = renewed.acme_contact_email;
+        }
     }
 
     let config = AcmeConfig {
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email,
     };
 
     info!(
@@ -177,7 +197,7 @@ pub async fn provision_dns_manual(
         domains: domains.clone(),
         account_credentials_json: manual_order.account_credentials_json,
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email: config.contact_email.clone(),
         created_at: Instant::now(),
         certificate_id: body.certificate_id.clone(),
     };
@@ -229,17 +249,100 @@ pub async fn provision_dns_manual(
     }))
 }
 
+/// One manual DNS-01 order waiting for its TXT records, as
+/// `GET /api/v1/acme/provision-dns-manual/pending` lists it.
+///
+/// The record names only: the values, and the order and account the
+/// confirm step resumes, stay with the flow that created them.
+#[derive(Debug, Serialize)]
+pub struct PendingDnsChallengeView {
+    /// The primary domain, the key the check and confirm steps take.
+    pub domain: String,
+    /// Every name of the order, the primary first.
+    pub domains: Vec<String>,
+    /// The TXT record names to publish, one per name of the order.
+    pub record_names: Vec<String>,
+    /// Whether the order is against the Let's Encrypt staging directory.
+    pub staging: bool,
+    /// The manual DNS-01 certificate the order renews in place; `None`
+    /// for a new certificate.
+    pub certificate_id: Option<String>,
+    /// When the first step created the order.
+    pub created_at: DateTime<Utc>,
+    /// When the confirm step starts refusing it
+    /// ([`PENDING_DNS_MAX_AGE`] after `created_at`).
+    pub expires_at: DateTime<Utc>,
+}
+
+/// `pending` as the list shows it, seen at `now` (wall clock `wall_now`),
+/// or `None` once the confirm step would refuse it as expired.
+pub(super) fn pending_view(
+    domain: &str,
+    pending: &PendingDnsChallenge,
+    now: Instant,
+    wall_now: DateTime<Utc>,
+) -> Option<PendingDnsChallengeView> {
+    let age = now.saturating_duration_since(pending.created_at);
+    if age > PENDING_DNS_MAX_AGE {
+        return None;
+    }
+    let created_at = wall_now - chrono::TimeDelta::from_std(age).ok()?;
+    Some(PendingDnsChallengeView {
+        domain: domain.to_string(),
+        domains: pending.domains.clone(),
+        record_names: pending
+            .txt_records
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect(),
+        staging: pending.staging,
+        certificate_id: pending.certificate_id.clone(),
+        created_at,
+        expires_at: created_at + chrono::TimeDelta::from_std(PENDING_DNS_MAX_AGE).ok()?,
+    })
+}
+
+/// GET /api/v1/acme/provision-dns-manual/pending - the manual DNS-01
+/// orders waiting for their TXT records, soonest to expire first.
+///
+/// Operator and above, the role of the flow's other steps
+/// (`crate::middleware::authorize::required_role`): below it the answer
+/// is 403, so a page that shows the list asks for it only for those
+/// roles. An order past [`PENDING_DNS_MAX_AGE`] is left out: its confirm
+/// step is refused and it must be started over.
+pub async fn list_pending_dns_manual(
+    Extension(state): Extension<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (now, wall_now) = (Instant::now(), Utc::now());
+    let mut pending: Vec<PendingDnsChallengeView> = state
+        .pending_dns_challenges
+        .iter()
+        .filter_map(|entry| pending_view(entry.key(), entry.value(), now, wall_now))
+        .collect();
+    pending.sort_by(|a, b| {
+        a.expires_at
+            .cmp(&b.expires_at)
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+    Ok(json_data(serde_json::json!({ "pending": pending })))
+}
+
 /// POST /api/v1/acme/provision-dns-manual/check - Check TXT record propagation.
 ///
 /// Verifies that the TXT records are resolvable before confirming.
-/// Returns which records are found and which are still missing.
+/// Returns which records are found and which are still missing. A
+/// lookup that fails, rather than finding no record, is a 502
+/// `dns_lookup_failed`: it says nothing about the record, and
+/// reading it as "not found yet" sent the operator waiting for a
+/// propagation that had already happened.
 pub async fn check_dns_manual(
     Extension(state): Extension<AppState>,
     Json(body): Json<AcmeDnsManualConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let pending = state
+    let txt_records = state
         .pending_dns_challenges
         .get(&body.domain)
+        .map(|pending| pending.txt_records.clone())
         .ok_or_else(|| {
             ApiError::NotFound(format!(
                 "no pending DNS challenge for domain '{}'",
@@ -250,9 +353,11 @@ pub async fn check_dns_manual(
     let mut results: Vec<serde_json::Value> = Vec::new();
     let mut all_found = true;
 
-    let dns_server = body.dns_server.as_deref();
-    for (record_name, expected_value, domain) in &pending.txt_records {
-        let found = check_txt_record(record_name, expected_value, dns_server).await;
+    let resolver = propagation_resolver(body.dns_server.as_deref()).await?;
+    for (record_name, expected_value, domain) in &txt_records {
+        let answer = resolver.txt_lookup(fully_qualified(record_name)).await;
+        let found = txt_answer_holds(answer, expected_value)
+            .map_err(|e| lookup_failed(format!("the DNS lookup of {record_name} failed: {e}")))?;
         results.push(serde_json::json!({
             "domain": domain,
             "record_name": record_name,
@@ -272,12 +377,12 @@ pub async fn check_dns_manual(
     })))
 }
 
-/// Validate that a DNS server string is a safe IP address or hostname.
-/// Rejects values containing shell metacharacters, spaces, semicolons, etc.
+/// Validate that a DNS server string is an IP address (IPv6 possibly
+/// in brackets) or a hostname, in the characters those are written
+/// with.
 ///
 /// `pub(super)` so `acme::tests` can unit-test the full alphabet
-/// without going through the `check_txt_record` wrapper (which
-/// spawns `dig` and is integration-only).
+/// without a DNS round trip.
 pub(super) fn is_valid_dns_server(server: &str) -> bool {
     if server.is_empty() || server.len() > 253 {
         return false;
@@ -288,37 +393,111 @@ pub(super) fn is_valid_dns_server(server: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
 }
 
-/// Check if a TXT record contains the expected value.
-/// If dns_server is provided, queries that specific server (e.g. the authoritative NS).
-async fn check_txt_record(
-    record_name: &str,
-    expected_value: &str,
-    dns_server: Option<&str>,
-) -> bool {
-    let mut args = vec![
-        "+short".to_string(),
-        "TXT".to_string(),
-        record_name.to_string(),
-    ];
-    if let Some(server) = dns_server {
-        if !is_valid_dns_server(server) {
-            tracing::warn!(server, "rejecting invalid DNS server parameter");
-            return false;
-        }
-        args.push(format!("@{server}"));
-    }
-    let expected = expected_value.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        match std::process::Command::new("dig").args(&args).output() {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                stdout.contains(&expected)
+/// The error code of a propagation check whose DNS lookup failed.
+const DNS_LOOKUP_FAILED: &str = "dns_lookup_failed";
+
+/// How long one query of the propagation check waits for an answer,
+/// per try: what `dig`, which the check used to run, waited by default.
+const TXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The resolver a propagation check asks: the node's own, as
+/// `/etc/resolv.conf` configures it, or the one server the operator
+/// named (typically the zone's authoritative server, which sees a new
+/// record before any cache), and that server alone.
+///
+/// Built per check, so a check repeated a minute later asks again
+/// rather than answering from what the last one cached.
+///
+/// # Errors
+///
+/// `BadRequest` for a server that is not an address or a hostname,
+/// [`DNS_LOOKUP_FAILED`] when the node's DNS configuration cannot be
+/// read or the server's name does not resolve.
+async fn propagation_resolver(dns_server: Option<&str>) -> Result<TokioResolver, ApiError> {
+    let (config, mut opts) = match dns_server {
+        None => hickory_resolver::system_conf::read_system_conf().map_err(|e| {
+            lookup_failed(format!("the node's DNS configuration cannot be read: {e}"))
+        })?,
+        Some(server) => {
+            let mut config = ResolverConfig::from_parts(None, vec![], vec![]);
+            for ip in dns_server_addresses(server).await? {
+                config.add_name_server(NameServerConfig::udp_and_tcp(ip));
             }
-            Err(_) => false,
+            (config, ResolverOpts::default())
         }
-    })
-    .await;
-    result.unwrap_or(false)
+    };
+    opts.timeout = TXT_LOOKUP_TIMEOUT;
+    Resolver::builder_with_config(config, TokioRuntimeProvider::default())
+        .with_options(opts)
+        .build()
+        .map_err(|e| ApiError::Internal(format!("DNS resolver: {e}")))
+}
+
+/// The addresses of the DNS server the operator named: the address
+/// itself, or what its name resolves to through the node's resolver.
+async fn dns_server_addresses(server: &str) -> Result<Vec<IpAddr>, ApiError> {
+    if !is_valid_dns_server(server) {
+        return Err(ApiError::BadRequest(format!(
+            "invalid DNS server '{server}': give an IP address or a hostname"
+        )));
+    }
+    let unbracketed = server.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    let system = TokioResolver::builder_tokio()
+        .and_then(|builder| builder.build())
+        .map_err(|e| lookup_failed(format!("the node's DNS configuration cannot be read: {e}")))?;
+    let addresses: Vec<IpAddr> = system
+        .lookup_ip(fully_qualified(server))
+        .await
+        .map_err(|e| {
+            lookup_failed(format!(
+                "the DNS server name {server} does not resolve: {e}"
+            ))
+        })?
+        .into_iter()
+        .collect();
+    Ok(addresses)
+}
+
+/// `name` as an absolute name, so the resolver's search domains are
+/// never appended to it.
+fn fully_qualified(name: &str) -> String {
+    if name.ends_with('.') {
+        name.to_string()
+    } else {
+        format!("{name}.")
+    }
+}
+
+/// The 502 [`DNS_LOOKUP_FAILED`] carrying `message`.
+fn lookup_failed(message: String) -> ApiError {
+    ApiError::coded(StatusCode::BAD_GATEWAY, DNS_LOOKUP_FAILED, message)
+}
+
+/// Whether `answer`, the outcome of a TXT query, holds a record whose
+/// value is `expected`.
+///
+/// No such name and no TXT record at it are both "not yet": that is
+/// what a record still propagating looks like. Any other failure, a
+/// timeout, a refusal, a server failure, is returned: it says nothing
+/// about the record either way.
+pub(super) fn txt_answer_holds(
+    answer: Result<Lookup, NetError>,
+    expected: &str,
+) -> Result<bool, NetError> {
+    let lookup = match answer {
+        Ok(lookup) => lookup,
+        Err(e) if e.is_no_records_found() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(lookup.answers().iter().any(|record| match &record.data {
+        // A TXT value longer than 255 bytes is split into several
+        // character-strings; the CA reads their concatenation.
+        RData::TXT(txt) => txt.txt_data.concat() == expected.as_bytes(),
+        _ => false,
+    }))
 }
 
 /// POST /api/v1/acme/provision-dns-manual/confirm - Step 2 of manual DNS-01 flow.
@@ -368,13 +547,32 @@ pub async fn provision_dns_manual_confirm(
     // Drive the pure ACME core: restore the account + order from the pending
     // credentials, signal readiness for the operator-published challenges,
     // and poll to issuance.
-    let issued = lorica_acme::finalize_manual_dns01(
+    // A renewal's attempt is recorded like the loop's: confirming is
+    // how a manual DNS-01 certificate is renewed.
+    let issued = match lorica_acme::finalize_manual_dns01(
         &pending.account_credentials_json,
         &pending.order_url,
         &pending.challenge_urls,
         domains,
     )
-    .await?;
+    .await
+    {
+        Ok(issued) => issued,
+        Err(err) => {
+            let err = ApiError::from(err);
+            if let Some(renewed) = pending.certificate_id.as_deref() {
+                let class = super::renewal_error_class(&err);
+                super::record_renewal(
+                    &state,
+                    renewed,
+                    lorica_config::models::RenewalOutcome::Failed,
+                    Some(class),
+                )
+                .await;
+            }
+            return Err(err);
+        }
+    };
 
     // Store certificate in database, on the row it renews when there is
     // one (`update_certificate` keeps `created_at`). Manual mode cannot
@@ -384,7 +582,7 @@ pub async fn provision_dns_manual_confirm(
         .certificate_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let cert = super::issued_certificate(
+    let mut cert = super::issued_certificate(
         cert_id.clone(),
         domains,
         issued.cert_pem,
@@ -393,14 +591,10 @@ pub async fn provision_dns_manual_confirm(
         None,
         false,
     );
+    cert.acme_contact_email = pending.contact_email.clone();
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
-        let stored = if is_renewal {
-            store.update_certificate(&cert)
-        } else {
-            store.create_certificate(&cert)
-        };
-        stored.map_err(|e| ApiError::Internal(format!("failed to store certificate: {e}")))?;
+        super::store_issued_certificate(store, &mut cert, is_renewal)?;
         let snapshot = crate::cert_export::snapshot_export_inputs(store);
         Ok::<_, ApiError>((cert, snapshot))
     })
@@ -411,6 +605,15 @@ pub async fn provision_dns_manual_confirm(
         crate::cert_export::export_after_release(settings, acls, cert).await;
     }
     super::after_certificate_issued(&state, &cert_id).await;
+    if is_renewal {
+        super::record_renewal(
+            &state,
+            &cert_id,
+            lorica_config::models::RenewalOutcome::Renewed,
+            None,
+        )
+        .await;
+    }
 
     // Only remove the pending challenge after successful provisioning
     state.pending_dns_challenges.remove(&body.domain);

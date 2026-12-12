@@ -198,3 +198,66 @@ async fn a_delete_is_audited_with_the_probe_it_removed() {
     assert_eq!(rows.len(), 1);
     assert!(!rows[0].before_payload_hash.is_empty(), "a before snapshot");
 }
+
+/// A probe created naming none of its optional fields takes the
+/// defaults its request doc links to. The interval doc used to say 60
+/// while the handler used 30.
+#[tokio::test]
+async fn an_omitted_field_takes_its_documented_default() {
+    let node = Node::new().await;
+    let (status, created) = node.create(json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let probe = &created["data"];
+    assert_eq!(
+        probe["expected_status"],
+        super::DEFAULT_PROBE_EXPECTED_STATUS
+    );
+    assert_eq!(probe["interval_s"], super::DEFAULT_PROBE_INTERVAL_S);
+    assert_eq!(probe["timeout_ms"], super::DEFAULT_PROBE_TIMEOUT_MS);
+}
+
+/// Each listed probe carries its newest run, or `null` before its
+/// first, so a page reading the list learns which probes fail without
+/// one history read per probe.
+#[tokio::test]
+async fn the_list_carries_each_probes_last_result() {
+    let node = Node::new().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (status, created) = node.create(json!({})).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        ids.push(created["data"]["id"].as_str().expect("an id").to_string());
+    }
+    {
+        let store = node.state.store.lock().await;
+        store
+            .insert_probe_result(&ids[0], &node.route_id, 200, 12, true, None)
+            .expect("result stored");
+        store
+            .insert_probe_result(&ids[0], &node.route_id, 0, 5000, false, Some("timed out"))
+            .expect("result stored");
+    }
+    for uri in [
+        "/api/v1/probes".to_string(),
+        format!("/api/v1/probes/route/{}", node.route_id),
+    ] {
+        let (status, listed) = node.call("GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let of = |id: &str| -> Value {
+            listed["data"]
+                .as_array()
+                .expect("a bare array")
+                .iter()
+                .find(|probe| probe["id"] == id)
+                .expect("the probe is listed")["last_result"]
+                .clone()
+        };
+        let last = of(&ids[0]);
+        assert_eq!(last["success"], false, "{uri}: the newest run, {last}");
+        assert_eq!(last["status_code"], 0, "{uri}");
+        assert_eq!(last["latency_ms"], 5000, "{uri}");
+        assert_eq!(last["error"], "timed out", "{uri}");
+        assert!(last["executed_at"].is_string(), "{uri}");
+        assert!(of(&ids[1]).is_null(), "{uri}: never run");
+    }
+}

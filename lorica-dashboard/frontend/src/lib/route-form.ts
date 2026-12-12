@@ -14,12 +14,69 @@ import {
   validateErrorPageHtml,
   validateGroupName,
   validateCidr,
+  validateAsn,
+  validateHttpHeaderName,
+  utf8Length,
 } from './validators';
+import { hostShape } from './cert-san-match';
+import type { DrawerChip } from './drawer';
+import { geoipChipLabel, loadBalancingLabel } from './proxy-wording';
 import {
   COMPRESSION_ENCODINGS,
   DEFAULT_COMPRESSION_LEVEL,
   type CompressionEncoding,
 } from './compression.generated';
+import {
+  ACCESS_LOG_ENABLED_DEFAULT,
+  AUTO_BAN_DURATION_S_DEFAULT,
+  BOT_CAPTCHA_ALPHABET_DEFAULT,
+  BOT_COOKIE_TTL_MAX,
+  BOT_COOKIE_TTL_S_DEFAULT,
+  BOT_POW_DIFFICULTY_DEFAULT,
+  CACHE_ENABLED_DEFAULT,
+  CACHE_MAX_BYTES_DEFAULT,
+  CACHE_TTL_S_DEFAULT,
+  CASE_INSENSITIVE_PATHS_DEFAULT,
+  COMPRESSION_ENABLED_DEFAULT,
+  CONNECT_TIMEOUT_S_DEFAULT,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
+  FORCE_HTTPS_DEFAULT,
+  FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
+  FORWARD_AUTH_TIMEOUT_MS_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MIN,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+  LOAD_BALANCING_DEFAULT,
+  MIRROR_MAX_BODY_BYTES_DEFAULT,
+  MIRROR_MAX_BODY_BYTES_MAX,
+  MIRROR_SAMPLE_PERCENT_DEFAULT,
+  MIRROR_TIMEOUT_MS_DEFAULT,
+  MIRROR_TIMEOUT_MS_MAX,
+  MTLS_REQUIRED_DEFAULT,
+  PATH_PREFIX_DEFAULT,
+  RATE_LIMIT_SCOPE_DEFAULT,
+  READ_TIMEOUT_S_DEFAULT,
+  RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
+  RESPONSE_REWRITE_MAX_BODY_CEILING,
+  RESPONSE_REWRITE_PATTERN_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
+  ROUTE_FIELD_BOUNDS,
+  SECURITY_HEADERS_DEFAULT,
+  SEND_TIMEOUT_S_DEFAULT,
+  SERVE_ROBOTS_TXT_DEFAULT,
+  SLOWLORIS_THRESHOLD_MS_DEFAULT,
+  STALE_IF_ERROR_S_DEFAULT,
+  STALE_WHILE_REVALIDATE_S_DEFAULT,
+  STICKY_SESSION_DEFAULT,
+  WAF_ENABLED_DEFAULT,
+  WAF_MODE_DEFAULT,
+  WEBSOCKET_ENABLED_DEFAULT,
+  type RouteBoundedField,
+} from './route-bounds.generated';
+
+/** Bytes in a MiB, the unit the form's size inputs are denominated in. */
+const MIB = 1024 * 1024;
 
 /**
  * The text a numeric form field holds, from what a `type="number"`
@@ -39,12 +96,44 @@ export function numberInputText(value: number | string | null | undefined): stri
  * is answered 422, so the form converts its MB value to bytes and
  * checks the result against these before a save is attempted.
  */
-export const WAF_BODY_SCAN_MIN_BYTES = 4_096;
-export const WAF_BODY_SCAN_MAX_BYTES = 67_108_864;
+export const WAF_BODY_SCAN_MIN_BYTES = ROUTE_FIELD_BOUNDS.waf_body_scan_max_bytes.min;
+export const WAF_BODY_SCAN_MAX_BYTES = ROUTE_FIELD_BOUNDS.waf_body_scan_max_bytes.max;
 
 /** The same bounds in the MB unit the form input is denominated in. */
 export const WAF_BODY_SCAN_MIN_MB = WAF_BODY_SCAN_MIN_BYTES / (1024 * 1024);
 export const WAF_BODY_SCAN_MAX_MB = WAF_BODY_SCAN_MAX_BYTES / (1024 * 1024);
+
+/** The largest `max_body_mb` the form takes: the API's byte ceiling in MiB. */
+export const MAX_BODY_MB_MAX = ROUTE_FIELD_BOUNDS.max_request_body_bytes.max / MIB;
+
+/** The largest `cache_max_mb` the form takes: the API's byte ceiling in MiB. */
+export const CACHE_MAX_MB_MAX = ROUTE_FIELD_BOUNDS.cache_max_bytes.max / MIB;
+
+/**
+ * Whether a number-typed form field is out of the API's range for
+ * `field` or not an integer. A cleared `type="number"` input binds to
+ * `null`, which is not a value either.
+ */
+function outsideBound(value: number | null, field: RouteBoundedField): boolean {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  return intOutside(value, min, max);
+}
+
+/**
+ * Whether the text of an optional numeric field ('' when unset) is not
+ * an integer in the API's range for `field`.
+ */
+function textOutsideBound(text: string, field: RouteBoundedField): boolean {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  const n = Number(text);
+  return !Number.isInteger(n) || n < min || n > max;
+}
+
+/** `"<min> and <max>"` of `field`'s range, for a message. */
+function boundRange(field: RouteBoundedField): string {
+  const { min, max } = ROUTE_FIELD_BOUNDS[field];
+  return `${min} and ${max}`;
+}
 
 /**
  * Convert the MB-denominated form value to the byte value the API
@@ -77,7 +166,7 @@ export function validateWafBodyScanMb(mb: string): string | null {
   if (n === 0) return null;
   const bytes = Math.round(n * 1024 * 1024);
   if (bytes < WAF_BODY_SCAN_MIN_BYTES || bytes > WAF_BODY_SCAN_MAX_BYTES) {
-    return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (4 KiB) and ${WAF_BODY_SCAN_MAX_MB} MB (64 MiB)`;
+    return `WAF body scan limit must be between ${WAF_BODY_SCAN_MIN_MB} MB (${WAF_BODY_SCAN_MIN_BYTES / 1024} KiB) and ${WAF_BODY_SCAN_MAX_MB} MB`;
   }
   return null;
 }
@@ -241,19 +330,23 @@ export interface RouteFormState {
   header_rules: HeaderRuleFormState[];
   traffic_splits: TrafficSplitFormState[];
   forward_auth_address: string;        // empty = feature off
-  forward_auth_timeout_ms: number;     // 5000 default
+  forward_auth_timeout_ms: number;
   forward_auth_response_headers: string; // CSV
   forward_auth_verdict_cache_ttl_ms: number; // 0 = verdicts not cached
   mirror_backend_ids: string[];         // empty = feature off
   mirror_sample_percent: number;        // 0..100
-  mirror_timeout_ms: number;            // 5000 default
-  mirror_max_body_bytes: number;        // 1048576 default; 0 = headers-only
+  mirror_timeout_ms: number;
+  mirror_max_body_bytes: number;        // 0 = headers-only
   response_rewrite_rules: ResponseRewriteRuleFormState[]; // empty = feature off
   response_rewrite_max_body_bytes: number;
   response_rewrite_content_type_prefixes: string; // CSV
   mtls_ca_cert_pem: string;              // empty = feature off
   mtls_required: boolean;
-  mtls_allowed_organizations: string;    // CSV
+  /**
+   * One organization per line. Never split on commas: an `O=` value
+   * such as `Example, Inc.` is one entry, matched whole.
+   */
+  mtls_allowed_organizations: string;
   // Per-route token-bucket rate limit (cross-worker under `--workers`).
   // Empty / 0 capacity = feature off.
   rate_limit_capacity: number | '';
@@ -301,36 +394,42 @@ export interface RouteFormState {
   node_selector: string;
 }
 
+/**
+ * A new route's form: every field the API fills in when a create leaves
+ * it out holds the API's own default (`route-bounds.generated.ts`), so a
+ * field the operator does not touch saves as the server would have set
+ * it, and `getModifiedFields` marks exactly what differs from it.
+ */
 export const ROUTE_DEFAULTS: RouteFormState = {
   hostname: '',
-  path_prefix: '/',
+  path_prefix: PATH_PREFIX_DEFAULT,
   backend_ids: [],
   certificate_id: '',
-  load_balancing: 'round_robin',
-  waf_enabled: false,
-  waf_mode: 'detection',
+  load_balancing: LOAD_BALANCING_DEFAULT,
+  waf_enabled: WAF_ENABLED_DEFAULT,
+  waf_mode: WAF_MODE_DEFAULT,
   enabled: true,
-  force_https: false,
+  force_https: FORCE_HTTPS_DEFAULT,
   redirect_hostname: '',
   redirect_to: '',
   hostname_aliases: '',
   group_name: '',
-  websocket_enabled: true,
-  access_log_enabled: true,
-  compression_enabled: false,
+  websocket_enabled: WEBSOCKET_ENABLED_DEFAULT,
+  access_log_enabled: ACCESS_LOG_ENABLED_DEFAULT,
+  compression_enabled: COMPRESSION_ENABLED_DEFAULT,
   compression_encodings: COMPRESSION_ENCODINGS.map((e) => e.token),
   compression_gzip_level: DEFAULT_COMPRESSION_LEVEL,
   compression_brotli_level: DEFAULT_COMPRESSION_LEVEL,
   compression_zstd_level: DEFAULT_COMPRESSION_LEVEL,
-  connect_timeout_s: 5,
-  read_timeout_s: 60,
-  send_timeout_s: 60,
+  connect_timeout_s: CONNECT_TIMEOUT_S_DEFAULT,
+  read_timeout_s: READ_TIMEOUT_S_DEFAULT,
+  send_timeout_s: SEND_TIMEOUT_S_DEFAULT,
   strip_path_prefix: '',
   add_path_prefix: '',
   path_rewrite_pattern: '',
   path_rewrite_replacement: '',
   retry_attempts: '',
-  security_headers: 'moderate',
+  security_headers: SECURITY_HEADERS_DEFAULT,
   max_body_mb: '',
   waf_body_scan_max_mb: '',
   ip_allowlist: '',
@@ -342,51 +441,50 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   cors_allowed_origins: '',
   cors_allowed_methods: '',
   cors_max_age_s: '',
-  cache_enabled: false,
-  cache_ttl_s: 300,
-  cache_max_mb: 50,
+  cache_enabled: CACHE_ENABLED_DEFAULT,
+  cache_ttl_s: CACHE_TTL_S_DEFAULT,
+  cache_max_mb: CACHE_MAX_BYTES_DEFAULT / MIB,
   max_connections: '',
-  slowloris_threshold_ms: 5000,
+  slowloris_threshold_ms: SLOWLORIS_THRESHOLD_MS_DEFAULT,
   auto_ban_threshold: '',
-  auto_ban_duration_s: 3600,
+  auto_ban_duration_s: AUTO_BAN_DURATION_S_DEFAULT,
   path_rules: [],
   return_status: '',
-  sticky_session: false,
+  sticky_session: STICKY_SESSION_DEFAULT,
   basic_auth_username: '',
   basic_auth_password: '',
   basic_auth_has_password: false,
-  stale_while_revalidate_s: 10,
-  stale_if_error_s: 60,
+  stale_while_revalidate_s: STALE_WHILE_REVALIDATE_S_DEFAULT,
+  stale_if_error_s: STALE_IF_ERROR_S_DEFAULT,
   retry_on_methods: '',
   error_page_html: '',
   cache_vary_headers: '',
   header_rules: [],
   traffic_splits: [],
   forward_auth_address: '',
-  forward_auth_timeout_ms: 5000,
+  forward_auth_timeout_ms: FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
   forward_auth_response_headers: '',
-  forward_auth_verdict_cache_ttl_ms: 0,
+  forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
   mirror_backend_ids: [],
-  mirror_sample_percent: 100,
-  mirror_timeout_ms: 5000,
-  mirror_max_body_bytes: 1048576,
+  mirror_sample_percent: MIRROR_SAMPLE_PERCENT_DEFAULT,
+  mirror_timeout_ms: MIRROR_TIMEOUT_MS_DEFAULT,
+  mirror_max_body_bytes: MIRROR_MAX_BODY_BYTES_DEFAULT,
   response_rewrite_rules: [],
-  response_rewrite_max_body_bytes: 1048576,
+  response_rewrite_max_body_bytes: RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
   response_rewrite_content_type_prefixes: '',
   mtls_ca_cert_pem: '',
-  mtls_required: false,
+  mtls_required: MTLS_REQUIRED_DEFAULT,
   mtls_allowed_organizations: '',
   rate_limit_capacity: '',
   rate_limit_refill_per_sec: '',
-  rate_limit_scope: 'per_ip',
+  rate_limit_scope: RATE_LIMIT_SCOPE_DEFAULT,
   geoip_mode: 'denylist',
   geoip_countries: '',
   bot_enabled: false,
   bot_mode: 'javascript',
-  bot_cookie_ttl_s: 86400,
-  bot_pow_difficulty: 18,
-  bot_captcha_alphabet:
-    '23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ',
+  bot_cookie_ttl_s: BOT_COOKIE_TTL_S_DEFAULT,
+  bot_pow_difficulty: BOT_POW_DIFFICULTY_DEFAULT,
+  bot_captcha_alphabet: BOT_CAPTCHA_ALPHABET_DEFAULT,
   bot_bypass_ip_cidrs: '',
   bot_bypass_asns: '',
   bot_bypass_countries: '',
@@ -395,8 +493,8 @@ export const ROUTE_DEFAULTS: RouteFormState = {
   bot_only_country: '',
   ai_bot_policy: 'off',
   ai_bot_spoofed_fallback: '',
-  serve_robots_txt: false,
-  case_insensitive_paths: false,
+  serve_robots_txt: SERVE_ROBOTS_TXT_DEFAULT,
+  case_insensitive_paths: CASE_INSENSITIVE_PATHS_DEFAULT,
   node_selector: '',
 };
 
@@ -628,7 +726,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     certificate_id: route.certificate_id ?? '',
     load_balancing: route.load_balancing,
     waf_enabled: route.waf_enabled,
-    waf_mode: route.waf_mode ?? 'detection',
+    waf_mode: route.waf_mode ?? WAF_MODE_DEFAULT,
     enabled: route.enabled,
     force_https: route.force_https,
     redirect_hostname: route.redirect_hostname ?? '',
@@ -666,7 +764,7 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     cache_ttl_s: route.cache_ttl_s,
     // Exact, not rounded: a cap under half a MiB would round to 0,
     // which is "no cap".
-    cache_max_mb: route.cache_max_bytes / 1048576,
+    cache_max_mb: route.cache_max_bytes / MIB,
     max_connections: route.max_connections != null ? String(route.max_connections) : '',
     slowloris_threshold_ms: route.slowloris_threshold_ms,
     auto_ban_threshold: route.auto_ban_threshold != null ? String(route.auto_ban_threshold) : '',
@@ -685,12 +783,12 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
       return_status: r.return_status != null ? String(r.return_status) : '',
     })),
     return_status: route.return_status != null ? String(route.return_status) : '',
-    sticky_session: route.sticky_session ?? false,
+    sticky_session: route.sticky_session ?? STICKY_SESSION_DEFAULT,
     basic_auth_username: route.basic_auth_username ?? '',
     basic_auth_password: '',
     basic_auth_has_password: !!route.basic_auth_username,
-    stale_while_revalidate_s: route.stale_while_revalidate_s ?? 10,
-    stale_if_error_s: route.stale_if_error_s ?? 60,
+    stale_while_revalidate_s: route.stale_while_revalidate_s ?? STALE_WHILE_REVALIDATE_S_DEFAULT,
+    stale_if_error_s: route.stale_if_error_s ?? STALE_IF_ERROR_S_DEFAULT,
     retry_on_methods: (route.retry_on_methods ?? []).join(', '),
     error_page_html: route.error_page_html ?? '',
     cache_vary_headers: (route.cache_vary_headers ?? []).join(', '),
@@ -707,34 +805,32 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
       backend_ids: [...(s.backend_ids ?? [])],
     })),
     forward_auth_address: route.forward_auth?.address ?? '',
-    forward_auth_timeout_ms: route.forward_auth?.timeout_ms ?? 5000,
+    forward_auth_timeout_ms: route.forward_auth?.timeout_ms ?? FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
     forward_auth_response_headers: (route.forward_auth?.response_headers ?? []).join(', '),
-    forward_auth_verdict_cache_ttl_ms: route.forward_auth?.verdict_cache_ttl_ms ?? 0,
+    forward_auth_verdict_cache_ttl_ms: route.forward_auth?.verdict_cache_ttl_ms ?? FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
     mirror_backend_ids: [...(route.mirror?.backend_ids ?? [])],
-    mirror_sample_percent: route.mirror?.sample_percent ?? 100,
-    mirror_timeout_ms: route.mirror?.timeout_ms ?? 5000,
-    mirror_max_body_bytes: route.mirror?.max_body_bytes ?? 1048576,
+    mirror_sample_percent: route.mirror?.sample_percent ?? MIRROR_SAMPLE_PERCENT_DEFAULT,
+    mirror_timeout_ms: route.mirror?.timeout_ms ?? MIRROR_TIMEOUT_MS_DEFAULT,
+    mirror_max_body_bytes: route.mirror?.max_body_bytes ?? MIRROR_MAX_BODY_BYTES_DEFAULT,
     response_rewrite_rules: (route.response_rewrite?.rules ?? []).map((r) => ({
       pattern: r.pattern,
       replacement: r.replacement,
       is_regex: r.is_regex,
       max_replacements: r.max_replacements != null ? String(r.max_replacements) : '',
     })),
-    response_rewrite_max_body_bytes: route.response_rewrite?.max_body_bytes ?? 1048576,
+    response_rewrite_max_body_bytes: route.response_rewrite?.max_body_bytes ?? RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
     response_rewrite_content_type_prefixes: (route.response_rewrite?.content_type_prefixes ?? []).join(', '),
     mtls_ca_cert_pem: route.mtls?.ca_cert_pem ?? '',
-    mtls_required: route.mtls?.required ?? false,
-    mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join(', '),
+    mtls_required: route.mtls?.required ?? MTLS_REQUIRED_DEFAULT,
+    mtls_allowed_organizations: (route.mtls?.allowed_organizations ?? []).join('\n'),
     ...rateLimitFormFields(route),
     geoip_mode: route.geoip?.mode ?? 'denylist',
     geoip_countries: (route.geoip?.countries ?? []).join(', '),
     bot_enabled: route.bot_protection != null,
     bot_mode: route.bot_protection?.mode ?? 'javascript',
-    bot_cookie_ttl_s: route.bot_protection?.cookie_ttl_s ?? 86400,
-    bot_pow_difficulty: route.bot_protection?.pow_difficulty ?? 18,
-    bot_captcha_alphabet:
-      route.bot_protection?.captcha_alphabet ??
-      '23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ',
+    bot_cookie_ttl_s: route.bot_protection?.cookie_ttl_s ?? BOT_COOKIE_TTL_S_DEFAULT,
+    bot_pow_difficulty: route.bot_protection?.pow_difficulty ?? BOT_POW_DIFFICULTY_DEFAULT,
+    bot_captcha_alphabet: route.bot_protection?.captcha_alphabet ?? BOT_CAPTCHA_ALPHABET_DEFAULT,
     bot_bypass_ip_cidrs: (route.bot_protection?.bypass?.ip_cidrs ?? []).join(', '),
     bot_bypass_asns: (route.bot_protection?.bypass?.asns ?? []).map(String).join(', '),
     bot_bypass_countries: (route.bot_protection?.bypass?.countries ?? []).join(', '),
@@ -743,8 +839,8 @@ export function routeToFormState(route: RouteResponse): RouteFormState {
     bot_only_country: (route.bot_protection?.only_country ?? []).join(', '),
     ai_bot_policy: route.ai_bot_policy ?? 'off',
     ai_bot_spoofed_fallback: route.ai_bot_spoofed_fallback ?? '',
-    serve_robots_txt: route.serve_robots_txt ?? false,
-    case_insensitive_paths: route.case_insensitive_paths ?? false,
+    serve_robots_txt: route.serve_robots_txt ?? SERVE_ROBOTS_TXT_DEFAULT,
+    case_insensitive_paths: route.case_insensitive_paths ?? CASE_INSENSITIVE_PATHS_DEFAULT,
     node_selector: (route.node_selector ?? []).join(', '),
   };
 }
@@ -777,14 +873,14 @@ function rateLimitFormFields(
       rate_limit_scope: 'per_ip',
     };
   }
-  return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: 'per_ip' };
+  return { rate_limit_capacity: '', rate_limit_refill_per_sec: '', rate_limit_scope: RATE_LIMIT_SCOPE_DEFAULT };
 }
 
 function headerRuleFormToRequest(rules: HeaderRuleFormState[]): HeaderRuleRequest[] | undefined {
   if (rules.length === 0) return undefined;
   return rules
-    // Drop empty rules silently so an operator who clicks "+ Add" and then
-    // navigates away doesn't send a malformed rule to the API.
+    // A rule left as "+ Add" created it is dropped; one with anything
+    // set but its name is refused by `headerRuleError` before a save.
     .filter((r) => r.header_name.trim().length > 0)
     .map((r) => ({
       header_name: r.header_name.trim(),
@@ -889,7 +985,7 @@ function trafficSplitFormToRequest(
 function pathRuleFormToRequest(rules: PathRuleFormState[]): PathRuleRequest[] | undefined {
   if (rules.length === 0) return undefined;
   return rules.map((r) => {
-    const req: PathRuleRequest = { path: r.path };
+    const req: PathRuleRequest = { path: r.path.trim() };
     if (r.match_type) req.match_type = r.match_type;
     if (r.backend_ids.length > 0) req.backend_ids = r.backend_ids;
     if (r.cache_enabled != null) req.cache_enabled = r.cache_enabled;
@@ -955,7 +1051,7 @@ function buildAdvancedFields(form: RouteFormState, isUpdate = false) {
     retry_attempts: form.retry_attempts !== '' ? Number(form.retry_attempts) : (isUpdate ? null : undefined),
     cache_enabled: form.cache_enabled,
     cache_ttl_s: form.cache_ttl_s,
-    cache_max_bytes: Math.round(form.cache_max_mb * 1048576),
+    cache_max_bytes: Math.round(form.cache_max_mb * MIB),
     max_connections: form.max_connections ? Number(form.max_connections) : empty(0),
     slowloris_threshold_ms: form.slowloris_threshold_ms,
     auto_ban_threshold: form.auto_ban_threshold ? Number(form.auto_ban_threshold) : empty(0),
@@ -1084,12 +1180,9 @@ function botProtectionFormToRequest(
   } = {};
   const ip_cidrs = csv(form.bot_bypass_ip_cidrs);
   if (ip_cidrs.length > 0) bypass.ip_cidrs = ip_cidrs;
-  // ASN entries parse to integers. We keep only well-formed
-  // positive values so a stray `AS15169` or empty row does not
-  // poison the list (the API validator also rejects zero).
-  const asns = csv(form.bot_bypass_asns)
-    .map((v) => Number(v.replace(/^AS/i, '')))
-    .filter((n) => Number.isFinite(n) && n > 0);
+  // `validateRouteFormWithTab` refuses a malformed token before a
+  // save gets here, so every entry parses.
+  const asns = csv(form.bot_bypass_asns).map((v) => Number(v.replace(/^AS/i, '')));
   if (asns.length > 0) bypass.asns = asns;
   const countries = csv(form.bot_bypass_countries);
   if (countries.length > 0) bypass.countries = countries;
@@ -1152,7 +1245,7 @@ function mtlsFormToRequest(
   return {
     ca_cert_pem: pem,
     required: form.mtls_required,
-    allowed_organizations: tokenListToArray(form.mtls_allowed_organizations),
+    allowed_organizations: linesToArray(form.mtls_allowed_organizations),
   };
 }
 
@@ -1215,22 +1308,53 @@ export function getModifiedFields(form: RouteFormState): Set<string> {
   return modified;
 }
 
+/**
+ * Why a header rule of the form cannot be saved, or `null`. A rule
+ * with nothing set (an "+ Add" left alone) is fine: the request drops
+ * it. One with a value or backends but no header name is refused,
+ * since dropping it would lose what the operator still sees.
+ */
+export function headerRuleError(rule: HeaderRuleFormState): string | null {
+  const name = rule.header_name.trim();
+  if (name === '') {
+    return rule.value.trim() !== '' || rule.backend_ids.length > 0 ? 'header name is required' : null;
+  }
+  const nameErr = validateHttpHeaderName(name);
+  if (nameErr !== null) return `header name: ${nameErr}`;
+  if (rule.match_type === 'regex') {
+    const regexErr = validateRegex(rule.value);
+    if (regexErr !== null) return `regex value: ${regexErr}`;
+  } else if (rule.value === '') {
+    return `${rule.match_type} match needs a value (a regex \`.*\` matches any)`;
+  }
+  return null;
+}
+
 const HOSTNAME_PATTERN = /^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
 
 /**
- * Upper bound of the forward-auth verdict cache. The API refuses more
- * (`FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS` in
- * `lorica-api/src/routes/forward_auth.rs`); this value only spares the
- * round trip, and `forward-auth-bounds.test.ts` reads that file to hold the two
- * equal.
+ * Upper bound of a path rule's `rate_limit_rps` and `rate_limit_burst`,
+ * the route-level fields' (`route-bounds.generated.ts`). The floor,
+ * the route-level one too, is 0, which the runtime reads as a value,
+ * not as "unset": an RPS of 0 lifts the route's limit on the rule's
+ * paths, a burst of 0 sizes the bucket to the RPS.
  */
-export const FORWARD_AUTH_VERDICT_CACHE_MAX_MS = 60_000;
+export const PATH_RULE_RATE_LIMIT_MAX = ROUTE_FIELD_BOUNDS.rate_limit_rps.max;
 
 /**
- * Upper bound of the forward-auth timeout, held equal to
- * `FORWARD_AUTH_TIMEOUT_CEILING_MS` the same way.
+ * The refusal of a path rule's RPS or burst text, or null when it is
+ * empty (inherit) or an integer in the route-level field's range.
  */
-export const FORWARD_AUTH_TIMEOUT_MAX_MS = 60_000;
+export function pathRuleRateLimitError(raw: string): string | null {
+  const text = raw.trim();
+  if (text === '') return null;
+  const { min, max } = ROUTE_FIELD_BOUNDS.rate_limit_rps;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    return `must be an integer in ${min}..${max}`;
+  }
+  return null;
+}
 
 /**
  * Whether a number-typed form field is out of `min..=max` or not an
@@ -1264,9 +1388,16 @@ function validateIpList(text: string): string {
 }
 
 export function validateHostname(value: string): string {
-  if (!value.trim()) return 'Hostname is required';
-  if (value.trim() === '_') return ''; // catch-all hostname
-  if (!HOSTNAME_PATTERN.test(value.trim())) return 'Invalid hostname';
+  const trimmed = value.trim();
+  if (!trimmed) return 'Hostname is required';
+  if (trimmed === '_') return ''; // catch-all hostname
+  // A bracketed name is an IPv6 literal or nothing, as the API's
+  // `ROUTE_HOSTNAME_SHAPE` takes it; `hostShape` is held to the API's
+  // own reading by the vectors of `ip-literal.generated.ts`.
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return hostShape(trimmed).kind === 'ipv6' ? '' : 'Invalid hostname: a bracketed literal must be an IPv6 address';
+  }
+  if (!HOSTNAME_PATTERN.test(trimmed)) return 'Invalid hostname';
   return '';
 }
 
@@ -1291,11 +1422,11 @@ export function validateRedirectHostname(value: string): string {
   if (/[\s?#:@]/.test(trimmed)) {
     return 'Hostname contains an invalid character (whitespace, `?`, `#`, `:`, `@`)';
   }
-  if (trimmed.length > 253) return 'Hostname is longer than 253 characters (DNS limit)';
+  if (trimmed.length > DNS_NAME_MAX_LEN) return `Hostname is longer than ${DNS_NAME_MAX_LEN} characters (DNS limit)`;
   if (trimmed.startsWith('.') || trimmed.endsWith('.')) return 'Hostname must not start or end with a dot';
   for (const label of trimmed.split('.')) {
     if (label === '') return 'Hostname contains an empty DNS label (consecutive dots)';
-    if (label.length > 63) return 'Hostname contains a DNS label longer than 63 characters';
+    if (label.length > DNS_LABEL_MAX_LEN) return `Hostname contains a DNS label longer than ${DNS_LABEL_MAX_LEN} characters`;
     if (label.startsWith('-') || label.endsWith('-')) return 'Hostname contains a DNS label that starts or ends with `-`';
     if (!/^[A-Za-z0-9-]+$/.test(label)) return 'Hostname may only contain ASCII letters, digits, `-` and `.`';
   }
@@ -1348,12 +1479,14 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     const pr = form.path_rules[i];
     const prRedirErr = validateUrl(pr.redirect_to);
     if (prRedirErr !== null) return r(`Path rule #${i + 1} redirect: ${prRedirErr}`, 'routing');
-    if (pr.return_status) {
-      const s = Number(pr.return_status);
-      if (!Number.isInteger(s) || s < 100 || s > 599) {
-        return r(`Path rule #${i + 1} return status must be in 100..599`, 'routing');
-      }
+    if (pr.return_status && textOutsideBound(pr.return_status, 'return_status')) {
+      const { min, max } = ROUTE_FIELD_BOUNDS.return_status;
+      return r(`Path rule #${i + 1} return status must be in ${min}..${max}`, 'routing');
     }
+    const rpsErr = pathRuleRateLimitError(pr.rate_limit_rps);
+    if (rpsErr !== null) return r(`Path rule #${i + 1} RPS ${rpsErr}`, 'routing');
+    const burstErr = pathRuleRateLimitError(pr.rate_limit_burst);
+    if (burstErr !== null) return r(`Path rule #${i + 1} burst ${burstErr}`, 'routing');
   }
   const pathPrefixErr = validateRoutePath(form.path_prefix);
   if (pathPrefixErr !== null) return r(`Path prefix: ${pathPrefixErr}`, 'general', 'path');
@@ -1361,8 +1494,15 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (stripErr !== null) return r(`Strip path prefix: ${stripErr}`, 'transform', 'strip-path');
   const addErr = validateRoutePath(form.add_path_prefix);
   if (addErr !== null) return r(`Add path prefix: ${addErr}`, 'transform', 'add-path');
+  for (let i = 0; i < form.header_rules.length; i++) {
+    const hrErr = headerRuleError(form.header_rules[i]);
+    if (hrErr !== null) return r(`Header rule #${i + 1}: ${hrErr}`, 'routing');
+  }
   for (let i = 0; i < form.path_rules.length; i++) {
-    const prPathErr = validateRoutePath(form.path_rules[i].path);
+    // Unlike a path prefix, a rule's path has no "clear": the API
+    // refuses an empty one.
+    const prPath = form.path_rules[i].path;
+    const prPathErr = prPath.trim() === '' ? 'required' : validateRoutePath(prPath);
     if (prPathErr !== null) return r(`Path rule #${i + 1} path: ${prPathErr}`, 'routing');
   }
   const aliasErr = validateHostnameAliasList(form.hostname_aliases);
@@ -1389,10 +1529,15 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   if (corsOriginsErr) return r(`CORS allowed origins: ${corsOriginsErr}`, 'transform', 'cors-origins');
   const corsMethodsErr = validateHttpMethodList(form.cors_allowed_methods);
   if (corsMethodsErr) return r(`CORS allowed methods: ${corsMethodsErr}`, 'transform', 'cors-methods');
-  if (intOutside(form.connect_timeout_s, 1, 3600)) return r('Connect timeout must be between 1 and 3600', 'upstream', 'connect-timeout');
-  if (intOutside(form.read_timeout_s, 1, 3600)) return r('Read timeout must be between 1 and 3600', 'upstream', 'read-timeout');
-  if (intOutside(form.send_timeout_s, 1, 3600)) return r('Send timeout must be between 1 and 3600', 'upstream', 'send-timeout');
-  if (form.max_body_mb && Number(form.max_body_mb) <= 0) return r('Max body size must be greater than 0', 'protection', 'max-body');
+  if (outsideBound(form.connect_timeout_s, 'connect_timeout_s')) return r(`Connect timeout must be between ${boundRange('connect_timeout_s')}`, 'upstream', 'connect-timeout');
+  if (outsideBound(form.read_timeout_s, 'read_timeout_s')) return r(`Read timeout must be between ${boundRange('read_timeout_s')}`, 'upstream', 'read-timeout');
+  if (outsideBound(form.send_timeout_s, 'send_timeout_s')) return r(`Send timeout must be between ${boundRange('send_timeout_s')}`, 'upstream', 'send-timeout');
+  if (form.max_body_mb.trim() !== '') {
+    const n = Number(form.max_body_mb);
+    if (!Number.isInteger(n) || n < 0 || n > MAX_BODY_MB_MAX) {
+      return r(`Max body size must be an integer in 0..${MAX_BODY_MB_MAX} MB (0 = no limit)`, 'protection', 'max-body');
+    }
+  }
   const wafBodyScanErr = validateWafBodyScanMb(form.waf_body_scan_max_mb);
   if (wafBodyScanErr) return r(wafBodyScanErr, 'protection', 'waf-body-scan-max');
   const compressionErr = validateCompressionSettings(form);
@@ -1400,40 +1545,46 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
   // Cache TTL / max size : 0 is a valid sentinel (always-
   // revalidate for TTL, no size cap for max_size). See the
   // matching backend comment in `validate_route_numeric_bounds`.
-  if (intOutside(form.cache_ttl_s, 0, 31_536_000)) return r('Cache TTL must be between 0 and 31536000 (1 year)', 'cache', 'cache-ttl');
-  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > 131_072) return r('Cache max size must be between 0 and 131072 MiB (128 GiB)', 'cache', 'cache-max-mb');
-  if (intOutside(form.stale_while_revalidate_s, 0, 86_400)) return r('Stale-while-revalidate must be between 0 and 86400 (1 day)', 'cache', 'stale-revalidate');
-  if (intOutside(form.stale_if_error_s, 0, 86_400)) return r('Stale-if-error must be between 0 and 86400 (1 day)', 'cache', 'stale-error');
-  if (form.max_connections) {
-    const n = Number(form.max_connections);
-    if (!Number.isInteger(n) || n < 1 || n > 1_000_000) return r('Max connections must be between 1 and 1000000', 'protection', 'max-connections');
+  if (outsideBound(form.cache_ttl_s, 'cache_ttl_s')) return r(`Cache TTL must be between ${boundRange('cache_ttl_s')}`, 'cache', 'cache-ttl');
+  if (!Number.isFinite(form.cache_max_mb) || form.cache_max_mb < 0 || form.cache_max_mb > CACHE_MAX_MB_MAX) return r(`Cache max size must be between 0 and ${CACHE_MAX_MB_MAX} MiB`, 'cache', 'cache-max-mb');
+  if (outsideBound(form.stale_while_revalidate_s, 'stale_while_revalidate_s')) return r(`Stale-while-revalidate must be between ${boundRange('stale_while_revalidate_s')}`, 'cache', 'stale-revalidate');
+  if (outsideBound(form.stale_if_error_s, 'stale_if_error_s')) return r(`Stale-if-error must be between ${boundRange('stale_if_error_s')}`, 'cache', 'stale-error');
+  if (form.max_connections && textOutsideBound(form.max_connections, 'max_connections')) {
+    return r(`Max connections must be between ${boundRange('max_connections')} (0 = no limit)`, 'protection', 'max-connections');
   }
-  if (intOutside(form.slowloris_threshold_ms, 100, 600_000)) {
-    return r('Slowloris threshold must be between 100 and 600000 ms', 'protection', 'slowloris-threshold');
+  if (outsideBound(form.slowloris_threshold_ms, 'slowloris_threshold_ms')) {
+    return r(`Slowloris threshold must be between ${boundRange('slowloris_threshold_ms')} ms`, 'protection', 'slowloris-threshold');
   }
-  if (form.auto_ban_threshold) {
-    const n = Number(form.auto_ban_threshold);
-    if (!Number.isInteger(n) || n < 1 || n > 10_000) return r('Auto-ban threshold must be between 1 and 10000', 'protection', 'auto-ban-threshold');
+  if (form.auto_ban_threshold.trim() !== '' && textOutsideBound(form.auto_ban_threshold, 'auto_ban_threshold')) {
+    return r(`Auto-ban threshold must be between ${boundRange('auto_ban_threshold')} (0 = disabled)`, 'protection', 'auto-ban-threshold');
   }
-  if (intOutside(form.auto_ban_duration_s, 1, 31_536_000)) {
-    return r('Auto-ban duration must be between 1 and 31536000 (1 year)', 'protection', 'auto-ban-duration');
+  if (outsideBound(form.auto_ban_duration_s, 'auto_ban_duration_s')) {
+    return r(`Auto-ban duration must be between ${boundRange('auto_ban_duration_s')}`, 'protection', 'auto-ban-duration');
   }
-  if (form.retry_attempts) {
-    const n = Number(form.retry_attempts);
-    if (!Number.isInteger(n) || n < 0 || n > 10) return r('Retry attempts must be between 0 and 10', 'upstream', 'retry-attempts');
+  if (form.retry_attempts && textOutsideBound(form.retry_attempts, 'retry_attempts')) {
+    return r(`Retry attempts must be between ${boundRange('retry_attempts')}`, 'upstream', 'retry-attempts');
   }
-  if (form.return_status) {
-    const n = Number(form.return_status);
-    if (!Number.isInteger(n) || n < 100 || n > 599) return r('Return status must be an HTTP code in 100..599', 'general', 'return-status');
+  if (form.return_status && textOutsideBound(form.return_status, 'return_status')) {
+    const { min, max } = ROUTE_FIELD_BOUNDS.return_status;
+    return r(`Return status must be an HTTP code in ${min}..${max}`, 'general', 'return-status');
   }
-  if (form.cors_max_age_s) {
-    const n = Number(form.cors_max_age_s);
-    if (!Number.isInteger(n) || n < 0) return r('CORS max age must be a non-negative integer', 'transform', 'cors-max-age');
+  if (form.cors_max_age_s.trim() !== '' && textOutsideBound(form.cors_max_age_s, 'cors_max_age_s')) {
+    const { min, max } = ROUTE_FIELD_BOUNDS.cors_max_age_s;
+    return r(`CORS max age must be an integer in ${min}..${max}`, 'transform', 'cors-max-age');
   }
   const allowErr = validateIpList(form.ip_allowlist);
   if (allowErr) return r(`IP allowlist: ${allowErr}`, 'security', 'ip-allow');
   const denyErr = validateIpList(form.ip_denylist);
   if (denyErr) return r(`IP denylist: ${denyErr}`, 'security', 'ip-deny');
+  if (form.bot_enabled) {
+    if (intOutside(form.bot_cookie_ttl_s, 1, BOT_COOKIE_TTL_MAX)) {
+      return r(`Bot protection cookie TTL must be between 1 and ${BOT_COOKIE_TTL_MAX}`, 'protection', 'bot-cookie-ttl');
+    }
+    for (const token of form.bot_bypass_asns.split(/[,\s]+/).filter((t) => t !== '')) {
+      const asnErr = validateAsn(token);
+      if (asnErr !== null) return r(`Bot bypass ASN "${token}": ${asnErr}`, 'protection', 'bot-bypass-asns');
+    }
+  }
   if (form.basic_auth_username.trim() !== '' && form.basic_auth_password === '' && !form.basic_auth_has_password) {
     return r('Basic auth needs a password; clear the username to turn it off', 'security', 'basic-auth-pass');
   }
@@ -1457,54 +1608,60 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
     if (!/^https?:\/\/[^\s/]+/.test(addr)) {
       return r('Forward auth URL must start with http:// or https:// and include a host', 'security', 'fa-address');
     }
-    const t = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(t) || t < 1 || t > FORWARD_AUTH_TIMEOUT_MAX_MS) {
-      return r(`Forward auth timeout must be 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} ms`, 'security', 'fa-timeout');
+    if (intOutside(form.forward_auth_timeout_ms, FORWARD_AUTH_TIMEOUT_MS_MIN, FORWARD_AUTH_TIMEOUT_MS_MAX)) {
+      return r(
+        `Forward auth timeout must be ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX} ms`,
+        'security',
+        'fa-timeout',
+      );
     }
-    if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_MAX_MS)) {
-      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms`, 'security', 'fa-verdict-cache');
+    if (intOutside(form.forward_auth_verdict_cache_ttl_ms, 0, FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX)) {
+      return r(`Forward auth verdict cache must be 0..${FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX} ms`, 'security', 'fa-verdict-cache');
     }
   }
   // Mirror (absorbed into Routing tab in the v1.4.0 UX refactor)
   if (form.mirror_backend_ids.length > 0) {
-    const pct = Number(form.mirror_sample_percent);
-    if (!Number.isInteger(pct) || pct < 0 || pct > 100) {
+    if (intOutside(form.mirror_sample_percent, 0, 100)) {
       return r('Mirror sample percent must be 0..100', 'routing', 'mirror-sample');
     }
-    const mt = Number(form.mirror_timeout_ms);
-    if (!Number.isInteger(mt) || mt < 1 || mt > 60000) {
-      return r('Mirror timeout must be 1..60000 ms', 'routing', 'mirror-timeout');
+    if (intOutside(form.mirror_timeout_ms, 1, MIRROR_TIMEOUT_MS_MAX)) {
+      return r(`Mirror timeout must be 1..${MIRROR_TIMEOUT_MS_MAX} ms`, 'routing', 'mirror-timeout');
     }
-    const mb = Number(form.mirror_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 0 || mb > 128 * 1048576) {
-      return r('Mirror max body bytes must be 0..134217728 (128 MiB; 0 = headers only)', 'routing', 'mirror-max-body');
+    if (intOutside(form.mirror_max_body_bytes, 0, MIRROR_MAX_BODY_BYTES_MAX)) {
+      return r(
+        `Mirror max body bytes must be 0..${MIRROR_MAX_BODY_BYTES_MAX} (${MIRROR_MAX_BODY_BYTES_MAX / MIB} MiB; 0 = headers only)`,
+        'routing',
+        'mirror-max-body',
+      );
     }
   }
   // Response rewrite
   if (form.response_rewrite_rules.length > 0) {
     const mb = Number(form.response_rewrite_max_body_bytes);
-    if (!Number.isInteger(mb) || mb < 1 || mb > 128 * 1048576) {
-      return r('Response rewrite max body bytes must be 1..134217728 (128 MiB)', 'transform', 'rr-max-body');
+    if (!Number.isInteger(mb) || mb < 1 || mb > RESPONSE_REWRITE_MAX_BODY_CEILING) {
+      return r(
+        `Response rewrite max body bytes must be 1..${RESPONSE_REWRITE_MAX_BODY_CEILING} (${RESPONSE_REWRITE_MAX_BODY_CEILING / MIB} MiB)`,
+        'transform',
+        'rr-max-body',
+      );
     }
     for (let i = 0; i < form.response_rewrite_rules.length; i++) {
       const rule = form.response_rewrite_rules[i];
       if (!rule.pattern.trim()) {
         return r(`Response rewrite rule ${i + 1}: pattern must not be empty`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.pattern.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: pattern must be <= 4096 characters`, 'transform', `rr-pattern-${i}`);
+      if (utf8Length(rule.pattern) > RESPONSE_REWRITE_PATTERN_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} bytes`, 'transform', `rr-pattern-${i}`);
       }
-      if (rule.replacement.length > 4096) {
-        return r(`Response rewrite rule ${i + 1}: replacement must be <= 4096 characters`, 'transform', `rr-replacement-${i}`);
+      if (utf8Length(rule.replacement) > RESPONSE_REWRITE_REPLACEMENT_MAX_LEN) {
+        return r(`Response rewrite rule ${i + 1}: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} bytes`, 'transform', `rr-replacement-${i}`);
       }
       if (rule.is_regex) {
-        try {
-
-          new RegExp(rule.pattern);
-        } catch (e) {
-          return r(`Response rewrite rule ${i + 1}: invalid regex (${(e as Error).message})`, 'transform', `rr-pattern-${i}`);
+        const patternErr = validateRegex(rule.pattern);
+        if (patternErr !== null) {
+          return r(`Response rewrite rule ${i + 1}: invalid regex (${patternErr})`, 'transform', `rr-pattern-${i}`);
         }
-        const replErr = validateRewriteReplacement(rule.replacement, rule.pattern);
+        const replErr = validateRewriteReplacement(rule.replacement, rule.pattern, RESPONSE_REWRITE_REPLACEMENT_MAX_LEN);
         if (replErr) {
           return r(`Response rewrite rule ${i + 1}: ${replErr}`, 'transform', `rr-replacement-${i}`);
         }
@@ -1534,4 +1691,85 @@ export function validateRouteFormWithTab(form: RouteFormState): ValidationResult
  */
 export function validateRouteForm(form: RouteFormState): string {
   return validateRouteFormWithTab(form).message;
+}
+
+/**
+ * The drawer header's chips for a route form as it stands: one derived
+ * fact each, so an operator can tell which features are armed without
+ * clicking through the tabs. Tones follow the subsection accents.
+ */
+export function routeSummaryChips(form: RouteFormState): DrawerChip[] {
+  const chips: DrawerChip[] = [];
+  if (form.certificate_id) chips.push({ label: form.force_https ? 'TLS (forced)' : 'TLS', tone: 'green' });
+
+  // Terminal responses: the proxy answers without a backend.
+  if (form.redirect_to || form.redirect_hostname) chips.push({ label: 'Redirect', tone: 'pink' });
+  if (form.return_status) chips.push({ label: `Returns ${form.return_status}`, tone: 'pink' });
+
+  if (form.sticky_session) chips.push({ label: 'Sticky', tone: 'cyan' });
+  if (form.traffic_splits.length > 0) {
+    const total = form.traffic_splits.reduce((sum, split) => sum + (split.weight_percent || 0), 0);
+    chips.push({ label: `Split ${total}%`, tone: 'cyan' });
+  }
+  if (form.header_rules.length > 0) {
+    chips.push({ label: `${form.header_rules.length} header rule${form.header_rules.length > 1 ? 's' : ''}`, tone: 'purple' });
+  }
+  if (form.path_rules.length > 0) {
+    chips.push({ label: `${form.path_rules.length} path rule${form.path_rules.length > 1 ? 's' : ''}`, tone: 'orange' });
+  }
+  if (form.mirror_backend_ids.length > 0) chips.push({ label: `Mirror ${form.mirror_sample_percent}%`, tone: 'slate' });
+
+  if (form.waf_enabled) chips.push({ label: form.waf_mode === 'blocking' ? 'WAF blocking' : 'WAF detect', tone: 'red' });
+  if (form.basic_auth_username && (form.basic_auth_password || form.basic_auth_has_password)) {
+    chips.push({ label: 'Basic auth', tone: 'cyan' });
+  }
+  if (form.forward_auth_address) chips.push({ label: 'Forward auth', tone: 'teal' });
+  if (form.mtls_ca_cert_pem.trim()) chips.push({ label: form.mtls_required ? 'mTLS required' : 'mTLS optional', tone: 'slate' });
+
+  if (form.rate_limit_capacity && Number(form.rate_limit_capacity) > 0) {
+    chips.push({ label: `Rate ${form.rate_limit_refill_per_sec}/s`, tone: 'blue' });
+  }
+  if (form.geoip_mode && form.geoip_countries.trim()) {
+    const countries = form.geoip_countries.split(/[,\s]+/).filter((country) => country.length > 0);
+    chips.push({ label: geoipChipLabel(form.geoip_mode, countries), tone: 'orange' });
+  }
+  if (form.bot_enabled) {
+    const mode =
+      form.bot_mode === 'javascript' ? `JS(${form.bot_pow_difficulty})` : form.bot_mode === 'captcha' ? 'Captcha' : 'Cookie';
+    chips.push({ label: `Bot ${mode}`, tone: 'pink' });
+  }
+
+  if (form.cache_enabled) chips.push({ label: `Cache ${form.cache_ttl_s}s`, tone: 'cyan' });
+  // Compression is the smallest Transform flag worth surfacing.
+  if (form.compression_enabled) chips.push({ label: form.compression_encodings.join(' / ') || 'compression', tone: 'teal' });
+  return chips;
+}
+
+/**
+ * The changes from `saved` to `form` with a large blast radius if saved
+ * by mistake, worded for the warn note above the drawer's Save button.
+ * Empty when none, and for a route not yet created.
+ */
+export function riskyRouteChanges(saved: RouteResponse | null, form: RouteFormState): string[] {
+  if (!saved) return [];
+  const risks: string[] = [];
+  if (form.load_balancing !== saved.load_balancing) {
+    risks.push(
+      `Load balancing algorithm: ${loadBalancingLabel(saved.load_balancing)} -> ${loadBalancingLabel(form.load_balancing)}. Breaks sticky affinity for existing sessions.`,
+    );
+  }
+  if ((form.certificate_id || '') !== (saved.certificate_id || '')) {
+    const before = saved.certificate_id ? 'a TLS cert' : 'HTTP only';
+    const after = form.certificate_id ? 'a different TLS cert' : 'HTTP only';
+    risks.push(`TLS certificate: ${before} -> ${after}. Clients may see a handshake error during rollout.`);
+  }
+  if (saved.waf_enabled && !form.waf_enabled) {
+    risks.push(
+      'WAF disabled: incoming traffic is no longer inspected against the rule set, and its findings stop feeding the global WAF auto-ban.',
+    );
+  }
+  if (!saved.mtls?.required && form.mtls_required && form.mtls_ca_cert_pem.trim()) {
+    risks.push('mTLS required just turned on: clients without a valid client certificate will be rejected with 496.');
+  }
+  return risks;
 }

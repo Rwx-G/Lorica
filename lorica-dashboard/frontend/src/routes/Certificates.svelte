@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { get } from 'svelte/store';
   import {
     api,
     type AdcsAdoptionCandidates,
@@ -12,6 +13,8 @@
     type DnsProviderResponse,
   } from '../lib/api';
   import { acmeRenewable, certificateUsers, type CertificateUsers } from '../lib/cert-usage';
+  import { certificateOf } from '../lib/cert-links';
+  import { currentQuery } from '../lib/router';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import CertificateAcmeForm from '../components/certificates/CertificateAcmeForm.svelte';
   import AdcsAdoptionPanel from '../components/certificates/AdcsAdoptionPanel.svelte';
@@ -215,6 +218,8 @@
   onMount(() => {
     void loadData();
     void loadAdcsState();
+    const linked = certificateOf(get(currentQuery));
+    if (linked) void openDetail({ id: linked });
   });
 
   function openEditForm(cert: CertificateResponse) {
@@ -222,7 +227,7 @@
     showEditForm = true;
   }
 
-  async function openDetail(cert: CertificateResponse) {
+  async function openDetail(cert: Pick<CertificateResponse, 'id'>) {
     detailLoading = true;
     showDetail = true;
     detailCert = null;

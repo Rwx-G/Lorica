@@ -42,7 +42,7 @@
 </script>
 
 <script lang="ts">
-  import { integerInRange, settingsBound } from '../../lib/validators';
+  import { integerInRange, settingsBound, settingsNumberDefault } from '../../lib/validators';
   import { cidrListError } from '../../lib/settings-form';
   import type { SettingsFieldBounds } from '../../lib/api';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
@@ -73,9 +73,9 @@
   interface Props {
     settingsForm: NetworkFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -112,15 +112,23 @@
 
   // Defense-in-depth numeric bounds (Story 8.9). Empty is treated
   // as "unset"; the connection limit and the audit retention accept 0
-  // as "no cap" and "keep forever". The fallbacks are used before the
-  // schema loads.
+  // as "no cap" and "keep forever".
   const c = $derived({
-    auditRetention: settingsBound(schema, 'audit_log_retention_days', 0, 3650),
-    connLimit: settingsBound(schema, 'connection_limits_per_ip', 0, 1_000_000),
-    botStashMax: settingsBound(schema, 'bot_stash_max_entries', 1, 10_000_000),
-    botStashPrefix: settingsBound(schema, 'bot_stash_per_prefix_max', 1, 1_000_000),
-    mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route', 1, 1_000_000),
-    mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global', 1, 1_000_000),
+    auditRetention: settingsBound(schema, 'audit_log_retention_days'),
+    connLimit: settingsBound(schema, 'connection_limits_per_ip'),
+    botStashMax: settingsBound(schema, 'bot_stash_max_entries'),
+    botStashPrefix: settingsBound(schema, 'bot_stash_per_prefix_max'),
+    mirrorRoute: settingsBound(schema, 'mirror_max_concurrent_per_route'),
+    mirrorGlobal: settingsBound(schema, 'mirror_max_concurrent_global'),
+  });
+
+  // The defaults the hints state, as the schema publishes them.
+  const d = $derived({
+    auditRetention: settingsNumberDefault(schema, 'audit_log_retention_days'),
+    botStashMax: settingsNumberDefault(schema, 'bot_stash_max_entries'),
+    botStashPrefix: settingsNumberDefault(schema, 'bot_stash_per_prefix_max'),
+    mirrorRoute: settingsNumberDefault(schema, 'mirror_max_concurrent_per_route'),
+    mirrorGlobal: settingsNumberDefault(schema, 'mirror_max_concurrent_global'),
   });
   const auditRetentionErr = $derived(integerInRange(settingsForm.audit_log_retention_days, c.auditRetention));
   const connLimitErr = $derived(integerInRange(settingsForm.connection_limits_per_ip, c.connLimit));
@@ -395,7 +403,8 @@
       <p class="settings-hint">
         Data-plane hardening bounds. Caps on connection fan-out,
         bot-challenge memory, request-mirroring concurrency, and
-        audit-log retention. All hot-reload on save.
+        audit-log retention. All hot-reload on save; the audit retention
+        is applied by the hourly purge.
       </p>
 
       <div class="settings-form-row">
@@ -411,7 +420,7 @@
           bind:value={settingsForm.audit_log_retention_days}
         />
         {#if auditRetentionErr}<span class="field-error" role="alert">{auditRetentionErr}</span>{/if}
-        <span class="hint">Operator audit records older than this are purged. 0 = kept forever. Default 90.</span>
+        <span class="hint">Operator audit records older than this are purged by an hourly sweep, so a lower value takes effect within the hour, not on save. 0 = kept forever.{#if d.auditRetention !== null} Default {d.auditRetention}.{/if}</span>
       </div>
 
       <div class="settings-form-row">
@@ -450,7 +459,7 @@
           bind:value={settingsForm.bot_stash_max_entries}
         />
         {#if botStashMaxErr}<span class="field-error" role="alert">{botStashMaxErr}</span>{/if}
-        <span class="hint">Global cap on stored bot-protection challenge entries. Default 10000.</span>
+        <span class="hint">Global cap on stored bot-protection challenge entries.{#if d.botStashMax !== null} Default {d.botStashMax}.{/if}</span>
       </div>
 
       <div class="settings-form-row">
@@ -466,7 +475,7 @@
           bind:value={settingsForm.bot_stash_per_prefix_max}
         />
         {#if botStashPrefixErr}<span class="field-error" role="alert">{botStashPrefixErr}</span>{/if}
-        <span class="hint">Per source-prefix cap on bot-protection challenge entries. Default 100.</span>
+        <span class="hint">Per source-prefix cap on bot-protection challenge entries.{#if d.botStashPrefix !== null} Default {d.botStashPrefix}.{/if}</span>
       </div>
 
       <div class="settings-form-row">
@@ -482,7 +491,7 @@
           bind:value={settingsForm.mirror_max_concurrent_per_route}
         />
         {#if mirrorRouteErr}<span class="field-error" role="alert">{mirrorRouteErr}</span>{/if}
-        <span class="hint">Cap on in-flight mirrored requests per route. Default 32.</span>
+        <span class="hint">Cap on in-flight mirrored requests per route.{#if d.mirrorRoute !== null} Default {d.mirrorRoute}.{/if}</span>
       </div>
 
       <div class="settings-form-row">
@@ -498,7 +507,7 @@
           bind:value={settingsForm.mirror_max_concurrent_global}
         />
         {#if mirrorGlobalErr}<span class="field-error" role="alert">{mirrorGlobalErr}</span>{/if}
-        <span class="hint">Global cap on in-flight mirrored requests. Default 4096.</span>
+        <span class="hint">Global cap on in-flight mirrored requests.{#if d.mirrorGlobal !== null} Default {d.mirrorGlobal}.{/if}</span>
       </div>
 
       </fieldset>

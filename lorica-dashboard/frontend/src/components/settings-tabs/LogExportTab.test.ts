@@ -41,6 +41,7 @@ function form(overrides: Partial<FormShape> = {}): FormShape {
     syslog_extra_sd: '',
     otlp_logs_enabled: false,
     otlp_logs_auth_header: '',
+    otlp_protocol: 'http-proto',
     otlp_logs_access_enabled: true,
     otlp_logs_waf_enabled: true,
     otlp_logs_audit_enabled: true,
@@ -83,6 +84,29 @@ function checkbox(label: string): HTMLInputElement {
   return screen.getByLabelText(label) as HTMLInputElement;
 }
 
+describe('LogExportTab OTLP authorization header', () => {
+  // The gRPC log exporter cannot send it, so the pair would drop the
+  // header silently; the API refuses it and the form says so first.
+  it('refuses a header beside the gRPC protocol and blocks the save', async () => {
+    const settingsForm = form({ otlp_protocol: 'grpc' });
+    render(LogExportTab, { props: props({ settingsForm, dirty: true }) });
+    const field = screen.getByLabelText('OTLP logs authorization header');
+    await fireEvent.input(field, { target: { value: 'Bearer abc' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')?.textContent).toContain('gRPC protocol cannot send this header');
+    expect(screen.getByRole('button', { name: /^Save/ })).toBeDisabled();
+    await fireEvent.input(field, { target: { value: '' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('accepts a header beside an HTTP protocol', async () => {
+    render(LogExportTab, { props: props({ dirty: true }) });
+    const field = screen.getByLabelText('OTLP logs authorization header');
+    await fireEvent.input(field, { target: { value: 'Bearer abc' } });
+    expect(field.parentElement?.querySelector('[role="alert"]')).toBeNull();
+    expect(screen.getByRole('button', { name: /^Save/ })).toBeEnabled();
+  });
+});
+
 describe('LogExportTab per-kind toggles', () => {
   it('renders one checkbox per kind on each sink', () => {
     render(LogExportTab, { props: props() });
@@ -118,5 +142,44 @@ describe('LogExportTab per-kind toggles', () => {
     expect(box.checked).toBe(false);
     await fireEvent.click(box);
     expect(box.checked).toBe(true);
+  });
+});
+
+describe('LogExportTab, the defaults its hints state', () => {
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('names the default severity and facility the schema publishes', () => {
+    const integer = (value: number) => ({ type: 'integer' as const, min: 0, max: 23, default: value });
+    render(LogExportTab, {
+      props: props({
+        schema: {
+          syslog_facility: integer(18),
+          syslog_severity_access: integer(7),
+          syslog_severity_waf: integer(3),
+          syslog_severity_audit: integer(0),
+        },
+      }),
+    });
+    expect(hint('Facility')).toContain('Default 18.');
+    expect(hint('Access log severity')).toContain('Default 7 = debug.');
+    expect(hint('WAF event severity')).toContain('Default 3 = error.');
+    expect(hint('Audit log severity')).toContain('Default 0 = emergency.');
+  });
+
+  it('marks the transport the schema names as the default, and none before it loads', () => {
+    const schema = { syslog_transport: { type: 'enum' as const, choices: ['udp', 'tcp', 'tcp-tls'], default: 'tcp' } };
+    const { unmount } = render(LogExportTab, { props: props({ schema }) });
+    const marked = () =>
+      Array.from((screen.getByLabelText('Transport') as HTMLSelectElement).options)
+        .filter((option) => option.textContent?.includes('(default)'))
+        .map((option) => option.value);
+    expect(marked()).toEqual(['tcp']);
+    unmount();
+    render(LogExportTab, { props: props() });
+    expect(marked()).toEqual([]);
+    expect(hint('Access log severity')).not.toContain('Default');
   });
 });

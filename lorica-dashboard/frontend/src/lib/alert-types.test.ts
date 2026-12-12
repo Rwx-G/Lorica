@@ -1,7 +1,15 @@
 import { describe, it, expect } from 'vitest';
 
 import { ALERT_TYPES } from './adcs.generated';
-import { ALERT_TYPE_CHOICES, alertLabel, alertTone, choiceSelected, mergeAlertTypes } from './alert-types';
+import {
+  ALERT_TYPE_CHOICES,
+  ALERT_TYPE_WILDCARD,
+  alertLabel,
+  alertTone,
+  choiceSelected,
+  mergeAlertTypes,
+  subscribesToAll,
+} from './alert-types';
 
 function choice(label: string) {
   const found = ALERT_TYPE_CHOICES.find((candidate) => candidate.label === label);
@@ -58,6 +66,18 @@ describe('mergeAlertTypes', () => {
   it('keeps half a pair the API stored when the box was left alone', () => {
     const stored = ['sla_recovered'];
     expect(mergeAlertTypes(stored, ticked(stored))).toEqual(['sla_recovered']);
+  });
+});
+
+describe('subscribesToAll', () => {
+  it('is true for an empty list or one holding the wildcard', () => {
+    expect(subscribesToAll([])).toBe(true);
+    expect(subscribesToAll([ALERT_TYPE_WILDCARD])).toBe(true);
+    expect(subscribesToAll(['backend_down', ALERT_TYPE_WILDCARD])).toBe(true);
+  });
+
+  it('is false for a list of named types', () => {
+    expect(subscribesToAll(['backend_down'])).toBe(false);
   });
 });
 

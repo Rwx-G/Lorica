@@ -7,12 +7,16 @@
 
   /**
    * Compute per-field errors for a given header rule. Returns `null`
-   * for an OK field. Empty fields are treated as "not set yet" and
-   * never flag - the submit-time validator catches those.
+   * for an OK field. An empty value is "not set yet" and never flags
+   * here; `headerRuleError`, the Save check, refuses it. An empty name
+   * flags once anything else of the rule is set, since Save refuses
+   * that too.
    */
   function ruleErrors(rule: HeaderRuleFormState) {
+    const name = rule.header_name.trim();
+    const somethingSet = rule.value.trim() !== '' || rule.backend_ids.length > 0;
     return {
-      name: rule.header_name.trim() === '' ? null : validateHttpHeaderName(rule.header_name.trim()),
+      name: name === '' ? (somethingSet ? 'required once a value or a backend is set' : null) : validateHttpHeaderName(name),
       value: (() => {
         if (rule.match_type !== 'regex') return null;
         if (rule.value.trim() === '') return null;
@@ -124,7 +128,8 @@
     <div class="empty-state">
       No header rules configured. Header rules route traffic to specific backend groups
       based on a request header value (e.g. X-Version: beta for A/B testing, X-Tenant for
-      multi-tenant isolation). Evaluated before path rules; first match wins.
+      multi-tenant isolation). Evaluated before traffic splits and path rules; the
+      first matching rule decides, and a path rule's own backends still replace its pool.
     </div>
   {:else}
     {#each form.header_rules as rule, index (index)}
@@ -360,20 +365,6 @@
     letter-spacing: 0.05em;
   }
 
-  .text-muted { color: var(--color-text-muted); }
-  .small { font-size: 0.75rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    vertical-align: middle;
-  }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
+  .imported-badge { margin-left: 0; }
   .invalid { border-color: var(--color-red) !important; }
 </style>

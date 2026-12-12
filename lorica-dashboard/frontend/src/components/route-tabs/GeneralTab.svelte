@@ -8,12 +8,12 @@
     validateRedirectHostname,
   } from '../../lib/route-form';
   import { validateUrl, validateRoutePath, validateHostnameAliasList, validateErrorPageHtml, validateGroupName } from '../../lib/validators';
-  import { api } from '../../lib/api';
-  import { canReadFleet } from '../../lib/auth';
-  import { clusterStatus, isClustered } from '../../lib/cluster';
+  import { GROUP_PLACEHOLDER, groupHint } from '../../lib/proxy-wording';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
+  import NodeSelectorField from '../NodeSelectorField.svelte';
 
   interface Props {
     form: RouteFormState;
@@ -31,45 +31,7 @@
   let groupNameError = $state<string | null>(null);
   let returnStatusError = $state<string | null>(null);
   let errorPageHtmlError = $state<string | null>(null);
-  let nodeSelectorError = $state<string | null>(null);
   let activeHelp = $state<null | 'section:identity' | 'section:response_override' | 'hostname' | 'path_prefix' | 'hostname_aliases' | 'enabled' | 'websocket_enabled' | 'access_log_enabled' | 'redirect_to' | 'redirect_hostname' | 'return_status' | 'error_page_html' | 'node_selector'>(null);
-
-  // The node selector only means something in a fleet. It stays visible
-  // on a route that carries one, so a selector is never held unseen.
-  let showNodeSelector = $derived(isClustered($clusterStatus) || form.node_selector.trim() !== '');
-
-  // The enrolled nodes, offered as one-click entries where this session
-  // can read the roster (a control plane, Operator or above).
-  let enrolledNodes = $state<string[]>([]);
-  let nodesLoaded = false;
-  $effect(() => {
-    if (nodesLoaded || !$canReadFleet) return;
-    nodesLoaded = true;
-    void (async () => {
-      const res = await api.listClusterNodes();
-      if (!res.data) {
-        nodesLoaded = false;
-        return;
-      }
-      enrolledNodes = res.data.filter((n) => n.status !== 'revoked').map((n) => n.name);
-    })();
-  });
-
-  function selectedNodes(): string[] {
-    return form.node_selector.split(/[,\n]/).map((n) => n.trim()).filter((n) => n !== '');
-  }
-
-  function toggleNode(name: string) {
-    const current = selectedNodes();
-    form.node_selector = (current.includes(name)
-      ? current.filter((n) => n !== name)
-      : [...current, name]).join(', ');
-    handleNodeSelectorBlur();
-  }
-
-  function handleNodeSelectorBlur() {
-    nodeSelectorError = validateNodeSelectorText(form.node_selector);
-  }
 
   function handleHostnameBlur() {
     hostnameError = validateHostname(form.hostname);
@@ -95,12 +57,14 @@
     groupNameError = validateGroupName(form.group_name);
   }
 
+  const returnStatusBound = ROUTE_FIELD_BOUNDS.return_status;
+
   function handleReturnStatusBlur() {
     const raw = numberInputText(form.return_status).trim();
     if (raw === '') { returnStatusError = null; return; }
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < 100 || n > 599) {
-      returnStatusError = 'must be an HTTP code in 100..599';
+    if (!Number.isInteger(n) || n < returnStatusBound.min || n > returnStatusBound.max) {
+      returnStatusError = `must be an HTTP code in ${returnStatusBound.min}..${returnStatusBound.max}`;
     } else {
       returnStatusError = null;
     }
@@ -172,42 +136,19 @@
       <div class="form-group" class:modified={isModified('group_name')}>
         <label for="route-group">Group</label>
         {#if isImported('group_name')}<span class="imported-badge">imported</span>{/if}
-        <input id="route-group" type="text" bind:value={form.group_name} placeholder="e.g. prod, staging, homelab" onblur={handleGroupNameBlur} oninput={handleGroupNameBlur} />
+        <input id="route-group" type="text" bind:value={form.group_name} placeholder={GROUP_PLACEHOLDER} onblur={handleGroupNameBlur} oninput={handleGroupNameBlur} />
         {#if groupNameError}<span class="field-error" role="alert">{groupNameError}</span>{/if}
-        <span class="hint">
-          Free-form classification for filtering in the routes list.
-          Lowercase letters, digits, <code>-</code> and <code>_</code>,
-          up to 64 chars. Empty = ungrouped.
-        </span>
+        <span class="hint">{groupHint('routes')}</span>
       </div>
 
-      {#if showNodeSelector}
-        <div class="form-group" class:modified={isModified('node_selector')}>
-          <label for="route-node-selector">
-            Nodes
-            <FieldHelpButton fieldLabel="Nodes" onhelp={() => { activeHelp = 'node_selector'; }} />
-          </label>
-          <input id="route-node-selector" type="text" bind:value={form.node_selector} placeholder="Every node" onblur={handleNodeSelectorBlur} oninput={handleNodeSelectorBlur} />
-          {#if nodeSelectorError}<span class="field-error" role="alert">{nodeSelectorError}</span>{/if}
-          {#if enrolledNodes.length > 0}
-            <div class="node-choices" role="group" aria-label="Enrolled nodes">
-              {#each enrolledNodes as name (name)}
-                <button
-                  type="button"
-                  class="node-choice"
-                  class:selected={selectedNodes().includes(name)}
-                  aria-pressed={selectedNodes().includes(name)}
-                  onclick={() => toggleNode(name)}
-                >{name}</button>
-              {/each}
-            </div>
-          {/if}
-          <span class="hint">
-            Cluster node names, comma-separated. The route is sent only to
-            the nodes named here; empty = every node of the fleet.
-          </span>
-        </div>
-      {/if}
+      <NodeSelectorField
+        id="route-node-selector"
+        bind:value={form.node_selector}
+        hint="Cluster node names, comma-separated. The route is sent only to the nodes named here; empty = every node of the fleet."
+        validate={validateNodeSelectorText}
+        modified={isModified('node_selector')}
+        onhelp={() => { activeHelp = 'node_selector'; }}
+      />
 
       {#if editing}
         <div class="form-group" class:modified={isModified('enabled')}>
@@ -293,7 +234,7 @@
           <FieldHelpButton fieldLabel="Return status" onhelp={() => { activeHelp = 'return_status'; }} />
         </label>
         {#if isImported('return_status')}<span class="imported-badge">imported</span>{/if}
-        <input id="return-status" type="number" min="100" max="599" bind:value={() => form.return_status, (v) => { form.return_status = numberInputText(v); }} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
+        <input id="return-status" type="number" min={returnStatusBound.min} max={returnStatusBound.max} bind:value={() => form.return_status, (v) => { form.return_status = numberInputText(v); }} placeholder="e.g. 403, 404, 410" onblur={handleReturnStatusBlur} oninput={handleReturnStatusBlur} />
         {#if returnStatusError}<span class="field-error" role="alert">{returnStatusError}</span>{/if}
         <span class="hint">Respond with this status instead of proxying.</span>
       </div>
@@ -586,101 +527,10 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .required { color: var(--color-red); }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-
-  .form-group input[type="text"],
-  .form-group input[type="number"],
-  .form-group textarea {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-    font-family: inherit;
-  }
-
-  .form-group input[type="text"]:focus,
-  .form-group input[type="number"]:focus,
-  .form-group textarea:focus {
-    outline: none;
-    border-color: var(--color-primary);
-  }
 
   .form-group textarea {
     font-family: var(--font-mono, ui-monospace, monospace);
     font-size: 0.8125rem;
-  }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
-
-  .node-choices { display: flex; flex-wrap: wrap; gap: 0.375rem; margin: 0.375rem 0; }
-  .node-choice {
-    padding: 0.125rem 0.625rem;
-    border: 1px solid var(--color-border);
-    border-radius: 9999px;
-    background: var(--color-bg);
-    color: var(--color-text-muted);
-    font-size: 0.75rem;
-    cursor: pointer;
-  }
-  .node-choice.selected {
-    border-color: var(--color-primary);
-    background: var(--color-primary-subtle);
-    color: var(--color-primary);
-  }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
   }
 </style>

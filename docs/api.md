@@ -119,6 +119,13 @@ method Operator minimum, is in
 - **Node filter.** On a control plane, the SLA reads, the audit log, the
   stream access log and the fleet views take `?node=` to read one
   follower's figures.
+- **ACME staging by default.** The three ACME issuance endpoints
+  (`/api/v1/acme/provision`, `/api/v1/acme/provision-dns` and
+  `/api/v1/acme/provision-dns-manual`) order from the Let's Encrypt staging
+  directory unless the body sets `"staging": false`. A script that leaves the
+  field out gets a certificate browsers do not trust, on purpose: a retry
+  loop against production would spend the CA's rate limit for the domain.
+  The dashboard always sends the field, unticked for a new certificate.
 - **WebSockets.** The access-log stream (`/api/v1/logs/ws`) and the load-test
   progress (`/api/v1/loadtest/ws`) are WebSocket upgrades.
 

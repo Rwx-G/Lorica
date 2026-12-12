@@ -9,6 +9,7 @@ import { clusterStatus } from '../../lib/cluster';
 import { toasts } from '../../lib/toast';
 import { reactive } from '../../test-reactive.svelte';
 import { settingsDocument } from '../../test-settings-fixtures';
+import { SECURITY_PRESET_NAME_MAX_LEN } from '../../lib/name-bounds.generated';
 import SecurityPresetsTab from './SecurityPresetsTab.svelte';
 
 type TabProps = ComponentProps<typeof SecurityPresetsTab>;
@@ -55,6 +56,18 @@ afterEach(() => {
   clusterStatus.set(null);
 });
 
+describe('SecurityPresetsTab preset name bound', () => {
+  it('takes a name up to the bound the server publishes and refuses one longer', async () => {
+    render(SecurityPresetsTab, { props: props() });
+    const dialog = await openCreate('a'.repeat(SECURITY_PRESET_NAME_MAX_LEN + 1), 'X-Frame-Options=DENY');
+    expect(within(dialog).getByText(`name must be <= ${SECURITY_PRESET_NAME_MAX_LEN} characters`)).toBeInTheDocument();
+    await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), {
+      target: { value: 'a'.repeat(SECURITY_PRESET_NAME_MAX_LEN) },
+    });
+    expect(within(dialog).queryByText(/name must be <=/)).toBeNull();
+  });
+});
+
 describe('SecurityPresetsTab built-in presets', () => {
   it('describes each built-in preset from the headers the server publishes', () => {
     render(SecurityPresetsTab, { props: props() });
@@ -86,6 +99,29 @@ describe('SecurityPresetsTab preset form', () => {
     expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named strict already exists');
     await fireEvent.input(within(dialog).getByLabelText(/^Preset name/), { target: { value: 'api-strict' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named api-strict already exists');
+  });
+
+  it('lets a stored custom preset that overrides a built-in be edited under its name', async () => {
+    // Stored through the API or an import; the runtime lets it override
+    // the built-in of that name, so the form must not lock it out.
+    const update = vi.spyOn(api, 'updateSettings').mockResolvedValue({ data: settingsDocument() });
+    render(SecurityPresetsTab, {
+      props: props({ customPresets: reactive([{ name: 'strict', headers: { 'X-Frame-Options': 'DENY' } }]) }),
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Edit strict' }));
+    const dialog = screen.getByRole('dialog');
+    const name = within(dialog).getByLabelText(/^Preset name/);
+    // Renaming it onto another built-in is still refused.
+    await fireEvent.input(name, { target: { value: 'none' } });
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('a preset named none already exists');
+    await fireEvent.input(name, { target: { value: 'strict' } });
+    await fireEvent.input(within(dialog).getByLabelText(/^Headers/), { target: { value: 'X-Frame-Options=SAMEORIGIN' } });
+    expect(within(dialog).queryByRole('alert')).toBeNull();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Update' }));
+    await waitFor(() => expect(update).toHaveBeenCalled());
+    expect(update.mock.calls[0][0]).toEqual({
+      custom_security_presets: [{ name: 'strict', headers: { 'X-Frame-Options': 'SAMEORIGIN' } }],
+    });
   });
 
   it('saves a valid preset and hands the answer to the page', async () => {

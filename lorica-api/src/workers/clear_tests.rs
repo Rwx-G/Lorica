@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Under `--workers`, a Logs or SLA clear asks the workers first and
+//! Under `--workers`, a Logs, WAF events or SLA clear asks the workers first and
 //! clears the store after, so nothing a worker held comes back.
 
 use std::sync::Arc;
@@ -161,6 +161,42 @@ async fn a_logs_clear_has_the_workers_flush_their_writers_first() {
         &limiter,
         "DELETE",
         "/api/v1/logs",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let asked: Vec<WorkerTelemetryClear> = asked.lock().iter().map(|(r, _)| r.clone()).collect();
+    assert_eq!(
+        asked,
+        vec![WorkerTelemetryClear {
+            access_logs: true,
+            ..Default::default()
+        }]
+    );
+}
+
+/// A WAF row a worker still had queued landed after the DELETE and came
+/// back on the Security page: the WAF clear flushed only the
+/// supervisor's writer. A worker queues its WAF rows on the same writer
+/// as its access-log rows, so the clear asks for that flush.
+#[tokio::test]
+async fn a_waf_events_clear_has_the_workers_flush_their_writers_first() {
+    let data_dir = tempfile::tempdir().expect("test setup: tempdir");
+    let (mut state, sessions, limiter) = test_state().await;
+    state.log_store = Some(Arc::new(
+        crate::log_store::LogStore::open(data_dir.path()).expect("test setup: log store"),
+    ));
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let asked = supervisor_mode(&mut state, None);
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "DELETE",
+        "/api/v1/waf/events",
         &admin,
         None,
     )

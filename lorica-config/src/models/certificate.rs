@@ -65,6 +65,13 @@ pub struct Certificate {
     /// The request identifier the authority assigned.
     #[serde(default)]
     pub adcs_request_id: Option<String>,
+    /// The contact address of the ACME account an issuance orders with,
+    /// as the operator gave it; `None` for no contact and for every
+    /// other source. Kept because every order creates a fresh account:
+    /// without it a renewal ordered with no contact, and the CA had no
+    /// one to write to about the certificate.
+    #[serde(default)]
+    pub acme_contact_email: Option<String>,
 }
 
 /// Where a certificate comes from and what renews it (PRD D14).
@@ -103,6 +110,57 @@ impl CertificateSource {
             Self::Manual => "Manual",
         }
     }
+}
+
+/// What a certificate's last renewal attempt came to.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum RenewalOutcome {
+    /// A new leaf was stored on the certificate's row.
+    Renewed,
+    /// No new leaf; the current certificate stays in service.
+    Failed,
+    /// The AD CS authority holds the request for a certificate manager;
+    /// nothing was stored and the current certificate stays in service.
+    Pending,
+}
+
+impl RenewalOutcome {
+    /// The stored and serialised spelling.
+    pub fn as_str(&self) -> &'static str {
+        self.into()
+    }
+}
+
+/// The last renewal attempt of one certificate, as the node that renews
+/// it recorded it: the background loop and the manual renew paths, ACME
+/// and AD CS. Kept by that node only (`certificate_renewals`), never
+/// replicated: the row is written on every attempt, and only the node
+/// that issues can act on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificateRenewal {
+    /// The certificate the attempt was for.
+    pub certificate_id: String,
+    /// When the attempt ended.
+    pub attempted_at: DateTime<Utc>,
+    /// What it came to.
+    pub outcome: RenewalOutcome,
+    /// For a failure, the closed word of what failed: the step the
+    /// renew endpoint names in `error.step`, or `rate_limited`,
+    /// `configuration` or `internal`. `None` otherwise.
+    pub error_class: Option<String>,
 }
 
 impl Certificate {
@@ -279,6 +337,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 

@@ -1,5 +1,6 @@
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { HEALTH_PROBE_MIN_INTERVAL_S } from '../lib/health-probe';
 
 import { auth } from '../lib/auth';
 import { api, type BackendResponse, type RouteResponse } from '../lib/api';
@@ -11,7 +12,7 @@ import {
   SEND_MAX_BYTES,
   TCP_CHECK_TEMPLATES,
 } from '../lib/health-check-templates.generated';
-import { BACKEND_WEIGHT_MAX } from '../lib/bench-limits.generated';
+import { BACKEND_WEIGHT_MAX, HEALTH_CHECK_PATH_MAX_BYTES } from '../lib/bench-limits.generated';
 import { toasts } from '../lib/toast';
 import { get } from 'svelte/store';
 import { stream, udpSettings } from '../test-stream-fixtures';
@@ -152,6 +153,24 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     expect(update.mock.calls[0][1].health_check_interval_s).toBe(45);
   });
 
+  it('says an emptied interval on edit keeps the current one, and that probes have a floor', async () => {
+    // The update leaves an absent interval as stored, so "Default
+    // (Settings)" would promise a reset the server does not make.
+    const slow = backend({ id: 'backend-5', name: 'slow-01', health_check_interval_s: 45 });
+    vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [slow] } });
+    const update = vi.spyOn(api, 'updateBackend').mockResolvedValue({ data: slow });
+    render(Backends);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit slow-01' }));
+    const interval = screen.getByLabelText('Health Check Interval (s)');
+    await fireEvent.input(interval, { target: { value: '' } });
+    expect(interval).toHaveAttribute('placeholder', 'Current value kept');
+    const hint = (interval.parentElement?.textContent ?? '').replace(/\s+/g, ' ');
+    expect(hint).toContain('Empty keeps the current interval.');
+    expect(hint).toContain(`at most every ${HEALTH_PROBE_MIN_INTERVAL_S} s`);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(JSON.parse(JSON.stringify(update.mock.calls[0][1]))).not.toHaveProperty('health_check_interval_s');
+  });
+
   it('creates a backend with an HTTP check of the path entered', async () => {
     const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
     await openCreateForm();
@@ -171,6 +190,21 @@ describe('Backends page: the typed health check (Story 12.1 AC #3)', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
     expect(create).not.toHaveBeenCalled();
     expect(screen.getByText('An HTTP health check needs a path (e.g. /healthz)')).toBeInTheDocument();
+  });
+
+  it('refuses a path past the bound the API publishes, or one the probe cannot send', async () => {
+    const create = vi.spyOn(api, 'createBackend').mockResolvedValue({ data: backend() });
+    await openCreateForm();
+    await fireEvent.change(screen.getByLabelText('Health Check Type'), { target: { value: 'http' } });
+    const path = screen.getByLabelText(/^Health Check Path/);
+    await fireEvent.input(path, { target: { value: '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES) } });
+    expect(screen.getByText(`must be <= ${HEALTH_CHECK_PATH_MAX_BYTES} bytes`)).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    await fireEvent.input(path, { target: { value: 'healthz' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(create).not.toHaveBeenCalled();
+    expect(screen.getByText("Health check path must start with '/'")).toBeInTheDocument();
   });
 
   it('edits a backend whose row only a legacy path described, and sends it back typed', async () => {
@@ -590,5 +624,19 @@ describe('Backends page sort', () => {
     expect(order()).toEqual(['Edit Alpha', 'Edit beta', 'Edit gamma']);
     await fireEvent.click(screen.getByRole('button', { name: /^Name/ }));
     expect(order()).toEqual(['Edit gamma', 'Edit beta', 'Edit Alpha']);
+  });
+});
+
+describe('Backends form: upstream options', () => {
+  it('names each option briefly and carries its scope in a hint the control is described by', async () => {
+    render(Backends);
+    await screen.findByText('web-01');
+    await fireEvent.click(screen.getByRole('button', { name: '+ New Backend' }));
+    await fireEvent.click(screen.getByLabelText('TLS upstream'));
+    for (const name of ['TLS upstream', 'HTTP/2 upstream', 'Skip TLS verification', 'TLS SNI override']) {
+      const control = screen.getByLabelText(name);
+      expect(control).toHaveAccessibleDescription(/HTTP routes only; streams ignore it\.$/);
+    }
+    expect(screen.getByLabelText('HTTP/2 upstream')).toHaveAccessibleDescription(/^h2c for plaintext, ALPN h2 for TLS\./);
   });
 });

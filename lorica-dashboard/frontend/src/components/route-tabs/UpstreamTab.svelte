@@ -5,6 +5,7 @@
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
   import { validateHttpMethodList } from '../../lib/validators';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
 
   interface Props {
     form: RouteFormState;
@@ -24,15 +25,16 @@
     }
     return null;
   }
+  const { connect_timeout_s: connectBound, read_timeout_s: readBound, send_timeout_s: sendBound, retry_attempts: retryBound } = ROUTE_FIELD_BOUNDS;
   let connectErr = $state<string | null>(null);
   let readErr = $state<string | null>(null);
   let sendErr = $state<string | null>(null);
   let retryAttemptsErr = $state<string | null>(null);
   let retryMethodsErr = $state<string | null>(null);
-  function checkConnect() { connectErr = numErr(form.connect_timeout_s, 1, 3600, 'value', true); }
-  function checkRead() { readErr = numErr(form.read_timeout_s, 1, 3600, 'value', true); }
-  function checkSend() { sendErr = numErr(form.send_timeout_s, 1, 3600, 'value', true); }
-  function checkRetryAttempts() { retryAttemptsErr = numErr(form.retry_attempts, 0, 10, 'value'); }
+  function checkConnect() { connectErr = numErr(form.connect_timeout_s, connectBound.min, connectBound.max, 'value', true); }
+  function checkRead() { readErr = numErr(form.read_timeout_s, readBound.min, readBound.max, 'value', true); }
+  function checkSend() { sendErr = numErr(form.send_timeout_s, sendBound.min, sendBound.max, 'value', true); }
+  function checkRetryAttempts() { retryAttemptsErr = numErr(form.retry_attempts, retryBound.min, retryBound.max, 'value'); }
   function checkRetryMethods() { retryMethodsErr = validateHttpMethodList(form.retry_on_methods); }
 
   let activeHelp = $state<
@@ -73,7 +75,7 @@
             <FieldHelpButton fieldLabel="Connect timeout" onhelp={() => { activeHelp = 'connect_timeout_s'; }} />
           </label>
           {#if isImported('connect_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="connect-timeout" type="number" min="1" max="3600" bind:value={form.connect_timeout_s} onblur={checkConnect} oninput={checkConnect} />
+          <input id="connect-timeout" type="number" min={connectBound.min} max={connectBound.max} bind:value={form.connect_timeout_s} onblur={checkConnect} oninput={checkConnect} />
           {#if connectErr}<span class="field-error" role="alert">{connectErr}</span>{/if}
           <span class="hint">Max time to establish the TCP / TLS connection to a backend.</span>
         </div>
@@ -83,7 +85,7 @@
             <FieldHelpButton fieldLabel="Read timeout" onhelp={() => { activeHelp = 'read_timeout_s'; }} />
           </label>
           {#if isImported('read_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="read-timeout" type="number" min="1" max="3600" bind:value={form.read_timeout_s} onblur={checkRead} oninput={checkRead} />
+          <input id="read-timeout" type="number" min={readBound.min} max={readBound.max} bind:value={form.read_timeout_s} onblur={checkRead} oninput={checkRead} />
           {#if readErr}<span class="field-error" role="alert">{readErr}</span>{/if}
           <span class="hint">Max time between bytes received from the backend.</span>
         </div>
@@ -93,7 +95,7 @@
             <FieldHelpButton fieldLabel="Send timeout" onhelp={() => { activeHelp = 'send_timeout_s'; }} />
           </label>
           {#if isImported('send_timeout_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="send-timeout" type="number" min="1" max="3600" bind:value={form.send_timeout_s} onblur={checkSend} oninput={checkSend} />
+          <input id="send-timeout" type="number" min={sendBound.min} max={sendBound.max} bind:value={form.send_timeout_s} onblur={checkSend} oninput={checkSend} />
           {#if sendErr}<span class="field-error" role="alert">{sendErr}</span>{/if}
           <span class="hint">Max time between bytes sent to the backend.</span>
         </div>
@@ -117,7 +119,7 @@
             <FieldHelpButton fieldLabel="Retry attempts" onhelp={() => { activeHelp = 'retry_attempts'; }} />
           </label>
           {#if isImported('retry_attempts')}<span class="imported-badge">imported</span>{/if}
-          <input id="retry-attempts" type="number" min="0" max="10" bind:value={() => form.retry_attempts, (v) => { form.retry_attempts = numberInputText(v); }} placeholder="Default" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
+          <input id="retry-attempts" type="number" min={retryBound.min} max={retryBound.max} bind:value={() => form.retry_attempts, (v) => { form.retry_attempts = numberInputText(v); }} placeholder="Default" onblur={checkRetryAttempts} oninput={checkRetryAttempts} />
           {#if retryAttemptsErr}<span class="field-error" role="alert">{retryAttemptsErr}</span>{/if}
           <span class="hint">Retries after the first attempt: 2 = up to 3 attempts. 0 = never retry. Empty = the proxy default.</span>
         </div>
@@ -283,64 +285,7 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
 
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .form-group input[type="text"],
-  .form-group input[type="number"] {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
-
-  .form-group input:focus { outline: none; border-color: var(--color-primary); }
-
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
   .form-row-3 { grid-template-columns: 1fr 1fr 1fr; }
-
-  .hint { display: block; font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; margin-top: 0.25rem; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

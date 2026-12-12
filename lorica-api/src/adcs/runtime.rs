@@ -270,15 +270,14 @@ pub(crate) enum NotRun {
 }
 
 /// The process's AD CS runtime: the [`AdcsGuard`], the client the
-/// handlers call, where `adcs_authority_failed` alerts go, how long a
-/// handler waits for its operation, what the renewal paths remember
-/// about each certificate's failures, and the adoption listing's
-/// signature verdicts.
+/// handlers call, how long a handler waits for its operation, what the
+/// renewal paths remember about each certificate's failures, and the
+/// adoption listing's signature verdicts. Its alerts go to
+/// `AppState::alerts`, like every other certificate alert.
 #[derive(Clone)]
 pub struct AdcsRuntime {
     guard: AdcsGuard,
     pub(in crate::adcs) client: Arc<dyn AdcsClient>,
-    pub(in crate::adcs) alerts: Option<lorica_notify::AlertSender>,
     handler_deadline: Duration,
     /// How long the renewal loop waits before trying again when another
     /// AD CS operation holds the guard.
@@ -291,13 +290,11 @@ pub struct AdcsRuntime {
 }
 
 impl AdcsRuntime {
-    /// The production runtime. `alerts` is the process's alert channel;
-    /// `None` raises nothing (tests and one-shot commands).
-    pub fn new(alerts: Option<lorica_notify::AlertSender>) -> AdcsRuntime {
+    /// The production runtime.
+    pub fn new() -> AdcsRuntime {
         AdcsRuntime {
             guard: AdcsGuard::default(),
             client: Arc::new(LibAdcsClient),
-            alerts,
             handler_deadline: handler_deadline(),
             busy_retry_delay: BUSY_RETRY_DELAY,
             renewals: Arc::default(),
@@ -308,14 +305,10 @@ impl AdcsRuntime {
 
     /// A runtime calling `client` instead of the authority.
     #[cfg(test)]
-    pub(crate) fn with_client(
-        client: Arc<dyn AdcsClient>,
-        alerts: Option<lorica_notify::AlertSender>,
-    ) -> AdcsRuntime {
+    pub(crate) fn with_client(client: Arc<dyn AdcsClient>) -> AdcsRuntime {
         AdcsRuntime {
             guard: AdcsGuard::default(),
             client,
-            alerts,
             handler_deadline: handler_deadline(),
             busy_retry_delay: BUSY_RETRY_DELAY,
             renewals: Arc::default(),
@@ -356,6 +349,12 @@ impl AdcsRuntime {
     #[cfg(test)]
     pub(crate) fn guard(&self) -> &AdcsGuard {
         &self.guard
+    }
+}
+
+impl Default for AdcsRuntime {
+    fn default() -> AdcsRuntime {
+        AdcsRuntime::new()
     }
 }
 

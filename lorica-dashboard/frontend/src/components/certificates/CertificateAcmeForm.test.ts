@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 import { api } from '../../lib/api';
+import { testCertificate } from '../../test-adcs-fixtures';
 import CertificateAcmeForm from './CertificateAcmeForm.svelte';
 
 beforeEach(() => {
@@ -147,5 +148,41 @@ describe('CertificateAcmeForm leaving a pending manual DNS-01 challenge', () => 
     await fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(abandonDialog()).toBeNull();
+  });
+});
+
+describe('CertificateAcmeForm renewal of a manual DNS-01 certificate (C-6)', () => {
+  function renderRenewal(issuer: string, acme_contact_email?: string) {
+    const renewing = testCertificate('shop.example.com', [], {
+      source: 'acme',
+      is_acme: true,
+      acme_method: 'dns01-manual',
+      issuer,
+      acme_contact_email,
+    });
+    render(CertificateAcmeForm, {
+      props: { dnsProviders: [], renewing, onClose: vi.fn(), onReload: vi.fn().mockResolvedValue(undefined) },
+    });
+    return renewing;
+  }
+
+  it('orders from the directory and with the contact the certificate was issued with', async () => {
+    const start = vi.spyOn(api, 'provisionAcmeDnsManual').mockResolvedValue({
+      error: { code: 'acme_failed', message: 'stop here' },
+    });
+    const renewing = renderRenewal('CN=(staging) Private CA', 'admin@example.com');
+    expect(screen.getByLabelText(/Use staging environment/)).toBeChecked();
+    expect(screen.getByLabelText('Contact Email')).toHaveValue('admin@example.com');
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Get TXT Record' }));
+    expect(start).toHaveBeenCalledWith(
+      expect.objectContaining({ certificate_id: renewing.id, staging: true, contact_email: 'admin@example.com' }),
+    );
+  });
+
+  it('starts from production and no contact for a certificate that has neither', () => {
+    renderRenewal('CN=R11,O=Let\'s Encrypt,C=US');
+    expect(screen.getByLabelText(/Use staging environment/)).not.toBeChecked();
+    expect(screen.getByLabelText('Contact Email')).toHaveValue('');
   });
 });

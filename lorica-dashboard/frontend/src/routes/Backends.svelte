@@ -13,6 +13,7 @@
     type UpdateBackendRequest,
   } from '../lib/api';
   import { validateBackendAddress } from '../lib/backend-address';
+  import { validateHealthCheckPath } from '../lib/validators';
   import {
     BACKEND_HEALTH_CHECK_INTERVAL_S_MAX,
     BACKEND_HEALTH_CHECK_INTERVAL_S_MIN,
@@ -34,11 +35,12 @@
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import AutomationBadge from '../components/AutomationBadge.svelte';
   import { managedDeleteHint, managedEditHint } from '../lib/managed-by';
+  import { HEALTH_PROBE_MIN_INTERVAL_S } from '../lib/health-probe';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
-  import { sortedByKey, type SortKey } from '../lib/sort';
+  import { nextSort, sortedByKey, type SortKey } from '../lib/sort';
   import Modal from '../components/Modal.svelte';
 
   let backends: BackendResponse[] = $state([]);
@@ -115,12 +117,7 @@
   };
 
   function toggleSort(col: string) {
-    if (sortColumn === col) {
-      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      sortColumn = col;
-      sortDirection = 'asc';
-    }
+    ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, col));
   }
 
   let filteredBackends: BackendResponse[] = $derived.by(() => {
@@ -209,7 +206,11 @@
     if (formHealthCheckInterval != null && (formHealthCheckInterval < BACKEND_HEALTH_CHECK_INTERVAL_S_MIN || formHealthCheckInterval > BACKEND_HEALTH_CHECK_INTERVAL_S_MAX)) {
       return `Health check interval must be between ${BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} and ${BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} seconds`;
     }
-    if (formHealthCheckKind === 'http' && !formHealthCheckPath.trim()) return 'An HTTP health check needs a path (e.g. /healthz)';
+    if (formHealthCheckKind === 'http') {
+      if (!formHealthCheckPath.trim()) return 'An HTTP health check needs a path (e.g. /healthz)';
+      const pathErr = validateHealthCheckPath(formHealthCheckPath);
+      if (pathErr) return `Health check path ${pathErr}`;
+    }
     if (formHealthCheckKind === 'tcp_template' || formHealthCheckKind === 'tcp_send_expect') {
       return validateExchange();
     }
@@ -384,12 +385,7 @@
     }
   }
   function handleHcPathBlur() {
-    const p = formHealthCheckPath.trim();
-    if (p === '') { hcPathError = ''; return; }
-    if (!p.startsWith('/')) { hcPathError = "must start with '/'"; return; }
-    if (p.length > 1024) { hcPathError = 'must be <= 1024 characters'; return; }
-    if (/\s/.test(p)) { hcPathError = 'must not contain whitespace'; return; }
-    hcPathError = '';
+    hcPathError = formHealthCheckPath.trim() === '' ? '' : (validateHealthCheckPath(formHealthCheckPath) ?? '');
   }
 
   async function loadData() {
@@ -784,8 +780,12 @@
         </div>
         <div class="form-group">
           <label for="backend-healthcheck-interval">Health Check Interval (s)</label>
-          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder="Default (Settings)" onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
+          <input id="backend-healthcheck-interval" type="number" bind:value={formHealthCheckInterval} min={BACKEND_HEALTH_CHECK_INTERVAL_S_MIN} max={BACKEND_HEALTH_CHECK_INTERVAL_S_MAX} placeholder={editingBackend ? 'Current value kept' : 'Default (Settings)'} onblur={handleHcIntervalBlur} oninput={handleHcIntervalBlur} />
           {#if hcIntervalError}<span class="field-error">{hcIntervalError}</span>{/if}
+          <span class="hint">
+            {editingBackend ? 'Empty keeps the current interval.' : 'Empty takes the default from Settings.'}
+            Probes run at most every {HEALTH_PROBE_MIN_INTERVAL_S} s, whatever a shorter interval says.
+          </span>
         </div>
       </div>
 
@@ -876,36 +876,46 @@
         </div>
       {/if}
 
-      <div class="checkbox-row">
-        <label class="checkbox-item" title={checksBlockedBy || undefined}>
-          <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
-          Health check enabled
-        </label>
-        <label class="checkbox-item">
-          <input type="checkbox" bind:checked={formTlsUpstream} />
-          TLS upstream (HTTP routes only; streams ignore it)
-        </label>
-        <label class="checkbox-item">
-          <input type="checkbox" bind:checked={formH2Upstream} />
-          HTTP/2 upstream (h2c for plaintext, ALPN h2 for TLS; HTTP routes only; streams ignore it)
-        </label>
+      <div class="checkbox-stack">
+        <div>
+          <label class="checkbox-item" title={checksBlockedBy || undefined}>
+            <input type="checkbox" bind:checked={formHealthCheckEnabled} disabled={checksBlockedBy !== ''} />
+            Health check enabled
+          </label>
+          {#if checksBlockedBy}
+            <span class="hint" role="note">{checksBlockedBy}</span>
+          {/if}
+        </div>
+        <div>
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formTlsUpstream} aria-describedby="backend-tls-upstream-hint" />
+            TLS upstream
+          </label>
+          <span class="hint" id="backend-tls-upstream-hint">HTTP routes only; streams ignore it.</span>
+        </div>
+        <div>
+          <label class="checkbox-item">
+            <input type="checkbox" bind:checked={formH2Upstream} aria-describedby="backend-h2-upstream-hint" />
+            HTTP/2 upstream
+          </label>
+          <span class="hint" id="backend-h2-upstream-hint">h2c for plaintext, ALPN h2 for TLS. HTTP routes only; streams ignore it.</span>
+        </div>
+        {#if formTlsUpstream}
+          <div>
+            <label class="checkbox-item">
+              <input type="checkbox" bind:checked={formTlsSkipVerify} aria-describedby="backend-tls-skip-verify-hint" />
+              Skip TLS verification
+            </label>
+            <span class="hint" id="backend-tls-skip-verify-hint">For self-signed certificates. HTTP routes only; streams ignore it.</span>
+          </div>
+        {/if}
       </div>
-
-      {#if checksBlockedBy}
-        <p class="hint checks-blocked" role="note">{checksBlockedBy}</p>
-      {/if}
 
       {#if formTlsUpstream}
         <div class="form-group">
-          <label class="checkbox-item">
-            <input type="checkbox" bind:checked={formTlsSkipVerify} />
-            Skip TLS verification (self-signed certificates; HTTP routes only; streams ignore it)
-          </label>
-        </div>
-        <div class="form-group">
-          <label for="form-tls-sni">TLS SNI override (HTTP routes only; streams ignore it)</label>
-          <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" />
-          <span class="hint">Override the server name sent during TLS handshake to the backend</span>
+          <label for="form-tls-sni">TLS SNI override</label>
+          <input id="form-tls-sni" type="text" bind:value={formTlsSni} placeholder="Leave empty to use route hostname" aria-describedby="form-tls-sni-hint" />
+          <span class="hint" id="form-tls-sni-hint">The server name sent to the backend in the TLS handshake. HTTP routes only; streams ignore it.</span>
         </div>
       {/if}
 
@@ -924,10 +934,7 @@
   .badge-lifecycle { display: inline-block; margin-left: var(--space-1); padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-orange-subtle); color: var(--color-orange-text); }
   .badge-on { display: inline-block; padding: 0.125rem 0.5rem; border-radius: var(--radius-full); font-size: var(--text-sm); font-weight: 500; background: var(--color-green-subtle); color: var(--color-green-text); }
   .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-  .checkbox-row { display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-6); margin-top: var(--space-2); margin-bottom: var(--space-4); }
-  .checkbox-row .checkbox-item { white-space: nowrap; }
-  /* A managed row keeps its action buttons visible but inert, so the
-     operator reads the tooltip instead of wondering where Edit went. */
+  .checkbox-stack { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-2); margin-bottom: var(--space-4); }
   .template-bytes { margin-bottom: var(--space-4); }
   .template-bytes code { font-family: var(--font-mono, monospace); }
   .exchange { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: var(--space-3) var(--space-4); margin: 0 0 var(--space-4); }
@@ -959,5 +966,4 @@
   .usage-group { display: flex; align-items: baseline; gap: var(--space-3); }
   .usage-label { flex: none; min-width: 4.5rem; font-size: var(--text-xs); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--color-text-muted); }
   .usage-group ul { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-width: 0; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); overflow-wrap: anywhere; }
-  .checks-blocked { margin-top: 0; }
 </style>

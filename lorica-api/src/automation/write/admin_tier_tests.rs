@@ -691,6 +691,93 @@ async fn every_proxy_protocol_setting_is_refused_by_the_plane_and_by_the_mcp_too
 }
 
 #[tokio::test]
+async fn every_ip_blocklist_setting_is_refused_by_the_plane_and_by_the_mcp_tool() {
+    // Issue #74. The blocklist source is a URL every process of every
+    // node fetches, so no automation token may set it, nor how often it
+    // is fetched: a token holding every scope, and the admin tier's own,
+    // is refused each key of the family at the plane with a 403 naming
+    // it, and the admin tier's tools refuse it before a request leaves.
+    // The keys are derived from the settings document by their prefix,
+    // and each is sent with a value the dashboard accepts, so the refusal
+    // is the allowlist's and not a validator's.
+    let f = a_node_with_something_to_write().await;
+    let (admin_bearer, _public_id) = an_admin_tier_token(&f).await;
+    let before = canonical_now(&f.state).await;
+    let before_bytes = lorica_config::canonical::encode_canonical(&before).expect("encodes");
+    let stored_before = serde_json::to_value(stored_settings(&f.state).await).expect("settings");
+    let schema = crate::settings::settings_schema();
+    let document =
+        serde_json::to_value(lorica_config::models::GlobalSettings::default()).expect("settings");
+    let family: Vec<(String, serde_json::Value)> = document
+        .as_object()
+        .expect("an object")
+        .iter()
+        .filter(|(key, _)| key.starts_with("ip_blocklist_"))
+        .map(|(key, default)| {
+            let accepted = if default.is_boolean() {
+                serde_json::json!(true)
+            } else if default.is_number() {
+                schema[key.as_str()]["min"].clone()
+            } else {
+                serde_json::json!("https://mirror.example.com/v4.txt")
+            };
+            (key.clone(), accepted)
+        })
+        .collect();
+    for key in ["ip_blocklist_source_url", "ip_blocklist_refresh_interval_s"] {
+        assert!(
+            family.iter().any(|(name, _)| name == key),
+            "the settings document lost {key}"
+        );
+    }
+
+    for (key, value) in &family {
+        for bearer in [f.bearer.as_str(), admin_bearer.as_str()] {
+            let response = automation_call(
+                &f.state,
+                "PUT",
+                "/automation/v1/settings",
+                bearer,
+                Some(serde_json::json!({ key.clone(): value.clone() })),
+            )
+            .await;
+            assert_forbidden_naming(response, &format!("`{key}`"), key).await;
+        }
+        let admin_tools = lorica_mcp::tools::catalogue()
+            .iter()
+            .filter(|spec| spec.scope == lorica_config::models::AutomationScope::SettingsWrite);
+        for spec in admin_tools {
+            let argument = spec.body().expect("an admin tool carries a body").argument;
+            let answered = mcp_call(
+                &f.state,
+                &admin_bearer,
+                spec.name,
+                serde_json::json!({ argument: { key.clone(): value.clone() } }),
+            )
+            .await;
+            assert_eq!(
+                answered["error"]["code"],
+                serde_json::json!(-32602),
+                "{} accepted {key}: {answered}",
+                spec.name
+            );
+        }
+    }
+
+    let after = canonical_now(&f.state).await;
+    assert_eq!(
+        before_bytes,
+        lorica_config::canonical::encode_canonical(&after).expect("encodes"),
+        "a refused settings write changed the store"
+    );
+    let stored_after = serde_json::to_value(stored_settings(&f.state).await).expect("settings");
+    for (key, _) in &family {
+        assert_eq!(stored_before[key], stored_after[key], "{key} moved");
+    }
+    assert!(audit_rows_under(&f.state, "settings.").await.is_empty());
+}
+
+#[tokio::test]
 async fn the_admin_tier_carries_no_health_check_and_so_no_payload() {
     // Story 12.7 D-7, the admin-tier row: the settings document holds no
     // health check, so no allowlisted key can carry a payload, and a

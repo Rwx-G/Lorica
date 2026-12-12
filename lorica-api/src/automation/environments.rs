@@ -75,6 +75,7 @@ use lorica_config::models::{
     AUTOMATION_MAX_ENVIRONMENTS_PER_PRINCIPAL,
 };
 use lorica_config::route_selection::{canonical_hostname, same_name};
+use lorica_config::store::BackendDelete;
 use lorica_config::{parse_cidr, ConfigError, ConfigStore, ConnectionFilterPolicy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -348,6 +349,10 @@ pub struct DeletedEnvironment {
     pub route_id: String,
     /// The backends that were removed with it.
     pub backend_ids: Vec<String>,
+    /// The backends it owned that an operator route still names in a
+    /// path rule, header rule, traffic split or mirror: kept, and handed
+    /// to the operator ([`retire_owned_backend`]).
+    pub released_backend_ids: Vec<String>,
 }
 
 // ---- Validation, pure ----
@@ -797,9 +802,9 @@ fn environment_route(
         hostname: input.hostname.clone(),
         path_prefix: input.path_prefix.clone(),
         certificate_id: Some(certificate_id.to_string()),
-        load_balancing: LoadBalancing::RoundRobin,
+        load_balancing: LoadBalancing::default(),
         waf_enabled: input.waf_enabled,
-        waf_mode: WafMode::Detection,
+        waf_mode: WafMode::default(),
         enabled: true,
         force_https: input.force_https,
         redirect_hostname: None,
@@ -807,15 +812,15 @@ fn environment_route(
         hostname_aliases: Vec::new(),
         proxy_headers: std::collections::HashMap::new(),
         response_headers: std::collections::HashMap::new(),
-        security_headers: "moderate".to_string(),
-        connect_timeout_s: 5,
-        read_timeout_s: 60,
-        send_timeout_s: 60,
+        security_headers: lorica_config::models::SECURITY_HEADERS_DEFAULT.to_string(),
+        connect_timeout_s: lorica_config::models::CONNECT_TIMEOUT_S_DEFAULT,
+        read_timeout_s: lorica_config::models::READ_TIMEOUT_S_DEFAULT,
+        send_timeout_s: lorica_config::models::SEND_TIMEOUT_S_DEFAULT,
         strip_path_prefix: None,
         add_path_prefix: None,
         path_rewrite_pattern: None,
         path_rewrite_replacement: None,
-        access_log_enabled: true,
+        access_log_enabled: lorica_config::models::ACCESS_LOG_ENABLED_DEFAULT,
         proxy_headers_remove: Vec::new(),
         response_headers_remove: Vec::new(),
         max_request_body_bytes: None,
@@ -823,7 +828,7 @@ fn environment_route(
         // a pipeline-created route always runs the crate default scan
         // window; an operator widens it from the management API.
         waf_body_scan_max_bytes: None,
-        websocket_enabled: true,
+        websocket_enabled: lorica_config::models::WEBSOCKET_ENABLED_DEFAULT,
         rate_limit_rps: None,
         rate_limit_burst: None,
         ip_allowlist: Vec::new(),
@@ -831,26 +836,26 @@ fn environment_route(
         cors_allowed_origins: Vec::new(),
         cors_allowed_methods: Vec::new(),
         cors_max_age_s: None,
-        compression_enabled: false,
+        compression_enabled: lorica_config::models::COMPRESSION_ENABLED_DEFAULT,
         compression_encodings: lorica_config::models::default_compression_encodings(),
         compression_gzip_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         compression_brotli_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         compression_zstd_level: lorica_config::models::DEFAULT_COMPRESSION_LEVEL,
         retry_attempts: None,
-        cache_enabled: false,
-        cache_ttl_s: 300,
-        cache_max_bytes: 52_428_800,
+        cache_enabled: lorica_config::models::CACHE_ENABLED_DEFAULT,
+        cache_ttl_s: lorica_config::models::CACHE_TTL_S_DEFAULT,
+        cache_max_bytes: lorica_config::models::CACHE_MAX_BYTES_DEFAULT,
         max_connections: None,
-        slowloris_threshold_ms: 5_000,
+        slowloris_threshold_ms: lorica_config::models::SLOWLORIS_THRESHOLD_MS_DEFAULT,
         auto_ban_threshold: None,
-        auto_ban_duration_s: 3_600,
+        auto_ban_duration_s: lorica_config::models::AUTO_BAN_DURATION_S_DEFAULT,
         path_rules: Vec::new(),
         return_status: None,
-        sticky_session: false,
+        sticky_session: lorica_config::models::STICKY_SESSION_DEFAULT,
         basic_auth_username: None,
         basic_auth_password_hash: None,
-        stale_while_revalidate_s: 10,
-        stale_if_error_s: 60,
+        stale_while_revalidate_s: lorica_config::models::STALE_WHILE_REVALIDATE_S_DEFAULT,
+        stale_if_error_s: lorica_config::models::STALE_IF_ERROR_S_DEFAULT,
         retry_on_methods: Vec::new(),
         maintenance_mode: false,
         error_page_html: None,
@@ -868,8 +873,8 @@ fn environment_route(
         node_selector: Vec::new(),
         ai_bot_policy: None,
         ai_bot_spoofed_fallback: None,
-        serve_robots_txt: false,
-        case_insensitive_paths: false,
+        serve_robots_txt: lorica_config::models::SERVE_ROBOTS_TXT_DEFAULT,
+        case_insensitive_paths: lorica_config::models::CASE_INSENSITIVE_PATHS_DEFAULT,
         managed_by: managed_by(&input.name),
         created_at,
         updated_at: input.now,
@@ -906,6 +911,53 @@ fn environment_backend(
         managed_by: managed_by(&input.name),
         created_at: input.now,
         updated_at: input.now,
+    }
+}
+
+/// What became of a backend its environment stopped using.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retired {
+    /// The row is gone.
+    Deleted,
+    /// An operator route names it: kept, no longer the environment's.
+    Released,
+}
+
+/// Remove a backend `environment` owned and stopped using, through the
+/// store's backend delete guard
+/// ([`ConfigStore::delete_backend_unless_named`]).
+///
+/// When an operator route still names the backend in a path rule,
+/// header rule, traffic split or mirror, the backend is kept and
+/// released: its `managed_by` mark is cleared, so the operator may edit
+/// or delete it, and a WARN names the routes. Refusing instead would
+/// hand the pipeline a conflict it cannot resolve (the route is an
+/// operator's, outside its grant, and naming it would tell a credential
+/// of another project which routes the node serves) and would keep an
+/// expired environment standing, reaped again and refused again on
+/// every sweep; deleting would leave the operator's rule naming nothing,
+/// silently served from an empty pool. Kept, the operator's route goes
+/// on serving exactly what it served.
+fn retire_owned_backend(
+    store: &ConfigStore,
+    mut backend: Backend,
+    environment: &str,
+) -> Result<Retired, ConfigError> {
+    match store.delete_backend_unless_named(&backend.id)? {
+        BackendDelete::Deleted => Ok(Retired::Deleted),
+        BackendDelete::NamedBy(hostnames) => {
+            tracing::warn!(
+                environment,
+                backend_id = %backend.id,
+                routes = %hostnames.join(", "),
+                "environment backend kept: an operator route names it in a rule, split or \
+                 mirror; it is no longer managed by the environment"
+            );
+            backend.managed_by = None;
+            backend.updated_at = Utc::now();
+            store.update_backend(&backend)?;
+            Ok(Retired::Released)
+        }
     }
 }
 
@@ -1032,13 +1084,16 @@ fn write_environment(store: &ConfigStore, input: &WriteInput) -> Result<PutOutco
         store.create_route(&route)?;
     }
 
-    // Replace the backend set. Rows this environment owns go; a row it
-    // does not own but that somehow got linked is unlinked, never
-    // deleted, because it is somebody else's.
+    // Replace the backend set. Rows this environment owns go, unless an
+    // operator route names one ([`retire_owned_backend`]); a row it does
+    // not own but that somehow got linked is unlinked, never deleted,
+    // because it is somebody else's.
     for backend_id in store.list_backends_for_route(&route_id)? {
         match store.get_backend(&backend_id)? {
             Some(backend) if is_owned_by(&backend, &input.name) => {
-                store.delete_backend(&backend_id)?;
+                if retire_owned_backend(store, backend, &input.name)? == Retired::Released {
+                    store.unlink_route_backend(&route_id, &backend_id)?;
+                }
             }
             _ => store.unlink_route_backend(&route_id, &backend_id)?,
         }
@@ -1096,7 +1151,8 @@ fn write_environment(store: &ConfigStore, input: &WriteInput) -> Result<PutOutco
 }
 
 /// Remove an environment's rows: the route (which cascades the joins
-/// and the environment row), then the backends it owned.
+/// and the environment row), then the backends it owned, each through
+/// [`retire_owned_backend`].
 ///
 /// Shared by `DELETE` and the reaper so both remove exactly the same
 /// thing. The caller wraps it in
@@ -1112,11 +1168,14 @@ pub fn delete_environment_rows(
     let linked = store.list_backends_for_route(&environment.route_id)?;
     store.delete_route(&environment.route_id)?;
     let mut backend_ids = Vec::with_capacity(linked.len());
+    let mut released_backend_ids = Vec::new();
     for backend_id in linked {
         if let Some(backend) = store.get_backend(&backend_id)? {
             if is_owned_by(&backend, &environment.name) {
-                store.delete_backend(&backend_id)?;
-                backend_ids.push(backend_id);
+                match retire_owned_backend(store, backend, &environment.name)? {
+                    Retired::Deleted => backend_ids.push(backend_id),
+                    Retired::Released => released_backend_ids.push(backend_id),
+                }
             }
         }
     }
@@ -1124,6 +1183,7 @@ pub fn delete_environment_rows(
         name: environment.name.clone(),
         route_id: environment.route_id.clone(),
         backend_ids,
+        released_backend_ids,
     })
 }
 

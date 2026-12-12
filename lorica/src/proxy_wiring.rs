@@ -83,7 +83,8 @@ const CACHE_SIZE_LIMIT: usize = 128 * 1024 * 1024; // 128 MiB
 /// payload and slip past every WAF rule. That padding bypass stays
 /// closed: the prefix is text, so the body is inspectable, so the cap
 /// still applies to it, at whatever value the route set.
-const WAF_BODY_SCAN_DEFAULT: usize = 1_048_576;
+const WAF_BODY_SCAN_DEFAULT: usize =
+    lorica_config::models::WAF_BODY_SCAN_MAX_BYTES_DEFAULT as usize;
 
 /// In-memory cache storage backend (leaked to 'static for the Storage trait).
 pub static CACHE_BACKEND: Lazy<MemCache> = Lazy::new(MemCache::new);
@@ -300,9 +301,9 @@ pub mod helpers;
 // because they're re-exported by integration tests under `tests/`
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
-    cache_vary_for_request, cors_allow_origin, downstream_ssl_digest, extract_host,
-    forwarded_client, forwarded_proto, host_without_port, merged_cookie_field, path_after_strip,
-    pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html,
+    assemble_response_headers, cache_vary_for_request, cors_allow_origin, downstream_ssl_digest,
+    extract_host, forwarded_client, forwarded_proto, host_without_port, merged_cookie_field,
+    path_after_strip, pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html,
     upstream_forwarded_for, vary_covers, ForwardedClient,
 };
 pub use helpers::{
@@ -2561,43 +2562,15 @@ impl ProxyHttp for LoricaProxy {
             None => return Ok(()),
         };
 
-        // Collect all headers to inject (clone to satisfy borrow checker)
-        let mut headers_to_set: Vec<(String, String)> = Vec::new();
-        let mut headers_to_remove: Vec<String> = Vec::new();
-
-        // Custom response headers from route config
-        for (name, value) in &route.response_headers {
-            headers_to_set.push((name.clone(), value.clone()));
-        }
-
-        // Headers to remove
-        for name in &route.response_headers_remove {
-            headers_to_remove.push(name.clone());
-        }
-
-        // Security headers based on preset name
-        {
-            let config = self.config.load();
-            if let Some(preset) = config
-                .security_presets
-                .iter()
-                .find(|p| p.name == route.security_headers)
-            {
-                for (name, value) in &preset.headers {
-                    headers_to_set.push((name.clone(), value.clone()));
-                }
-            }
-        }
-
-        // CORS headers
         let request_origin = session
             .req_header()
             .headers
             .get("origin")
             .and_then(|v| v.to_str().ok());
         let cors = cors_allow_origin(&route.cors_allowed_origins, request_origin);
+        let mut cors_headers: Vec<(String, String)> = Vec::new();
         if let Some(origin) = cors.allow_origin {
-            headers_to_set.push((
+            cors_headers.push((
                 "Access-Control-Allow-Origin".to_string(),
                 origin.to_string(),
             ));
@@ -2605,13 +2578,13 @@ impl ProxyHttp for LoricaProxy {
         let vary_on_origin = cors.vary_on_origin;
         if !route.cors_allowed_methods.is_empty() {
             let methods = route.cors_allowed_methods.join(", ");
-            headers_to_set.push(("Access-Control-Allow-Methods".to_string(), methods));
+            cors_headers.push(("Access-Control-Allow-Methods".to_string(), methods));
         }
         if let Some(max_age) = route.cors_max_age_s {
-            headers_to_set.push(("Access-Control-Max-Age".to_string(), max_age.to_string()));
+            cors_headers.push(("Access-Control-Max-Age".to_string(), max_age.to_string()));
         }
 
-        // Rate limit response headers
+        let mut rate_limit_headers: Vec<(String, String)> = Vec::new();
         if let Some((limit, current)) = ctx.rate_limit_info {
             let remaining = if current < limit as f64 {
                 (limit as f64 - current) as u32
@@ -2623,20 +2596,34 @@ impl ProxyHttp for LoricaProxy {
                 .unwrap_or_default()
                 .as_secs()
                 + 1;
-            headers_to_set.push(("X-RateLimit-Limit".to_string(), limit.to_string()));
-            headers_to_set.push(("X-RateLimit-Remaining".to_string(), remaining.to_string()));
-            headers_to_set.push(("X-RateLimit-Reset".to_string(), reset_ts.to_string()));
+            rate_limit_headers.push(("X-RateLimit-Limit".to_string(), limit.to_string()));
+            rate_limit_headers.push(("X-RateLimit-Remaining".to_string(), remaining.to_string()));
+            rate_limit_headers.push(("X-RateLimit-Reset".to_string(), reset_ts.to_string()));
         }
 
-        // Apply removals first, then additions
-        for name in headers_to_remove {
-            upstream_response.remove_header(&name);
+        // Removals strip what the upstream sent; a name one of the layers
+        // below also sets still leaves with that layer's value.
+        for name in &route.response_headers_remove {
+            upstream_response.remove_header(name);
         }
-        // As bytes: a route's response headers and a custom security
-        // preset may hold UTF-8, which `http`'s string conversions
-        // refuse since 1.6.
-        for (name, value) in headers_to_set {
-            let _ = upstream_response.insert_header(name, value.as_bytes());
+        {
+            let config = self.config.load();
+            let preset = config
+                .security_presets
+                .iter()
+                .find(|p| p.name == route.security_headers)
+                .map(|p| &p.headers);
+            // As bytes: a route's response headers and a custom security
+            // preset may hold UTF-8, which `http`'s string conversions
+            // refuse since 1.6.
+            for (name, value) in assemble_response_headers(
+                preset,
+                &cors_headers,
+                &route.response_headers,
+                &rate_limit_headers,
+            ) {
+                let _ = upstream_response.insert_header(name.to_string(), value.as_bytes());
+            }
         }
         // Added to the upstream's own `Vary`, never in place of it.
         if vary_on_origin
@@ -2682,13 +2669,17 @@ impl ProxyHttp for LoricaProxy {
         // (if the cache stored rewritten bytes) or silently break
         // the stream framing (the cache relies on the
         // upstream-reported Content-Length we would strip). The
-        // cache wins: a response the cache handles is not rewritten,
-        // with a warning, so cached bytes never drift from the rules.
+        // cache wins: a response the cache handles is not rewritten, so
+        // cached bytes never drift from the rules. A request the cache
+        // does not take (not GET or HEAD, a Cookie or Authorization, a
+        // client no-cache) is still rewritten. Logged at debug, as the
+        // other per-request decisions here: it fires on every cached
+        // response of the route, so a warn would flood the log.
         let cache_active = session.cache.enabled();
         if cache_active && route.response_rewrite.is_some() {
-            tracing::warn!(
+            tracing::debug!(
                 route_id = %route.id,
-                "response_rewrite disabled for this response because the route also has cache_enabled; caching + rewriting are mutually exclusive in v1"
+                "response_rewrite skipped for this response because the cache handles it"
             );
         }
         if let Some(ref rr_cfg) = route.response_rewrite {

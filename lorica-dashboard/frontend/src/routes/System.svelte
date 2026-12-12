@@ -3,6 +3,7 @@
   import { api, type NodeStreamBudget, type SystemResponse, type WorkerStatus } from '../lib/api';
   import { canWriteRole } from '../lib/auth';
   import { formatBytes } from '../lib/format';
+  import { usageTone } from '../lib/usage-tiers';
   import { visibleInterval } from '../lib/visible-interval';
   import Card from '../components/Card.svelte';
   import StreamBudget from '../components/StreamBudget.svelte';
@@ -69,9 +70,7 @@
   }
 
   function gaugeColor(percent: number): string {
-    if (percent >= 90) return 'var(--color-red)';
-    if (percent >= 70) return 'var(--color-orange)';
-    return 'var(--color-green)';
+    return `var(--color-${usageTone(percent)})`;
   }
 
   onMount(() => {
@@ -105,7 +104,11 @@
     <div class="card-grid">
       <Card title="Version" value={system.proxy.version} />
       <Card title="Uptime" value={formatUptime(system.proxy.uptime_seconds)} />
-      <Card title="Active Connections" value={system.proxy.active_connections} />
+      <Card
+        title="HTTP Requests In Flight"
+        value={system.proxy.active_connections}
+        tooltip="HTTP requests being forwarded to a backend right now, on this node"
+      />
     </div>
 
     {#if workers.length > 0}

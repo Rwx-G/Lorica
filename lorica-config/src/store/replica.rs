@@ -8,12 +8,12 @@
 //!
 //! # Why not `import_to_store`
 //!
-//! The TOML import path calls `clear_all`, which deletes `users` and
-//! `global_settings` (the follower's own operators and machine
-//! configuration) while NOT deleting `waf_custom_rules`,
-//! `cert_export_acls`, `ai_crawlers_custom`, `probe_configs` or
-//! `sla_configs`, so those would go stale on the follower forever.
-//! Destructive where it must not be, incomplete where it must be.
+//! The TOML import replaces the tables its file carries, `users` and
+//! `global_settings` among them (the follower's own operators and
+//! machine configuration), and never touches the ones its format
+//! omits, `waf_custom_rules`, `cert_export_acls` and the like, which
+//! would then go stale on the follower forever. Destructive where it
+//! must not be, incomplete where it must be.
 //!
 //! # The table list is explicit (D2)
 //!
@@ -44,10 +44,13 @@
 //! so an apply refreshes every other column and leaves them where the
 //! local process put them.
 //!
-//! Never written: `users`, `user_preferences`, `sessions`,
-//! `notification_configs`, `dns_providers`, every `cluster_*` table,
-//! load tests and all telemetry (`sla_buckets`, `stream_sla_buckets`,
-//! `probe_results`, access and WAF logs).
+//! Never written: every table the list above does not name. A delete
+//! cascades only into tables that list names. That is the node's own
+//! state: its operators and their sessions and preferences, its
+//! notification channels and DNS providers, its bot challenge stash
+//! (`bot_pending_challenges`), every `cluster_*` table, load tests and
+//! all telemetry (`sla_buckets`, `stream_sla_buckets`, `probe_results`,
+//! access and WAF logs).
 //!
 //! Telemetry is genuinely untouched since 1.7.1. It was not before:
 //! `sla_buckets.route_id` was `REFERENCES routes(id) ON DELETE CASCADE`
@@ -58,12 +61,15 @@
 //! rebuilt the table without the constraint, so SLA history now follows
 //! the rule `probe_results` always did: retained by time, removed by
 //! `prune_sla_buckets` and by nothing else (backlog #67).
-//! Notification channels and DNS providers DO
-//! ride the blob (their secret payload as a digest) because fleet
-//! drift detection must notice a changed credential, but they are
-//! control-plane concerns and are not applied here: a fleet that
-//! configures them centrally therefore reports drift until each node
-//! carries its own, which is the documented trade-off.
+//!
+//! Notification channels and DNS providers DO ride the blob (their
+//! secret payload as a digest), so a changed credential on the control
+//! plane moves the fleet hash, but they are
+//! control-plane concerns and are not applied here. That costs no
+//! drift: a follower records the hash of the blob it applied, the one
+//! [`ConfigStore::prepare_replica`] checked, and reports that, never a
+//! hash recomputed from its own tables, so channels it does not hold
+//! never make it read as diverging.
 //!
 //! # Certificates are metadata in this story (D3)
 //!
@@ -86,6 +92,34 @@ use crate::canonical::{
 use crate::error::{ConfigError, Result};
 use crate::models::{check_backend_attachments, AttachmentSnapshot, Certificate, Route, Stream};
 use crate::route_selection::{self, RouteNames};
+
+/// The rows of a decoded snapshot holding a value a write on this node
+/// would refuse but the apply keeps, one line per row naming it: a
+/// backend whose `http` path breaks the path rule, and a custom
+/// security preset whose name breaks the name rules. A line names the
+/// rule and the row, never a secret; the preset name is escaped, since
+/// it is what broke the charset.
+fn kept_outside_write_rules(config: &CanonicalConfig) -> Vec<String> {
+    let mut kept: Vec<String> = config
+        .backends
+        .iter()
+        .filter_map(|backend| {
+            backend
+                .validate_http_check_path(None)
+                .err()
+                .map(|reason| format!("backend {}: {reason}", backend.id))
+        })
+        .collect();
+    kept.extend(
+        crate::validation::settings::security_preset_name_refusals(
+            &config.global.custom_security_presets,
+            &[],
+        )
+        .into_iter()
+        .map(|reason| format!("global settings: {}", reason.escape_debug())),
+    );
+    kept
+}
 
 /// Why a replica could not be applied.
 ///
@@ -192,6 +226,14 @@ impl ConfigStore {
     /// snapshot whose backends break the stream attachment rule
     /// ([`check_backend_attachments`]). A stream refusal names the
     /// stream's id, a health-check refusal the backend's.
+    ///
+    /// Not refused: a value a write on this node would refuse but an
+    /// older control plane may have stored before the rule existed, a
+    /// backend's `http` path and the custom security preset names. A
+    /// follower that stopped replicating over one would serve a stale
+    /// configuration fleet-wide for a field it can serve as it is; each
+    /// such row is logged once per round instead
+    /// ([`kept_outside_write_rules`]).
     pub fn prepare_replica(
         blob: &[u8],
         expected_hash: &str,
@@ -210,6 +252,10 @@ impl ConfigStore {
         config
             .global
             .validate_cidr_lists()
+            .map_err(|reason| ReplicaError::Refused(format!("global settings: {reason}")))?;
+        config
+            .global
+            .validate_ip_blocklist_source()
             .map_err(|reason| ReplicaError::Refused(format!("global settings: {reason}")))?;
         for route in &config.routes {
             route
@@ -246,6 +292,12 @@ impl ConfigStore {
                 );
             ReplicaError::Refused(format!("{subject}: {conflict}"))
         })?;
+        for kept in kept_outside_write_rules(&config) {
+            tracing::warn!(
+                "replica accepted a value stored before a write rule existed; {kept}; a \
+                 write that changes it is held to the rule"
+            );
+        }
         Ok(config)
     }
 
@@ -1013,6 +1065,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -1226,6 +1279,96 @@ mod tests {
         ConfigStore::prepare_replica(&blob, &hash)
     }
 
+    /// `blob` as an older control plane could send it: every backend's
+    /// check an `http` one on `path`, and the custom presets `names`.
+    fn as_stored_before_the_rules(blob: &[u8], path: &str, names: &[&str]) -> Vec<u8> {
+        let mut root: serde_json::Value = serde_json::from_slice(blob).expect("json");
+        for backend in root["backends"]
+            .as_array_mut()
+            .expect("test setup: the blob lists backends")
+        {
+            backend["health_check"] = serde_json::json!({ "kind": "http", "path": path });
+            backend["health_check_path"] = serde_json::json!(path);
+        }
+        root["global"]["custom_security_presets"] = names
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "headers": {} }))
+            .collect();
+        serde_json::to_vec(&root).expect("re-encode")
+    }
+
+    /// A follower does not stop replicating because an older control
+    /// plane stored a value a write here would refuse: the round is
+    /// prepared and applied, the rows keep the values, a later round
+    /// over them applies too, and each row is named once for the log.
+    #[test]
+    fn values_stored_before_the_write_rules_replicate_and_are_named_once() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        source
+            .create_backend(&sample_stream_backend("b-legacy", "192.0.2.10:8080"))
+            .expect("test setup: backend");
+        let names = ["my preset", "dup", "dup"];
+        let blob =
+            as_stored_before_the_rules(&canonical_bytes(&source).expect("encode"), "/a b", &names);
+        let hash = sha256_hex(&blob);
+        let config = ConfigStore::prepare_replica(&blob, &hash).expect("accepted");
+
+        let kept = kept_outside_write_rules(&config);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        assert!(kept[0].starts_with("backend b-legacy: health_check.path"));
+        assert!(kept[1].contains("custom_security_presets[my preset]"));
+        assert!(kept[2].contains("custom_security_presets[dup]"));
+
+        for generation in [1, 2] {
+            target
+                .apply_replica(&config, "edge-1", generation, &hash)
+                .expect("applied over what the previous round stored");
+        }
+        let backend = target
+            .get_backend("b-legacy")
+            .expect("reads")
+            .expect("stored");
+        assert_eq!(backend.health_check_path.as_deref(), Some("/a b"));
+        let stored: Vec<String> = target
+            .get_global_settings()
+            .expect("reads")
+            .custom_security_presets
+            .into_iter()
+            .map(|preset| preset.name)
+            .collect();
+        assert_eq!(stored, names);
+
+        let clean = canonical_bytes(&source).expect("encode");
+        let config = ConfigStore::prepare_replica(&clean, &sha256_hex(&clean)).expect("accepted");
+        assert!(kept_outside_write_rules(&config).is_empty());
+    }
+
+    /// A channel's secrets ride the blob as digests and are never
+    /// applied, so an auth header a write here would refuse cannot
+    /// refuse a round either.
+    #[test]
+    fn a_channel_auth_header_stored_before_its_rule_does_not_refuse_a_round() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        source
+            .create_notification_config(&crate::models::NotificationConfig {
+                id: "nc-legacy".into(),
+                channel: crate::models::NotificationChannel::Webhook,
+                enabled: true,
+                config: r#"{"url":"https://hooks.example.com/a","auth_header":"Bearer a\rb"}"#
+                    .into(),
+                alert_types: vec!["backend_down".into()],
+            })
+            .expect("test setup: channel");
+        let blob = canonical_bytes(&source).expect("encode");
+        assert!(!String::from_utf8_lossy(&blob).contains("Bearer"));
+        let config = ConfigStore::prepare_replica(&blob, &sha256_hex(&blob)).expect("accepted");
+        ConfigStore::open_in_memory()
+            .expect("target opens")
+            .apply_replica(&config, "edge-1", 1, &sha256_hex(&blob))
+            .expect("applied");
+    }
+
     #[test]
     fn apply_converges_the_replicated_tables_and_leaves_node_local_state_alone() {
         let source = ConfigStore::open_in_memory().expect("source opens");
@@ -1301,6 +1444,113 @@ mod tests {
         let users = target.list_users().expect("users");
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].username, "edge-operator");
+    }
+
+    fn make_notification(id: &str, smtp_host: &str) -> crate::models::NotificationConfig {
+        crate::models::NotificationConfig {
+            id: id.to_string(),
+            channel: crate::models::NotificationChannel::Email,
+            enabled: true,
+            config: format!(r#"{{"smtp_host":"{smtp_host}","smtp_password":"replica-secret"}}"#),
+            alert_types: vec!["backend_down".into()],
+        }
+    }
+
+    /// A follower and a control plane that each carry their own
+    /// notification channel, which is what a break-glass window or a
+    /// pre-enrollment setup leaves on a follower.
+    fn seed_channels(source: &ConfigStore, target: &ConfigStore) {
+        source
+            .create_notification_config(&make_notification("n-control", "mail.example.com"))
+            .expect("test setup: control-plane channel");
+        target
+            .create_notification_config(&make_notification("n-edge", "mail.edge.example.org"))
+            .expect("test setup: follower channel");
+    }
+
+    #[test]
+    fn a_follower_keeps_its_own_notification_channels_through_an_apply() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_channels(&source, &target);
+
+        let config = prepared(&source).expect("prepare");
+        assert!(
+            !config.notification_configs.is_empty(),
+            "the blob carries the control plane's channel"
+        );
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        let ids: Vec<String> = target
+            .list_notification_configs()
+            .expect("channels")
+            .into_iter()
+            .map(|channel| channel.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["n-edge"],
+            "the follower's channel survives, the blob's never lands"
+        );
+    }
+
+    #[test]
+    fn a_follower_records_the_hash_of_the_blob_it_applied() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_channels(&source, &target);
+        target
+            .create_certificate(&make_certificate("cert-1", CERT_KEY))
+            .expect("target holds the key");
+
+        let blob_hash = canonical_hash(&source).expect("hash");
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 7, &blob_hash)
+            .expect("apply");
+
+        // Re-encoding the follower would not give the blob's hash back,
+        // since the channels differ; what it reports is the blob's.
+        assert_ne!(canonical_hash(&target).expect("target hash"), blob_hash);
+        assert_eq!(
+            target.cluster_applied_config().expect("marker"),
+            (7, blob_hash)
+        );
+    }
+
+    /// The ACME contact is certificate metadata and replicates with the
+    /// rest of it.
+    #[test]
+    fn a_certificate_s_acme_contact_replicates() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        let mut cert = source
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        cert.acme_contact_email = Some("admin@example.com".to_string());
+        source
+            .update_certificate(&cert)
+            .expect("test setup: contact");
+
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        let replicated = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(
+            replicated.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
     }
 
     #[test]
@@ -1564,6 +1814,65 @@ mod tests {
                 "prepare must not touch the store"
             );
         }
+    }
+
+    /// Every follower fetches the blocklist source, so a blob is held to
+    /// the API's rule on it (issue #74): another scheme, credentials in
+    /// the URL, or an interval past its bounds abort the round and leave
+    /// the store as it was.
+    #[test]
+    fn a_blocklist_source_the_api_would_refuse_is_refused_and_the_store_is_untouched() {
+        use crate::validation::settings::bounds::{
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX, IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+        };
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        seed_target_node_local(&target);
+        let baseline = canonical_hash(&target).expect("baseline hash");
+        let blob = canonical_bytes(&source).expect("encode");
+
+        let refused = [
+            (
+                "ip_blocklist_source_url",
+                serde_json::json!("file:///var/lib/lorica/lorica.db"),
+            ),
+            (
+                "ip_blocklist_source_url",
+                serde_json::json!("https://user:pw@mirror.example.com/v4.txt"),
+            ),
+            (
+                "ip_blocklist_refresh_interval_s",
+                serde_json::json!(IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN - 1),
+            ),
+            (
+                "ip_blocklist_refresh_interval_s",
+                serde_json::json!(IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX + 1),
+            ),
+        ];
+        for (field, value) in refused {
+            let mut root: serde_json::Value = serde_json::from_slice(&blob).expect("json");
+            root["global"][field] = value.clone();
+            let edited = serde_json::to_vec(&root).expect("re-encode");
+            let hash = sha256_hex(&edited);
+            match ConfigStore::prepare_replica(&edited, &hash).expect_err(field) {
+                ReplicaError::Refused(message) => {
+                    assert!(message.contains(field), "{field}={value}: {message}")
+                }
+                ReplicaError::Store(e) => panic!("{field}={value} is a semantic refusal, not {e}"),
+            }
+            assert_eq!(
+                canonical_hash(&target).expect("post-refusal hash"),
+                baseline,
+                "prepare must not touch the store"
+            );
+        }
+
+        let mut root: serde_json::Value = serde_json::from_slice(&blob).expect("json");
+        root["global"]["ip_blocklist_source_url"] =
+            serde_json::json!("https://mirror.example.com/v4.txt");
+        let edited = serde_json::to_vec(&root).expect("re-encode");
+        ConfigStore::prepare_replica(&edited, &sha256_hex(&edited)).expect("a mirror is accepted");
     }
 
     #[test]

@@ -295,11 +295,17 @@ impl WafEngine {
         general.chain(scoped).collect()
     }
 
+    /// Whether `rule_id` names a built-in rule, general or header-scoped.
+    /// A custom rule may not take such an id: the disable toggle and the
+    /// event attribution key on the id alone.
+    pub fn is_builtin_rule(&self, rule_id: u32) -> bool {
+        self.ruleset.rules().iter().any(|r| r.id == rule_id)
+            || self.ruleset.header_scoped().iter().any(|r| r.id == rule_id)
+    }
+
     /// Disable a specific rule by ID. Returns false if rule ID not found.
     pub fn disable_rule(&self, rule_id: u32) -> bool {
-        let known = self.ruleset.rules().iter().any(|r| r.id == rule_id)
-            || self.ruleset.header_scoped().iter().any(|r| r.id == rule_id);
-        if known {
+        if self.is_builtin_rule(rule_id) {
             self.disabled_rules.write().insert(rule_id);
             true
         } else {
@@ -309,9 +315,7 @@ impl WafEngine {
 
     /// Enable a previously disabled rule by ID. Returns false if rule ID not found.
     pub fn enable_rule(&self, rule_id: u32) -> bool {
-        let known = self.ruleset.rules().iter().any(|r| r.id == rule_id)
-            || self.ruleset.header_scoped().iter().any(|r| r.id == rule_id);
-        if known {
+        if self.is_builtin_rule(rule_id) {
             self.disabled_rules.write().remove(&rule_id);
             true
         } else {

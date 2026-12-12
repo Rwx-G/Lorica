@@ -429,10 +429,15 @@ by the TLS resolver with a warning, and the routes bound to it serve
 under the default certificate until certificate distribution delivers
 the key over its own need-to-know path.
 
-Notification channels and DNS providers are in the blob for the drift
-hash but are never applied: they are control-plane concerns. A fleet
-that configures either of them centrally will see its nodes report
-drift permanently until each node carries its own.
+Notification channels and DNS providers are in the blob, so the fleet
+hash moves when one changes, but they are never applied: they are
+control-plane concerns. They cost no drift. A follower reports the
+hash of the blob it applied, checked against the blob's bytes before
+the apply, and never a hash recomputed from its own tables, so the
+channels and providers it does not hold never make it read as
+diverging. A follower that needs its own channel or provider gets one
+the way it gets its node-local settings (see "Follower read-only, and
+break-glass").
 
 ### The two phases, and what the guarantee actually is
 
@@ -443,7 +448,16 @@ node that refuses the blob **semantically** (an unknown field, a
 version or hash mismatch, a malformed CIDR in a replicated setting, an
 invalid `node_selector`, a stream that breaks its own rules or a backend
 shared in a way the stream attachment rule forbids) aborts the round fleet-wide and raises an
-alert on the follower that refused it. A node that fails Prepare on
+alert on the follower that refused it. A value a write on the follower
+would refuse but a control plane may have stored before the rule
+existed is not such a refusal: since 1.11.2 a backend's `http` health
+check path and the custom security preset names (a bad shape, a name
+two presets share) are applied as sent, and the follower logs each row
+at WARN, naming the backend or the preset, once per round. Refusing
+them would stop every change from reaching the fleet over a value the
+node can serve as it is; a write that changes it is held to the rule. A notification channel's auth header never reaches a
+follower at all: channels ride the blob as digests and are not
+applied. A node that fails Prepare on
 **transport** is evicted from the commit set and the commit proceeds
 without it: a wedged or hostile follower cannot veto every
 configuration change in the fleet. Three consecutive evictions
@@ -723,9 +737,20 @@ an incident does not silently reconcile the edits away, and
 `cluster status` reads it from the local database so the banner is
 legible with the management API down. When the window ends, the next
 heartbeat tells the follower it is behind, and it pulls the current
-generation and applies it wholesale: local edits are reconciled away.
-That is the documented meaning of the control plane owning the
-configuration, and the reason break-glass is a window and not a mode.
+generation and applies it wholesale: local edits to replicated
+configuration (routes, backends, certificates, WAF rules, fleet
+settings and the rest of the blob) are reconciled away. That is the
+documented meaning of the control plane owning the configuration, and
+the reason break-glass is a window and not a mode.
+
+Edits to node-local data are not reconciled away, because an apply
+never writes it: the node-local settings (`node_local_fields` in
+`GET /api/v1/settings/schema`), notification channels and DNS
+providers keep what the window set. On an enrolled follower a window
+is the only way to edit them: outside one, `PUT /api/v1/settings` and
+every notification-channel and DNS-provider write (their connectivity
+tests aside) answer `409` like any other mutation. Configure them before enrollment where you can,
+and open a window to change them afterwards.
 
 The bit rides the heartbeat, so the control plane treats it as a claim
 and not as proof. A follower opens its window through its own

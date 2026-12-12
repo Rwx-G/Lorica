@@ -155,6 +155,19 @@ reason, from the old worker. At the deadline an old worker also logs
 one warning per stream with the count it closed, and one for the HTTP
 requests it cut.
 
+**The IP blocklist across the handover** (v1.11.2). The new supervisor
+does not wait for its first fetch to block anyone: it puts back the
+list the node last installed, which the old generation saved in
+`<data_dir>/ip-blocklist.saved`, before it starts fetching, and hands
+it to its new workers. Its workers so enforce the same list as the old
+ones from their first request, and keep it if the source is down at
+the handover. The list is put back only when the blocklist is on and
+the source and the trusted networks are those it was fetched for; the
+status shows its age until the first fetch replaces it. Up to 1.11.1
+the new generation enforced an empty list until its first fetch landed.
+A plain restart (`systemctl restart`) does the same. Details in
+[security.md](security.md), "IP blocklist source".
+
 ## The upgrade preview
 
 `GET /api/v1/system/upgrade/preview` (management API, SuperAdmin, the
@@ -359,6 +372,53 @@ In a fleet, rolling the control plane alone back to 1.10.7 stops
 configuration replication until it runs 1.11.0 again; the nodes keep
 serving. `docs/cluster.md`, "From 1.10.x to 1.11.0", has the reason
 and the upgrade order.
+
+**From 1.11.2 back to 1.11.1.** 1.11.2 adds three migrations: 82, a
+nullable `acme_contact_email` column on `certificates`, the ACME
+contact a certificate was issued with; 83, a `certificate_renewals`
+table holding each certificate's last renewal attempt; and 84, a
+nullable `leaf_fingerprint` column on that table, the fingerprint of
+the leaf the attempt was made on. 1.11.1 opens a database at schema 84
+and runs as before: its migration runner applies only the migrations
+above the highest recorded version, so it applies nothing, and it does
+not refuse a schema newer than its own.
+
+1.11.1 never reads `certificate_renewals`. Each of its rows references
+its certificate with `ON DELETE CASCADE`, and 1.11.1 turns foreign keys
+on for every connection, so a certificate deleted under 1.11.1, by hand
+or by an import, takes its row with it: nothing blocks a delete and
+nothing is left to clean up. Back on 1.11.2, a certificate shows no
+last renewal until its next attempt. A PEM replaced, or auto-renew
+turned off, under 1.11.1 leaves the certificate's last attempt in
+place, where 1.11.2 drops it. Back on 1.11.2, a failed attempt made on
+a leaf other than the one the certificate now serves is not shown,
+whatever that leaf's `notBefore` (a CA that backdates it, as Let's
+Encrypt does, no longer makes an old failure look current), and the
+renewal task drops the failure of a certificate it no longer renews as
+soon as the node starts, not at its first pass 12 hours later.
+
+Every statement 1.11.1 runs on `certificates` names its columns, so it
+ignores the contact column:
+
+- a contact 1.11.2 stored stays in the database untouched, since a
+  renewal under 1.11.1 updates the row in place and leaves that column
+  alone, and 1.11.2 renews with it again on the next upgrade;
+- a certificate 1.11.1 issues stores no contact (the column stays
+  NULL), whatever contact its request named;
+- 1.11.1 renews every certificate without a contact, as it always did,
+  including one 1.11.2 stored a contact for.
+
+A configuration import run under 1.11.1 deletes the certificates and
+recreates them through its own certificate model, which has no
+contact, so the stored contacts are gone after it.
+
+1.11.1 neither reads nor writes `<data_dir>/ip-blocklist.saved`, and it
+enforces an empty list until its first fetch, as it always did. Back
+on 1.11.2, the file still holds the list saved before the rollback,
+and it is put back until the first fetch if the source and the trusted
+networks have not changed meanwhile: an old list, whose age the status
+shows, for the few seconds a fetch takes. Deleting the file before
+upgrading again starts with none.
 
 ## Metrics to watch
 

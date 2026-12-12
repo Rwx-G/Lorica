@@ -1,5 +1,24 @@
 import { describe, it, expect } from 'vitest';
-import { formatBytes, formatDate, formatDateTime } from './format';
+import { formatByteLimit, formatBytes, formatDate, formatDateTime } from './format';
+
+describe('formatByteLimit', () => {
+  it('states a limit in the largest unit it is a whole number of', () => {
+    expect(formatByteLimit(4096)).toBe('4 KiB');
+    expect(formatByteLimit(1024 * 1024)).toBe('1 MiB');
+    expect(formatByteLimit(128 * 1024 * 1024)).toBe('128 MiB');
+    expect(formatByteLimit(128 * 1024 ** 3)).toBe('128 GiB');
+  });
+
+  it('never rounds: a limit no unit divides stays in the unit that does', () => {
+    expect(formatByteLimit(1536 * 1024)).toBe('1536 KiB');
+    expect(formatByteLimit(1000)).toBe('1000 B');
+    expect(formatByteLimit(1024 * 1024 + 1)).toBe('1048577 B');
+  });
+
+  it('states zero in bytes', () => {
+    expect(formatByteLimit(0)).toBe('0 B');
+  });
+});
 
 describe('formatBytes', () => {
   it('returns "0 B" for zero', () => {

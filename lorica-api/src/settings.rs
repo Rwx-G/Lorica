@@ -12,124 +12,32 @@ use crate::server::AppState;
 
 // ---- Settings field bounds (single source of truth) ----
 //
-// Story 8.10 AC #7. These constants are the ONLY place the numeric
-// ranges and enum choice sets for the operator-tunable global settings
-// are declared. Both `update_settings` (the validator) and
-// `settings_schema` (the `GET /api/v1/settings/schema` payload) read
-// them, so the enforced bound and the advertised bound cannot drift.
-// Defaults are read from `GlobalSettings::default()` for the same
-// reason.
-
-const HEALTH_MAX_CONCURRENT_PROBES_MIN: i32 = 1;
-const HEALTH_MAX_CONCURRENT_PROBES_MAX: i32 = 512;
-const DEFAULT_HEALTH_CHECK_INTERVAL_S_MIN: i32 = 1;
-// The dashboard's own form cap. Above it a stored value slept the
-// health loop, which also completes drains, for as long as it said:
-// `i32::MAX` stopped failover for decades.
-const DEFAULT_HEALTH_CHECK_INTERVAL_S_MAX: i32 = 3600;
-const CERT_WARNING_DAYS_MIN: i32 = 1;
-const CERT_CRITICAL_DAYS_MIN: i32 = 1;
-const MAX_GLOBAL_CONNECTIONS_MIN: i32 = 0;
-const FLOOD_THRESHOLD_RPS_MIN: i32 = 0;
-const FLOOD_STRICT_RPS_MIN: u32 = 0;
-const FLOOD_STRICT_RPS_MAX: u32 = 10_000_000;
-// No 0, for the reason `downstream_idle_timeout_s` has none: with the
-// global bound off, a client trickling its header is cut by nothing, since
-// the per-route threshold is judged only once the header is complete.
-const HEADER_TIMEOUT_S_MIN: u32 = 1;
-const HEADER_TIMEOUT_S_MAX: u32 = lorica_config::models::MAX_HEADER_TIMEOUT_S;
-// Backlog #82. No 0: an idle connection the proxy never closes is the
-// defect the setting exists to remove, so "no limit" is not a value.
-// The ceiling matches the header timeout's: past an hour an idle
-// keepalive saves no handshake anyone notices.
-const DOWNSTREAM_IDLE_TIMEOUT_S_MIN: u32 = 1;
-const DOWNSTREAM_IDLE_TIMEOUT_S_MAX: u32 = 3600;
-// Story 12.2. No 0 for either: a drain of 0 cuts every connection at
-// once, and a cap of 0 refuses every stream on every node, which a node
-// selector says better. The ceilings and their reasons live with the
-// settings in `lorica-config`.
-const WORKER_DRAIN_TIMEOUT_S_MIN: u32 = 1;
-const WORKER_DRAIN_TIMEOUT_S_MAX: u32 =
-    lorica_config::models::GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S;
-const STREAM_LISTEN_SOCKET_CAP_MIN: u32 = 1;
-const STREAM_LISTEN_SOCKET_CAP_MAX: u32 =
-    lorica_config::models::GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
-const WAF_BAN_THRESHOLD_MIN: i32 = 0;
-const WAF_BAN_DURATION_S_MIN: i32 = 0;
-// Thirty days. Each ban copies the duration when it is issued, so
-// reverting the setting shortens no ban already standing: without a
-// ceiling one WAF false positive banned an address for 68 years.
-const WAF_BAN_DURATION_S_MAX: i32 = 2_592_000;
-const ACCESS_LOG_RETENTION_MIN: i64 = 0;
-// Story 12.9 D-b. `0` keeps every row, as for the HTTP access log.
-const STREAM_ACCESS_LOG_RETENTION_MIN: i64 = 0;
-const WAF_EVENT_RETENTION_MIN: i64 = 0;
-// Story 10.6 AC #7. The budget is a byte ceiling over every in-flight
-// WAF body buffer in one process. The floor is the crate's own
-// 1 MiB default scan window: below it no default-configured route
-// could ever buffer a body, so the setting would silently disable WAF
-// body inspection fleet-wide rather than bound it, which is not what
-// an operator lowering a memory budget is asking for. The ceiling is
-// 16 GiB, far above any sane buffer allowance and far below the point
-// where the running total could overflow the `u64` accounting.
-const WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MIN: u64 = 1_048_576;
-const WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MAX: u64 = 17_179_869_184;
-const SLA_PURGE_RETENTION_DAYS_MIN: i32 = 1;
-const SLA_PURGE_RETENTION_DAYS_MAX: i32 = 3650;
-// Backlog #89. The probe cap bounds how many synthetic probes run at
-// once; below 1 every probe would silently stop. The load-test ceilings
-// are not hard limits: a run above one asks for confirmation, so the
-// bounds only keep the numbers meaningful (a day-long run, a million
-// requests a second).
-const MAX_ACTIVE_PROBES_MIN: i32 = 1;
-const MAX_ACTIVE_PROBES_MAX: i32 = 10_000;
-const LOADTEST_MAX_CONCURRENCY_MIN: i32 = 1;
-const LOADTEST_MAX_CONCURRENCY_MAX: i32 = 10_000;
-const LOADTEST_MAX_DURATION_S_MIN: i32 = 1;
-const LOADTEST_MAX_DURATION_S_MAX: i32 = 86_400;
-const LOADTEST_MAX_RPS_MIN: i32 = 1;
-const LOADTEST_MAX_RPS_MAX: i32 = 1_000_000;
-// Story 8.9's defense-in-depth bounds. The dashboard's Network tab has
-// shown them since 1.6.0 while no request field carried them, so a save
-// there changed nothing. `0` keeps the audit trail forever and lifts the
-// per-IP connection cap; the stash and mirror caps have no "off".
-const AUDIT_LOG_RETENTION_DAYS_MIN: u32 = 0;
-const AUDIT_LOG_RETENTION_DAYS_MAX: u32 = 3650;
-const CONNECTION_LIMITS_PER_IP_MIN: u32 = 0;
-const CONNECTION_LIMITS_PER_IP_MAX: u32 = 1_000_000;
-const BOT_STASH_MAX_ENTRIES_MIN: u32 = 1;
-const BOT_STASH_MAX_ENTRIES_MAX: u32 = 10_000_000;
-const BOT_STASH_PER_PREFIX_MAX_MIN: u32 = 1;
-const BOT_STASH_PER_PREFIX_MAX_MAX: u32 = 1_000_000;
-const MIRROR_MAX_CONCURRENT_MIN: u32 = 1;
-const MIRROR_MAX_CONCURRENT_MAX: u32 = 1_000_000;
-// Review B11. The floor and the ceiling and their reasons live with the
-// setting in `lorica-config`, where the import checks the same bounds.
-const PASSWORD_MIN_LENGTH_MIN: u32 =
-    lorica_config::models::GlobalSettings::PASSWORD_MIN_LENGTH_FLOOR;
-const PASSWORD_MIN_LENGTH_MAX: u32 = lorica_config::models::GlobalSettings::PASSWORD_MAX_LENGTH;
-const OTLP_SAMPLING_RATIO_MIN: f64 = 0.0;
-const OTLP_SAMPLING_RATIO_MAX: f64 = 1.0;
-const CERT_EXPORT_MODE_MAX: u32 = 0o777;
-const MANAGEMENT_PORT_MAX: u16 = u16::MAX;
-
-const LOG_LEVEL_CHOICES: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
-const OTLP_PROTOCOL_CHOICES: [&str; 3] = ["grpc", "http-proto", "http-json"];
-const SPOOFED_FALLBACK_CHOICES: [&str; 3] = ["deny", "log", "allow"];
-const SYSLOG_TRANSPORT_CHOICES: [&str; 3] = ["udp", "tcp", "tcp-tls"];
-const SYSLOG_FACILITY_MAX: u32 = 23;
-const SYSLOG_SEVERITY_MAX: u32 = 7;
+// Story 8.10 AC #7. The numeric ranges and enum choice sets of the
+// operator-tunable settings live in
+// `lorica_config::validation::settings::bounds`, read by
+// `update_settings` (the validator), by `settings_schema` (the
+// `GET /api/v1/settings/schema` payload) and by the TOML import, which
+// holds a whole settings document to them. Defaults are read from
+// `GlobalSettings::default()`.
+use lorica_config::validation::settings::bounds::*;
+use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
 
 /// Build the machine-readable settings schema (Story 8.10 AC #7).
 ///
 /// Returns a JSON object keyed by field name; each value carries a
 /// `type` (`"integer"` / `"number"` / `"boolean"` / `"string"` /
 /// `"enum"`), optional numeric `min` / `max`, a `default`, and, for
-/// enum fields, the `choices` array. Numeric bounds come from the
-/// shared `*_MIN` / `*_MAX` constants that `update_settings` enforces;
-/// defaults come from [`GlobalSettings::default`]. Fields whose
-/// validator only enforces a lower bound omit `max` (the server sets
-/// no ceiling; the dashboard supplies a UI-only cap).
+/// enum fields, the `choices` array. Every integer field and its bounds
+/// come from
+/// [`SETTING_BOUNDS`](lorica_config::validation::settings::SETTING_BOUNDS),
+/// the list `update_settings` and the import are held to; the other
+/// bounds from the shared constants; defaults from
+/// [`GlobalSettings::default`].
+///
+/// `ip_blocklist_source_url` is published as a `string` whose
+/// `default` is the source an unset value fetches, with its
+/// `max_length` and the `schemes` it may use; `otlp_service_name` as a
+/// `string` with its `default` and its `max_length` in bytes.
 ///
 /// Two more keys describe the document rather than a field:
 /// [`BUILTIN_SECURITY_PRESETS_KEY`], the built-in presets with their
@@ -140,195 +48,27 @@ const SYSLOG_SEVERITY_MAX: u32 = 7;
 ///
 /// ```
 /// let schema = lorica_api::settings::settings_schema();
-/// assert_eq!(schema["header_timeout_s"]["max"], 3600);
+/// assert_eq!(
+///     schema["header_timeout_s"]["max"],
+///     lorica_config::validation::settings::bounds::HEADER_TIMEOUT_S_MAX
+/// );
 /// ```
 pub fn settings_schema() -> serde_json::Value {
     let d: lorica_config::models::GlobalSettings = lorica_config::models::GlobalSettings::default();
+    let defaults: serde_json::Value = serde_json::to_value(&d).unwrap_or_default();
     let mut schema: serde_json::Value = serde_json::json!({
-        "management_port": {
-            "type": "integer",
-            "min": 0,
-            "max": MANAGEMENT_PORT_MAX,
-            "default": d.management_port,
-        },
         "log_level": {
             "type": "enum",
             "choices": LOG_LEVEL_CHOICES,
             "default": d.log_level,
         },
-        "default_health_check_interval_s": {
-            "type": "integer",
-            "min": DEFAULT_HEALTH_CHECK_INTERVAL_S_MIN,
-            "max": DEFAULT_HEALTH_CHECK_INTERVAL_S_MAX,
-            "default": d.default_health_check_interval_s,
-        },
-        "health_max_concurrent_probes": {
-            "type": "integer",
-            "min": HEALTH_MAX_CONCURRENT_PROBES_MIN,
-            "max": HEALTH_MAX_CONCURRENT_PROBES_MAX,
-            "default": d.health_max_concurrent_probes,
-        },
-        "cert_warning_days": {
-            "type": "integer",
-            "min": CERT_WARNING_DAYS_MIN,
-            "default": d.cert_warning_days,
-        },
-        "cert_critical_days": {
-            "type": "integer",
-            "min": CERT_CRITICAL_DAYS_MIN,
-            "default": d.cert_critical_days,
-        },
-        "max_global_connections": {
-            "type": "integer",
-            "min": MAX_GLOBAL_CONNECTIONS_MIN,
-            "default": d.max_global_connections,
-        },
-        "flood_threshold_rps": {
-            "type": "integer",
-            "min": FLOOD_THRESHOLD_RPS_MIN,
-            "default": d.flood_threshold_rps,
-        },
-        "flood_strict_rps": {
-            "type": "integer",
-            "min": FLOOD_STRICT_RPS_MIN,
-            "max": FLOOD_STRICT_RPS_MAX,
-            "default": d.flood_strict_rps,
-        },
-        "header_timeout_s": {
-            "type": "integer",
-            "min": HEADER_TIMEOUT_S_MIN,
-            "max": HEADER_TIMEOUT_S_MAX,
-            "default": d.header_timeout_s,
-        },
-        "downstream_idle_timeout_s": {
-            "type": "integer",
-            "min": DOWNSTREAM_IDLE_TIMEOUT_S_MIN,
-            "max": DOWNSTREAM_IDLE_TIMEOUT_S_MAX,
-            "default": d.downstream_idle_timeout_s,
-        },
-        "worker_drain_timeout_s": {
-            "type": "integer",
-            "min": WORKER_DRAIN_TIMEOUT_S_MIN,
-            "max": WORKER_DRAIN_TIMEOUT_S_MAX,
-            "default": d.worker_drain_timeout_s,
-        },
-        "stream_listen_socket_cap": {
-            "type": "integer",
-            "min": STREAM_LISTEN_SOCKET_CAP_MIN,
-            "max": STREAM_LISTEN_SOCKET_CAP_MAX,
-            "default": d.stream_listen_socket_cap,
-        },
-        "max_active_probes": {
-            "type": "integer",
-            "min": MAX_ACTIVE_PROBES_MIN,
-            "max": MAX_ACTIVE_PROBES_MAX,
-            "default": d.max_active_probes,
-        },
-        "loadtest_max_concurrency": {
-            "type": "integer",
-            "min": LOADTEST_MAX_CONCURRENCY_MIN,
-            "max": LOADTEST_MAX_CONCURRENCY_MAX,
-            "default": d.loadtest_max_concurrency,
-        },
-        "loadtest_max_duration_s": {
-            "type": "integer",
-            "min": LOADTEST_MAX_DURATION_S_MIN,
-            "max": LOADTEST_MAX_DURATION_S_MAX,
-            "default": d.loadtest_max_duration_s,
-        },
-        "loadtest_max_rps": {
-            "type": "integer",
-            "min": LOADTEST_MAX_RPS_MIN,
-            "max": LOADTEST_MAX_RPS_MAX,
-            "default": d.loadtest_max_rps,
-        },
-        "audit_log_retention_days": {
-            "type": "integer",
-            "min": AUDIT_LOG_RETENTION_DAYS_MIN,
-            "max": AUDIT_LOG_RETENTION_DAYS_MAX,
-            "default": d.audit_log_retention_days,
-        },
-        "connection_limits_per_ip": {
-            "type": "integer",
-            "min": CONNECTION_LIMITS_PER_IP_MIN,
-            "max": CONNECTION_LIMITS_PER_IP_MAX,
-            "default": d.connection_limits_per_ip.unwrap_or(0),
-        },
-        "bot_stash_max_entries": {
-            "type": "integer",
-            "min": BOT_STASH_MAX_ENTRIES_MIN,
-            "max": BOT_STASH_MAX_ENTRIES_MAX,
-            "default": d.bot_stash_max_entries,
-        },
-        "bot_stash_per_prefix_max": {
-            "type": "integer",
-            "min": BOT_STASH_PER_PREFIX_MAX_MIN,
-            "max": BOT_STASH_PER_PREFIX_MAX_MAX,
-            "default": d.bot_stash_per_prefix_max,
-        },
-        "mirror_max_concurrent_per_route": {
-            "type": "integer",
-            "min": MIRROR_MAX_CONCURRENT_MIN,
-            "max": MIRROR_MAX_CONCURRENT_MAX,
-            "default": d.mirror_max_concurrent_per_route,
-        },
-        "mirror_max_concurrent_global": {
-            "type": "integer",
-            "min": MIRROR_MAX_CONCURRENT_MIN,
-            "max": MIRROR_MAX_CONCURRENT_MAX,
-            "default": d.mirror_max_concurrent_global,
-        },
-        "waf_ban_threshold": {
-            "type": "integer",
-            "min": WAF_BAN_THRESHOLD_MIN,
-            "default": d.waf_ban_threshold,
-        },
-        "waf_ban_duration_s": {
-            "type": "integer",
-            "min": WAF_BAN_DURATION_S_MIN,
-            "max": WAF_BAN_DURATION_S_MAX,
-            "default": d.waf_ban_duration_s,
-        },
-        "access_log_retention": {
-            "type": "integer",
-            "min": ACCESS_LOG_RETENTION_MIN,
-            "default": d.access_log_retention,
-        },
-        "waf_event_retention": {
-            "type": "integer",
-            "min": WAF_EVENT_RETENTION_MIN,
-            "default": d.waf_event_retention,
-        },
-        "stream_access_log_retention": {
-            "type": "integer",
-            "min": STREAM_ACCESS_LOG_RETENTION_MIN,
-            "default": d.stream_access_log_retention,
-        },
-        "waf_body_scan_max_inflight_bytes": {
-            "type": "integer",
-            "min": WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MIN,
-            "max": WAF_BODY_SCAN_MAX_INFLIGHT_BYTES_MAX,
-            "default": d.waf_body_scan_max_inflight_bytes,
-        },
         "sla_purge_enabled": {
             "type": "boolean",
             "default": d.sla_purge_enabled,
         },
-        "password_min_length": {
-            "type": "integer",
-            "min": PASSWORD_MIN_LENGTH_MIN,
-            "max": PASSWORD_MIN_LENGTH_MAX,
-            "default": d.password_min_length,
-        },
         "password_require_complexity": {
             "type": "boolean",
             "default": d.password_require_complexity,
-        },
-        "sla_purge_retention_days": {
-            "type": "integer",
-            "min": SLA_PURGE_RETENTION_DAYS_MIN,
-            "max": SLA_PURGE_RETENTION_DAYS_MAX,
-            "default": d.sla_purge_retention_days,
         },
         "otlp_protocol": {
             "type": "enum",
@@ -341,18 +81,6 @@ pub fn settings_schema() -> serde_json::Value {
             "max": OTLP_SAMPLING_RATIO_MAX,
             "default": d.otlp_sampling_ratio,
         },
-        "cert_export_file_mode": {
-            "type": "integer",
-            "min": 0,
-            "max": CERT_EXPORT_MODE_MAX,
-            "default": d.cert_export_file_mode,
-        },
-        "cert_export_dir_mode": {
-            "type": "integer",
-            "min": 0,
-            "max": CERT_EXPORT_MODE_MAX,
-            "default": d.cert_export_dir_mode,
-        },
         "ai_bot_treat_spoofed_as": {
             "type": "enum",
             "choices": SPOOFED_FALLBACK_CHOICES,
@@ -363,34 +91,37 @@ pub fn settings_schema() -> serde_json::Value {
             "choices": SYSLOG_TRANSPORT_CHOICES,
             "default": d.syslog_transport,
         },
-        "syslog_facility": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_FACILITY_MAX,
-            "default": d.syslog_facility,
+        "ip_blocklist_source_url": {
+            "type": "string",
+            "default": d.ip_blocklist_source(),
+            "max_length": IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+            "schemes": IP_BLOCKLIST_SOURCE_SCHEMES,
         },
-        "syslog_severity_access": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_access,
-        },
-        "syslog_severity_waf": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_waf,
-        },
-        "syslog_severity_audit": {
-            "type": "integer",
-            "min": 0,
-            "max": SYSLOG_SEVERITY_MAX,
-            "default": d.syslog_severity_audit,
+        "otlp_service_name": {
+            "type": "string",
+            "default": d.otlp_service_name,
+            "max_length": OTLP_SERVICE_NAME_MAX_LEN,
         },
     });
-    // Two keys that describe the document rather than one field of it.
-    // No setting carries either name, which a test holds.
     if let Some(fields) = schema.as_object_mut() {
+        for SettingBound { key, min, max } in SETTING_BOUNDS {
+            fields.insert(
+                (*key).to_string(),
+                serde_json::json!({
+                    "type": "integer",
+                    "min": min,
+                    "max": max,
+                    "default": defaults[*key],
+                }),
+            );
+        }
+        // The write spells the per-IP cap's "none" as 0 (a JSON `null`
+        // reads as an absent field), so that is the default a form
+        // starts from.
+        fields["connection_limits_per_ip"]["default"] =
+            serde_json::json!(d.connection_limits_per_ip.unwrap_or(0));
+        // Two keys that describe the document rather than one field of
+        // it. No setting carries either name, which a test holds.
         fields.insert(
             BUILTIN_SECURITY_PRESETS_KEY.to_string(),
             serde_json::to_value(lorica_config::models::builtin_security_presets())
@@ -457,8 +188,18 @@ pub async fn get_settings(
     mask_settings_secrets(&mut settings);
     if session.role < lorica_config::models::Role::Operator {
         withhold_sink_topology(&mut settings);
+        withhold_blocklist_source(&mut settings);
     }
     Ok(json_data(settings))
+}
+
+/// Blank the configured IP blocklist source for a Viewer, as
+/// `GET /waf/blocklist` does: an internal mirror's address, or a feed
+/// whose query string its owner treats as a key, is shown to the roles
+/// that act on the blocklist, not to the least-trusted one. A Viewer
+/// reads `null`, as for the built-in feed.
+fn withhold_blocklist_source(settings: &mut lorica_config::models::GlobalSettings) {
+    settings.ip_blocklist_source_url = None;
 }
 
 /// Blank the log pipeline's topology for a Viewer (Epic 9 close,
@@ -761,6 +502,18 @@ pub struct UpdateSettingsRequest {
     /// never availability. Per process: under `--workers N` the
     /// effective fleet ceiling is N times this value.
     pub waf_body_scan_max_inflight_bytes: Option<u64>,
+    /// Issue #74. Where the IP blocklist is fetched from: `http` or
+    /// `https`, a host, no credentials. Empty (after trim) returns to the
+    /// built-in feed. Any other scheme, a URL carrying credentials or one
+    /// past the schema's `max_length` is a 400; a plaintext `http` URL is
+    /// accepted and logged. A change makes every node fetch the list from
+    /// it on the reload it signals, when the blocklist is on. Shown to
+    /// Operators and above, withheld from a Viewer.
+    pub ip_blocklist_source_url: Option<String>,
+    /// Issue #74. Seconds between two blocklist fetches by one node.
+    /// Bounds: the schema's `ip_blocklist_refresh_interval_s`. Applied on
+    /// the reload the write signals, without a restart.
+    pub ip_blocklist_refresh_interval_s: Option<u32>,
 }
 
 /// Read a field that tells an absent key from a JSON `null`: with
@@ -923,31 +676,30 @@ pub(crate) async fn update_settings_as(
                 "health_max_concurrent_probes must be in {HEALTH_MAX_CONCURRENT_PROBES_MIN}..={HEALTH_MAX_CONCURRENT_PROBES_MAX}"
             ),
         )?;
-        // NOTE: bound drift - cert thresholds have no upper bound. The
-        // warning > critical rule is `validate_cross_fields`'.
-        apply_min_i32(
+        // The warning > critical rule is `validate_cross_fields`'.
+        apply_ranged_i32(
             body.cert_warning_days,
             &mut settings.cert_warning_days,
-            CERT_WARNING_DAYS_MIN,
-            "cert_warning_days",
+            CERT_WARNING_DAYS_MIN..=CERT_WARNING_DAYS_MAX,
+            &format!("cert_warning_days must be in {CERT_WARNING_DAYS_MIN}..={CERT_WARNING_DAYS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.cert_critical_days,
             &mut settings.cert_critical_days,
-            CERT_CRITICAL_DAYS_MIN,
-            "cert_critical_days",
+            CERT_CRITICAL_DAYS_MIN..=CERT_CRITICAL_DAYS_MAX,
+            &format!("cert_critical_days must be in {CERT_CRITICAL_DAYS_MIN}..={CERT_CRITICAL_DAYS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.max_global_connections,
             &mut settings.max_global_connections,
-            MAX_GLOBAL_CONNECTIONS_MIN,
-            "max_global_connections",
+            MAX_GLOBAL_CONNECTIONS_MIN..=MAX_GLOBAL_CONNECTIONS_MAX,
+            &format!("max_global_connections must be in {MAX_GLOBAL_CONNECTIONS_MIN}..={MAX_GLOBAL_CONNECTIONS_MAX}"),
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.flood_threshold_rps,
             &mut settings.flood_threshold_rps,
-            FLOOD_THRESHOLD_RPS_MIN,
-            "flood_threshold_rps",
+            FLOOD_THRESHOLD_RPS_MIN..=FLOOD_THRESHOLD_RPS_MAX,
+            &format!("flood_threshold_rps must be in {FLOOD_THRESHOLD_RPS_MIN}..={FLOOD_THRESHOLD_RPS_MAX}"),
         )?;
         // Story 8.10 AC #2. `0` is accepted and means "auto"
         // (`flood_threshold_rps / 2`), resolved at enforcement time.
@@ -1046,11 +798,11 @@ pub(crate) async fn update_settings_as(
             MIRROR_MAX_CONCURRENT_MIN..=MIRROR_MAX_CONCURRENT_MAX,
             "mirror_max_concurrent_global",
         )?;
-        apply_min_i32(
+        apply_ranged_i32(
             body.waf_ban_threshold,
             &mut settings.waf_ban_threshold,
-            WAF_BAN_THRESHOLD_MIN,
-            "waf_ban_threshold",
+            WAF_BAN_THRESHOLD_MIN..=WAF_BAN_THRESHOLD_MAX,
+            &format!("waf_ban_threshold must be in {WAF_BAN_THRESHOLD_MIN}..={WAF_BAN_THRESHOLD_MAX}"),
         )?;
         // NOTE: bound drift - 0 accepted (zero-duration ban), while the
         // interval fields above require >= 1.
@@ -1062,23 +814,23 @@ pub(crate) async fn update_settings_as(
                 "waf_ban_duration_s must be in {WAF_BAN_DURATION_S_MIN}..={WAF_BAN_DURATION_S_MAX} (30 days)"
             ),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.access_log_retention,
             &mut settings.access_log_retention,
-            ACCESS_LOG_RETENTION_MIN,
-            "access_log_retention",
+            ACCESS_LOG_RETENTION_MIN..=ACCESS_LOG_RETENTION_MAX,
+            &format!("access_log_retention must be in {ACCESS_LOG_RETENTION_MIN}..={ACCESS_LOG_RETENTION_MAX}"),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.waf_event_retention,
             &mut settings.waf_event_retention,
-            WAF_EVENT_RETENTION_MIN,
-            "waf_event_retention",
+            WAF_EVENT_RETENTION_MIN..=WAF_EVENT_RETENTION_MAX,
+            &format!("waf_event_retention must be in {WAF_EVENT_RETENTION_MIN}..={WAF_EVENT_RETENTION_MAX}"),
         )?;
-        apply_min_i64(
+        apply_ranged_i64(
             body.stream_access_log_retention,
             &mut settings.stream_access_log_retention,
-            STREAM_ACCESS_LOG_RETENTION_MIN,
-            "stream_access_log_retention",
+            STREAM_ACCESS_LOG_RETENTION_MIN..=STREAM_ACCESS_LOG_RETENTION_MAX,
+            &format!("stream_access_log_retention must be in {STREAM_ACCESS_LOG_RETENTION_MIN}..={STREAM_ACCESS_LOG_RETENTION_MAX}"),
         )?;
         // Story 10.6 AC #7. Not a secret and not masked: the budget is
         // a capacity figure an operator has to be able to read back to
@@ -1311,6 +1063,16 @@ pub(crate) async fn update_settings_as(
             body.otlp_logs_stream_enabled,
             &mut settings.otlp_logs_stream_enabled,
         );
+        apply_ip_blocklist_source_url(
+            body.ip_blocklist_source_url,
+            &mut settings.ip_blocklist_source_url,
+        )?;
+        apply_ranged(
+            body.ip_blocklist_refresh_interval_s,
+            &mut settings.ip_blocklist_refresh_interval_s,
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN..=IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX,
+            "ip_blocklist_refresh_interval_s",
+        )?;
 
         caller_bounds(&before, &settings)?;
         // Cross-field invariants (backlog #48). Per-field bounds are applied
@@ -1323,16 +1085,30 @@ pub(crate) async fn update_settings_as(
         settings
             .validate_proxy_protocol()
             .map_err(ApiError::BadRequest)?;
-        // Story 9.8 QA: validate syslog TLS material by building the
-        // exact connector the sink will use, so a bad pasted PEM is a
-        // 400 here instead of a permanently dead sink discovered one
-        // warn-line later.
-        if touches_syslog {
-            let sinks = crate::log_sinks::LogSinksConfig::from_settings(&settings, false);
-            if let Some(syslog_cfg) = &sinks.syslog {
-                crate::log_sinks::syslog::validate_tls_config(syslog_cfg)
-                    .map_err(ApiError::BadRequest)?;
+        // Refused whether or not log export is on, so a stored config
+        // cannot hold a combination that breaks the day it is enabled.
+        lorica_config::validation::settings::validate_otlp_logs_transport(&settings).map_err(ApiError::BadRequest)?;
+        // A custom preset removed or renamed while a route still names
+        // it would strip that route's security headers without a word.
+        if settings.custom_security_presets != before.custom_security_presets {
+            let routes = store.list_routes()?;
+            let stranded = lorica_config::validation::route::routes_losing_their_preset(
+                &routes,
+                &before.custom_security_presets,
+                &settings.custom_security_presets,
+            );
+            if let Some(route) = stranded.first() {
+                return Err(ApiError::Conflict(format!(
+                    "custom_security_presets: route {} ({}) uses the security header preset \
+                     `{}`; point it at another preset first",
+                    route.hostname, route.id, route.security_headers
+                )));
             }
+        }
+        // Only on a write that touches the sink, so a stored sink that
+        // stopped loading does not block an unrelated setting.
+        if touches_syslog {
+            validate_syslog_tls(&settings)?;
         }
         let changed = changed_keys(&before, &settings);
         if !mode.previews() && !changed.is_empty() {
@@ -1429,33 +1205,17 @@ fn apply_plain<T>(value: Option<T>, target: &mut T) {
     }
 }
 
-/// Assign an `i32` field when present, rejecting values below `min`
-/// with `400 "<label> must be >= <min>"`.
-fn apply_min_i32(
-    value: Option<i32>,
-    target: &mut i32,
-    min: i32,
-    label: &str,
-) -> Result<(), ApiError> {
-    if let Some(v) = value {
-        if v < min {
-            return Err(ApiError::BadRequest(format!("{label} must be >= {min}")));
-        }
-        *target = v;
-    }
-    Ok(())
-}
-
-/// `i64` variant of [`apply_min_i32`].
-fn apply_min_i64(
+/// `i64` variant of [`apply_ranged_i32`]. Used by the row-count
+/// retentions, which are `i64` on `GlobalSettings`.
+fn apply_ranged_i64(
     value: Option<i64>,
     target: &mut i64,
-    min: i64,
-    label: &str,
+    range: std::ops::RangeInclusive<i64>,
+    error_msg: &str,
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
-        if v < min {
-            return Err(ApiError::BadRequest(format!("{label} must be >= {min}")));
+        if !range.contains(&v) {
+            return Err(ApiError::BadRequest(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1538,37 +1298,44 @@ fn apply_string_choice(
     label: &str,
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
-        if !valid.contains(&v.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "invalid {label}: {v}. Must be one of: {valid:?}"
-            )));
-        }
+        lorica_config::validation::settings::validate_choice(&v, valid, label)
+            .map_err(ApiError::BadRequest)?;
         *target = v;
     }
     Ok(())
 }
 
 /// Assign the custom security header presets when present, each
-/// checked by [`validate_security_presets`].
+/// checked by [`validate_security_presets`] against the stored list
+/// they replace.
 fn apply_security_presets(
     value: Option<Vec<lorica_config::models::SecurityHeaderPreset>>,
     target: &mut Vec<lorica_config::models::SecurityHeaderPreset>,
 ) -> Result<(), ApiError> {
     if let Some(presets) = value {
-        validate_security_presets(&presets)?;
+        validate_security_presets(&presets, target)?;
         *target = presets;
     }
     Ok(())
 }
 
 /// Refuse custom security header presets the proxy could not send.
-/// Each preset's headers answer to the rule a route's headers do: a
-/// name or value the proxy cannot send would be saved, then skipped on
-/// every response without a word. The first refusal names the preset
-/// and the header. Shared by `PUT /settings` and the config import.
+/// Their names answer to the name rules, a name two presets share
+/// included
+/// ([`lorica_config::validation::settings::validate_security_preset_names`]),
+/// except what `stored`, the list the write replaces, already holds: a
+/// list saved before those rules keeps taking an edit of another
+/// preset. The config import passes an empty list. Each preset's
+/// headers answer to the rule a route's headers do: a name or value the
+/// proxy cannot send would be saved, then skipped on every response
+/// without a word. The first refusal names the preset and the header.
+/// Shared by `PUT /settings` and the config import.
 pub(crate) fn validate_security_presets(
     presets: &[lorica_config::models::SecurityHeaderPreset],
+    stored: &[lorica_config::models::SecurityHeaderPreset],
 ) -> Result<(), ApiError> {
+    lorica_config::validation::settings::validate_security_preset_names(presets, stored)
+        .map_err(ApiError::BadRequest)?;
     for preset in presets {
         crate::routes::crud::validate_http_headers_map(
             &preset.headers,
@@ -1631,18 +1398,55 @@ fn apply_syslog_endpoint(
         *target = None;
         return Ok(());
     }
-    if crate::log_sinks::syslog::split_host_port(trimmed).is_none() {
-        return Err(ApiError::BadRequest(format!(
-            "syslog_endpoint must be host:port (got {trimmed:?})"
-        )));
-    }
-    if trimmed.len() > 512 {
-        return Err(ApiError::BadRequest(
-            "syslog_endpoint too long (max 512 chars)".to_string(),
-        ));
-    }
+    validate_syslog_endpoint(trimmed)?;
     *target = Some(trimmed.to_string());
     Ok(())
+}
+
+/// Longest `syslog_endpoint`.
+pub(crate) const SYSLOG_ENDPOINT_MAX_LEN: usize = 512;
+
+/// Refuse a syslog endpoint the sink cannot dial: not `host:port`
+/// (bracketed IPv6 accepted), by the sink's own parser, or longer than
+/// [`SYSLOG_ENDPOINT_MAX_LEN`].
+fn validate_syslog_endpoint(endpoint: &str) -> Result<(), ApiError> {
+    if crate::log_sinks::syslog::split_host_port(endpoint).is_none() {
+        return Err(ApiError::BadRequest(format!(
+            "syslog_endpoint must be host:port (got {endpoint:?})"
+        )));
+    }
+    if endpoint.len() > SYSLOG_ENDPOINT_MAX_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "syslog_endpoint too long (max {SYSLOG_ENDPOINT_MAX_LEN} chars)"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse syslog TLS material the sink could not load, by building the
+/// exact connector the sink will use, so a bad pasted PEM is a 400
+/// instead of a permanently dead sink discovered one warn-line later
+/// (Story 9.8 QA). A settings document whose sink is off, or not on
+/// TLS, passes.
+fn validate_syslog_tls(settings: &lorica_config::models::GlobalSettings) -> Result<(), ApiError> {
+    let sinks = crate::log_sinks::LogSinksConfig::from_settings(settings, false);
+    if let Some(syslog) = &sinks.syslog {
+        crate::log_sinks::syslog::validate_tls_config(syslog).map_err(ApiError::BadRequest)?;
+    }
+    Ok(())
+}
+
+/// Refuse a whole settings document whose syslog sink breaks a rule
+/// `PUT /api/v1/settings` applies with the sink's own parsers, which
+/// `lorica_config::validation::settings::validate_settings` cannot run:
+/// the endpoint shape and the TLS material. The TOML import's check.
+pub(crate) fn validate_syslog_sink(
+    settings: &lorica_config::models::GlobalSettings,
+) -> Result<(), ApiError> {
+    if let Some(endpoint) = &settings.syslog_endpoint {
+        validate_syslog_endpoint(endpoint)?;
+    }
+    validate_syslog_tls(settings)
 }
 
 /// Assign an optional PEM field (Story 9.8 syslog TLS material).
@@ -1665,11 +1469,8 @@ fn apply_optional_pem(
         *target = None;
         return Ok(());
     }
-    if !trimmed.contains(&format!("-----BEGIN {block}")) {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must be PEM ({block} block)"
-        )));
-    }
+    lorica_config::validation::settings::validate_pem_marker(trimmed, block, label)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1690,36 +1491,8 @@ fn apply_syslog_extra_sd(
         *target = None;
         return Ok(());
     }
-    if trimmed.len() > 512 {
-        return Err(ApiError::BadRequest(
-            "syslog_extra_sd too long (max 512 chars)".to_string(),
-        ));
-    }
-    for pair in trimmed.split(',') {
-        let Some((key, val)) = pair.split_once('=') else {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd entries must be key=value (got {pair:?})"
-            )));
-        };
-        let key = key.trim();
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|c| c.is_ascii_graphic() && c != '=' && c != ']' && c != '"')
-        {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd key {key:?} must be printable ASCII without '=', ']' or '\"'"
-            )));
-        }
-        // Control characters in a value would split the message on
-        // LF-framed collectors (the encoder also sanitizes them, but
-        // rejecting here surfaces the mistake to the operator).
-        if val.chars().any(char::is_control) {
-            return Err(ApiError::BadRequest(format!(
-                "syslog_extra_sd value for key {key:?} must not contain control characters"
-            )));
-        }
-    }
+    lorica_config::validation::settings::validate_syslog_extra_sd(trimmed)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1729,11 +1502,8 @@ fn apply_syslog_extra_sd(
 /// (<= 0o777)"`.
 fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(), ApiError> {
     if let Some(mode) = value {
-        if mode > 0o777 {
-            return Err(ApiError::BadRequest(format!(
-                "{label} must fit in 9 permission bits (<= 0o777)"
-            )));
-        }
+        lorica_config::validation::settings::validate_mode(mode, label)
+            .map_err(ApiError::BadRequest)?;
         *target = mode;
     }
     Ok(())
@@ -1741,8 +1511,9 @@ fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(
 
 /// Assign an optional absolute-filesystem-path field when present.
 /// An empty (after trim) value clears the field to `None`; otherwise
-/// the path must start with `/`, be at most 4096 chars, and contain
-/// no `..` traversal component.
+/// the path must start with `/`, be at most
+/// `validation::settings::ABSOLUTE_PATH_MAX_LEN` bytes, and contain no
+/// `..` traversal component.
 fn apply_optional_abs_path(
     value: Option<String>,
     target: &mut Option<String>,
@@ -1756,24 +1527,8 @@ fn apply_optional_abs_path(
         *target = None;
         return Ok(());
     }
-    if !trimmed.starts_with('/') {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must be an absolute path (starting with '/')"
-        )));
-    }
-    if trimmed.len() > 4096 {
-        return Err(ApiError::BadRequest(format!(
-            "{label} too long (> 4096 chars)"
-        )));
-    }
-    // Reject path traversal components. The path is operator-
-    // supplied via the authenticated API, but defence-in-depth
-    // prevents accidentally writing outside /var/lib/lorica.
-    if trimmed.contains("/../") || trimmed.ends_with("/..") {
-        return Err(ApiError::BadRequest(format!(
-            "{label} must not contain path traversal (../)"
-        )));
-    }
+    lorica_config::validation::settings::validate_abs_path(trimmed, label)
+        .map_err(ApiError::BadRequest)?;
     *target = Some(trimmed.to_string());
     Ok(())
 }
@@ -1784,13 +1539,8 @@ fn apply_sla_purge_schedule(value: Option<String>, target: &mut String) -> Resul
     let Some(schedule) = value else {
         return Ok(());
     };
-    let valid = matches!(schedule.as_str(), "first_of_month" | "daily")
-        || schedule.parse::<i32>().is_ok_and(|d| (1..=28).contains(&d));
-    if !valid {
-        return Err(ApiError::BadRequest(
-            "sla_purge_schedule must be 'first_of_month', 'daily', or a day number (1-28)".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_sla_purge_schedule(&schedule)
+        .map_err(ApiError::BadRequest)?;
     *target = schedule;
     Ok(())
 }
@@ -1809,33 +1559,12 @@ fn apply_otlp_endpoint(value: Option<String>, target: &mut Option<String>) -> Re
         *target = None;
         return Ok(());
     }
-    // Validate scheme + host to reject malformed input.
-    // RFC-1918 / loopback targets are NOT blocked because
-    // internal collectors (docker-compose, k8s sidecar) are
-    // the primary deployment pattern and the API is auth-gated.
-    let is_https = trimmed.starts_with("https://");
-    let is_http = trimmed.starts_with("http://");
-    if !is_http && !is_https {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint must start with http:// or https://".into(),
-        ));
-    }
-    let after_scheme = if is_https {
-        &trimmed[8..]
-    } else {
-        &trimmed[7..]
-    };
-    if after_scheme.is_empty() || after_scheme.starts_with('/') || after_scheme.starts_with(':') {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint must contain a hostname after the scheme".into(),
-        ));
-    }
-    if trimmed.len() > 2048 {
-        return Err(ApiError::BadRequest(
-            "otlp_endpoint too long (> 2048 chars)".into(),
-        ));
-    }
-    if is_http {
+    // RFC-1918 and loopback targets are not blocked: internal collectors
+    // (docker-compose, a k8s sidecar) are the primary deployment pattern
+    // and the API is auth-gated.
+    lorica_config::validation::settings::validate_otlp_endpoint(trimmed)
+        .map_err(ApiError::BadRequest)?;
+    if trimmed.starts_with("http://") {
         tracing::warn!(
             endpoint = %trimmed,
             "OTLP endpoint uses plaintext HTTP; trace data \
@@ -1847,23 +1576,46 @@ fn apply_otlp_endpoint(value: Option<String>, target: &mut Option<String>) -> Re
     Ok(())
 }
 
-/// Assign `otlp_service_name` when present. The trimmed value must be
-/// 1-256 chars and free of ASCII control characters (including DEL).
+/// Assign `ip_blocklist_source_url` when present (issue #74). An empty
+/// (after trim) value clears it, which is the built-in feed; otherwise
+/// it must pass
+/// [`validate_ip_blocklist_source_url`](lorica_config::validation::settings::validate_ip_blocklist_source_url),
+/// the rule the import and a follower's blob check are held to, or the
+/// write is a 400. A plaintext `http://` source is accepted but logged at
+/// `warn` level, without the URL, which may carry a key.
+fn apply_ip_blocklist_source_url(
+    value: Option<String>,
+    target: &mut Option<String>,
+) -> Result<(), ApiError> {
+    let Some(source) = value else {
+        return Ok(());
+    };
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        *target = None;
+        return Ok(());
+    }
+    lorica_config::validation::settings::validate_ip_blocklist_source_url(trimmed)
+        .map_err(ApiError::BadRequest)?;
+    if lorica_config::validation::settings::ip_blocklist_source_is_plaintext(trimmed) {
+        tracing::warn!(
+            "IP blocklist source uses plaintext HTTP; anyone on the path can rewrite \
+             the list and choose who this fleet blocks. Use https:// in production."
+        );
+    }
+    *target = Some(trimmed.to_string());
+    Ok(())
+}
+
+/// Assign `otlp_service_name` when present. The trimmed value must pass
+/// `lorica_config::validation::settings::validate_otlp_service_name`.
 fn apply_otlp_service_name(value: Option<String>, target: &mut String) -> Result<(), ApiError> {
     let Some(name) = value else {
         return Ok(());
     };
     let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(ApiError::BadRequest(
-            "otlp_service_name must be 1-256 characters".into(),
-        ));
-    }
-    if trimmed.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
-        return Err(ApiError::BadRequest(
-            "otlp_service_name must not contain control characters".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_otlp_service_name(trimmed)
+        .map_err(ApiError::BadRequest)?;
     *target = trimmed.to_string();
     Ok(())
 }
@@ -1874,11 +1626,8 @@ fn apply_otlp_sampling_ratio(value: Option<f64>, target: &mut f64) -> Result<(),
     let Some(ratio) = value else {
         return Ok(());
     };
-    if !(0.0..=1.0).contains(&ratio) || !ratio.is_finite() {
-        return Err(ApiError::BadRequest(
-            "otlp_sampling_ratio must be a finite number in 0.0..=1.0".into(),
-        ));
-    }
+    lorica_config::validation::settings::validate_otlp_sampling_ratio(ratio)
+        .map_err(ApiError::BadRequest)?;
     *target = ratio;
     Ok(())
 }
@@ -2183,7 +1932,7 @@ pub async fn create_notification(
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    validate_notification_config(&body.config)?;
+    validate_notification_config(&channel, &body.config, &body.alert_types, None)?;
 
     let nc = lorica_config::models::NotificationConfig {
         id: lorica_config::store::new_id(),
@@ -2200,6 +1949,9 @@ pub async fn create_notification(
         Ok::<_, ApiError>(masked)
     })
     .await?;
+    // The dispatcher is rebuilt from the store on a reload, and a new
+    // channel received no alert until something else triggered one.
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // body carries credentials: not even a hash
@@ -2252,9 +2004,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "email", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored email notification config is malformed".into())
                 })?;
-            lorica_notify::channels::email::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("email send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Email(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("email send failed: {e}")))?;
         }
         lorica_config::models::NotificationChannel::Webhook => {
             let config: lorica_notify::channels::WebhookConfig =
@@ -2262,9 +2018,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "webhook", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored webhook notification config is malformed".into())
                 })?;
-            lorica_notify::channels::webhook::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("webhook send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Webhook(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("webhook send failed: {e}")))?;
         }
         lorica_config::models::NotificationChannel::Slack => {
             let config: lorica_notify::channels::WebhookConfig =
@@ -2272,9 +2032,13 @@ pub async fn test_notification(
                     tracing::warn!(channel = "slack", error = %e, "stored notification config failed JSON deserialisation");
                     ApiError::BadRequest("stored slack notification config is malformed".into())
                 })?;
-            lorica_notify::channels::slack::send(&config, &test_event)
-                .await
-                .map_err(|e| ApiError::Internal(format!("slack send failed: {e}")))?;
+            lorica_notify::channels::send_recorded(
+                &nc.id,
+                lorica_notify::channels::ChannelConfig::Slack(&config),
+                &test_event,
+            )
+            .await
+            .map_err(|e| ApiError::Internal(format!("slack send failed: {e}")))?;
         }
     }
 
@@ -2340,43 +2104,103 @@ fn mask_sensitive_config(
     channel: &lorica_config::models::NotificationChannel,
     config: &str,
 ) -> String {
-    use lorica_config::models::NotificationChannel;
+    use lorica_config::models::NotificationConfig;
 
     let mut val = match serde_json::from_str::<serde_json::Value>(config) {
         Ok(v) => v,
         Err(_) => return config.to_string(),
     };
 
-    // Mirror the v1.5.1 audit L-5 TOML-export scrub : non-empty
-    // `smtp_password` (Email), `url` + `auth_header` (Webhook + Slack)
-    // are bearer-style credentials that the JSON GET path was leaking
-    // verbatim. v1.5.2 audit M-1 closure : same field set, same
-    // sentinel (`********`), same accept-back contract on PUT.
-    let secret_fields: &[&str] = match channel {
-        NotificationChannel::Email => &["smtp_password"],
-        NotificationChannel::Webhook | NotificationChannel::Slack => &["url", "auth_header"],
-    };
-    for field in secret_fields {
+    // The secrets the TOML export scrubs (v1.5.1 audit L-5), with the
+    // sentinel an update reads back as "keep" (v1.5.2 audit M-1): the
+    // JSON GET path was leaking them verbatim.
+    for field in channel.secret_fields() {
         if val
             .get(field)
             .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
         {
-            val[*field] = serde_json::json!("********");
+            val[*field] = serde_json::json!(NotificationConfig::MASKED_SECRET);
         }
     }
     serde_json::to_string(&val).unwrap_or_else(|_| config.to_string())
 }
 
-fn validate_notification_config(config: &str) -> Result<(), ApiError> {
-    if config.is_empty() {
-        return Err(ApiError::BadRequest("config must not be empty".into()));
+/// Refuse a notification channel the dispatcher could not register or
+/// would never fire: a `config` that does not deserialise into the
+/// channel's `lorica_notify` config type (Slack is a webhook), a
+/// required address left blank, an `auth_header` the sender could not
+/// put on its request (the rule of a route's header values,
+/// `crate::routes::crud::validate_http_header_value`, bound included),
+/// or an alert type that is neither one
+/// of [`AlertType::ALL`](lorica_notify::events::AlertType::ALL) nor the
+/// `"*"` wildcard. Run on the merged config of an update, so a masked
+/// secret the update restores is checked as it will be stored, and on
+/// every channel of an import.
+///
+/// `kept_auth_header` is the header the updated row already stores: an
+/// `auth_header` equal to it is not held to the header rule, so a
+/// channel saved before that rule (1.11.2) keeps taking every other
+/// edit, the dashboard sending the masked header back. A create and an
+/// import pass `None`.
+pub(crate) fn validate_notification_config(
+    channel: &lorica_config::models::NotificationChannel,
+    config: &str,
+    alert_types: &[String],
+    kept_auth_header: Option<&str>,
+) -> Result<(), ApiError> {
+    use lorica_config::models::NotificationChannel;
+    use lorica_notify::channels::{EmailConfig, WebhookConfig};
+
+    let name: &'static str = channel.into();
+    let refused = |reason: String| ApiError::BadRequest(format!("{name} config: {reason}"));
+    let blank = |field: &str, value: &str| {
+        if value.trim().is_empty() {
+            Err(refused(format!("{field} must not be empty")))
+        } else {
+            Ok(())
+        }
+    };
+    match channel {
+        NotificationChannel::Email => {
+            let email: EmailConfig =
+                serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
+            blank("smtp_host", &email.smtp_host)?;
+            blank("from_address", &email.from_address)?;
+            blank("to_address", &email.to_address)?;
+        }
+        NotificationChannel::Webhook | NotificationChannel::Slack => {
+            let webhook: WebhookConfig =
+                serde_json::from_str(config).map_err(|e| refused(e.to_string()))?;
+            blank("url", &webhook.url)?;
+            if let Some(auth_header) = webhook
+                .auth_header
+                .as_deref()
+                .filter(|header| Some(*header) != kept_auth_header)
+            {
+                crate::routes::crud::validate_http_header_value(
+                    auth_header,
+                    &format!("{name} config: auth_header"),
+                )?;
+            }
+        }
     }
-    serde_json::from_str::<serde_json::Value>(config)
-        .map_err(|e| ApiError::BadRequest(format!("config must be valid JSON: {e}")))?;
+    let known = |alert: &str| {
+        alert == "*"
+            || lorica_notify::events::AlertType::ALL
+                .iter()
+                .any(|known| known.as_str() == alert)
+    };
+    if let Some(unknown) = alert_types.iter().find(|alert| !known(alert)) {
+        return Err(ApiError::BadRequest(format!(
+            "alert_types: unknown alert type `{unknown}`"
+        )));
+    }
     Ok(())
 }
 
-/// PUT /api/v1/notifications/:id - update channel config; `********` placeholders preserve stored secrets.
+/// PUT /api/v1/notifications/:id - update channel config; a secret sent
+/// back as [`NotificationConfig::MASKED_SECRET`](lorica_config::models::NotificationConfig::MASKED_SECRET)
+/// keeps its stored value.
 pub async fn update_notification(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -2390,67 +2214,71 @@ pub async fn update_notification(
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
 
-    validate_notification_config(&body.config)?;
+    if body.config.is_empty() {
+        return Err(ApiError::BadRequest("config must not be empty".into()));
+    }
 
-    // If the submitted config carries the `"********"` sentinel for
-    // any secret field, restore the previously stored value for that
-    // field. Any failure in the restore path must surface as an error
-    // - silently falling through would persist the literal mask
-    // string and erase the real secret. Email gets `smtp_password` ;
-    // Webhook + Slack get `url` + `auth_header` (v1.5.2 audit M-1
-    // closes the asymmetry between TOML export scrub and JSON GET
-    // scrub).
-    let restore_fields: &[&str] = match channel {
-        lorica_config::models::NotificationChannel::Email => &["smtp_password"],
-        lorica_config::models::NotificationChannel::Webhook
-        | lorica_config::models::NotificationChannel::Slack => &["url", "auth_header"],
-    };
+    let lookup_id = id.clone();
+    let existing = db_blocking(&state.store, move |store| {
+        store.get_notification_config(&lookup_id)
+    })
+    .await?;
+
+    // If the submitted config carries the masking sentinel for any of
+    // the channel's secret fields, restore the previously stored value
+    // for that field. Any failure in the restore path must surface as
+    // an error - silently falling through would persist the literal
+    // mask string and erase the real secret.
+    let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
+    let restore_fields = channel.secret_fields();
     let mut config = body.config.clone();
     if !restore_fields.is_empty() {
         if let Ok(mut new_val) = serde_json::from_str::<serde_json::Value>(&config) {
-            let needs_restore = restore_fields.iter().any(|f| {
-                new_val
-                    .get(*f)
-                    .is_some_and(|v| v.as_str() == Some("********"))
-            });
+            let needs_restore = restore_fields
+                .iter()
+                .any(|f| new_val.get(*f).is_some_and(|v| v.as_str() == Some(masked)));
             if needs_restore {
-                let lookup_id = id.clone();
-                config = db_blocking(&state.store, move |store| {
-                    let existing = store.get_notification_config(&lookup_id)?.ok_or_else(|| {
-                        ApiError::BadRequest(
-                            "cannot restore masked secret: no existing config for this channel"
-                                .into(),
-                        )
+                let existing = existing.as_ref().ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "cannot restore masked secret: no existing config for this channel".into(),
+                    )
+                })?;
+                let existing_val: serde_json::Value = serde_json::from_str(&existing.config)
+                    .map_err(|e| {
+                        ApiError::BadRequest(format!(
+                            "existing notification config is corrupt; cannot restore secrets: {e}"
+                        ))
                     })?;
-                    let existing_val: serde_json::Value = serde_json::from_str(&existing.config)
-                        .map_err(|e| {
+                for field in restore_fields {
+                    if new_val
+                        .get(*field)
+                        .is_some_and(|v| v.as_str() == Some(masked))
+                    {
+                        let v = existing_val.get(*field).ok_or_else(|| {
                             ApiError::BadRequest(format!(
-                                "existing notification config is corrupt; cannot restore secrets: {e}"
+                                "existing config has no `{field}` to restore"
                             ))
                         })?;
-                    for field in restore_fields {
-                        if new_val
-                            .get(*field)
-                            .is_some_and(|v| v.as_str() == Some("********"))
-                        {
-                            let v = existing_val.get(*field).ok_or_else(|| {
-                                ApiError::BadRequest(format!(
-                                    "existing config has no `{field}` to restore"
-                                ))
-                            })?;
-                            new_val[*field] = v.clone();
-                        }
+                        new_val[*field] = v.clone();
                     }
-                    serde_json::to_string(&new_val).map_err(|e| {
-                        ApiError::BadRequest(format!(
-                            "failed to re-serialize notification config: {e}"
-                        ))
-                    })
-                })
-                .await?;
+                }
+                config = serde_json::to_string(&new_val).map_err(|e| {
+                    ApiError::BadRequest(format!("failed to re-serialize notification config: {e}"))
+                })?;
             }
         }
     }
+
+    let kept_auth_header: Option<String> = existing
+        .as_ref()
+        .and_then(|existing| serde_json::from_str::<serde_json::Value>(&existing.config).ok())
+        .and_then(|stored| stored.get("auth_header")?.as_str().map(str::to_string));
+    validate_notification_config(
+        &channel,
+        &config,
+        &body.alert_types,
+        kept_auth_header.as_deref(),
+    )?;
 
     let nc = lorica_config::models::NotificationConfig {
         id,
@@ -2467,6 +2295,9 @@ pub async fn update_notification(
         Ok::<_, ApiError>(masked)
     })
     .await?;
+    // The reload applies the channel to the dispatcher and, when its
+    // endpoint changed, forgets what the previous one achieved.
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // body carries credentials: not even a hash
@@ -2496,6 +2327,7 @@ pub async fn delete_notification(
         store.delete_notification_config(&id)
     })
     .await?;
+    state.notify_config_changed();
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -3264,5 +3096,660 @@ mod tests {
         )
         .await;
         assert_eq!(listed["preferences"], serde_json::json!([]));
+    }
+
+    /// `exported` with the setting `key` written as `value` in its
+    /// `[global_settings]` table, and without the `[[users]]` tables,
+    /// whose redacted hashes the import refuses (a file listing no user
+    /// leaves the accounts as they are).
+    fn with_setting(exported: &str, key: &str, value: i64) -> String {
+        with_setting_raw(exported, key, &value.to_string())
+    }
+
+    /// [`with_setting`] with the value written as `raw` TOML.
+    fn with_setting_raw(exported: &str, key: &str, raw: &str) -> String {
+        let mut file = String::new();
+        let mut section = String::new();
+        for line in exported.lines() {
+            if line.starts_with('[') {
+                section = line.trim_matches(|c| c == '[' || c == ']').to_string();
+            }
+            let replaced = section == "global_settings" && line.starts_with(&format!("{key} = "));
+            if section != "users" && !replaced {
+                file.push_str(line);
+                file.push('\n');
+            }
+            if line == "[global_settings]" {
+                file.push_str(&format!("{key} = {raw}\n"));
+            }
+        }
+        file
+    }
+
+    #[tokio::test]
+    async fn the_schema_the_api_and_the_import_hold_every_setting_to_the_same_bounds() {
+        use crate::middleware::rate_limit::RateLimiter;
+        use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
+
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let accepted = send(
+            &state,
+            &sessions,
+            &RateLimiter::new(),
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(serde_json::json!({
+                "toml_content": with_setting(&exported, SETTING_BOUNDS[0].key, SETTING_BOUNDS[0].min),
+            })),
+        )
+        .await;
+        assert_eq!(
+            accepted.status(),
+            StatusCode::OK,
+            "the file as exported imports"
+        );
+        let schema = super::settings_schema();
+        for SettingBound { key, min, max } in SETTING_BOUNDS {
+            assert_eq!(schema[key]["type"], "integer", "{key}");
+            assert_eq!(schema[key]["min"].as_i64(), Some(*min), "{key}");
+            assert_eq!(schema[key]["max"].as_i64(), Some(*max), "{key}");
+
+            for value in [*min, *max] {
+                // A cross-field rule ties a few bounded settings to a
+                // partner: at an extreme the pair, not the bound, may
+                // refuse, and the stored document says which.
+                let pair_refusal = {
+                    let store = state.store.lock().await;
+                    let mut document =
+                        serde_json::to_value(store.get_global_settings().expect("settings read"))
+                            .expect("settings serialise");
+                    document[*key] = serde_json::json!(value);
+                    serde_json::from_value::<lorica_config::models::GlobalSettings>(document)
+                        .expect("a value inside the bounds fits the type")
+                        .validate_cross_fields()
+                        .err()
+                };
+                let written = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "PUT",
+                    "/api/v1/settings",
+                    &admin,
+                    Some(serde_json::json!({ *key: value })),
+                )
+                .await;
+                match pair_refusal {
+                    None => {
+                        assert_eq!(written.status(), StatusCode::OK, "PUT {key}={value}");
+                        let stored = parse_data(written).await[*key].clone();
+                        // The per-IP cap stores its "none" as `null`.
+                        assert!(
+                            stored == serde_json::json!(value) || (value == 0 && stored.is_null()),
+                            "PUT {key}={value} stored {stored}"
+                        );
+                    }
+                    Some(reason) => {
+                        assert_eq!(
+                            written.status(),
+                            StatusCode::BAD_REQUEST,
+                            "PUT {key}={value}"
+                        );
+                        let message = String::from_utf8(
+                            axum::body::to_bytes(written.into_body(), usize::MAX)
+                                .await
+                                .expect("body")
+                                .to_vec(),
+                        )
+                        .expect("utf-8");
+                        assert!(message.contains(&reason), "PUT {key}={value}: {message}");
+                    }
+                }
+            }
+
+            let mut refused = vec![max + 1];
+            if *min > 0 {
+                refused.push(min - 1);
+            }
+            for value in refused {
+                // Each write on a budget of its own: the sweep would
+                // exhaust the settings and import rate limits.
+                let written = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "PUT",
+                    "/api/v1/settings",
+                    &admin,
+                    Some(serde_json::json!({ *key: value })),
+                )
+                .await;
+                assert!(written.status().is_client_error(), "PUT {key}={value}");
+                let imported = send(
+                    &state,
+                    &sessions,
+                    &RateLimiter::new(),
+                    "POST",
+                    "/api/v1/config/import",
+                    &admin,
+                    Some(serde_json::json!({
+                        "toml_content": with_setting(&exported, key, value),
+                    })),
+                )
+                .await;
+                assert_eq!(
+                    imported.status(),
+                    StatusCode::BAD_REQUEST,
+                    "import {key}={value}"
+                );
+            }
+        }
+    }
+
+    /// Write `ip_blocklist_source_url` as `value` on a rate budget of its
+    /// own.
+    async fn put_blocklist_source(
+        state: &crate::server::AppState,
+        sessions: &crate::middleware::auth::SessionStore,
+        admin: &str,
+        value: &str,
+    ) -> axum::response::Response {
+        send(
+            state,
+            sessions,
+            &crate::middleware::rate_limit::RateLimiter::new(),
+            "PUT",
+            "/api/v1/settings",
+            admin,
+            Some(serde_json::json!({ "ip_blocklist_source_url": value })),
+        )
+        .await
+    }
+
+    /// Issue #74: a blocklist source is `http` or `https`, names a host,
+    /// carries no credentials and stays inside its length; anything else
+    /// is a 400 on the dashboard's write and on the import alike, and
+    /// nothing is stored. Empty returns to the built-in feed.
+    #[tokio::test]
+    async fn the_blocklist_source_is_refused_off_http_or_with_credentials_by_put_and_import() {
+        use lorica_config::validation::settings::bounds::{
+            IP_BLOCKLIST_SOURCE_SCHEMES, IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+        };
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let stored_source = |state: &crate::server::AppState| {
+            let state = state.clone();
+            async move {
+                state
+                    .store
+                    .lock()
+                    .await
+                    .get_global_settings()
+                    .expect("settings")
+                    .ip_blocklist_source_url
+            }
+        };
+
+        for scheme in IP_BLOCKLIST_SOURCE_SCHEMES {
+            let url = format!("{scheme}://mirror.example.com/v4.txt");
+            let answer = put_blocklist_source(&state, &sessions, &admin, &format!(" {url} ")).await;
+            assert_eq!(answer.status(), StatusCode::OK, "{url}");
+            assert_eq!(parse_data(answer).await["ip_blocklist_source_url"], url);
+            assert_eq!(stored_source(&state).await.as_deref(), Some(url.as_str()));
+        }
+        let kept = stored_source(&state).await;
+
+        let too_long = format!(
+            "https://mirror.example.com/{}",
+            "a".repeat(IP_BLOCKLIST_SOURCE_URL_MAX_LEN)
+        );
+        for refused in [
+            "ftp://mirror.example.com/v4.txt",
+            "gopher://mirror.example.com/",
+            "mirror.example.com/v4.txt",
+            "https://user:hunter2@mirror.example.com/v4.txt",
+            "https://user@mirror.example.com/v4.txt",
+            too_long.as_str(),
+        ] {
+            let answer = put_blocklist_source(&state, &sessions, &admin, refused).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{refused}");
+            let message = String::from_utf8(
+                axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .expect("body")
+                    .to_vec(),
+            )
+            .expect("utf-8");
+            assert!(message.contains("ip_blocklist_source_url"), "{message}");
+            assert!(
+                !message.contains("hunter2"),
+                "the refusal echoes a credential"
+            );
+            assert_eq!(stored_source(&state).await, kept, "{refused} was stored");
+        }
+
+        let exported =
+            lorica_config::export::export_to_toml(&*state.store.lock().await).expect("export");
+        let imported = send(
+            &state,
+            &sessions,
+            &crate::middleware::rate_limit::RateLimiter::new(),
+            "POST",
+            "/api/v1/config/import",
+            &admin,
+            Some(serde_json::json!({
+                "toml_content": with_setting_raw(
+                    &exported,
+                    "ip_blocklist_source_url",
+                    "\"ftp://mirror.example.com/v4.txt\"",
+                ),
+            })),
+        )
+        .await;
+        assert_eq!(imported.status(), StatusCode::BAD_REQUEST, "import ftp");
+        assert_eq!(stored_source(&state).await, kept, "the import stored it");
+
+        let answer = put_blocklist_source(&state, &sessions, &admin, "  ").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert!(parse_data(answer).await["ip_blocklist_source_url"].is_null());
+        assert_eq!(
+            stored_source(&state).await,
+            None,
+            "empty is the built-in feed"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_blocklist_source_s_default_length_and_schemes() {
+        use lorica_config::validation::settings::bounds::{
+            IP_BLOCKLIST_SOURCE_SCHEMES, IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+        };
+        let schema = super::settings_schema();
+        let source = &schema["ip_blocklist_source_url"];
+        assert_eq!(source["type"], "string");
+        assert_eq!(
+            source["default"],
+            lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL
+        );
+        assert_eq!(
+            source["max_length"].as_u64(),
+            Some(IP_BLOCKLIST_SOURCE_URL_MAX_LEN as u64)
+        );
+        assert_eq!(
+            source["schemes"],
+            serde_json::json!(IP_BLOCKLIST_SOURCE_SCHEMES)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_publishes_the_otlp_service_name_s_default_and_length() {
+        use lorica_config::validation::settings::bounds::OTLP_SERVICE_NAME_MAX_LEN;
+        let schema = super::settings_schema();
+        let name = &schema["otlp_service_name"];
+        assert_eq!(name["type"], "string");
+        assert_eq!(
+            name["default"],
+            lorica_config::models::GlobalSettings::default().otlp_service_name
+        );
+        assert_eq!(
+            name["max_length"].as_u64(),
+            Some(OTLP_SERVICE_NAME_MAX_LEN as u64)
+        );
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |value: String| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(serde_json::json!({ "otlp_service_name": value })),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(
+            put("a".repeat(OTLP_SERVICE_NAME_MAX_LEN)).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            put("a".repeat(OTLP_SERVICE_NAME_MAX_LEN + 1)).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn a_custom_preset_name_the_dashboard_would_refuse_is_refused() {
+        use lorica_config::validation::settings::bounds::SECURITY_PRESET_NAME_MAX_LEN;
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |name: String| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(serde_json::json!({
+                        "custom_security_presets": [{ "name": name, "headers": { "X-House": "1" } }],
+                    })),
+                )
+                .await
+                .status()
+            }
+        };
+        for refused in [
+            String::new(),
+            "my preset".to_string(),
+            "a".repeat(SECURITY_PRESET_NAME_MAX_LEN + 1),
+        ] {
+            assert_eq!(
+                put(refused.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            put("a".repeat(SECURITY_PRESET_NAME_MAX_LEN)).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn an_otlp_logs_header_over_grpc_is_refused_whether_or_not_export_is_on() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        for enabled in [false, true] {
+            let answer = send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(serde_json::json!({
+                    "otlp_protocol": "grpc",
+                    "otlp_logs_auth_header": "Bearer t",
+                    "otlp_logs_enabled": enabled,
+                })),
+            )
+            .await;
+            assert_eq!(
+                answer.status(),
+                StatusCode::BAD_REQUEST,
+                "enabled={enabled}"
+            );
+        }
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            "/api/v1/settings",
+            &admin,
+            Some(serde_json::json!({
+                "otlp_protocol": "http-proto",
+                "otlp_logs_auth_header": "Bearer t",
+            })),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_custom_preset_a_route_uses_cannot_be_removed_or_renamed() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let presets = |name: &str| {
+            serde_json::json!({
+                "custom_security_presets": [{ "name": name, "headers": { "X-House": "1" } }],
+            })
+        };
+        let put = |body: serde_json::Value| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    limiter,
+                    "PUT",
+                    "/api/v1/settings",
+                    admin,
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(put(presets("house")).await, StatusCode::OK);
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/routes",
+            &admin,
+            Some(serde_json::json!({
+                "hostname": "app.example.com",
+                "security_headers": "house",
+            })),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        assert_eq!(put(presets("renamed")).await, StatusCode::CONFLICT);
+        assert_eq!(
+            put(serde_json::json!({ "custom_security_presets": [] })).await,
+            StatusCode::CONFLICT
+        );
+        // Editing the headers of the preset a route uses is not a removal.
+        let edited = serde_json::json!({
+            "custom_security_presets": [{ "name": "house", "headers": { "X-House": "2" } }],
+        });
+        assert_eq!(put(edited).await, StatusCode::OK);
+    }
+
+    /// A body for `POST /api/v1/notifications`.
+    fn channel(
+        channel: &str,
+        config: serde_json::Value,
+        alert_types: &[&str],
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "channel": channel,
+            "config": config.to_string(),
+            "alert_types": alert_types,
+        })
+    }
+
+    fn email() -> serde_json::Value {
+        serde_json::json!({
+            "smtp_host": "smtp.example.com",
+            "from_address": "lorica@example.com",
+            "to_address": "ops@example.com",
+        })
+    }
+
+    #[tokio::test]
+    async fn a_notification_channel_the_dispatcher_could_not_use_is_refused() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let every_alert: Vec<&str> = lorica_notify::events::AlertType::ALL
+            .iter()
+            .map(|alert| alert.as_str())
+            .chain(std::iter::once("*"))
+            .collect();
+        let webhook = serde_json::json!({ "url": "https://hooks.example.com/x" });
+        let with_auth_header = |auth_header: String| serde_json::json!({ "url": "https://hooks.example.com/x", "auth_header": auth_header });
+        let bound = lorica_config::validation::route::HEADER_VALUE_MAX_BYTES;
+        let accepted = [
+            channel("email", email(), &every_alert),
+            channel("webhook", webhook.clone(), &[]),
+            channel("slack", webhook.clone(), &["*"]),
+            channel("webhook", with_auth_header("a".repeat(bound)), &[]),
+        ];
+        let mut without_recipient = email();
+        without_recipient["to_address"] = serde_json::json!(" ");
+        let refused = [
+            channel(
+                "email",
+                serde_json::json!({ "smtp_host": "smtp.example.com" }),
+                &[],
+            ),
+            channel("email", without_recipient, &[]),
+            channel("webhook", serde_json::json!({ "method": "POST" }), &[]),
+            channel("slack", serde_json::json!({ "url": "" }), &[]),
+            channel("webhook", webhook, &["no_such_alert"]),
+            channel("webhook", with_auth_header("a".repeat(bound + 1)), &[]),
+            channel(
+                "webhook",
+                with_auth_header("Bearer t\r\nX-Injected: 1".into()),
+                &[],
+            ),
+            channel("slack", with_auth_header("Bearer \u{0}".into()), &[]),
+        ];
+        let create = |body: serde_json::Value| {
+            let (state, sessions, admin) = (&state, &sessions, &admin);
+            async move {
+                send(
+                    state,
+                    sessions,
+                    &crate::middleware::rate_limit::RateLimiter::new(),
+                    "POST",
+                    "/api/v1/notifications",
+                    admin,
+                    Some(body),
+                )
+                .await
+                .status()
+            }
+        };
+        for body in accepted {
+            assert_eq!(create(body.clone()).await, StatusCode::CREATED, "{body}");
+        }
+        for body in refused {
+            assert_eq!(
+                create(body.clone()).await,
+                StatusCode::BAD_REQUEST,
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_is_checked_after_its_masked_secrets_are_restored() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(channel(
+                "webhook",
+                serde_json::json!({ "url": "https://hooks.example.com/x" }),
+                &["backend_down"],
+            )),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = parse_data(created).await["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let update = |config: serde_json::Value, alert_types: &[&str]| {
+            channel("webhook", config, alert_types)
+        };
+        let uri = format!("/api/v1/notifications/{id}");
+        let masked = serde_json::json!({
+            "url": lorica_config::models::NotificationConfig::MASKED_SECRET,
+        });
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(masked.clone(), &["backend_down"])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK, "the stored url is kept");
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(masked, &["no_such_alert"])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        let answer = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &uri,
+            &admin,
+            Some(update(serde_json::json!({ "url": "" }), &[])),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Creating, changing or deleting a channel reloads the dispatcher,
+    /// which applies it: before, a channel saved on the Settings page
+    /// received nothing until another change triggered a reload.
+    #[tokio::test]
+    async fn every_channel_write_reloads_the_dispatcher() {
+        let (mut state, sessions, limiter) = test_state().await;
+        let (reload_tx, reload_rx) = tokio::sync::watch::channel(0u64);
+        state.config_reload_tx = Some(reload_tx);
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let at_start = *reload_rx.borrow();
+        let body = channel(
+            "webhook",
+            serde_json::json!({ "url": "https://hooks.example.com/x" }),
+            &["backend_down"],
+        );
+        let created = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(*reload_rx.borrow(), at_start + 1, "create");
+        let id = parse_data(created).await["id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let uri = format!("/api/v1/notifications/{id}");
+        let updated = send(&state, &sessions, &limiter, "PUT", &uri, &admin, Some(body)).await;
+        assert_eq!(updated.status(), StatusCode::OK);
+        assert_eq!(*reload_rx.borrow(), at_start + 2, "update");
+        let deleted = send(&state, &sessions, &limiter, "DELETE", &uri, &admin, None).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        assert_eq!(*reload_rx.borrow(), at_start + 3, "delete");
     }
 }

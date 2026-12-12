@@ -61,13 +61,22 @@ impl From<User> for UserResponse {
 /// JSON body for `POST /api/v1/users`.
 #[derive(Deserialize)]
 pub struct CreateUserRequest {
-    /// Username: 3-32 chars, lowercase alphanumeric plus `._-`,
-    /// must start alphanumeric.
+    /// Username, held to [`validate_username`].
     pub username: String,
     /// Initial password (validated against the password policy).
     pub password: String,
     /// Role of the new account.
     pub role: Role,
+    /// Whether the account must change its password at its first
+    /// sign-in. Defaults to `true`: the administrator chose the
+    /// password and knows it, the same reason a reset forces a change.
+    /// Automation that sets a final password sends `false`.
+    #[serde(default = "first_sign_in_changes_password")]
+    pub must_change_password: bool,
+}
+
+fn first_sign_in_changes_password() -> bool {
+    true
 }
 
 /// JSON body for `PUT /api/v1/users/{id}`. Every field is optional;
@@ -83,19 +92,47 @@ pub struct UpdateUserRequest {
     pub disabled: Option<bool>,
 }
 
-fn validate_username(username: &str) -> Result<(), ApiError> {
+/// Shortest username an account may be created with.
+pub const USERNAME_MIN_LEN: usize = 3;
+
+/// Longest username an account may be created with. Every character
+/// [`USERNAME_PATTERN`] accepts is ASCII, so it is a count of bytes as
+/// much as of characters.
+pub const USERNAME_MAX_LEN: usize = 32;
+
+/// The regular expression a whole username matches: a lowercase ASCII
+/// letter or digit, then lowercase letters, digits, `.`, `_` and `-`.
+/// The dashboard's username field takes the same text as its `pattern`,
+/// which a browser compiles with the `v` flag (`-` escaped in a class),
+/// so it is written in what both dialects read alike.
+pub const USERNAME_PATTERN: &str = "[a-z0-9][a-z0-9._\\-]*";
+
+/// Refuse a username a new account may not take: shorter than
+/// [`USERNAME_MIN_LEN`], longer than [`USERNAME_MAX_LEN`], or not
+/// matching [`USERNAME_PATTERN`] as a whole.
+///
+/// # Errors
+///
+/// `BadRequest` naming the rule broken.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_api::users::validate_username;
+/// assert!(validate_username("ops.team-1").is_ok());
+/// assert!(validate_username("Admin").is_err());
+/// ```
+pub fn validate_username(username: &str) -> Result<(), ApiError> {
+    static WHOLE_USERNAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("^(?:{USERNAME_PATTERN})$")).expect("USERNAME_PATTERN compiles")
+    });
     let len = username.chars().count();
-    if !(3..=32).contains(&len) {
-        return Err(ApiError::BadRequest(
-            "username must be 3-32 characters".into(),
-        ));
+    if !(USERNAME_MIN_LEN..=USERNAME_MAX_LEN).contains(&len) {
+        return Err(ApiError::BadRequest(format!(
+            "username must be {USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} characters"
+        )));
     }
-    let mut chars = username.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c));
-    if !(first_ok && rest_ok) {
+    if !WHOLE_USERNAME.is_match(username) {
         return Err(ApiError::BadRequest(
             "username must be lowercase alphanumeric plus '._-', starting alphanumeric".into(),
         ));
@@ -162,7 +199,7 @@ pub async fn create_user(
             username: body.username.clone(),
             password_hash: hash_password(&body.password)?,
             role: body.role,
-            must_change_password: false,
+            must_change_password: body.must_change_password,
             created_at: Utc::now(),
             last_login_at: None,
             disabled_at: None,
@@ -265,10 +302,14 @@ pub async fn update_user(
     .await?;
 
     // Immediate effect: a demoted / disabled / password-reset account
-    // is logged out everywhere (Story 8.3 Dev Notes decision).
-    if sessions_stale {
-        session_store.remove_all_for_user(&updated.id).await;
-    }
+    // is logged out everywhere (Story 8.3 Dev Notes decision). The
+    // update has committed whatever the revocation answers, so its audit
+    // row is written before a failed revocation is reported.
+    let revoked = if sessions_stale {
+        session_store.remove_all_for_user(&updated.id).await
+    } else {
+        Ok(())
+    };
 
     let response = UserResponse::from(updated);
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -285,6 +326,7 @@ pub async fn update_user(
         after.as_ref(),
     )
     .await;
+    revoked?;
 
     Ok(json_data(response))
 }
@@ -329,7 +371,9 @@ pub async fn delete_user(
     })
     .await?;
 
-    session_store.remove_all_for_user(&id).await;
+    // The delete has committed: its audit row is written before a failed
+    // revocation is reported.
+    let revoked = session_store.remove_all_for_user(&id).await;
 
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // `before` uses the hash-free response view, never the stored model
@@ -344,6 +388,7 @@ pub async fn delete_user(
         None,
     )
     .await;
+    revoked?;
 
     Ok(json_data(serde_json::json!({ "message": "user deleted" })))
 }
@@ -356,10 +401,95 @@ mod tests {
     fn username_rules() {
         assert!(validate_username("admin").is_ok());
         assert!(validate_username("ops.team-1").is_ok());
-        assert!(validate_username("ab").is_err());
+        assert!(validate_username(&"a".repeat(USERNAME_MIN_LEN)).is_ok());
+        assert!(validate_username(&"a".repeat(USERNAME_MIN_LEN - 1)).is_err());
+        assert!(validate_username(&"a".repeat(USERNAME_MAX_LEN)).is_ok());
+        assert!(validate_username(&"a".repeat(USERNAME_MAX_LEN + 1)).is_err());
         assert!(validate_username("Admin").is_err());
         assert!(validate_username(".dot-first").is_err());
         assert!(validate_username("has space").is_err());
-        assert!(validate_username(&"x".repeat(33)).is_err());
+    }
+
+    /// M-2: an account an administrator creates owes a password change
+    /// at its first sign-in unless the request says otherwise, and its
+    /// first session is then held to the change.
+    #[tokio::test]
+    async fn a_created_account_changes_its_password_at_first_sign_in() {
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let password = "Created-pass-42!";
+        let create = |username: &'static str, must_change: Option<bool>| {
+            let mut body = serde_json::json!({
+                "username": username,
+                "password": password,
+                "role": "operator",
+            });
+            if let Some(flag) = must_change {
+                body["must_change_password"] = serde_json::json!(flag);
+            }
+            crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/users",
+                &admin,
+                Some(body),
+            )
+        };
+
+        for (username, must_change, expected) in [
+            ("default01", None, true),
+            ("forced01", Some(true), true),
+            ("final01", Some(false), false),
+        ] {
+            let resp = create(username, must_change).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{username}");
+            let body = crate::tests::body_json(resp).await;
+            assert_eq!(body["data"]["must_change_password"], expected, "{username}");
+        }
+
+        let login = |username: &'static str| {
+            let body = serde_json::json!({ "username": username, "password": password });
+            crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/auth/login",
+                "",
+                Some(body),
+            )
+        };
+        let session_of = |resp: axum::response::Response| {
+            let prefix = format!("{}=", crate::middleware::auth::SESSION_COOKIE_NAME);
+            resp.headers()
+                .get_all(http::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .filter_map(|v| v.split(';').next())
+                .find(|pair| pair.starts_with(&prefix) && pair.len() > prefix.len())
+                .expect("a session cookie")
+                .to_string()
+        };
+        for (username, expected) in [
+            ("default01", StatusCode::FORBIDDEN),
+            ("final01", StatusCode::OK),
+        ] {
+            let resp = login(username).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{username} signs in");
+            let cookie = session_of(resp);
+            let resp = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/routes",
+                &cookie,
+                None,
+            )
+            .await;
+            assert_eq!(resp.status(), expected, "{username}");
+        }
     }
 }

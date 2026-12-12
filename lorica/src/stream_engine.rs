@@ -839,6 +839,7 @@ mod tests {
     fn the_blocklist_refuses_unless_the_waf_whitelist_holds_the_client() {
         let p = process();
         let blocked = ip("192.0.2.10");
+        p.waf.ip_blocklist().set_enabled(true);
         p.waf
             .ip_blocklist()
             .load_from_text("192.0.2.10\n2001:db8::10\n");
@@ -868,6 +869,7 @@ mod tests {
     fn the_connection_filter_is_named_before_the_blocklist() {
         let p = process();
         let client = ip("192.0.2.10");
+        p.waf.ip_blocklist().set_enabled(true);
         p.waf.ip_blocklist().load_from_text("192.0.2.10\n");
         p.filter.reload(ConnectionFilterPolicy::from_cidrs(
             &[],

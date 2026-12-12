@@ -6,6 +6,7 @@
   import { onMount } from 'svelte';
   import { api, type UserResponse, type Role, type SettingsFieldBounds } from '../../lib/api';
   import { integerInRange, settingsBound } from '../../lib/validators';
+  import { USERNAME_MAX_LEN, USERNAME_MIN_LEN, USERNAME_PATTERN } from '../../lib/name-bounds.generated';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
@@ -58,10 +59,12 @@
     onSave = () => {},
   }: Props = $props();
 
-  // The server's ceiling is a fixed 128 bytes (`password_policy.rs`);
-  // the floor is the schema's, with a UI fallback before it loads.
-  const PASSWORD_MAX_BYTES = 128;
-  const minLengthBound = $derived(settingsBound(schema, 'password_min_length', 1, PASSWORD_MAX_BYTES));
+  const minLengthBound = $derived(settingsBound(schema, 'password_min_length'));
+  // The schema's ceiling on `password_min_length` is
+  // `GlobalSettings::PASSWORD_MAX_LENGTH`, the very byte cap
+  // `validate_password` holds a password to; null until the schema
+  // loads, and then the server's answer is the check.
+  const passwordMaxBytes = $derived(minLengthBound.max);
   const minLengthErr = $derived(
     settingsForm ? integerInRange(settingsForm.password_min_length, minLengthBound) : null,
   );
@@ -80,6 +83,7 @@
   let newUsername = $state('');
   let newPassword = $state('');
   let newRole: Role = $state('viewer');
+  let newMustChangePassword = $state(true);
   let createError = $state('');
   let submitting = $state(false);
 
@@ -120,8 +124,8 @@
     if ([...pw].length < passwordPolicy.minLength) {
       return `Password must be at least ${passwordPolicy.minLength} characters`;
     }
-    if (new TextEncoder().encode(pw).length > PASSWORD_MAX_BYTES) {
-      return `Password must not exceed ${PASSWORD_MAX_BYTES} bytes`;
+    if (passwordMaxBytes !== null && new TextEncoder().encode(pw).length > passwordMaxBytes) {
+      return `Password must not exceed ${passwordMaxBytes} bytes`;
     }
     if (
       passwordPolicy.requireComplexity &&
@@ -147,6 +151,7 @@
       username: newUsername,
       password: newPassword,
       role: newRole,
+      must_change_password: newMustChangePassword,
     });
     submitting = false;
     if (res.error) {
@@ -158,11 +163,12 @@
     newUsername = '';
     newPassword = '';
     newRole = 'viewer';
+    newMustChangePassword = true;
     createError = '';
     await load();
   }
 
-  // A role change takes effect on the account's next request, so it is
+  // A role change ends the account's sessions at once, so it is
   // confirmed first; until it is, the select shows the stored role.
   let pendingRole: { user: UserResponse; role: Role; select: HTMLSelectElement } | null = $state(null);
 
@@ -271,7 +277,7 @@
                   <td>
                     <!--
                       Your own role is not changed from here: a super admin
-                      demoting themselves loses this page on the next request.
+                      demoting themselves is signed out on the spot.
                     -->
                     <select
                       value={user.role}
@@ -296,16 +302,17 @@
                       <button class="btn-icon" title="Reset password" aria-label="Reset the password of {user.username}" onclick={() => { resetTarget = user; resetPassword = ''; resetError = ''; }}>
                         <Icon name="key" />
                       </button>
-                      <button
-                        class="btn-icon btn-icon-power"
-                        class:off={user.disabled}
-                        title={user.disabled ? 'Enable' : 'Disable'}
-                        aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
-                        onclick={() => toggleDisabled(user)}
-                      >
-                        <Icon name="power" />
-                      </button>
+                      <!-- Disabling yourself signs you out at once, with no confirmation: like Delete, not offered on your own row. -->
                       {#if user.username !== ownUsername}
+                        <button
+                          class="btn-icon btn-icon-power"
+                          class:off={user.disabled}
+                          title={user.disabled ? 'Enable' : 'Disable'}
+                          aria-label="{user.disabled ? 'Enable' : 'Disable'} {user.username}"
+                          onclick={() => toggleDisabled(user)}
+                        >
+                          <Icon name="power" />
+                        </button>
                         <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {user.username}" onclick={() => (deleteTarget = user)}>
                           <Icon name="trash" />
                         </button>
@@ -328,13 +335,13 @@
                 type="text"
                 bind:value={newUsername}
                 required
-                minlength="3"
-                maxlength="32"
-                pattern="[a-z0-9][a-z0-9._\-]*"
+                minlength={USERNAME_MIN_LEN}
+                maxlength={USERNAME_MAX_LEN}
+                pattern={USERNAME_PATTERN}
                 autocomplete="off"
                 placeholder="jdoe"
               />
-              <span class="hint">3-32 chars, lowercase letters, digits, '.', '_' or '-'.</span>
+              <span class="hint">{USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} chars, lowercase letters, digits, '.', '_' or '-'.</span>
             </div>
             <div class="settings-form-row">
               <label for="new-user-pass">Initial password</label>
@@ -355,6 +362,16 @@
                 <option value="operator">Operator</option>
                 <option value="super_admin">Super admin</option>
               </select>
+            </div>
+            <div class="settings-form-row">
+              <label class="settings-toggle" for="new-user-must-change">
+                <input id="new-user-must-change" type="checkbox" bind:checked={newMustChangePassword} />
+                Require a password change at first sign-in
+              </label>
+              <span class="hint">
+                You know the password you set here. Leave this on unless the
+                password is already the account's own.
+              </span>
             </div>
             {#if createError}
               <div class="settings-form-error">{createError}</div>
@@ -448,7 +465,7 @@
 {#if pendingRole !== null}
   <ConfirmDialog
     title="Change User Role"
-    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). The change applies to their next request.`}
+    message={`${pendingRole.user.username} becomes ${roleLabels[pendingRole.role]} (was ${roleLabels[pendingRole.user.role]}). Their sessions end now; they sign in again with the new role.`}
     confirmLabel="Change role"
     confirmStyle="primary"
     onconfirm={confirmRoleChange}

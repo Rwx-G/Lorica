@@ -1,5 +1,8 @@
 //! Request mirroring configuration types and validator.
 
+use lorica_config::models::{
+    MIRROR_MAX_BODY_BYTES_DEFAULT, MIRROR_SAMPLE_PERCENT_DEFAULT, MIRROR_TIMEOUT_MS_DEFAULT,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
@@ -22,68 +25,51 @@ pub struct MirrorConfigRequest {
 }
 
 fn default_mirror_sample_percent() -> u8 {
-    100
+    MIRROR_SAMPLE_PERCENT_DEFAULT
 }
 fn default_mirror_timeout_ms() -> u32 {
-    5_000
+    MIRROR_TIMEOUT_MS_DEFAULT
 }
 fn default_mirror_max_body_bytes() -> u32 {
-    1_048_576
+    MIRROR_MAX_BODY_BYTES_DEFAULT
 }
 
-/// Validate a MirrorConfigRequest and convert to stored model. Rejects
-/// the two operator mistakes that make the feature silently broken:
-/// non-existent backend IDs (caught at reload via a warning too, but
-/// better to fail the write) and out-of-range weights.
+/// Validate a MirrorConfigRequest and convert to stored model: a
+/// non-empty, trimmed and deduplicated id list, and a sample percent,
+/// timeout and body cap in range.
+///
+/// The ids are not looked up among the stored backends here: the route
+/// write does it under the store lock, for every sub-resource that names
+/// backends, and refuses an id that names none. A backend a mirror names
+/// cannot be deleted from under it: the delete answers 409 while a
+/// route's mirror names it, and a drain delete checks again before it
+/// removes the row. An id that still names no backend (a row written
+/// before the check existed) is skipped when the proxy builds its
+/// configuration, with a warning, and the mirror sends to the ids that
+/// resolve.
 pub(super) fn build_mirror_config(
     body: &MirrorConfigRequest,
 ) -> Result<lorica_config::models::MirrorConfig, ApiError> {
-    if body.backend_ids.is_empty() {
-        return Err(ApiError::BadRequest(
-            "mirror.backend_ids must not be empty (use null/missing to disable)".into(),
-        ));
-    }
-    if body.sample_percent > 100 {
-        return Err(ApiError::BadRequest(format!(
-            "mirror.sample_percent must be 0..=100, got {}",
-            body.sample_percent
-        )));
-    }
-    if body.timeout_ms == 0 {
-        return Err(ApiError::BadRequest("mirror.timeout_ms must be > 0".into()));
-    }
-    if body.timeout_ms > 60_000 {
-        return Err(ApiError::BadRequest(
-            "mirror.timeout_ms must be <= 60000 (60 seconds)".into(),
-        ));
-    }
-    // Cap max_body_bytes at 128 MiB to prevent an operator from
-    // unknowingly configuring memory amplification under the
-    // 256-concurrent-mirrors cap.
-    const MIRROR_MAX_BODY_CEILING: u32 = 128 * 1_048_576;
-    if body.max_body_bytes > MIRROR_MAX_BODY_CEILING {
-        return Err(ApiError::BadRequest(format!(
-            "mirror.max_body_bytes must be <= {MIRROR_MAX_BODY_CEILING} ({} MiB); larger bodies should be mirrored via a dedicated replay tool",
-            MIRROR_MAX_BODY_CEILING / 1_048_576
-        )));
-    }
-    // Dedup and trim backend IDs so the engine doesn't spawn duplicate
-    // sub-requests to the same shadow.
+    // The shared rule runs on the request as sent, the one the TOML
+    // import runs on a stored mirror; the ids are then trimmed and
+    // deduplicated so the engine does not spawn two sub-requests to
+    // the same shadow.
+    lorica_config::validation::route::validate_mirror(&lorica_config::models::MirrorConfig {
+        backend_ids: body.backend_ids.clone(),
+        sample_percent: body.sample_percent,
+        timeout_ms: body.timeout_ms,
+        max_body_bytes: body.max_body_bytes,
+    })
+    .map_err(ApiError::BadRequest)?;
     let mut seen = std::collections::HashSet::new();
-    let mut cleaned = Vec::with_capacity(body.backend_ids.len());
-    for id in &body.backend_ids {
-        let t = id.trim();
-        if t.is_empty() {
-            return Err(ApiError::BadRequest(
-                "mirror.backend_ids entries must be non-empty".into(),
-            ));
-        }
-        if seen.insert(t.to_string()) {
-            cleaned.push(t.to_string());
-        }
-    }
+    let backend_ids = body
+        .backend_ids
+        .iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| seen.insert(id.clone()))
+        .collect();
     Ok(lorica_config::models::MirrorConfig {
-        backend_ids: cleaned,
+        backend_ids,
         sample_percent: body.sample_percent,
         timeout_ms: body.timeout_ms,
         max_body_bytes: body.max_body_bytes,

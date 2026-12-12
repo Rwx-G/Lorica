@@ -205,6 +205,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 2 days (critical level)
@@ -228,6 +229,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     // Cert expiring in 30 days (no alert)
@@ -251,6 +253,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     store
@@ -263,6 +266,8 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         .create_certificate(&safe_cert)
         .expect("create safe_cert should succeed");
 
+    let alert_sender = lorica_notify::AlertSender::new(64);
+    let mut rx = alert_sender.subscribe();
     let state = crate::server::AppState {
         store: Arc::new(Mutex::new(store)),
         log_buffer: Arc::new(crate::logs::LogBuffer::new(100)),
@@ -299,14 +304,12 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: Some(alert_sender),
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
 
-    let alert_sender = lorica_notify::AlertSender::new(64);
-    let mut rx = alert_sender.subscribe();
-
-    check_cert_expiry(&state, &alert_sender).await;
+    check_cert_expiry(&state).await;
 
     // Collect all alerts
     let mut alerts = Vec::new();
@@ -344,13 +347,306 @@ async fn test_check_cert_expiry_dispatches_alerts() {
     );
 }
 
+/// A pending manual DNS-01 order for `domain` and its wildcard, `age`
+/// old.
+fn pending_order(domain: &str, age: std::time::Duration) -> PendingDnsChallenge {
+    PendingDnsChallenge {
+        order_url: "https://acme.example/order/1".into(),
+        challenge_urls: vec!["https://acme.example/chall/1".into()],
+        txt_records: vec![
+            (
+                format!("_acme-challenge.{domain}"),
+                "value-1".into(),
+                domain.into(),
+            ),
+            (
+                format!("_acme-challenge.{domain}"),
+                "value-2".into(),
+                format!("*.{domain}"),
+            ),
+        ],
+        domains: vec![domain.into(), format!("*.{domain}")],
+        account_credentials_json: "{}".into(),
+        staging: false,
+        contact_email: None,
+        created_at: Instant::now() - age,
+        certificate_id: Some("cert-1".into()),
+    }
+}
+
+/// The pending manual DNS-01 orders, soonest to expire first, without
+/// an expired one (its confirm is refused) and without the TXT values
+/// or the order's account; a Viewer is refused by the role matrix, as
+/// by the flow's other steps.
+#[tokio::test]
+async fn the_pending_manual_dns_orders_are_listed_to_operators() {
+    use axum::http::StatusCode;
+    use lorica_config::models::Role;
+
+    use crate::tests::{body_json, create_user_and_login, send, setup_admin_and_login};
+
+    let (state, sessions, limiter) = crate::tests::test_state().await;
+    let minute = std::time::Duration::from_secs(60);
+    for (domain, age) in [
+        ("young.example.com", minute),
+        ("old.example.com", 8 * minute),
+        ("dead.example.com", PENDING_DNS_MAX_AGE + minute),
+    ] {
+        state
+            .pending_dns_challenges
+            .insert(domain.to_string(), pending_order(domain, age));
+    }
+    let path = "/api/v1/acme/provision-dns-manual/pending";
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+
+    let viewer =
+        create_user_and_login(&state, &sessions, &limiter, "viewer-dns", Role::Viewer).await;
+    let refused = send(&state, &sessions, &limiter, "GET", path, &viewer, None).await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "a Viewer is refused"
+    );
+
+    let operator =
+        create_user_and_login(&state, &sessions, &limiter, "operator-dns", Role::Operator).await;
+    for (role, cookie) in [(Role::Operator, &operator), (Role::SuperAdmin, &admin)] {
+        let response = send(&state, &sessions, &limiter, "GET", path, cookie, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{role:?}");
+        let body = body_json(response).await;
+        let pending = body["data"]["pending"].as_array().expect("a list");
+        let domains: Vec<&str> = pending
+            .iter()
+            .map(|p| p["domain"].as_str().expect("domain"))
+            .collect();
+        assert_eq!(
+            domains,
+            ["old.example.com", "young.example.com"],
+            "{role:?}"
+        );
+        let old = &pending[0];
+        assert_eq!(
+            old["record_names"],
+            serde_json::json!([
+                "_acme-challenge.old.example.com",
+                "_acme-challenge.old.example.com"
+            ])
+        );
+        assert_eq!(old["certificate_id"], "cert-1");
+        let created = chrono::DateTime::parse_from_rfc3339(old["created_at"].as_str().expect("at"))
+            .expect("RFC 3339");
+        let expires = chrono::DateTime::parse_from_rfc3339(old["expires_at"].as_str().expect("at"))
+            .expect("RFC 3339");
+        assert_eq!(
+            (expires - created).to_std().expect("positive"),
+            PENDING_DNS_MAX_AGE
+        );
+        assert!(!body.to_string().contains("value-1"), "no TXT value");
+        assert!(!body.to_string().contains("acme.example/order"), "no order");
+    }
+}
+
+/// A certificate with `left` before it expires, as an ACME issuance
+/// stores it.
+fn certificate_expiring_in(id: &str, left: chrono::Duration) -> lorica_config::models::Certificate {
+    lorica_config::models::Certificate {
+        not_after: chrono::Utc::now() + left,
+        ..super::issued_certificate(
+            id.to_string(),
+            &[format!("{id}.example.com")],
+            "---CERT---".to_string(),
+            "---KEY---".to_string(),
+            "http01",
+            None,
+            true,
+        )
+    }
+}
+
+/// A state whose store holds one certificate per entry of `due_in_days`
+/// (`due-<n>`, expiring that many days from now, inside the warning
+/// window) and one far from it, alerting on a sender the caller listens
+/// to.
+async fn sweep_fixture(
+    due_in_days: &[i64],
+) -> (
+    crate::server::AppState,
+    tokio::sync::broadcast::Receiver<lorica_notify::AlertEvent>,
+) {
+    let (mut state, _, _) = crate::tests::test_state().await;
+    {
+        let store = state.store.lock().await;
+        for (n, days) in due_in_days.iter().enumerate() {
+            store
+                .create_certificate(&certificate_expiring_in(
+                    &format!("due-{n}"),
+                    chrono::Duration::days(*days),
+                ))
+                .expect("certificate stored");
+        }
+        store
+            .create_certificate(&certificate_expiring_in("far", chrono::Duration::days(365)))
+            .expect("certificate stored");
+    }
+    let alert_sender = lorica_notify::AlertSender::new(due_in_days.len() * 2 + 1);
+    let rx = alert_sender.subscribe();
+    state.alerts = Some(alert_sender);
+    (state, rx)
+}
+
+/// What a sweep's sender sends at once, then, one window later, the
+/// digests it owes: everything that reaches the dispatcher for this
+/// sweep, in two parts.
+async fn sweep_outcome(
+    state: &crate::server::AppState,
+    rx: &mut tokio::sync::broadcast::Receiver<lorica_notify::AlertEvent>,
+) -> (
+    Vec<lorica_notify::AlertEvent>,
+    Vec<lorica_notify::AlertEvent>,
+) {
+    check_cert_expiry(state).await;
+    let sender = state.alerts.as_ref().expect("the fixture alerts");
+    let mut at_once = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        at_once.push(event);
+    }
+    let window = sender.digest_rate_limit().window;
+    let digests = sender.ledger().due_summaries_at(Instant::now() + window);
+    (at_once, digests)
+}
+
+fn cert_id(event: &lorica_notify::AlertEvent) -> &str {
+    event.details.get("cert_id").expect("cert_id")
+}
+
+/// A sweep with no more certificates due than leave at once reminds
+/// each one on its own, before any digest is due, the far certificate
+/// not at all.
+#[tokio::test]
+async fn a_sweep_within_what_leaves_at_once_reminds_each_certificate_at_once() {
+    let due = lorica_notify::digest::at_once_per_window(&lorica_notify::RateLimitConfig::default());
+    let (state, mut rx) = sweep_fixture(&vec![5; due]).await;
+    let (at_once, digests) = sweep_outcome(&state, &mut rx).await;
+    let ids: std::collections::BTreeSet<&str> = at_once.iter().map(cert_id).collect();
+    let expected: Vec<String> = (0..due).map(|n| format!("due-{n}")).collect();
+    assert_eq!(
+        ids,
+        expected.iter().map(String::as_str).collect(),
+        "each certificate at once"
+    );
+    assert_eq!(at_once.len(), due);
+    assert!(digests.is_empty(), "nothing was held");
+}
+
+/// A sweep with more certificates due than one channel may send
+/// reminders for in a window: exactly what leaves at once reaches the
+/// dispatcher before the window passes, one digest after it counts the
+/// rest, so its limiter refuses none and every certificate is either
+/// reminded on its own or counted. A sweep used to send them in a
+/// burst, and the dispatcher dropped every one past its budget.
+#[tokio::test]
+async fn a_sweep_past_the_share_counts_the_rest_in_one_digest() {
+    let rate = lorica_notify::RateLimitConfig::default();
+    let due = rate.max_per_window * 10;
+    let (state, mut rx) = sweep_fixture(&vec![5; due]).await;
+    let (at_once, digests) = sweep_outcome(&state, &mut rx).await;
+    let leave_at_once = lorica_notify::digest::at_once_per_window(&rate);
+    assert_eq!(at_once.len(), leave_at_once);
+    assert_eq!(digests.len(), 1);
+    assert_eq!(
+        lorica_notify::digest::events_in(&digests[0]),
+        (due - leave_at_once) as u64,
+        "no certificate is lost"
+    );
+    assert!(at_once.iter().all(|event| cert_id(event) != "far"));
+}
+
+/// The certificates that expire soonest are reminded at once, and the
+/// next soonest named first in the digest, whatever order the store
+/// lists them in: the expired one first, then by days left.
+#[tokio::test]
+async fn a_sweep_reminds_the_soonest_expiries_first() {
+    let rate = lorica_notify::RateLimitConfig::default();
+    let leave_at_once = lorica_notify::digest::at_once_per_window(&rate);
+    let mut days: Vec<i64> = vec![25; rate.max_per_window * 3];
+    let urgent: Vec<i64> = (0..leave_at_once + 2).map(|n| n as i64 - 1).collect();
+    days.extend(urgent.iter().rev());
+    let (state, mut rx) = sweep_fixture(&days).await;
+    let (at_once, digests) = sweep_outcome(&state, &mut rx).await;
+
+    let id_of = |left: i64| {
+        let n = days.iter().position(|d| *d == left).expect("a certificate");
+        format!("due-{n}")
+    };
+    let sent: Vec<&str> = at_once.iter().map(cert_id).collect();
+    let expected: Vec<String> = urgent[..leave_at_once].iter().map(|d| id_of(*d)).collect();
+    assert_eq!(sent, expected, "the expired one, then the fewest days left");
+    let named = digests[0]
+        .details
+        .get(lorica_notify::digest::DIGEST_CERT_IDS_DETAIL)
+        .expect("cert_ids");
+    let next: Vec<String> = urgent[leave_at_once..].iter().map(|d| id_of(*d)).collect();
+    assert!(named.starts_with(&next.join(",")), "{named}");
+}
+
 // --- is_valid_dns_server ---
 //
-// The predicate guards the `@server` argument passed to `dig`
-// inside `check_txt_record`. A lax whitelist here would turn into
-// a shell-injection pivot, so the filter has to reject every
-// meta-character we could imagine. Tests are split per intent so
-// a regression pinpoints the exact bypass.
+/// An expired certificate is said to have expired so many days ago,
+/// never to expire in a negative count; the singular and the last day
+/// read as words.
+#[test]
+fn an_expiry_reminder_says_expired_for_an_expired_certificate() {
+    use super::expiry::reminder_summary;
+    use super::ExpiryTier;
+
+    let now = chrono::Utc::now();
+    let hours = |n: i64| chrono::Duration::hours(n);
+    let cases = [
+        (
+            ExpiryTier::Expired,
+            now - hours(3 * 24 + 1),
+            "CRITICAL: Certificate for example.com expired 3 days ago",
+        ),
+        (
+            ExpiryTier::Expired,
+            now - hours(25),
+            "CRITICAL: Certificate for example.com expired 1 day ago",
+        ),
+        (
+            ExpiryTier::Expired,
+            now - hours(1),
+            "CRITICAL: Certificate for example.com expired less than a day ago",
+        ),
+        (
+            ExpiryTier::Critical,
+            now + hours(1),
+            "CRITICAL: Certificate for example.com expires in less than a day",
+        ),
+        (
+            ExpiryTier::Critical,
+            now + hours(2 * 24 + 1),
+            "CRITICAL: Certificate for example.com expires in 2 days",
+        ),
+        (
+            ExpiryTier::Warning,
+            now + hours(20 * 24 + 1),
+            "Certificate for example.com expires in 20 days",
+        ),
+    ];
+    for (tier, not_after, expected) in cases {
+        assert_eq!(
+            reminder_summary("example.com", tier, not_after, now),
+            expected
+        );
+    }
+}
+
+// The predicate guards the DNS server an operator names for the
+// propagation check. It was first written for a `dig` argument, where
+// a lax whitelist was a shell-injection pivot; the lookup is in
+// process now, and the filter still refuses anything that is not
+// written like an address or a hostname. Tests are split per intent
+// so a regression pinpoints the exact bypass.
 
 use super::dns01_manual::is_valid_dns_server;
 
@@ -408,6 +704,89 @@ fn is_valid_dns_server_rejects_quotes_and_slashes() {
     assert!(!is_valid_dns_server("8.8.8.8\\n"));
 }
 
+// --- txt_answer_holds (C-10) ---
+//
+// The propagation check's reading of a TXT answer. A missing record is
+// "not yet"; a failed lookup is an error, never "not yet": `dig`
+// failing to start used to read as a record that never propagated.
+
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::{DnsError, NetError, NoRecords};
+use hickory_resolver::proto::op::{Query, ResponseCode};
+use hickory_resolver::proto::rr::rdata::TXT;
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+
+use super::dns01_manual::txt_answer_holds;
+
+const CHALLENGE_NAME: &str = "_acme-challenge.shop.example.com.";
+
+fn txt_query() -> Query {
+    Query::query(
+        Name::from_ascii(CHALLENGE_NAME).expect("test setup: name"),
+        RecordType::TXT,
+    )
+}
+
+/// An answer holding one TXT record per entry, each made of the given
+/// character-strings.
+fn txt_answer(records: &[&[&str]]) -> Result<Lookup, NetError> {
+    let name = Name::from_ascii(CHALLENGE_NAME).expect("test setup: name");
+    let records = records.iter().map(|strings| {
+        let txt =
+            TXT::try_new(strings.iter().map(|s| s.as_bytes().to_vec())).expect("test setup: txt");
+        Record::from_rdata(name.clone(), 60, RData::TXT(txt))
+    });
+    Ok(Lookup::new_with_max_ttl(txt_query(), records))
+}
+
+fn no_records(code: ResponseCode) -> Result<Lookup, NetError> {
+    Err(NetError::Dns(DnsError::NoRecordsFound(NoRecords::new(
+        txt_query(),
+        code,
+    ))))
+}
+
+#[test]
+fn a_published_value_is_found_among_other_txt_records() {
+    let answer = txt_answer(&[&["v=spf1 -all"], &["expected-token"]]);
+    assert!(txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn a_value_split_into_character_strings_is_read_whole() {
+    let answer = txt_answer(&[&["expected-", "token"]]);
+    assert!(txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn another_value_is_not_the_published_one() {
+    let answer = txt_answer(&[&["stale-token"]]);
+    assert!(!txt_answer_holds(answer, "expected-token").expect("an answer"));
+}
+
+#[test]
+fn no_record_yet_is_not_found_rather_than_an_error() {
+    for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        let found = txt_answer_holds(no_records(code), "expected-token");
+        assert!(!found.expect("no record is an answer"), "{code:?}");
+    }
+}
+
+#[test]
+fn a_failed_lookup_is_an_error_not_a_missing_record() {
+    for failure in [
+        NetError::Timeout,
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::ServFail)),
+        NetError::Dns(DnsError::ResponseCode(ResponseCode::Refused)),
+    ] {
+        let label = failure.to_string();
+        assert!(
+            txt_answer_holds(Err(failure), "expected-token").is_err(),
+            "{label}"
+        );
+    }
+}
+
 // --- should_auto_renew ---
 //
 // Pure predicate extracted from the renewal loop so the filtering
@@ -443,6 +822,7 @@ fn renewal_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -509,6 +889,7 @@ fn should_auto_renew_accepts_exactly_at_threshold() {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
     assert!(
         should_auto_renew(&cert, now, 30),
@@ -563,6 +944,73 @@ fn is_bound_false_when_not_referenced() {
 fn is_bound_false_for_empty_set() {
     let bound: HashSet<String> = HashSet::new();
     assert!(!is_bound("cert-a", &bound));
+}
+
+// --- retried_by_the_loop ---
+
+use super::renewal::retried_by_the_loop;
+
+#[test]
+fn only_a_bound_auto_renewed_issued_certificate_is_retried() {
+    let cert = certificate_expiring_in("cert-a", chrono::Duration::days(10));
+    let bound: HashSet<String> = [cert.id.clone()].into_iter().collect();
+    assert!(retried_by_the_loop(&cert, &bound));
+    assert!(!retried_by_the_loop(&cert, &HashSet::new()), "unbound");
+    let off = lorica_config::models::Certificate {
+        acme_auto_renew: false,
+        ..cert.clone()
+    };
+    assert!(!retried_by_the_loop(&off, &bound), "auto-renew off");
+    let by_hand = lorica_config::models::Certificate {
+        acme_method: Some("dns01-manual".into()),
+        ..cert.clone()
+    };
+    assert!(!retried_by_the_loop(&by_hand, &bound), "manual DNS-01");
+    let manual = lorica_config::models::Certificate {
+        is_acme: false,
+        ..cert
+    };
+    assert!(
+        !retried_by_the_loop(&manual, &bound),
+        "a manual certificate"
+    );
+}
+
+/// A renewal tick, and the renewal task as it starts, forget the failed
+/// attempt of a certificate nothing retries, here one no route or stream
+/// uses, which kept its red "Renewal failed" line for good. The start
+/// matters: the first tick runs a whole interval after it.
+#[tokio::test]
+async fn a_tick_and_the_start_forget_the_failure_of_a_certificate_nothing_retries() {
+    use lorica_config::models::{CertificateRenewal, RenewalOutcome};
+    for at_start in [false, true] {
+        let (state, _, _) = crate::tests::test_state().await;
+        let cert = certificate_expiring_in("unbound", chrono::Duration::days(365));
+        {
+            let store = state.store.lock().await;
+            store.create_certificate(&cert).expect("test setup: stored");
+            store
+                .record_certificate_renewal(&CertificateRenewal {
+                    certificate_id: cert.id.clone(),
+                    attempted_at: chrono::Utc::now(),
+                    outcome: RenewalOutcome::Failed,
+                    error_class: Some("order".into()),
+                })
+                .expect("test setup: recorded");
+        }
+        if at_start {
+            super::renewal::forget_failures_not_retried_at_start(&state).await;
+        } else {
+            super::renewal_tick(&state, 30).await;
+        }
+        let kept = state
+            .store
+            .lock()
+            .await
+            .get_certificate_renewal(&cert.id)
+            .expect("read");
+        assert_eq!(kept, None, "at start: {at_start}");
+    }
 }
 
 // --- cooldown_from_error (AC3) ---
@@ -701,6 +1149,7 @@ fn orphan_cert_fixture(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -886,6 +1335,242 @@ fn an_issued_row_carries_the_leaf_metadata() {
     assert_ne!(row.issuer, "Let's Encrypt");
     assert_eq!(row.san_domains, vec!["shop.example.com".to_string()]);
     assert!(row.is_acme && row.acme_auto_renew);
+}
+
+/// A renewal keeps the operator's auto-renew setting and the row's
+/// creation time; a first issuance stores what the issuance path asks.
+/// A manual Renew used to store `true` over an opt-out (C-1).
+#[test]
+fn a_renewal_keeps_the_stored_auto_renew_setting() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+    let now = chrono::Utc::now();
+    for stored_flag in [false, true] {
+        let mut row = renewal_cert_fixture(now, 5, true, stored_flag, Some("http01"));
+        row.id = format!("cert-{stored_flag}");
+        store.create_certificate(&row).expect("test setup: row");
+
+        let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+        renewed.id = row.id.clone();
+        renewed.created_at = now;
+        super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+
+        let stored = store.get_certificate(&row.id).expect("read").expect("row");
+        assert_eq!(stored.acme_auto_renew, stored_flag, "the setting is kept");
+        assert_eq!(
+            renewed.acme_auto_renew, stored_flag,
+            "the export sees it too"
+        );
+        assert_eq!(stored.created_at, row.created_at);
+        assert_eq!(
+            stored.not_after, renewed.not_after,
+            "the new leaf is stored"
+        );
+    }
+
+    let mut issued = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    issued.id = "cert-new".into();
+    super::store_issued_certificate(&store, &mut issued, false).expect("issuance stored");
+    let stored = store
+        .get_certificate("cert-new")
+        .expect("read")
+        .expect("row");
+    assert!(stored.acme_auto_renew, "a first issuance keeps its default");
+
+    let mut gone = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    gone.id = "cert-gone".into();
+    let refused = super::store_issued_certificate(&store, &mut gone, true);
+    assert!(
+        matches!(refused, Err(crate::error::ApiError::NotFound(_))),
+        "{refused:?}"
+    );
+}
+
+/// Both renewal paths order from the directory the certificate came
+/// from, read off its issuer the one way. The loop and the manual path
+/// used to carry two copies of the predicate that had drifted (C-6).
+#[test]
+fn a_renewal_orders_from_the_directory_the_certificate_came_from() {
+    let now = chrono::Utc::now();
+    let mut cert = renewal_cert_fixture(now, 5, true, true, Some("http01"));
+    for (issuer, staging) in [
+        (
+            "CN=(STAGING) Pretend Pear X1,O=(STAGING) Internet Security Research Group",
+            true,
+        ),
+        ("CN=(staging) Private CA", true),
+        ("CN=R11,O=Let's Encrypt,C=US", false),
+    ] {
+        cert.issuer = issuer.into();
+        let config = super::renewal::renewal_acme_config(&cert);
+        assert_eq!(config.staging, staging, "{issuer}");
+        assert_eq!(config.contact_email, None, "{issuer}");
+    }
+}
+
+/// The dashboard's renewal form starts its staging checkbox from the
+/// certificate's issuer, in TypeScript, where [`renewal_acme_config`]
+/// cannot be asked. So the two share a vector set: this test renders
+/// what the API reads off each issuer into `acme-staging.generated.ts`
+/// and compares the committed bytes, and the dashboard's Vitest suite
+/// replays every vector against its predicate. The issuers include the
+/// non-ASCII letters a Unicode case fold turns into `S` or `I`, which
+/// the API's ASCII fold does not.
+///
+/// Nothing writes the file: a generator someone has to remember to rerun
+/// is a delayed transcription, not a guard.
+///
+/// [`renewal_acme_config`]: super::renewal::renewal_acme_config
+#[test]
+fn the_dashboard_staging_vectors_are_what_a_renewal_reads() {
+    const GENERATED: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lorica-dashboard/frontend/src/components/certificates/acme-staging.generated.ts"
+    ));
+    const HEADER: &str = "\
+/**
+ * Certificate issuers, each with whether the API reads it as the ACME
+ * staging directory's, which a renewal of the certificate orders from.
+ *
+ * Rendered by `the_dashboard_staging_vectors_are_what_a_renewal_reads`
+ * in `lorica-api/src/acme/tests.rs` from `renewal_acme_config` and
+ * compared byte for byte on every `cargo test` run. Nothing writes it
+ * automatically: when that test goes red, replace this file with the one
+ * it prints. `acme-staging.test.ts` replays every vector against
+ * `isStagingIssuer`.
+ */
+export const ACME_STAGING_ISSUER_VECTORS: readonly (readonly [string, boolean])[] = [
+";
+    let mut cert = renewal_cert_fixture(chrono::Utc::now(), 5, true, true, Some("http01"));
+    let mut expected = HEADER.to_string();
+    for issuer in [
+        "CN=(STAGING) Pretend Pear X1,O=(STAGING) Internet Security Research Group",
+        "CN=(staging) Private CA",
+        "CN=Staging Root",
+        "CN=R11,O=Let's Encrypt,C=US",
+        "CN=(\u{17f}taging) Long S",
+        "CN=(STAG\u{131}NG) Dotless I",
+        "",
+    ] {
+        cert.issuer = issuer.into();
+        let staging = super::renewal::renewal_acme_config(&cert).staging;
+        let literal = serde_json::to_string(issuer).expect("a string serialises");
+        expected.push_str(&format!("  [{literal}, {staging}],\n"));
+    }
+    expected.push_str("];\n");
+    let committed = GENERATED.replace("\r\n", "\n");
+    assert!(
+        committed == expected,
+        "\nacme-staging.generated.ts is not what a renewal reads off each issuer.\n\
+         Replace its content with exactly:\n\n{expected}"
+    );
+}
+
+/// An issuance stores its contact, a renewal orders with it,
+/// and storing the renewed leaf keeps it: an order that carried none
+/// does not erase it, one that carried another replaces it.
+#[test]
+fn a_renewal_orders_with_and_keeps_the_stored_acme_contact() {
+    let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+    let now = chrono::Utc::now();
+    let mut row = renewal_cert_fixture(now, 5, true, true, Some("http01"));
+    row.acme_contact_email = Some("admin@example.com".into());
+    super::store_issued_certificate(&store, &mut row, false).expect("issuance stored");
+    let issued = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        issued.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an issuance stores its contact"
+    );
+
+    let config = super::renewal::renewal_acme_config(&row);
+    assert_eq!(config.contact_email.as_deref(), Some("admin@example.com"));
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("admin@example.com"),
+        "an order without a contact keeps the stored one"
+    );
+    assert_eq!(renewed.acme_contact_email, stored.acme_contact_email);
+
+    let mut renewed = renewal_cert_fixture(now, 90, true, true, Some("http01"));
+    renewed.id = row.id.clone();
+    renewed.acme_contact_email = Some("ops@example.com".into());
+    super::store_issued_certificate(&store, &mut renewed, true).expect("renewal stored");
+    let stored = store.get_certificate(&row.id).expect("read").expect("row");
+    assert_eq!(
+        stored.acme_contact_email.as_deref(),
+        Some("ops@example.com")
+    );
+}
+
+/// The contact an issuance orders with is one address or none, the
+/// value a `mailto:` contact reads back as.
+#[test]
+fn an_acme_contact_is_one_address_or_none() {
+    for (raw, kept) in [
+        (None, None),
+        (Some(""), None),
+        (Some("   "), None),
+        (Some(" admin@example.com "), Some("admin@example.com")),
+        (
+            Some("first.last+tag@sub.example.org"),
+            Some("first.last+tag@sub.example.org"),
+        ),
+    ] {
+        assert_eq!(
+            super::acme_contact(raw, "contact_email")
+                .expect("accepted")
+                .as_deref(),
+            kept,
+            "{raw:?}"
+        );
+    }
+    for raw in [
+        "admin",
+        "@example.com",
+        "admin@",
+        "admin@example",
+        "admin@.com",
+        "admin@example.",
+        "admin@a@example.com",
+        "admin @example.com",
+        "admin@example.com,other@example.com",
+        "admin@example.com?subject=x",
+        "admin@example.com\nBcc:x@example.com",
+    ] {
+        let refused = super::acme_contact(Some(raw), "contact_email");
+        assert!(
+            matches!(&refused, Err(crate::error::ApiError::BadRequest(m)) if m.contains("contact_email")),
+            "{raw:?}: {refused:?}"
+        );
+    }
+}
+
+/// The cap is on the address as stored, so the padding a contact is
+/// trimmed of does not count against it.
+#[test]
+fn an_acme_contact_is_at_most_the_rfc_5321_path_length() {
+    let domain = "@example.com";
+    let longest = format!(
+        "{}{domain}",
+        "a".repeat(super::ACME_CONTACT_MAX_LEN - domain.len())
+    );
+    assert_eq!(
+        super::acme_contact(Some(&format!("  {longest}  ")), "contact_email")
+            .expect("the longest address")
+            .as_deref(),
+        Some(longest.as_str())
+    );
+    let refused = super::acme_contact(Some(&format!("a{longest}")), "contact_email");
+    assert!(
+        matches!(&refused, Err(crate::error::ApiError::BadRequest(m))
+            if m.contains(&super::ACME_CONTACT_MAX_LEN.to_string())),
+        "{refused:?}"
+    );
 }
 
 /// Inline DNS-01 credentials become a provider renewal can use: the

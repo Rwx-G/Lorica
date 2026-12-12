@@ -24,6 +24,8 @@
 
 pub mod channels;
 pub mod coalesce;
+pub mod deliveries;
+pub mod digest;
 pub mod events;
 pub mod metrics;
 
@@ -37,8 +39,9 @@ pub use events::AlertEvent;
 use events::AlertType;
 
 /// How often a dispatcher task asks its [`AlertSender`] for the
-/// coalesced summaries that are due: a fraction of the coalescing
-/// window, so a summary is never late by more than that fraction.
+/// coalesced summaries and the digests that are due: a fraction of the
+/// coalescing window, so a summary is never late by more than that
+/// fraction.
 pub const COALESCE_FLUSH_INTERVAL: Duration =
     Duration::from_secs(coalesce::WAF_ALERT_WINDOW.as_secs() / 4);
 
@@ -52,20 +55,38 @@ pub struct DeliveryRecord {
 }
 
 /// The state an [`AlertSender`] shares with the task that dispatches
-/// its events: the `waf_alert` coalescer (see [`coalesce`]) and the
-/// delivery ledger. Holding it does not keep the broadcast open, so a
-/// dispatcher task still ends when the last sender is dropped.
+/// its events: the `waf_alert` coalescer (see [`coalesce`]), the
+/// certificate alert digester (see [`digest`]) and the delivery ledger.
+/// Holding it does not keep the broadcast open, so a dispatcher task
+/// still ends when the last sender is dropped.
 #[derive(Clone, Default)]
 pub struct AlertLedger {
     coalescer: Arc<parking_lot::Mutex<coalesce::WafAlertCoalescer>>,
+    digester: Arc<parking_lot::Mutex<digest::AlertDigester>>,
     deliveries: Arc<parking_lot::Mutex<HashMap<&'static str, DeliveryRecord>>>,
 }
 
 impl AlertLedger {
-    /// The coalesced summaries that are due, to dispatch directly.
-    /// Called by the dispatcher task every [`COALESCE_FLUSH_INTERVAL`].
+    /// The coalesced summaries and the digests that are due, to
+    /// dispatch directly. Called by the dispatcher task every
+    /// [`COALESCE_FLUSH_INTERVAL`].
     pub fn due_summaries(&self) -> Vec<AlertEvent> {
-        self.coalescer.lock().flush(Instant::now())
+        self.due_summaries_at(Instant::now())
+    }
+
+    /// [`Self::due_summaries`] as of `now`.
+    pub fn due_summaries_at(&self, now: Instant) -> Vec<AlertEvent> {
+        let mut due = self.coalescer.lock().flush(now);
+        due.extend(self.digester.lock().flush(now));
+        due
+    }
+
+    /// The digests of every certificate alert held, due or not, to
+    /// dispatch before the process exits; from then on no certificate
+    /// alert is held (see [`digest`]). Called once, when the process's
+    /// shutdown begins.
+    pub fn close_digests(&self) -> Vec<AlertEvent> {
+        self.digester.lock().close()
     }
 
     /// Record what the dispatch of an event of `alert_type` achieved.
@@ -121,12 +142,29 @@ impl AlertSender {
     /// Never blocks and never returns an error: if no receivers are
     /// subscribed (or the channel is closed), the event is silently dropped.
     /// A `waf_alert` goes through the coalescer first and may be folded
-    /// into a later summary instead (see [`coalesce`]).
+    /// into a later summary instead (see [`coalesce`]); a certificate
+    /// alert past its share of the rate limit is held for a later digest
+    /// (see [`digest`]).
     pub fn send(&self, event: AlertEvent) {
-        let admitted = self.ledger.coalescer.lock().admit(event, Instant::now());
-        if let Some(event) = admitted {
+        let now = Instant::now();
+        let Some(event) = self.ledger.coalescer.lock().admit(event, now) else {
+            return;
+        };
+        if let Some(event) = self.ledger.digester.lock().admit(event, now) {
             let _ = self.tx.send(event);
         }
+    }
+
+    /// Hold the certificate alerts to the rate limit of `dispatcher`, the
+    /// one this sender's events are dispatched through. Until then they
+    /// are held to [`RateLimitConfig::default`].
+    pub fn follow_rate_limit_of(&self, dispatcher: &NotifyDispatcher) {
+        self.ledger.digester.lock().follow(dispatcher.rate_limit());
+    }
+
+    /// The rate limit the certificate alerts are held to.
+    pub fn digest_rate_limit(&self) -> RateLimitConfig {
+        self.ledger.digester.lock().rate_limit().clone()
     }
 
     /// The state shared with the dispatcher task.
@@ -246,6 +284,93 @@ mod tests {
             AlertType::LogStoreUnavailable,
             "the flood did not crowd the broadcast"
         );
+    }
+
+    /// A listener on loopback that answers every request `200 OK`, on a
+    /// thread of its own.
+    fn always_ok() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = listener.local_addr().expect("test setup: addr").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut scratch = [0u8; 8192];
+                let _ = stream.read(&mut scratch);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        port
+    }
+
+    /// A sweep's burst of certificate alerts, through the sender and the
+    /// dispatcher the way the dispatcher task runs them: every event is
+    /// either sent on its own or counted in the digest, and the channel's
+    /// rate limiter refuses none of them.
+    #[tokio::test]
+    async fn a_certificate_burst_reaches_the_channel_without_the_limiter_refusing_any() {
+        let mut dispatcher = NotifyDispatcher::new();
+        dispatcher.add_webhook_channel(
+            "burst".into(),
+            channels::WebhookConfig {
+                url: format!("http://127.0.0.1:{}/hook", always_ok()),
+                auth_header: None,
+            },
+            vec![],
+            true,
+        );
+        let sender = AlertSender::new(1024);
+        sender.follow_rate_limit_of(&dispatcher);
+        let mut rx = sender.subscribe();
+        let rate = dispatcher.rate_limit().clone();
+        let burst = rate.max_per_window * 10;
+        for n in 0..burst {
+            sender.send(
+                AlertEvent::new(AlertType::CertIssuanceFailed, format!("renewal {n} failed"))
+                    .with_detail("cert_id", format!("c{n}")),
+            );
+        }
+        let mut sent_alone = 0;
+        while let Ok(event) = rx.try_recv() {
+            let outcome = dispatcher.dispatch(&event).await;
+            assert_eq!(outcome.delivered, 1, "{}", event.summary);
+            sent_alone += 1;
+        }
+        assert_eq!(
+            sent_alone,
+            digest::at_once_per_window(&rate),
+            "what leaves before the digest"
+        );
+        assert!(
+            sender.ledger().due_summaries().is_empty(),
+            "nothing more leaves before the window has passed"
+        );
+
+        let digests = sender
+            .ledger()
+            .due_summaries_at(Instant::now() + rate.window);
+        assert_eq!(digests.len(), 1);
+        let outcome = dispatcher.dispatch(&digests[0]).await;
+        assert_eq!(outcome.delivered, 1, "the digest is not refused");
+        assert_eq!(dispatcher.suppressed_count(), 0);
+        assert_eq!(
+            digests[0].details.get(coalesce::EVENTS_DETAIL),
+            Some(&(burst - sent_alone).to_string()),
+            "what was not sent alone is counted in the digest"
+        );
+    }
+
+    #[test]
+    fn a_sender_follows_the_rate_limit_of_its_dispatcher() {
+        let sender = AlertSender::new(4);
+        assert_eq!(sender.digest_rate_limit(), RateLimitConfig::default());
+        let dispatcher = NotifyDispatcher::with_rate_limit(RateLimitConfig {
+            max_per_window: 4,
+            window: Duration::from_secs(30),
+        });
+        sender.follow_rate_limit_of(&dispatcher);
+        assert_eq!(&sender.digest_rate_limit(), dispatcher.rate_limit());
     }
 
     #[tokio::test]

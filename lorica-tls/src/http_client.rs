@@ -64,8 +64,32 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-/// A `reqwest` client builder that verifies with `tls`: where every
-/// asynchronous client of the workspace starts.
+static USER_AGENT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Name the product on the outbound requests of this process: the
+/// `User-Agent` every client built by [`client_builder`] or
+/// [`blocking_client_builder`] from now on sends, unless a request sets
+/// its own (a proxied request forwarding its client's). Set once, by the
+/// binary, before it builds any client; a later call changes nothing.
+///
+/// reqwest sends no `User-Agent` of its own, so a proxy or a firewall in
+/// front of the node could not tell this traffic apart (issue #74). The
+/// value is the binary's because this crate is a fork pinned at its own
+/// version and cannot know the product's.
+pub fn set_user_agent(value: &'static str) {
+    let _ = USER_AGENT.set(value);
+}
+
+/// The value [`set_user_agent`] installed, `None` before it ran: for an
+/// outbound client that cannot start from [`client_builder`] (the ACME
+/// library takes a hyper client) and must name the product itself.
+pub fn user_agent() -> Option<&'static str> {
+    USER_AGENT.get().copied()
+}
+
+/// A `reqwest` client builder that verifies with `tls` and names the
+/// product ([`set_user_agent`]): where every asynchronous client of the
+/// workspace starts.
 ///
 /// reqwest never rewrites a preconfigured configuration, so what the
 /// builder is given here (roots, provider, ALPN) is what the client
@@ -76,7 +100,11 @@ pub fn client_builder(tls: ClientConfig) -> reqwest::ClientBuilder {
         reason = "the one constructor the workspace ban leaves open: it carries the TLS policy"
     )]
     let builder: reqwest::ClientBuilder = reqwest::Client::builder();
-    builder.tls_backend_preconfigured(tls)
+    let builder = builder.tls_backend_preconfigured(tls);
+    match user_agent() {
+        Some(value) => builder.user_agent(value),
+        None => builder,
+    }
 }
 
 /// [`client_builder`] for a blocking client, behind this crate's
@@ -88,7 +116,11 @@ pub fn blocking_client_builder(tls: ClientConfig) -> reqwest::blocking::ClientBu
         reason = "the one constructor the workspace ban leaves open: it carries the TLS policy"
     )]
     let builder: reqwest::blocking::ClientBuilder = reqwest::blocking::Client::builder();
-    builder.tls_backend_preconfigured(tls)
+    let builder = builder.tls_backend_preconfigured(tls);
+    match user_agent() {
+        Some(value) => builder.user_agent(value),
+        None => builder,
+    }
 }
 
 /// The webpki bundle and the platform store.

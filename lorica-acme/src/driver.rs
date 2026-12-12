@@ -24,16 +24,25 @@
 //! Every request to the CA goes through one HTTP client, which
 //! verifies the directory with the shared outbound TLS policy
 //! (`lorica_tls::http_client::public`) rather than with instant-acme's
-//! own client.
+//! own client, and names the product as every other outbound client
+//! does (`lorica_tls::http_client::user_agent`), followed by the ACME
+//! library. Each request, its answer's body included, fails past
+//! [`ACME_REQUEST_TIMEOUT`].
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
 
 use bytes::Bytes;
+use http::header::{HeaderValue, USER_AGENT};
+use http::Request;
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::rt::TokioExecutor;
 use instant_acme::{
-    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper, ChallengeType,
-    Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountBuilder, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse,
+    ChallengeType, HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
 };
 use lorica_tls::ClientConfig;
 use tracing::info;
@@ -115,9 +124,8 @@ fn generate_csr(domains: &[String]) -> Result<(Vec<u8>, String), AcmeError> {
 /// The connector is assembled from its parts rather than through
 /// `HttpsConnectorBuilder`, which panics on a configuration that already
 /// carries ALPN and then rewrites it; the policy's `http/1.1` offer
-/// reaches the wire as the policy wrote it. No timeout and no user agent
-/// are set here, as with instant-acme's own client: instant-acme names
-/// itself on every request.
+/// reaches the wire as the policy wrote it. [`Bounded`] sets the
+/// timeout and [`ProductNamed`] the user agent.
 fn policy_http_client(
     tls: ClientConfig,
 ) -> HyperClient<HttpsConnector<HttpConnector>, BodyWrapper<Bytes>> {
@@ -129,6 +137,112 @@ fn policy_http_client(
     HyperClient::builder(TokioExecutor::new()).build(https)
 }
 
+/// An ACME HTTP client whose every request names the product first, with
+/// the `User-Agent` the binary installed for all outbound traffic
+/// (`lorica_tls::http_client::user_agent`), so an egress proxy that lets
+/// `Lorica/<major>.<minor>` through by name lets the CA through too.
+///
+/// instant-acme writes its own product token (`instant-acme/<version>`)
+/// on each request it builds, past whatever client it is handed. It is
+/// kept after Lorica's, as RFC 8555 section 6.1 asks an ACME client to
+/// name its software and the HTTP client under it; the version is the
+/// one the library itself sends, so it cannot go stale. Before the
+/// binary installed a value (a library test), the request is left as
+/// instant-acme built it.
+struct ProductNamed<C> {
+    inner: C,
+    product: Option<HeaderValue>,
+}
+
+impl<C: HttpClient> HttpClient for ProductNamed<C> {
+    fn request(
+        &self,
+        mut request: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        if let Some(product) = &self.product {
+            let named = match request.headers().get(USER_AGENT) {
+                Some(library) => {
+                    let mut both = product.as_bytes().to_vec();
+                    both.push(b' ');
+                    both.extend_from_slice(library.as_bytes());
+                    HeaderValue::from_bytes(&both).unwrap_or_else(|_| product.clone())
+                }
+                None => product.clone(),
+            };
+            request.headers_mut().insert(USER_AGENT, named);
+        }
+        self.inner.request(request)
+    }
+}
+
+/// How long one request to the CA may take, from the connection to the
+/// last byte of its answer, before it fails.
+///
+/// A request to an ACME server is a small JSON exchange or the download
+/// of a certificate chain of a few kilobytes. Let's Encrypt answers each
+/// in well under a second, finalization included, since it answers
+/// `processing` and the order is then polled. Thirty seconds leaves a
+/// slow or distant CA ample room. Neither hyper nor instant-acme bounds a
+/// request, so a CA that accepted the connection and never answered
+/// held the renewal pass, and the certificate's in-flight mark, for
+/// good: no other certificate of the pass renewed, and a manual renewal
+/// of it was refused as already running.
+pub const ACME_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An ACME HTTP client whose every request, its answer's body included,
+/// fails once `timeout` has passed. The body is read here, within the
+/// bound, and handed on whole: instant-acme reads it later, past any
+/// timeout around the request alone.
+struct Bounded<C> {
+    inner: C,
+    timeout: Duration,
+}
+
+impl<C: HttpClient> HttpClient for Bounded<C> {
+    fn request(
+        &self,
+        request: Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let exchange = self.inner.request(request);
+        let timeout = self.timeout;
+        Box::pin(async move {
+            let whole = async move {
+                let mut response = exchange.await?;
+                let body: Bytes = response
+                    .body
+                    .into_bytes()
+                    .await
+                    .map_err(instant_acme::Error::Other)?;
+                Ok(BytesResponse {
+                    parts: response.parts,
+                    body: Box::new(body),
+                })
+            };
+            tokio::time::timeout(timeout, whole)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(instant_acme::Error::Other(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "the ACME server did not answer within {} s",
+                            timeout.as_secs_f32()
+                        ),
+                    ))))
+                })
+        })
+    }
+}
+
+/// `inner` wrapped in [`ProductNamed`] with the value installed for this
+/// process.
+fn product_named<C: HttpClient>(inner: C) -> Result<ProductNamed<C>, AcmeError> {
+    let product: Option<HeaderValue> = lorica_tls::http_client::user_agent()
+        .map(HeaderValue::from_str)
+        .transpose()
+        .map_err(|e| AcmeError::Account(format!("the ACME client's User-Agent: {e}")))?;
+    Ok(ProductNamed { inner, product })
+}
+
 /// An account builder on [`policy_http_client`] with the public trust
 /// (`lorica_tls::http_client::public`): the webpki bundle plus the
 /// platform store, which is where `SSL_CERT_FILE` points a private ACME
@@ -136,9 +250,10 @@ fn policy_http_client(
 fn account_builder() -> Result<AccountBuilder, AcmeError> {
     let tls: ClientConfig = lorica_tls::http_client::public()
         .map_err(|e| AcmeError::Account(format!("the ACME client's trust store: {e}")))?;
-    Ok(Account::builder_with_http(Box::new(policy_http_client(
-        tls,
-    ))))
+    Ok(Account::builder_with_http(Box::new(Bounded {
+        inner: product_named(policy_http_client(tls))?,
+        timeout: ACME_REQUEST_TIMEOUT,
+    })))
 }
 
 /// Build (or load) an ACME account against the directory in `config`.
@@ -724,6 +839,125 @@ mod tests {
         assert!(matches!(err, AcmeError::DnsChallenge(_)), "{err}");
         assert_eq!(*challenger.created.lock(), ["example.com"]);
         assert_eq!(*challenger.deleted.lock(), ["example.com"]);
+    }
+
+    /// The `User-Agent` values of every request `ca` received, with the
+    /// paths asked, checking the walk reached the order.
+    async fn user_agents_sent(ca: &MockServer) -> Vec<(String, Vec<Vec<u8>>)> {
+        let requests = ca.received_requests().await.expect("recording is on");
+        let paths: Vec<&str> = requests.iter().map(|r| r.url.path()).collect();
+        for wanted in ["/directory", "/nonce", "/account", "/order"] {
+            assert!(paths.contains(&wanted), "{wanted} never asked: {paths:?}");
+        }
+        requests
+            .iter()
+            .map(|request| {
+                let sent = request
+                    .headers
+                    .get_all(USER_AGENT)
+                    .iter()
+                    .map(|value| value.as_bytes().to_vec())
+                    .collect();
+                (format!("{} {}", request.method, request.url), sent)
+            })
+            .collect()
+    }
+
+    /// Opens an account and an order on a fresh mock CA through `http`,
+    /// the way the issuance paths do.
+    async fn walk_to_an_order<C: HttpClient>(http: C) -> MockServer {
+        let ca = mock_ca(&["example.com"]).await;
+        let (account, _) = Account::builder_with_http(Box::new(http))
+            .create(
+                &NewAccount {
+                    contact: &[],
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                format!("{}/directory", ca.uri()),
+                None,
+            )
+            .await
+            .expect("account");
+        account
+            .new_order(&NewOrder::new(&[Identifier::Dns("example.com".into())]))
+            .await
+            .expect("order");
+        ca
+    }
+
+    fn plain_http() -> HyperClient<HttpConnector, BodyWrapper<Bytes>> {
+        HyperClient::builder(TokioExecutor::new()).build(HttpConnector::new())
+    }
+
+    /// Every request the ACME client sends, from the directory read to the
+    /// order, carries one `User-Agent`: the product's, then the product
+    /// token instant-acme itself sends (RFC 8555 section 6.1).
+    #[tokio::test]
+    async fn every_acme_request_names_the_product_then_the_library() {
+        let library_ca = walk_to_an_order(plain_http()).await;
+        let library = user_agents_sent(&library_ca)
+            .await
+            .into_iter()
+            .next()
+            .and_then(|(_, sent)| sent.into_iter().next())
+            .map(|value| String::from_utf8(value).expect("ASCII"))
+            .expect("instant-acme names itself");
+        assert!(library.starts_with("instant-acme/"), "{library}");
+
+        lorica_tls::http_client::set_user_agent("Lorica/0.0.0-acme-test");
+        let product = lorica_tls::http_client::user_agent().expect("installed above");
+        let ca = walk_to_an_order(product_named(plain_http()).expect("a valid header value")).await;
+        let expected = format!("{product} {library}");
+        for (request, sent) in user_agents_sent(&ca).await {
+            assert_eq!(sent, [expected.as_bytes()], "{request}");
+        }
+    }
+
+    /// A CA that accepts the connection and does not answer fails the
+    /// request once the bound has passed, where it held the renewal pass
+    /// for good.
+    #[tokio::test]
+    async fn a_ca_that_does_not_answer_fails_the_request_at_the_bound() {
+        let ca = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/directory"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&ca)
+            .await;
+        let bound = Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let refused = Account::builder_with_http(Box::new(Bounded {
+            inner: plain_http(),
+            timeout: bound,
+        }))
+        .create(
+            &NewAccount {
+                contact: &[],
+                terms_of_service_agreed: true,
+                only_return_existing: false,
+            },
+            format!("{}/directory", ca.uri()),
+            None,
+        )
+        .await;
+        let err = refused.err().expect("no answer, no account");
+        assert!(err.to_string().contains("did not answer"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "failed at the bound"
+        );
+    }
+
+    /// The bound does not change what reaches instant-acme: a whole
+    /// exchange through it opens an account and an order.
+    #[tokio::test]
+    async fn a_bounded_client_walks_to_an_order() {
+        walk_to_an_order(Bounded {
+            inner: plain_http(),
+            timeout: ACME_REQUEST_TIMEOUT,
+        })
+        .await;
     }
 
     #[test]

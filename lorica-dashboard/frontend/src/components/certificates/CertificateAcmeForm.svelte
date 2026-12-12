@@ -13,6 +13,7 @@
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import Modal from '../Modal.svelte';
+  import { isStagingIssuer } from './acme-staging';
 
   let {
     dnsProviders,
@@ -40,8 +41,9 @@
   // the certificate's names, fixed at mount.
   let acmeMode: 'http01' | 'dns01' | 'dns01-manual' = $state(untrack(() => (renewing ? 'dns01-manual' : 'http01')));
   let acmeDomain = $state(untrack(() => (renewing ? renewalNames(renewing) : '')));
-  const acmeStagingDefault = untrack(() => renewing?.issuer.includes('STAGING') ?? false);
-  let acmeEmail = $state('');
+  const acmeStagingDefault = untrack(() => (renewing ? isStagingIssuer(renewing.issuer) : false));
+  // A renewal orders with the contact the certificate was issued with.
+  let acmeEmail = $state(untrack(() => renewing?.acme_contact_email ?? ''));
   let acmeStaging = $state(acmeStagingDefault);
   let acmeDnsProvider = $state('cloudflare');
   let acmeDnsProviderId = $state('');

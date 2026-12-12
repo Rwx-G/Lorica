@@ -205,18 +205,82 @@ pub async fn rebuild_merged_crawlers(store: &Arc<Mutex<ConfigStore>>) {
 /// (audit M-18 - was previously skipping this sequence, so a
 /// fallback-from-two-phase reload left GeoIP / OTel / ASN / bot-secret
 /// state frozen even though the proxy config swap completed).
+///
+/// The members are [`ReloadMember::ALL`], applied in that order. A
+/// process boot that cannot run the whole bundle (a worker's, see
+/// `startup::worker`) decides per member how it installs it, so a new
+/// member does not compile until each boot has made that decision.
 pub async fn apply_per_process_reload_state(store: &Arc<Mutex<ConfigStore>>) {
-    apply_log_level_from_store(store).await;
-    apply_otel_settings_from_store(store).await;
-    apply_geoip_settings_from_store(store).await;
-    apply_asn_settings_from_store(store).await;
-    apply_bot_secret_from_store(store).await;
-    rebuild_merged_crawlers(store).await;
-    apply_log_sinks_from_store(store).await;
-    apply_automation_allowlist_from_store(store).await;
-    apply_route_sla_configs_from_store(store).await;
-    apply_stream_sla_configs_from_store(store).await;
-    apply_waf_state_from_store(store).await;
+    for member in ReloadMember::ALL {
+        member.apply(store).await;
+    }
+}
+
+/// Declares [`ReloadMember`] and its `ALL` from one list, so a variant
+/// cannot exist without being applied by the bundle.
+macro_rules! reload_members {
+    ($($(#[$doc:meta])* $variant:ident,)+) => {
+        /// One piece of per-process state derived from the store,
+        /// re-applied by [`apply_per_process_reload_state`] on every
+        /// reload.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum ReloadMember {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl ReloadMember {
+            /// Every member, in the order the bundle applies them.
+            pub const ALL: &'static [ReloadMember] = &[$(ReloadMember::$variant,)+];
+        }
+    };
+}
+
+reload_members! {
+    /// `GlobalSettings.log_level` on this process's log filter.
+    LogLevel,
+    /// The OTel exporter.
+    Otel,
+    /// The GeoIP database and its updater task.
+    GeoIp,
+    /// The ASN database and its updater task.
+    Asn,
+    /// The bot-protection HMAC secret.
+    BotSecret,
+    /// The merged AI-crawler registry.
+    MergedCrawlers,
+    /// The log-export sinks.
+    LogSinks,
+    /// The automation listener's source allowlist.
+    AutomationAllowlist,
+    /// The registered route SLA collector's targets.
+    RouteSlaConfigs,
+    /// The registered stream SLA collector's targets.
+    StreamSlaConfigs,
+    /// The registered WAF engine's rule toggles, custom rules and
+    /// blocklist flag, and the blocklist source and interval the
+    /// refresh task follows.
+    WafState,
+}
+
+impl ReloadMember {
+    /// Re-derive this member from the store and install it in this
+    /// process. Idempotent: each member dedups against what it last
+    /// installed.
+    pub async fn apply(self, store: &Arc<Mutex<ConfigStore>>) {
+        match self {
+            ReloadMember::LogLevel => apply_log_level_from_store(store).await,
+            ReloadMember::Otel => apply_otel_settings_from_store(store).await,
+            ReloadMember::GeoIp => apply_geoip_settings_from_store(store).await,
+            ReloadMember::Asn => apply_asn_settings_from_store(store).await,
+            ReloadMember::BotSecret => apply_bot_secret_from_store(store).await,
+            ReloadMember::MergedCrawlers => rebuild_merged_crawlers(store).await,
+            ReloadMember::LogSinks => apply_log_sinks_from_store(store).await,
+            ReloadMember::AutomationAllowlist => apply_automation_allowlist_from_store(store).await,
+            ReloadMember::RouteSlaConfigs => apply_route_sla_configs_from_store(store).await,
+            ReloadMember::StreamSlaConfigs => apply_stream_sla_configs_from_store(store).await,
+            ReloadMember::WafState => apply_waf_state_from_store(store).await,
+        }
+    }
 }
 
 /// The WAF engine of this process, registered by its startup
@@ -236,23 +300,105 @@ pub fn register_waf_engine(engine: Arc<lorica_waf::WafEngine>) {
     let _ = WAF_ENGINE.set(engine);
 }
 
-/// Bring the registered WAF engine in line with the store, and fetch
-/// the IP blocklist when the store just turned it on (the list itself
-/// is not in the store). A no-op in a process that registered none.
+/// Set in a worker: the supervisor fetches the IP blocklist and sends
+/// it ([`crate::blocklist_share`]), so a reload here never fetches it.
+static BLOCKLIST_FROM_SUPERVISOR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Mark this process as one that receives the IP blocklist from its
+/// supervisor rather than fetching it: a worker, before it registers its
+/// WAF engine. Its reloads then apply the blocklist's flag and leave the
+/// list to the supervisor.
+pub fn take_blocklist_from_supervisor() {
+    let _ = BLOCKLIST_FROM_SUPERVISOR.set(());
+}
+
+/// The IP blocklist source this process's refresh task follows,
+/// published by every reload ([`apply_waf_state_from_store`]).
+static BLOCKLIST_SOURCE: std::sync::OnceLock<
+    tokio::sync::watch::Sender<lorica_api::waf::BlocklistSource>,
+> = std::sync::OnceLock::new();
+
+/// The IP blocklist source this process fetches from, as a channel each
+/// reload publishes a new one on, for
+/// [`lorica_api::waf::spawn_blocklist_refresh`]. Its first value is the
+/// source `store` holds now, or the one an earlier call or reload
+/// published.
+///
+/// Issue #74: an operator's change of source or interval reaches the
+/// refresh task this way, without a restart.
+pub async fn follow_blocklist_source(
+    store: &Arc<Mutex<ConfigStore>>,
+) -> tokio::sync::watch::Receiver<lorica_api::waf::BlocklistSource> {
+    let stored = lorica_api::waf::BlocklistSource::stored(&*store.lock().await);
+    BLOCKLIST_SOURCE
+        .get_or_init(|| tokio::sync::watch::channel(stored).0)
+        .subscribe()
+}
+
+/// Publish the source `applied` read from the store on `publisher`, and
+/// say which source the reload must fetch now, if any: the stored one
+/// when the store just turned the blocklist on, or when the URL or the
+/// networks the list must leave out moved while it is on: the list in
+/// place came from somewhere the operator no longer points at, or still
+/// holds a proxy the operator just declared trusted. An interval change
+/// only reschedules.
+fn blocklist_source_to_fetch(
+    applied: &lorica_api::waf::WafStateApplied,
+    publisher: &tokio::sync::watch::Sender<lorica_api::waf::BlocklistSource>,
+    blocklist_enabled: bool,
+) -> Option<lorica_api::waf::BlocklistSource> {
+    let source = applied.blocklist_source.clone()?;
+    let mut list_moved = false;
+    publisher.send_if_modified(|current| {
+        if *current == source {
+            return false;
+        }
+        list_moved = current.origin() != source.origin();
+        *current = source.clone();
+        true
+    });
+    (applied.blocklist_turned_on || (list_moved && blocklist_enabled)).then_some(source)
+}
+
+/// Bring the registered WAF engine in line with the store, publish the
+/// blocklist source to the refresh task, and fetch the IP blocklist
+/// when the store just turned it on or moved its source (the list
+/// itself is not in the store). A no-op in a process that registered
+/// no engine; a worker applies the flag and leaves the list to its
+/// supervisor ([`take_blocklist_from_supervisor`]).
 async fn apply_waf_state_from_store(store: &Arc<Mutex<ConfigStore>>) {
     let Some(engine) = WAF_ENGINE.get() else {
         return;
     };
     let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, engine);
-    if applied.blocklist_turned_on {
-        let engine = Arc::clone(engine);
-        tokio::spawn(async move {
-            match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
-                Ok(count) => info!(count, "IP blocklist turned on; list loaded"),
-                Err(e) => warn!(error = %e, "IP blocklist turned on; initial load failed"),
-            }
-        });
+    if BLOCKLIST_FROM_SUPERVISOR.get().is_some() {
+        return;
     }
+    let Some(source) = applied.blocklist_source.clone() else {
+        return;
+    };
+    let publisher = BLOCKLIST_SOURCE.get_or_init(|| tokio::sync::watch::channel(source).0);
+    let Some(source) =
+        blocklist_source_to_fetch(&applied, publisher, engine.ip_blocklist().is_enabled())
+    else {
+        return;
+    };
+    let engine = Arc::clone(engine);
+    tokio::spawn(async move {
+        match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist(), &source).await {
+            Ok(lorica_waf::ip_blocklist::LoadOutcome::Loaded(count)) => {
+                info!(count, "IP blocklist loaded from its source")
+            }
+            Ok(lorica_waf::ip_blocklist::LoadOutcome::Superseded) => {
+                info!("IP blocklist load superseded by a later change of state or source")
+            }
+            Err(e) => warn!(
+                class = e.class(),
+                error = %e,
+                "IP blocklist load failed, keeping the previous list"
+            ),
+        }
+    });
 }
 
 /// The route SLA collector of this process, registered by a worker's
@@ -601,29 +747,63 @@ pub(crate) async fn apply_asn_settings_from_store(store: &Arc<Mutex<ConfigStore>
     );
 }
 
+/// What a process does when the bot HMAC secret it finds in the store
+/// is missing or malformed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotSecretRole {
+    /// Generate a secret, store it and install it: the supervisor, which
+    /// settles the secret before it forks the workers and before it asks
+    /// them to reload, and the single process.
+    Settles,
+    /// Keep the secret already installed and store nothing: a worker.
+    /// Every worker reads the one row, so the secret they install is the
+    /// same; a worker storing a secret of its own would leave its
+    /// siblings on another, and a challenge solved on one worker would be
+    /// refused by the next until a later reload.
+    ReadsStored,
+}
+
+/// The role this process declared through [`declare_bot_secret_role`].
+static BOT_SECRET_ROLE: std::sync::OnceLock<BotSecretRole> = std::sync::OnceLock::new();
+
+/// Declare how this process treats a missing or malformed stored bot
+/// secret. A process that declares nothing is [`BotSecretRole::Settles`];
+/// a worker declares [`BotSecretRole::ReadsStored`] before its first
+/// configuration load. A second call keeps the first.
+pub fn declare_bot_secret_role(role: BotSecretRole) {
+    let _ = BOT_SECRET_ROLE.set(role);
+}
+
+/// The reload-bundle member for the bot secret: [`apply_bot_secret`]
+/// with the role this process declared.
+pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>) {
+    let role = BOT_SECRET_ROLE
+        .get()
+        .copied()
+        .unwrap_or(BotSecretRole::Settles);
+    apply_bot_secret(store, role).await;
+}
+
 /// Re-apply the bot-protection HMAC secret stored in
 /// `GlobalSettings.bot_hmac_secret_hex` to the live process
 /// (v1.4.0 Epic 3). Called from every `reload_proxy_config*` so a
 /// cert-renewal-triggered `rotate_bot_hmac_secret` persistence
 /// takes effect without a proxy restart.
 ///
-/// First-boot contract: if the persisted hex is empty (fresh
-/// install before the bot-protection feature has ever been
-/// enabled), this helper generates a random 32-byte secret, writes
-/// it back to the DB, and installs it in memory. Subsequent
-/// reloads read the same hex and install it (idempotent - dedup is
-/// by value, not by "already run once").
+/// When the stored hex is empty (a fresh install) or malformed (a
+/// hand-edited row, an imported configuration that cleared it), a
+/// process that [`BotSecretRole::Settles`] generates a random 32-byte
+/// secret, writes it back and installs it. Cookies signed with the
+/// previous bytes stop validating, an accepted degradation for a
+/// cleared or corrupt row. A [`BotSecretRole::ReadsStored`] process
+/// warns and keeps what it has installed. Reloads that find a valid
+/// row install it (idempotent - dedup is by value, not by "already run
+/// once").
 ///
-/// Failure modes:
-/// - Hex in the DB is malformed / wrong length: `warn!`, generate a
-///   fresh one, overwrite. A hand-edited bad row cannot leave the
-///   secret slot empty. Outstanding cookies signed with the
-///   previous (good) bytes stop validating - acceptable degradation
-///   for a corrupt config.
-/// - DB write failure: `warn!`, leave the in-memory slot alone.
-///   The process serves traffic with whatever secret is installed
-///   (or without bot-protection until the next reload succeeds).
-pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>) {
+/// A store read or write failure: `warn!`, leave the in-memory slot
+/// alone. The process serves traffic with whatever secret is installed
+/// (or without bot-protection until the next reload succeeds).
+pub async fn apply_bot_secret(store: &Arc<Mutex<ConfigStore>>, role: BotSecretRole) {
     use std::sync::OnceLock;
 
     static LAST_APPLIED: OnceLock<parking_lot::Mutex<Option<[u8; 32]>>> = OnceLock::new();
@@ -644,6 +824,13 @@ pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>)
     // generate a fresh secret and schedule it for persistence.
     let (bytes, persist_back) = match parse_bot_secret_hex(&settings.bot_hmac_secret_hex) {
         Some(b) => (b, false),
+        None if role == BotSecretRole::ReadsStored => {
+            warn!(
+                "bot_hmac_secret_hex in DB is missing or malformed; keeping the installed secret until the supervisor stores one"
+            );
+            lorica_api::metrics::inc_resolver_apply_failed("bot_secret");
+            return;
+        }
         None => {
             if !settings.bot_hmac_secret_hex.trim().is_empty() {
                 warn!(
@@ -1242,14 +1429,12 @@ async fn build_proxy_config_inner(
         .map(|s| s.downstream_idle_timeout_s)
         .filter(|s| *s > 0)
         .unwrap_or(lorica_config::models::DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S);
-    let waf_ban_threshold = settings
-        .as_ref()
-        .map(|s| s.waf_ban_threshold.max(0) as u32)
-        .unwrap_or(5);
-    let waf_ban_duration_s = settings
-        .as_ref()
-        .map(|s| s.waf_ban_duration_s.max(0) as u32)
-        .unwrap_or(3600);
+    // An unreadable settings row falls back to the model's defaults, the
+    // values a fresh install stores, so the ban policy cannot differ from
+    // the one the dashboard shows for an untouched node.
+    let ban_settings = settings.clone().unwrap_or_default();
+    let waf_ban_threshold = ban_settings.waf_ban_threshold.max(0) as u32;
+    let waf_ban_duration_s = ban_settings.waf_ban_duration_s.max(0) as u32;
     let trusted_proxies = settings
         .as_ref()
         .map(|s| s.trusted_proxies.clone())
@@ -1776,7 +1961,60 @@ mod log_sinks_transition_tests {
 
 #[cfg(test)]
 mod bot_secret_hex_tests {
-    use super::{encode_bot_secret_hex, parse_bot_secret_hex};
+    use super::{
+        apply_bot_secret, encode_bot_secret_hex, parse_bot_secret_hex, BotSecretRole, ConfigStore,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    async fn store_holding(hex: &str) -> Arc<Mutex<ConfigStore>> {
+        let store = ConfigStore::open_in_memory().expect("test setup: config store");
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.bot_hmac_secret_hex = hex.to_string();
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: store the hex");
+        Arc::new(Mutex::new(store))
+    }
+
+    async fn stored_hex(store: &Mutex<ConfigStore>) -> String {
+        store
+            .lock()
+            .await
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex
+    }
+
+    /// A worker that finds the row cleared (an import) or garbled stores
+    /// nothing: only the supervisor writes the secret every worker reads.
+    #[tokio::test]
+    async fn a_worker_never_stores_a_secret_of_its_own() {
+        for hex in ["", "not-hex"] {
+            let store = store_holding(hex).await;
+            apply_bot_secret(&store, BotSecretRole::ReadsStored).await;
+            assert_eq!(stored_hex(&store).await, hex, "{hex:?}");
+        }
+    }
+
+    /// The settling process replaces a cleared or garbled row with a
+    /// valid secret, and keeps a valid one as it is.
+    #[tokio::test]
+    async fn the_settling_process_stores_a_secret_when_the_row_has_none() {
+        for hex in ["", "not-hex"] {
+            let store = store_holding(hex).await;
+            apply_bot_secret(&store, BotSecretRole::Settles).await;
+            let settled = stored_hex(&store).await;
+            assert!(
+                parse_bot_secret_hex(&settled).is_some(),
+                "{hex:?}: {settled:?}"
+            );
+        }
+        let valid = encode_bot_secret_hex(&[0x5a; 32]);
+        let store = store_holding(&valid).await;
+        apply_bot_secret(&store, BotSecretRole::Settles).await;
+        assert_eq!(stored_hex(&store).await, valid);
+    }
 
     #[test]
     fn round_trip_preserves_bytes() {
@@ -1889,6 +2127,7 @@ mod environment_certificate_tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -2269,6 +2508,123 @@ mod mtls_drift_tests {
             .await
             .expect("the snapshot builds");
         assert!(prepared.mtls_fingerprint_drift.is_some());
+    }
+}
+
+#[cfg(test)]
+mod blocklist_source_tests {
+    //! Issue #74: what a reload does with the blocklist source it reads.
+
+    use lorica_api::waf::{BlocklistSource, WafStateApplied};
+
+    use super::blocklist_source_to_fetch;
+
+    const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    fn source(url: &str, refresh_interval: std::time::Duration) -> BlocklistSource {
+        BlocklistSource {
+            url: url.to_string(),
+            refresh_interval,
+            ..BlocklistSource::from_settings(&lorica_config::models::GlobalSettings::default())
+        }
+    }
+
+    fn read(url: &str, refresh_interval: std::time::Duration, turned_on: bool) -> WafStateApplied {
+        WafStateApplied {
+            blocklist_turned_on: turned_on,
+            blocklist_source: Some(source(url, refresh_interval)),
+        }
+    }
+
+    /// The URL of the source a reload would fetch.
+    fn url_to_fetch(
+        applied: &WafStateApplied,
+        publisher: &tokio::sync::watch::Sender<BlocklistSource>,
+        enabled: bool,
+    ) -> Option<String> {
+        blocklist_source_to_fetch(applied, publisher, enabled).map(|source| source.url)
+    }
+
+    #[test]
+    fn a_new_url_is_fetched_while_the_blocklist_is_on_and_an_interval_only_reschedules() {
+        let (publisher, mut follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR * 6));
+        follower.mark_unchanged();
+
+        let same = read("https://feed.example.com/v4.txt", HOUR * 6, false);
+        assert_eq!(url_to_fetch(&same, &publisher, true), None);
+        assert!(!follower.has_changed().expect("open"), "nothing moved");
+
+        let rescheduled = read("https://feed.example.com/v4.txt", HOUR, false);
+        assert_eq!(url_to_fetch(&rescheduled, &publisher, true), None);
+        assert!(
+            follower.has_changed().expect("open"),
+            "the interval reaches the task"
+        );
+        assert_eq!(follower.borrow_and_update().refresh_interval, HOUR);
+
+        let moved = read("https://mirror.example.com/v4.txt", HOUR, false);
+        assert_eq!(
+            url_to_fetch(&moved, &publisher, true).as_deref(),
+            Some("https://mirror.example.com/v4.txt"),
+            "a new URL is fetched at once"
+        );
+        assert_eq!(
+            follower.borrow_and_update().url,
+            "https://mirror.example.com/v4.txt"
+        );
+
+        let moved_while_off = read("https://other.example.com/v4.txt", HOUR, false);
+        assert_eq!(
+            url_to_fetch(&moved_while_off, &publisher, false),
+            None,
+            "a blocklist that is off fetches nothing"
+        );
+        assert_eq!(follower.borrow().url, "https://other.example.com/v4.txt");
+
+        let turned_on = read("https://other.example.com/v4.txt", HOUR, true);
+        assert_eq!(
+            url_to_fetch(&turned_on, &publisher, true).as_deref(),
+            Some("https://other.example.com/v4.txt"),
+            "turning it on fetches from the stored source"
+        );
+    }
+
+    /// A proxy declared trusted while the blocklist is on is left out at
+    /// once, not at the next refresh: the reload fetches again.
+    #[test]
+    fn a_new_trusted_proxy_is_fetched_again_while_the_blocklist_is_on() {
+        let (publisher, _follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR));
+        let settings = lorica_config::models::GlobalSettings {
+            trusted_proxies: vec!["203.0.113.0/24".into()],
+            ..Default::default()
+        };
+        let trusted = WafStateApplied {
+            blocklist_turned_on: false,
+            blocklist_source: Some(BlocklistSource {
+                url: "https://feed.example.com/v4.txt".into(),
+                refresh_interval: HOUR,
+                ..BlocklistSource::from_settings(&settings)
+            }),
+        };
+        assert_eq!(
+            url_to_fetch(&trusted, &publisher, true).as_deref(),
+            Some("https://feed.example.com/v4.txt")
+        );
+        assert_eq!(url_to_fetch(&trusted, &publisher, true), None, "once");
+    }
+
+    #[test]
+    fn unreadable_settings_publish_nothing_and_fetch_nothing() {
+        let (publisher, follower) =
+            tokio::sync::watch::channel(source("https://feed.example.com/v4.txt", HOUR));
+        let unread = WafStateApplied {
+            blocklist_turned_on: false,
+            blocklist_source: None,
+        };
+        assert_eq!(url_to_fetch(&unread, &publisher, true), None);
+        assert!(!follower.has_changed().expect("open"));
     }
 }
 

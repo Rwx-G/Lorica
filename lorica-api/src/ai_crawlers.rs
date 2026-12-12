@@ -104,7 +104,11 @@ impl From<CustomCrawler> for CustomCrawlerResponse {
     }
 }
 
-/// `GET /api/v1/ai-crawlers/custom` - list every custom crawler row.
+/// `GET /api/v1/ai-crawlers/custom` - list every custom crawler row,
+/// beside the caps a write is held to: the row count
+/// (`CUSTOM_CRAWLER_MAX_COUNT`) and the CIDRs of an `ip_ranges`
+/// verification (`CUSTOM_CRAWLER_MAX_CIDRS`), which the dashboard
+/// states rather than restates.
 pub async fn list_custom_crawlers(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -118,6 +122,7 @@ pub async fn list_custom_crawlers(
         "entries": entries,
         "built_in_count": BUILTIN_CRAWLER_DESCRIPTORS.len(),
         "max_count": CUSTOM_CRAWLER_MAX_COUNT,
+        "max_cidrs": CUSTOM_CRAWLER_MAX_CIDRS,
     })))
 }
 
@@ -133,6 +138,7 @@ pub async fn create_custom_crawler(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     validate_request(&body)?;
     let store = state.store.lock().await;
+    refuse_a_taken_name(&store, &body.name, None)?;
     let now = Utc::now();
     let entry = CustomCrawler {
         id: 0,
@@ -180,6 +186,7 @@ pub async fn update_custom_crawler(
     let mut existing = store
         .get_custom_crawler(id)?
         .ok_or_else(|| ApiError::NotFound(format!("ai_crawler_custom {id}")))?;
+    refuse_a_taken_name(&store, &body.name, Some(id))?;
     let before_row = existing.clone();
     existing.name = body.name;
     existing.user_agent_pattern = body.user_agent_pattern;
@@ -570,6 +577,29 @@ pub async fn ai_crawler_stats(
     })))
 }
 
+/// Refuse a name another custom row already carries (`own_id` is the
+/// row being updated, which may keep its own name). The table holds the
+/// name UNIQUE, but that refusal reached the caller as a bare 500. The
+/// comparison is the constraint's own, exact, so this answers 409 for
+/// precisely what the store would refuse. Called with the store lock
+/// held, so two concurrent writes cannot both pass it.
+fn refuse_a_taken_name(
+    store: &lorica_config::ConfigStore,
+    name: &str,
+    own_id: Option<i64>,
+) -> Result<(), ApiError> {
+    let taken = store
+        .list_custom_crawlers()?
+        .into_iter()
+        .any(|row| row.name == name && Some(row.id) != own_id);
+    if taken {
+        return Err(ApiError::Conflict(format!(
+            "a custom crawler named {name:?} already exists; edit that entry or pick another name"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_request(body: &CustomCrawlerRequest) -> Result<(), ApiError> {
     if body.name.trim().is_empty() {
         return Err(ApiError::BadRequest("name must not be empty".into()));
@@ -668,6 +698,15 @@ fn validate_verification(v: &CustomVerification) -> Result<(), ApiError> {
             Ok(())
         }
         CustomVerification::IpRanges { cidrs } => {
+            // An empty list verifies no address, so every request whose
+            // user agent matches would be judged spoofed and, under the
+            // default fallback, refused: a half-filled row would block
+            // the crawler it was meant to admit.
+            if cidrs.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "verification.cidrs must be non-empty for kind=ip_ranges".into(),
+                ));
+            }
             if cidrs.len() > CUSTOM_CRAWLER_MAX_CIDRS {
                 return Err(ApiError::BadRequest(format!(
                     "verification.cidrs has {} entries ; cap is {CUSTOM_CRAWLER_MAX_CIDRS} \
@@ -1051,6 +1090,77 @@ mod tests {
         assert_eq!(top[0]["action_breakdown"]["spoofed"], 1);
         assert_eq!(top[0]["action_breakdown"]["ua_only_match"], 1);
         assert_eq!(top[1]["action_breakdown"]["deny"], 2);
+    }
+
+    /// L-6: a name another custom row carries is a 409 on create and on
+    /// update, where it used to surface the UNIQUE constraint as a 500.
+    /// A row keeping its own name on update is not a clash.
+    #[tokio::test]
+    async fn a_taken_custom_crawler_name_is_refused_with_409() {
+        let (state, sessions, limiter) = crate::tests::test_state().await;
+        let admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let write = |method: &'static str, uri: String, name: &str| {
+            let body = serde_json::json!({
+                "name": name,
+                "user_agent_pattern": format!(r"\b{name}\b"),
+                "verification": { "kind": "ua_only" },
+            });
+            let (state, sessions, limiter, admin) = (
+                state.clone(),
+                sessions.clone(),
+                limiter.clone(),
+                admin.clone(),
+            );
+            async move {
+                crate::tests::send(
+                    &state,
+                    &sessions,
+                    &limiter,
+                    method,
+                    &uri,
+                    &admin,
+                    Some(body),
+                )
+                .await
+            }
+        };
+        let uri = "/api/v1/ai-crawlers/custom";
+
+        let first = write("POST", uri.into(), "AcmeBot").await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first_id = crate::tests::body_json(first).await["data"]["id"]
+            .as_i64()
+            .expect("id");
+        let other = write("POST", uri.into(), "OtherBot").await;
+        assert_eq!(other.status(), StatusCode::CREATED);
+        let other_id = crate::tests::body_json(other).await["data"]["id"]
+            .as_i64()
+            .expect("id");
+
+        let clash = write("POST", uri.into(), "AcmeBot").await;
+        assert_eq!(clash.status(), StatusCode::CONFLICT);
+        let rename = write("PUT", format!("{uri}/{other_id}"), "AcmeBot").await;
+        assert_eq!(rename.status(), StatusCode::CONFLICT);
+        let keep = write("PUT", format!("{uri}/{first_id}"), "AcmeBot").await;
+        assert_eq!(keep.status(), StatusCode::OK);
+        let names: Vec<String> = state
+            .store
+            .lock()
+            .await
+            .list_custom_crawlers()
+            .expect("list")
+            .into_iter()
+            .map(|row| row.name)
+            .collect();
+        assert_eq!(names, ["AcmeBot", "OtherBot"]);
+    }
+
+    #[tokio::test]
+    async fn the_custom_listing_publishes_the_caps_a_write_is_held_to() {
+        let (state, _sessions, _limiter) = crate::tests::test_state().await;
+        let answer = list_custom_crawlers(Extension(state)).await.expect("ok").0;
+        assert_eq!(answer["data"]["max_count"], CUSTOM_CRAWLER_MAX_COUNT);
+        assert_eq!(answer["data"]["max_cidrs"], CUSTOM_CRAWLER_MAX_CIDRS);
     }
 
     #[tokio::test]

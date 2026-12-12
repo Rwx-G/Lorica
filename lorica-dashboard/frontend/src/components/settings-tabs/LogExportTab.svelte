@@ -1,6 +1,13 @@
 <script lang="ts">
   import { api, type SettingsFieldBounds } from '../../lib/api';
-  import { integerInRange, settingsBound, validateHostPort, validateExtraSd } from '../../lib/validators';
+  import {
+    integerInRange,
+    isSettingsDefault,
+    settingsBound,
+    settingsNumberDefault,
+    validateHostPort,
+    validateExtraSd,
+  } from '../../lib/validators';
   import { isSuperAdminRole, isViewerRole } from '../../lib/auth';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
@@ -24,6 +31,8 @@
     syslog_extra_sd: string;
     otlp_logs_enabled: boolean;
     otlp_logs_auth_header: string;
+    /** Edited in the Observability section; read here for the header check. */
+    otlp_protocol: string;
     otlp_logs_access_enabled: boolean;
     otlp_logs_waf_enabled: boolean;
     otlp_logs_audit_enabled: boolean;
@@ -34,9 +43,9 @@
   interface Props {
     settingsForm: LogExportFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -59,14 +68,39 @@
     dirty,
   }: Props = $props();
 
-  // The RFC 5424 ranges, as the server publishes them; the fallbacks
-  // apply before the schema loads.
+  // The RFC 5424 ranges, as the server publishes them.
   const c = $derived({
-    facility: settingsBound(schema, 'syslog_facility', 0, 23),
-    sevAccess: settingsBound(schema, 'syslog_severity_access', 0, 7),
-    sevWaf: settingsBound(schema, 'syslog_severity_waf', 0, 7),
-    sevAudit: settingsBound(schema, 'syslog_severity_audit', 0, 7),
+    facility: settingsBound(schema, 'syslog_facility'),
+    sevAccess: settingsBound(schema, 'syslog_severity_access'),
+    sevWaf: settingsBound(schema, 'syslog_severity_waf'),
+    sevAudit: settingsBound(schema, 'syslog_severity_audit'),
   });
+
+  // The defaults the hints state, as the schema publishes them.
+  const d = $derived({
+    facility: settingsNumberDefault(schema, 'syslog_facility'),
+    sevAccess: settingsNumberDefault(schema, 'syslog_severity_access'),
+    sevWaf: settingsNumberDefault(schema, 'syslog_severity_waf'),
+    sevAudit: settingsNumberDefault(schema, 'syslog_severity_audit'),
+  });
+
+  // The severity names of RFC 5424 section 6.2.1, by code.
+  const SYSLOG_SEVERITY_NAMES = [
+    'emergency',
+    'alert',
+    'critical',
+    'error',
+    'warning',
+    'notice',
+    'informational',
+    'debug',
+  ];
+
+  function severityDefault(code: number | null): string {
+    if (code === null) return '';
+    const name = SYSLOG_SEVERITY_NAMES[code];
+    return name === undefined ? ` Default ${code}.` : ` Default ${code} = ${name}.`;
+  }
 
   // Derived rather than set on blur: a value the form holds is judged
   // whatever put it there, and a section with an error cannot save.
@@ -76,8 +110,16 @@
   const sevAccessError = $derived(integerInRange(settingsForm.syslog_severity_access, c.sevAccess));
   const sevWafError = $derived(integerInRange(settingsForm.syslog_severity_waf, c.sevWaf));
   const sevAuditError = $derived(integerInRange(settingsForm.syslog_severity_audit, c.sevAudit));
+  // The gRPC log exporter has no way to send this header, so a header
+  // set beside the gRPC protocol would be silently dropped; the API
+  // refuses the pair, and the form says so first.
+  const otlpAuthError = $derived(
+    settingsForm.otlp_protocol === 'grpc' && settingsForm.otlp_logs_auth_header.trim() !== ''
+      ? 'the gRPC protocol cannot send this header: choose an HTTP protocol under Observability, or clear the field'
+      : null,
+  );
   const hasFieldError = $derived(
-    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError].some(
+    [endpointError, extraSdError, facilityError, sevAccessError, sevWafError, sevAuditError, otlpAuthError].some(
       (err) => err !== null,
     ),
   );
@@ -187,9 +229,9 @@
           <ScopeBadge field="syslog_transport" />
         </div>
         <select id="syslog-transport" bind:value={settingsForm.syslog_transport}>
-          <option value="udp">UDP (default)</option>
-          <option value="tcp">TCP</option>
-          <option value="tcp-tls">TCP + TLS</option>
+          <option value="udp">UDP{isSettingsDefault(schema, 'syslog_transport', 'udp') ? ' (default)' : ''}</option>
+          <option value="tcp">TCP{isSettingsDefault(schema, 'syslog_transport', 'tcp') ? ' (default)' : ''}</option>
+          <option value="tcp-tls">TCP + TLS{isSettingsDefault(schema, 'syslog_transport', 'tcp-tls') ? ' (default)' : ''}</option>
         </select>
         {#if settingsForm.syslog_transport !== 'tcp-tls'}
           <span class="hint">
@@ -215,8 +257,8 @@
         />
         {#if facilityError}<span class="field-error" role="alert">{facilityError}</span>{/if}
         <span class="hint">
-          RFC 5424 facility code ({c.facility.min}-{c.facility.max}). 16 = <code>local0</code>,
-          the default.
+          RFC 5424 facility code{#if c.facility.min !== null && c.facility.max !== null} ({c.facility.min}-{c.facility.max}){/if};
+          16 to 23 are <code>local0</code> to <code>local7</code>.{#if d.facility !== null} Default {d.facility}.{/if}
         </span>
       </div>
 
@@ -233,7 +275,7 @@
           max={c.sevAccess.max}
         />
         {#if sevAccessError}<span class="field-error" role="alert">{sevAccessError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevAccess.min}-{c.sevAccess.max}). Default 6 = informational.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevAccess.min !== null && c.sevAccess.max !== null} ({c.sevAccess.min}-{c.sevAccess.max}){/if}.{severityDefault(d.sevAccess)}</span>
       </div>
 
       <div class="settings-form-row">
@@ -249,7 +291,7 @@
           max={c.sevWaf.max}
         />
         {#if sevWafError}<span class="field-error" role="alert">{sevWafError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevWaf.min}-{c.sevWaf.max}). Default 4 = warning.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevWaf.min !== null && c.sevWaf.max !== null} ({c.sevWaf.min}-{c.sevWaf.max}){/if}.{severityDefault(d.sevWaf)}</span>
       </div>
 
       <div class="settings-form-row">
@@ -265,7 +307,7 @@
           max={c.sevAudit.max}
         />
         {#if sevAuditError}<span class="field-error" role="alert">{sevAuditError}</span>{/if}
-        <span class="hint">RFC 5424 severity ({c.sevAudit.min}-{c.sevAudit.max}). Default 5 = notice.</span>
+        <span class="hint">RFC 5424 severity{#if c.sevAudit.min !== null && c.sevAudit.max !== null} ({c.sevAudit.min}-{c.sevAudit.max}){/if}.{severityDefault(d.sevAudit)}</span>
       </div>
 
       <div class="settings-form-row">
@@ -477,9 +519,10 @@
           placeholder="e.g. Bearer <token>"
           autocomplete="off"
         />
+        {#if otlpAuthError}<span class="field-error" role="alert">{otlpAuthError}</span>{/if}
         <span class="hint">
           Sent as the <code>Authorization</code> header on OTLP log
-          exports. Secret: a saved value is shown as
+          exports over HTTP; the gRPC protocol cannot send it. Secret: a saved value is shown as
           <code>**REDACTED**</code> and resending that sentinel leaves
           it unchanged. Clear the field to remove the header.
         </span>

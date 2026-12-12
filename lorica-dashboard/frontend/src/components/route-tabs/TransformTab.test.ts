@@ -15,6 +15,28 @@ function rowOrder(): (string | undefined)[] {
   ).map((li) => li.dataset.token);
 }
 
+describe('TransformTab response header precedence', () => {
+  it('says the route headers win over the preset and CORS, not last-write-wins', () => {
+    render(TransformTab, {
+      props: { form: routeForm({ cors_allowed_origins: 'https://app.example.com', response_headers: 'Access-Control-Allow-Origin=*' }) },
+    });
+    const text = (document.body.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain('A header listed here wins over the same header from the security preset or CORS');
+    expect(text).toContain('The headers listed here win over the ones CORS computes');
+    expect(text).not.toContain('last-write-wins');
+  });
+
+  it('gives the whole layer order in the help, rate-limit headers last', async () => {
+    render(TransformTab, { props: { form: routeForm() } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Help on Response headers' }));
+    const text = (screen.getByRole('dialog').textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain(
+      'the security-header preset, then the CORS subsection, then the headers listed here, then the X-RateLimit-* headers',
+    );
+    expect(text).toContain('the rate-limit headers win over it');
+  });
+});
+
 describe('TransformTab compression', () => {
   it('shows the encodings only while compression is on', () => {
     render(TransformTab, { props: { form: routeForm({ compression_enabled: false }) } });

@@ -198,7 +198,7 @@ pub enum Mode {
         /// handoff.
         upgrade_trigger: UpgradeTrigger,
         /// The per-worker command tasks' feed of one-off instructions
-        /// (an unban, a blocklist refetch): the state that answers them
+        /// (an unban): the state that answers them
         /// lives in each worker, not in this process.
         worker_directives: tokio::sync::broadcast::Sender<crate::workers::WorkerDirective>,
     },
@@ -307,10 +307,16 @@ pub struct AppState {
     /// management routes' rate-limit layers, so it holds its own, for
     /// the process, where a credential's window outlives a request.
     pub automation_writes: crate::middleware::rate_limit::RateLimiter,
+    /// The process's alert channel, `None` in tests and one-shot
+    /// commands. Every certificate alert the management side raises
+    /// goes through it: the expiry reminders, the ACME and AD CS
+    /// issuance and renewal failures, the AD CS breaker. One holder, so
+    /// no duty reaches the channel through another's runtime.
+    pub alerts: Option<lorica_notify::AlertSender>,
     /// The AD CS runtime (Story 13.2): the single-flight guard every AD
-    /// CS operation and authority write takes, the client the handlers
-    /// call, and the channel the breaker's alert goes to. One for the
-    /// process, since the breaker protects one service account.
+    /// CS operation and authority write takes, and the client the
+    /// handlers call. One for the process, since the breaker protects
+    /// one service account.
     pub adcs: crate::adcs::AdcsRuntime,
     /// This process's stream plane (Story 12.2): the bind-state
     /// registry its reconcile driver writes, read for each stream's
@@ -1476,6 +1482,10 @@ pub fn build_router(
             get(crate::settings::notification_history),
         )
         .route(
+            "/api/v1/notifications/deliveries",
+            get(crate::notification_deliveries::list_notification_deliveries),
+        )
+        .route(
             "/api/v1/preferences",
             get(crate::settings::list_preferences),
         )
@@ -1511,6 +1521,10 @@ pub fn build_router(
             )),
         )
         .route("/api/v1/waf/stats", get(crate::waf::get_waf_stats))
+        .route(
+            "/api/v1/security/summary",
+            get(crate::security_summary::get_security_summary),
+        )
         .route(
             "/api/v1/waf/blocklist",
             get(crate::waf::get_blocklist_status),
@@ -1548,6 +1562,10 @@ pub fn build_router(
             post(crate::acme::provision_dns_manual)
                 .layer(bl(BODY_CAP_ACME))
                 .layer(rl(RL_BUCKET_ACME_PROVISION, RL_ACME_PROVISION, RL_WINDOW_S)),
+        )
+        .route(
+            "/api/v1/acme/provision-dns-manual/pending",
+            get(crate::acme::list_pending_dns_manual),
         )
         .route(
             "/api/v1/acme/provision-dns-manual/check",
@@ -1862,6 +1880,10 @@ pub async fn start_server(
         key_override.as_deref(),
     )?;
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+    // The security summary's windows count from samples this process
+    // takes, so the process that serves the API takes them.
+    let _security_sampler = crate::security_summary::spawn_sampler(&state.task_tracker);
 
     // `into_make_service_with_connect_info` yields a maker whose per-call
     // output is the router with a `ConnectInfo<SocketAddr>` extension

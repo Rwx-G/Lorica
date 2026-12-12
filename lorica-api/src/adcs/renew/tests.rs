@@ -84,7 +84,7 @@ impl Fixture {
     }
 
     async fn tick(&self) {
-        crate::acme::renewal_tick(&self.state, THRESHOLD_DAYS, None).await;
+        crate::acme::renewal_tick(&self.state, THRESHOLD_DAYS).await;
     }
 
     /// Audit rows of `actor` under `prefix`.
@@ -399,12 +399,12 @@ async fn an_adcs_certificate_gets_one_expiry_alert_from_the_expiry_check_only() 
     alerts_of(&mut received);
     stub.set_answer(Answer::Pending);
 
-    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS, Some(&alerts)).await;
+    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS).await;
     let from_loop = alerts_of(&mut received);
     assert_eq!(of_type(&from_loop, AlertType::CertExpiring), 0);
     assert_eq!(of_type(&from_loop, AlertType::CertIssuanceFailed), 1);
 
-    crate::acme::check_cert_expiry(&f.state, &alerts).await;
+    crate::acme::check_cert_expiry(&f.state).await;
     let expiring: Vec<_> = alerts_of(&mut received)
         .into_iter()
         .filter(|a| {
@@ -413,6 +413,140 @@ async fn an_adcs_certificate_gets_one_expiry_alert_from_the_expiry_check_only() 
         })
         .collect();
     assert_eq!(expiring.len(), 1);
+}
+
+/// The ACME arm reminds of nothing either: a manual DNS-01 certificate
+/// inside the renewal window, which the loop leaves to its operator,
+/// gets its one reminder from `check_cert_expiry`, never from the loop.
+#[tokio::test]
+async fn the_acme_arm_of_the_loop_sends_no_expiry_reminder() {
+    let stub = StubAuthority::new(issue_v2());
+    let alerts = lorica_notify::AlertSender::new(64);
+    let mut received = alerts.subscribe();
+    let f = issuing(&stub, Some(alerts.clone())).await;
+    let name = "acme.example.com";
+    let cert = Certificate {
+        not_after: Utc::now() + Duration::days(10),
+        ..crate::acme::issued_certificate(
+            "acme-manual".to_string(),
+            &[name.to_string()],
+            "---CERT---".to_string(),
+            "---KEY---".to_string(),
+            "dns01-manual",
+            None,
+            true,
+        )
+    };
+    f.state
+        .store
+        .lock()
+        .await
+        .create_certificate(&cert)
+        .expect("certificate stored");
+    let resp = f
+        .send(
+            "POST",
+            "/api/v1/routes",
+            &f.admin,
+            Some(serde_json::json!({ "hostname": name, "certificate_id": cert.id })),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    alerts_of(&mut received);
+
+    crate::acme::renewal_tick(&f.state, THRESHOLD_DAYS).await;
+    assert_eq!(
+        of_type(&alerts_of(&mut received), AlertType::CertExpiring),
+        0
+    );
+
+    crate::acme::check_cert_expiry(&f.state).await;
+    let reminders: Vec<_> = alerts_of(&mut received)
+        .into_iter()
+        .filter(|a| a.alert_type == AlertType::CertExpiring)
+        .collect();
+    assert_eq!(reminders.len(), 1);
+    assert_eq!(
+        reminders[0].details.get("cert_id").map(String::as_str),
+        Some(cert.id.as_str())
+    );
+}
+
+/// The ACME arm records its attempts too: a DNS-01 certificate stored
+/// without its provider cannot be ordered, and the loop records that as
+/// a `configuration` failure, without a network call. It also alerts,
+/// once per attempt, through the alert an AD CS renewal failure raises.
+#[tokio::test]
+async fn the_acme_arm_records_and_alerts_a_renewal_it_cannot_order() {
+    use lorica_config::models::RenewalOutcome;
+
+    let stub = StubAuthority::new(issue_v2());
+    let alerts = lorica_notify::AlertSender::new(64);
+    let mut received = alerts.subscribe();
+    let f = issuing(&stub, Some(alerts)).await;
+    let name = "acme-dns.example.com";
+    let cert = Certificate {
+        not_after: Utc::now() + Duration::days(10),
+        ..crate::acme::issued_certificate(
+            "acme-dns".to_string(),
+            &[name.to_string()],
+            "---CERT---".to_string(),
+            "---KEY---".to_string(),
+            "dns01-cloudflare",
+            None,
+            true,
+        )
+    };
+    f.state
+        .store
+        .lock()
+        .await
+        .create_certificate(&cert)
+        .expect("certificate stored");
+    let resp = f
+        .send(
+            "POST",
+            "/api/v1/routes",
+            &f.admin,
+            Some(serde_json::json!({ "hostname": name, "certificate_id": cert.id })),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    alerts_of(&mut received);
+
+    f.tick().await;
+    let raised: Vec<_> = alerts_of(&mut received)
+        .into_iter()
+        .filter(|a| a.alert_type == AlertType::CertIssuanceFailed)
+        .collect();
+    assert_eq!(raised.len(), 1);
+    assert_eq!(
+        raised[0].details.get("cert_id").map(String::as_str),
+        Some(cert.id.as_str())
+    );
+    assert_eq!(
+        raised[0].details.get("error_class").map(String::as_str),
+        Some(crate::acme::RENEWAL_CONFIGURATION)
+    );
+    f.tick().await;
+    assert_eq!(
+        of_type(&alerts_of(&mut received), AlertType::CertIssuanceFailed),
+        1,
+        "the next attempt alerts again"
+    );
+    let recorded = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_certificate_renewal(&cert.id)
+        .expect("read")
+        .expect("an attempt is recorded");
+    assert_eq!(recorded.outcome, RenewalOutcome::Failed);
+    assert_eq!(
+        recorded.error_class.as_deref(),
+        Some(crate::acme::RENEWAL_CONFIGURATION)
+    );
 }
 
 /// AC #2, #7, #8: "Renew now" from the dashboard renews in place and
@@ -468,6 +602,78 @@ async fn renew_now_on_the_dashboard_renews_in_place() {
     let viewer = f.user("viewer-renew", Role::Viewer).await;
     let resp = f.send("POST", &renew_path(&id), &viewer, None).await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// Each renewal path records the certificate's last attempt, which the
+/// certificate views carry: the loop's held request as `pending`, a
+/// denial as `failed` with its step word, the dashboard's renewal as
+/// `renewed`.
+#[tokio::test]
+async fn every_adcs_renewal_records_its_last_attempt_on_the_certificate_views() {
+    use lorica_config::models::RenewalOutcome;
+
+    let stub = StubAuthority::new(issue_v2());
+    let f = issuing(&stub, None).await;
+    let id = f.bound_in_window("web01.corp.example.org").await;
+    let last = |f: &Fixture, id: &str| {
+        let store = f.state.store.clone();
+        let id = id.to_string();
+        async move {
+            store
+                .lock()
+                .await
+                .get_certificate_renewal(&id)
+                .expect("read")
+                .expect("an attempt is recorded")
+        }
+    };
+
+    stub.set_answer(Answer::Pending);
+    f.tick().await;
+    let pending = last(&f, &id).await;
+    assert_eq!(pending.outcome, RenewalOutcome::Pending);
+    assert_eq!(pending.error_class, None);
+
+    let operator = f.user("operator-record", Role::Operator).await;
+    stub.set_answer(Answer::Denied);
+    let resp = f.send("POST", &renew_path(&id), &operator, None).await;
+    assert!(!resp.status().is_success());
+    let denied = last(&f, &id).await;
+    assert_eq!(denied.outcome, RenewalOutcome::Failed);
+    assert_eq!(
+        denied.error_class.as_deref(),
+        Some(crate::adcs::IssuanceStep::Denied.as_str())
+    );
+
+    stub.set_answer(issue_v2());
+    let resp = f.send("POST", &renew_path(&id), &operator, None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(last(&f, &id).await.outcome, RenewalOutcome::Renewed);
+
+    let resp = f.send("GET", "/api/v1/certificates", &operator, None).await;
+    let listed = body_json(resp).await["data"]["certificates"].clone();
+    let row = listed
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|cert| cert["id"] == id.as_str())
+        .expect("listed")
+        .clone();
+    assert_eq!(row["last_renewal"]["outcome"], "renewed");
+    assert!(row["last_renewal"]["error_class"].is_null());
+    assert!(row["last_renewal"]["attempted_at"].is_string());
+    let resp = f
+        .send(
+            "GET",
+            &format!("/api/v1/certificates/{id}"),
+            &operator,
+            None,
+        )
+        .await;
+    assert_eq!(
+        body_json(resp).await["data"]["last_renewal"]["outcome"],
+        "renewed"
+    );
 }
 
 /// "Renew now" of an AD CS certificate spends the bucket issuance

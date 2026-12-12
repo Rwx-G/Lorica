@@ -1,20 +1,45 @@
 import { describe, it, expect } from 'vitest';
 import {
   integerInRange,
+  isSettingsDefault,
   parseOctalMode,
   settingsBound,
+  settingsNumberDefault,
   validateAbsolutePath,
   validateCertExportPattern,
+  validateCorsOrigin,
+  validateErrorPageHtml,
+  validateGroupName,
+  validateHostnameAliasList,
+  validateRewriteReplacement,
+  validateRoutePath,
   validateExtraSd,
   validateHeadersMapText,
+  validateHealthCheckPath,
   validateHostPort,
   validateHttpHeaderName,
   validateHttpHeaderNameList,
   validateHttpHeaderValue,
+  validateHttpMethod,
   validateOctalMode,
   validatePosixId,
 } from './validators';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import { HEALTH_CHECK_PATH_MAX_BYTES } from './bench-limits.generated';
+import {
+  ABSOLUTE_PATH_MAX_LEN,
+  CORS_ORIGIN_MAX_LEN,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  GROUP_NAME_MAX_LEN,
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  HTTP_METHOD_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
+  ROUTE_PATH_MAX_LEN,
+} from './route-bounds.generated';
 
 describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
   it('holds a vector set to replay', () => {
@@ -42,12 +67,78 @@ describe('validateHttpHeaderValue replays the bytes the API refuses', () => {
 
 describe('validateHttpHeaderValue caps the length as the API does', () => {
   it('counts bytes of UTF-8, not UTF-16 units', () => {
-    expect(validateHttpHeaderValue('a'.repeat(4096))).toBeNull();
-    expect(validateHttpHeaderValue('a'.repeat(4097))).not.toBeNull();
-    // 2048 two-byte characters fill the cap; one more passes it, though
-    // the string is only 2049 UTF-16 units long.
-    expect(validateHttpHeaderValue('é'.repeat(2048))).toBeNull();
-    expect(validateHttpHeaderValue('é'.repeat(2049))).toBe('header value must be <= 4096 bytes of UTF-8');
+    const half = HEADER_VALUE_MAX_BYTES / 2;
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES + 1))).not.toBeNull();
+    // Half as many two-byte characters fill the cap; one more passes
+    // it, though the string is far shorter in UTF-16 units.
+    expect(validateHttpHeaderValue('é'.repeat(half))).toBeNull();
+    expect(validateHttpHeaderValue('é'.repeat(half + 1))).toBe(
+      `header value must be <= ${HEADER_VALUE_MAX_BYTES} bytes of UTF-8`,
+    );
+  });
+});
+
+/** A DNS name of exactly `length` characters, in labels of `label` characters but the last. */
+function dnsName(length: number, label: number): string {
+  return Array.from({ length: Math.ceil(length / label) }, () => 'a'.repeat(label)).join('.').slice(0, length);
+}
+
+describe('text fields are held to the API lengths, in the unit the API counts', () => {
+  // [validator, the longest accepted value, the shortest refused one]
+  const cases: [string, (s: string) => string | null, string, string][] = [
+    ['CORS origin', validateCorsOrigin, 'https://' + 'a'.repeat(CORS_ORIGIN_MAX_LEN - 8), 'https://' + 'a'.repeat(CORS_ORIGIN_MAX_LEN - 7)],
+    ['group name', validateGroupName, 'a'.repeat(GROUP_NAME_MAX_LEN), 'a'.repeat(GROUP_NAME_MAX_LEN + 1)],
+    ['route path', validateRoutePath, '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ROUTE_PATH_MAX_LEN)],
+    // Two bytes of UTF-8 each: the API counts bytes, not characters.
+    ['route path in bytes', validateRoutePath, '/' + 'é'.repeat((ROUTE_PATH_MAX_LEN - 2) / 2), '/' + 'é'.repeat(ROUTE_PATH_MAX_LEN / 2)],
+    ['health check path', validateHealthCheckPath, '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES - 1), '/' + 'a'.repeat(HEALTH_CHECK_PATH_MAX_BYTES)],
+    ['health check path in bytes', validateHealthCheckPath, '/' + 'é'.repeat((HEALTH_CHECK_PATH_MAX_BYTES - 2) / 2), '/' + 'é'.repeat(HEALTH_CHECK_PATH_MAX_BYTES / 2)],
+    ['absolute path', validateAbsolutePath, '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN - 1), '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN)],
+    ['error page', validateErrorPageHtml, 'a'.repeat(ERROR_PAGE_HTML_MAX_BYTES), 'é'.repeat(ERROR_PAGE_HTML_MAX_BYTES / 2 + 1)],
+    ['path rewrite replacement', (s) => validateRewriteReplacement(s, ''), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN), 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1)],
+    ['hostname alias label', validateHostnameAliasList, `${'a'.repeat(DNS_LABEL_MAX_LEN)}.com`, `${'a'.repeat(DNS_LABEL_MAX_LEN + 1)}.com`],
+    ['hostname alias', validateHostnameAliasList, dnsName(DNS_NAME_MAX_LEN, DNS_LABEL_MAX_LEN), dnsName(DNS_NAME_MAX_LEN + 1, DNS_LABEL_MAX_LEN)],
+    ['cert export pattern label', validateCertExportPattern, `*.${'a'.repeat(DNS_LABEL_MAX_LEN)}.com`, `*.${'a'.repeat(DNS_LABEL_MAX_LEN + 1)}.com`],
+    ['cert export pattern', validateCertExportPattern, dnsName(DNS_NAME_MAX_LEN, DNS_LABEL_MAX_LEN), dnsName(DNS_NAME_MAX_LEN + 1, DNS_LABEL_MAX_LEN)],
+  ];
+  for (const [what, validate, longest, refused] of cases) {
+    it(`takes the longest ${what} the API takes and refuses one longer`, () => {
+      expect(validate(longest), `${what} at the bound`).toBeNull();
+      expect(validate(refused), `${what} past the bound`).not.toBeNull();
+    });
+  }
+
+  it('holds a response rewrite replacement to its own bound, not the path rewrite one', () => {
+    const between = 'a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1);
+    expect(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN).toBeGreaterThan(PATH_REWRITE_REPLACEMENT_MAX_LEN);
+    expect(validateRewriteReplacement(between, '(a)', RESPONSE_REWRITE_REPLACEMENT_MAX_LEN)).toBeNull();
+    expect(
+      validateRewriteReplacement('a'.repeat(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN + 1), '(a)', RESPONSE_REWRITE_REPLACEMENT_MAX_LEN),
+    ).not.toBeNull();
+  });
+});
+
+describe('validateHealthCheckPath holds the path the API holds', () => {
+  it('refuses a path the probe request line cannot carry, an empty one included', () => {
+    for (const path of ['', 'healthz', '/a b', '/a\u0001b', '/a\u007fb']) {
+      expect(validateHealthCheckPath(path), JSON.stringify(path)).not.toBeNull();
+    }
+    for (const path of ['/', '/healthz', ' /ready?deep=1 ']) {
+      expect(validateHealthCheckPath(path), JSON.stringify(path)).toBeNull();
+    }
+  });
+});
+
+describe('header names and methods are held to the API lengths', () => {
+  it('takes a header name up to the API bound and refuses one longer', () => {
+    expect(validateHttpHeaderName('X'.repeat(HEADER_NAME_MAX_LEN))).toBeNull();
+    expect(validateHttpHeaderName('X'.repeat(HEADER_NAME_MAX_LEN + 1))).not.toBeNull();
+  });
+
+  it('takes a method up to the API bound and refuses one longer', () => {
+    expect(validateHttpMethod('G'.repeat(HTTP_METHOD_MAX_LEN))).toBeNull();
+    expect(validateHttpMethod('G'.repeat(HTTP_METHOD_MAX_LEN + 1))).not.toBeNull();
   });
 });
 
@@ -87,7 +178,7 @@ describe('validateAbsolutePath', () => {
   });
 
   it('rejects a path too long', () => {
-    const long = '/' + 'a'.repeat(4096);
+    const long = '/' + 'a'.repeat(ABSOLUTE_PATH_MAX_LEN);
     expect(validateAbsolutePath(long)).toMatch(/too long/);
   });
 
@@ -205,14 +296,14 @@ describe('validateCertExportPattern', () => {
     expect(validateCertExportPattern('café.com')).toMatch(/ASCII/);
   });
 
-  it('rejects labels past 63 characters', () => {
-    const long = 'a'.repeat(64);
-    expect(validateCertExportPattern(`*.${long}.com`)).toMatch(/63/);
+  it('rejects labels past the DNS label cap, naming it', () => {
+    const long = 'a'.repeat(DNS_LABEL_MAX_LEN + 1);
+    expect(validateCertExportPattern(`*.${long}.com`)).toContain(String(DNS_LABEL_MAX_LEN));
   });
 
-  it('rejects patterns past 253 characters', () => {
-    const long = 'a'.repeat(254);
-    expect(validateCertExportPattern(long)).toMatch(/253/);
+  it('rejects patterns past the DNS name cap, naming it', () => {
+    const long = 'a'.repeat(DNS_NAME_MAX_LEN + 1);
+    expect(validateCertExportPattern(long)).toContain(String(DNS_NAME_MAX_LEN));
   });
 });
 
@@ -328,12 +419,16 @@ describe('validateExtraSd', () => {
 
 describe('settingsBound', () => {
   it('reads both bounds from the schema', () => {
-    expect(settingsBound({ f: { min: 3, max: 8 } }, 'f', 0, 100)).toEqual({ min: 3, max: 8 });
+    expect(settingsBound({ f: { min: 3, max: 8 } }, 'f')).toEqual({ min: 3, max: 8 });
   });
 
-  it('falls back for what the schema does not state', () => {
-    expect(settingsBound({}, 'f', 0, 100)).toEqual({ min: 0, max: 100 });
-    expect(settingsBound({ f: { min: 1 } }, 'f', 0, 100)).toEqual({ min: 1, max: 100 });
+  it('holds no bound of its own before the schema lists the field', () => {
+    expect(settingsBound({}, 'f')).toEqual({ min: null, max: null });
+  });
+
+  it('leaves unbounded an end the schema does not state', () => {
+    expect(settingsBound({ f: { min: 1 } }, 'f')).toEqual({ min: 1, max: null });
+    expect(settingsBound({ f: { max: 9 } }, 'f')).toEqual({ min: null, max: 9 });
   });
 });
 
@@ -350,5 +445,38 @@ describe('integerInRange', () => {
     for (const raw of [0, 11, '2.5', 'abc']) {
       expect(integerInRange(raw, bound)).toBe('value must be an integer in 1..10');
     }
+  });
+
+  it('holds only the floor when there is no ceiling', () => {
+    const open = { min: 1, max: null };
+    expect(integerInRange('2000000000', open)).toBeNull();
+    expect(integerInRange(0, open)).toBe('value must be an integer of at least 1');
+    expect(integerInRange('2.5', open)).toBe('value must be an integer of at least 1');
+  });
+
+  it('holds only the ceiling when there is no floor', () => {
+    const capped = { min: null, max: 10 };
+    expect(integerInRange(-5, capped)).toBeNull();
+    expect(integerInRange(11, capped)).toBe('value must be an integer of at most 10');
+  });
+
+  it('asks only for an integer when no bound is known', () => {
+    const unknown = { min: null, max: null };
+    expect(integerInRange('-7', unknown)).toBeNull();
+    expect(integerInRange('2.5', unknown)).toBe('value must be an integer');
+  });
+});
+
+describe('settings defaults from the schema', () => {
+  it('reads a numeric default, and null when the schema has none', () => {
+    expect(settingsNumberDefault({ f: { default: 42 } }, 'f')).toBe(42);
+    expect(settingsNumberDefault({ f: { default: 'x' } }, 'f')).toBeNull();
+    expect(settingsNumberDefault({}, 'f')).toBeNull();
+  });
+
+  it('names only the value the schema publishes as the default', () => {
+    expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'udp')).toBe(true);
+    expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'tcp')).toBe(false);
+    expect(isSettingsDefault({}, 'f', 'udp')).toBe(false);
   });
 });

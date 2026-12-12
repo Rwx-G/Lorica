@@ -56,10 +56,14 @@ impl Http01ChallengeSolver for NoopHttp01Solver {
 pub struct AcmeProvisionRequest {
     /// Domain to provision certificate for.
     pub domain: String,
-    /// Whether to use staging environment.
+    /// Order from the Let's Encrypt staging directory. `true` when the
+    /// field is omitted, a deliberate fail-safe: a script that forgets it
+    /// gets an untrusted certificate rather than spending the production
+    /// rate limit for the domain. The dashboard always sends it.
     #[serde(default = "default_true")]
     pub staging: bool,
-    /// Contact email for Let's Encrypt.
+    /// Contact address of the ACME account, kept on the certificate so
+    /// its renewals order with it. Blank means none.
     pub contact_email: Option<String>,
 }
 
@@ -90,7 +94,7 @@ pub async fn provision_certificate(
 
     let config = AcmeConfig {
         staging: body.staging,
-        contact_email: body.contact_email.clone(),
+        contact_email: super::acme_contact(body.contact_email.as_deref(), "contact_email")?,
     };
 
     info!(
@@ -197,7 +201,7 @@ pub(super) async fn provision_with_acme(
     let is_renewal = existing_cert_id.is_some();
     let cert_id =
         existing_cert_id.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
-    let cert = super::issued_certificate(
+    let mut cert = super::issued_certificate(
         cert_id.clone(),
         domains,
         issued.cert_pem,
@@ -206,13 +210,10 @@ pub(super) async fn provision_with_acme(
         None,
         true,
     );
+    cert.acme_contact_email = config.contact_email.clone();
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
-        if is_renewal {
-            store.update_certificate(&cert)?;
-        } else {
-            store.create_certificate(&cert)?;
-        }
+        super::store_issued_certificate(store, &mut cert, is_renewal)?;
         let snapshot = crate::cert_export::snapshot_export_inputs(store);
         Ok::<_, ApiError>((cert, snapshot))
     })

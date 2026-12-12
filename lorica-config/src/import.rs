@@ -1,5 +1,4 @@
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
@@ -9,7 +8,7 @@ use crate::route_selection::{
     canonical_hostname, validate_hostname_syntax, ROUTE_ALIAS_SHAPE, ROUTE_HOSTNAME_SHAPE,
     ROUTE_REDIRECT_HOSTNAME_SHAPE,
 };
-use crate::store::ConfigStore;
+use crate::store::{ConfigStore, ImportRows};
 
 /// Deserialized counterpart of [`crate::export::ExportData`]. Each
 /// collection defaults to empty on missing keys so partial imports
@@ -110,6 +109,8 @@ fn validate_structure(data: &ImportData) -> Result<()> {
         ));
     }
 
+    validate_unique_rows(data)?;
+
     // Validate route-backend references
     for rb in &data.route_backends {
         if !data.routes.iter().any(|r| r.id == rb.route_id) {
@@ -145,18 +146,204 @@ fn validate_structure(data: &ImportData) -> Result<()> {
         }
         route.validate_compression().map_err(refused)?;
     }
+    validate_route_backend_references(data)?;
+    validate_unique_hostnames(data)?;
 
+    // A node keeps a stored row the domain rule refuses (one written
+    // before the rule), but cannot import it back from its own export: an
+    // import is a write that sets the domain, and the domain names the
+    // certificate's export directory. The message says which certificate
+    // and what to change in the file.
+    for cert in &data.certificates {
+        crate::validation::certificate::validate_certificate_id(&cert.id).map_err(|reason| {
+            ConfigError::Validation(format!("certificate '{}': {reason}", cert.id))
+        })?;
+        crate::validation::certificate::validate_certificate_domain(&cert.domain).map_err(
+            |reason| {
+                ConfigError::Validation(format!(
+                    "certificate '{}': {reason}; a certificate stored before 1.11.2 can carry \
+                     such a domain: set the name it covers in the file, or remove the \
+                     certificate from it",
+                    cert.id
+                ))
+            },
+        )?;
+    }
+
+    validate_settings(data)?;
+    validate_routes(data)?;
     validate_backend_health_checks(data)?;
+    validate_users(data)?;
     validate_streams(data)
 }
 
+/// Refuse a file listing one id twice in a table, or one value twice in
+/// a column the store keeps unique. The import upserts row by row, so the
+/// last of two rows sharing an id would win while every check of the file
+/// weighed both: a user listed as an enabled super admin, then again as a
+/// viewer, passes the "keep an enabled super admin" rule and is stored a
+/// viewer. The unique columns are the ones the import's apply steps off
+/// before it rewrites a table (`ConfigStore::apply_import`); a stream's
+/// name is checked with the streams ([`validate_streams`]).
+fn validate_unique_rows(data: &ImportData) -> Result<()> {
+    unique("routes", "id", &data.routes, |r| &r.id)?;
+    unique("backends", "id", &data.backends, |b| &b.id)?;
+    unique("certificates", "id", &data.certificates, |c| &c.id)?;
+    unique("streams", "id", &data.streams, |s| &s.id)?;
+    unique(
+        "notification_configs",
+        "id",
+        &data.notification_configs,
+        |n| &n.id,
+    )?;
+    unique("user_preferences", "id", &data.user_preferences, |p| &p.id)?;
+    unique(
+        "user_preferences",
+        "preference_key",
+        &data.user_preferences,
+        |p| &p.preference_key,
+    )?;
+    unique("users", "id", &data.users, |u| &u.id)?;
+    unique("users", "username", &data.users, |u| &u.username)
+}
+
+/// Refuse the first `column` value two rows of `table` share.
+fn unique<'a, T>(
+    table: &str,
+    column: &str,
+    rows: &'a [T],
+    value: impl Fn(&'a T) -> &'a String,
+) -> Result<()> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(rows.len());
+    for row in rows {
+        let value = value(row);
+        if !seen.insert(value) {
+            return Err(ConfigError::Validation(format!(
+                "{table}: {column} `{value}` is listed twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Every backend a route's path rules, header rules, traffic splits or
+/// mirror name is a backend of the file
+/// ([`crate::validation::references::validate_backend_references`]):
+/// the import deletes the backends the file does not list, so a route
+/// kept with such an id would select a backend that no longer exists.
+fn validate_route_backend_references(data: &ImportData) -> Result<()> {
+    let known: HashSet<&str> = data.backends.iter().map(|b| b.id.as_str()).collect();
+    for route in &data.routes {
+        crate::validation::references::validate_backend_references(route, &known)
+            .map_err(|reason| ConfigError::Validation(format!("route '{}': {reason}", route.id)))?;
+    }
+    Ok(())
+}
+
+/// No name, hostname or alias, is answered to by two routes of the file
+/// once the names are canonical, the rule a route write is held to
+/// (`ConfigStore::hostname_claimed_elsewhere`). Every route the file
+/// does not list is deleted by the import, so the file's own routes are
+/// the only ones a name can be shared with.
+fn validate_unique_hostnames(data: &ImportData) -> Result<()> {
+    let mut holders: HashMap<String, &str> = HashMap::new();
+    for route in &data.routes {
+        let mut canonical = route.clone();
+        canonical.canonicalise_names();
+        for name in std::iter::once(canonical.hostname).chain(canonical.hostname_aliases) {
+            match holders.get(&name) {
+                Some(holder) if *holder != route.id => {
+                    return Err(ConfigError::Validation(format!(
+                        "route '{}': hostname '{name}' already used by route '{holder}' of \
+                         the file",
+                        route.id
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    holders.insert(name, &route.id);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The settings document held to the rules `PUT /api/v1/settings`
+/// applies ([`crate::validation::settings::validate_settings`]).
+///
+/// Every custom preset name is held to the name rules, those already
+/// on this node included, as a certificate's domain is: an import sets
+/// the names, and nothing stored stands behind a file. The message says
+/// what to change in the file, since a node's own export can carry a
+/// name saved before the rules.
+fn validate_settings(data: &ImportData) -> Result<()> {
+    crate::validation::settings::validate_security_preset_names(
+        &data.global_settings.custom_security_presets,
+        &[],
+    )
+    .map_err(|reason| {
+        ConfigError::Validation(format!(
+            "global_settings: {reason}; a preset saved before 1.11.2 can carry such a name: \
+             rename it in the file, with the routes naming it, or remove it"
+        ))
+    })?;
+    crate::validation::settings::validate_settings(&data.global_settings)
+        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))
+}
+
+/// Refuse a file whose users hold no enabled super admin, the rule the
+/// users handlers apply to a delete, a demotion or a disable: imported,
+/// it would leave nobody able to administer the node. A file listing no
+/// user at all does not carry the users table and leaves it as it is
+/// (see [`import_to_store`]).
+fn validate_users(data: &ImportData) -> Result<()> {
+    let administered = data
+        .users
+        .iter()
+        .any(|user| user.role == Role::SuperAdmin && user.disabled_at.is_none());
+    if data.users.is_empty() || administered {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(
+        "the file's users hold no enabled super_admin; importing it would leave nobody able \
+         to administer this node"
+            .into(),
+    ))
+}
+
+/// Every route held to the rules the route write handlers apply
+/// ([`crate::validation::route::validate_route`]), against the custom
+/// security header presets the file itself carries, since those are the
+/// presets the node will hold once it is imported.
+fn validate_routes(data: &ImportData) -> Result<()> {
+    let presets = &data.global_settings.custom_security_presets;
+    for route in &data.routes {
+        crate::validation::route::validate_route(route, presets)
+            .map_err(|reason| ConfigError::Validation(format!("route '{}': {reason}", route.id)))?;
+    }
+    Ok(())
+}
+
 /// Every backend's health check as the store writers check it (Story
-/// 12.7, D-6), so a refusal names the backend and comes before
-/// `clear_all` rather than half way through an import.
+/// 12.7, D-6), so a refusal names the backend and comes before the
+/// import writes anything.
+///
+/// The `http` path is held to the path rule whatever this node stores,
+/// as a certificate's domain is: an import sets it. The message says
+/// what to change in the file, since a node's own export can carry a
+/// path stored before the rule.
 fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
     for backend in &data.backends {
         backend.validate_health_check().map_err(|reason| {
             ConfigError::Validation(format!("backend '{}': {reason}", backend.id))
+        })?;
+        backend.validate_http_check_path(None).map_err(|reason| {
+            ConfigError::Validation(format!(
+                "backend '{}': {reason}; a backend stored before 1.11.2 can carry such a \
+                 path: set one the probe can send in the file, or another check kind",
+                backend.id
+            ))
         })?;
     }
     Ok(())
@@ -166,11 +353,10 @@ fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
 /// each stream's own rules, unique names, links naming an imported
 /// stream and backend, and the attachment rule once on the whole file.
 ///
-/// Checked here, before `clear_all`, because [`import_to_store`] writes
+/// Checked here, before any write, because [`import_to_store`] writes
 /// through the store's unchecked writers: a consistent file written row
 /// by row can pass through a transient violation the checked writers
-/// would refuse, and a refusal half way through an import would leave
-/// the store cleared.
+/// would refuse.
 fn validate_streams(data: &ImportData) -> Result<()> {
     let mut names: HashSet<&str> = HashSet::new();
     for stream in &data.streams {
@@ -239,16 +425,29 @@ fn validate(data: &ImportData) -> Result<()> {
     // on export, and a round-tripped import must fail loudly so
     // an old TOML cannot silently swap a live webhook URL for the
     // placeholder, breaking alert delivery without trace).
+    //
+    // The management API's mask is refused the same way: a file built
+    // from what `GET /api/v1/notifications` answers carries it in place
+    // of each secret, and stored as written it would replace the live
+    // credential with the mask itself.
     for nc in &data.notification_configs {
-        if nc.config.contains("**REDACTED**") {
-            let kind = match nc.channel {
-                NotificationChannel::Email => "SMTP password",
-                NotificationChannel::Webhook => "webhook URL or auth header",
-                NotificationChannel::Slack => "Slack webhook URL or auth header",
-            };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&nc.config) else {
+            continue;
+        };
+        let placeholder = nc.channel.secret_fields().iter().find(|field| {
+            config
+                .get(**field)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| {
+                    value == crate::export::REDACTED || value == NotificationConfig::MASKED_SECRET
+                })
+        });
+        if let Some(field) = placeholder {
             return Err(ConfigError::Validation(format!(
-                "notification config '{}' has a redacted {kind} (from export); \
-                 set the real value or remove the config from the import file",
+                "{} notification config '{}' has its `{field}` redacted (from an export or \
+                 the API's masked view); set the real value or remove the config from the \
+                 import file",
+                nc.channel.as_str(),
                 nc.id
             )));
         }
@@ -302,26 +501,8 @@ fn validate(data: &ImportData) -> Result<()> {
         ));
     }
 
-    // Refuse a malformed address entry before it reaches the store.
-    // The management API has always refused one; an import wrote
-    // `global_settings` verbatim, so a typo in `connection_allow_cidrs`
-    // parsed to an EMPTY allow list at reload, which the connection
-    // filter reads as default-allow: the TCP allowlist silently stopped
-    // filtering, with one WARN as the only trace (backlog #88).
-    data.global_settings
-        .validate_cidr_lists()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
-    // Story 12.8: the PROXY protocol trust list and the listener modes
-    // are refused here on the same terms as at the management API.
-    data.global_settings
-        .validate_proxy_protocol()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
-    // The password policy is refused here on the bounds the management
-    // API publishes, so a hand-edited file cannot set a minimum no
-    // password can meet, or none worth the name.
-    data.global_settings
-        .validate_password_policy()
-        .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))?;
+    // The settings document (address lists included, backlog #88) is
+    // held to the API's rules by `validate_structure`.
 
     // Validate certificate references in routes
     for route in &data.routes {
@@ -338,84 +519,97 @@ fn validate(data: &ImportData) -> Result<()> {
     Ok(())
 }
 
-/// Import data into the store, replacing all existing data.
+/// Import data into the store: the file replaces what it carries, and
+/// only that, in one transaction.
+///
+/// Every table the export format carries is upserted by id and loses
+/// only the rows the file no longer lists, so a route the file keeps
+/// keeps its probes, SLA target, capture rules and automation
+/// environment, and a stream its SLA target. What the format does not
+/// carry is left as it is: DNS providers, the WAF disabled-rule list and
+/// custom rules, and every other table the export omits. A file listing
+/// no user leaves the users as they are, since deleting every account
+/// would leave a node nobody can sign in to; one listing users must
+/// keep an enabled super admin. A refusal at any step leaves the store
+/// exactly as it was.
 ///
 /// Returns the warnings the operator should see: the import succeeded,
-/// but something in it was not taken as written.
+/// but something in it was not taken as written, or names something
+/// this node does not hold.
 ///
 /// The AD CS authority is not part of the export (Epic 13 PRD D14) and
 /// survives the import. A certificate naming an authority this node
 /// does not hold is imported as a manual certificate, with its
 /// `adcs_authority_id` cleared and a warning: kept as written, it would
-/// be an AD CS certificate whose renewals no authority can serve.
+/// be an AD CS certificate whose renewals no authority can serve. A
+/// certificate naming a DNS provider this node does not hold is
+/// imported as written, with a warning, since its next DNS-01 renewal
+/// will fail until the provider exists.
 ///
 /// Backends, links and streams are written through the store's
 /// unchecked writers (Story 12.1, D-6): the attachment rule is checked
-/// once on the whole file. [`parse_toml`] already checked it and the
-/// backends' health checks; both are checked again here, before
-/// `clear_all`, so a caller holding an [`ImportData`] built any other
-/// way cannot skip them.
+/// once on the whole file. The structural checks [`parse_toml`] ran (the
+/// unique ids, the references between rows, the hostnames, the
+/// settings', routes', users', backends' and streams' rules) run again
+/// here, before any write, so an [`ImportData`] built any other way is
+/// held to them too. The redaction checks of [`parse_toml`] are not
+/// repeated, and neither are the rules that need a parser this crate
+/// does not carry (headers, certificate bundles, notification channels,
+/// stream ports and budgets): those are the caller's, and the
+/// management API runs them before it calls this.
 pub fn import_to_store(store: &ConfigStore, data: &ImportData) -> Result<Vec<String>> {
-    validate_backend_health_checks(data)?;
-    validate_streams(data)?;
+    validate_structure(data)?;
     let local_authority_id = store.get_adcs_authority()?.map(|authority| authority.id);
+    let local_dns_providers = store.ids_in("dns_providers")?;
     let mut warnings = Vec::new();
 
-    store.clear_all()?;
-
-    store.update_global_settings(&data.global_settings)?;
-
+    let mut certificates = Vec::with_capacity(data.certificates.len());
     for cert in &data.certificates {
-        match cert.adcs_authority_id.as_deref() {
-            Some(authority_id) if Some(authority_id) != local_authority_id.as_deref() => {
-                let warning = format!(
+        let mut stored = cert.clone();
+        // Checked by `validate_structure` above; stored as the rule
+        // returns it, trimmed, as the API stores a domain.
+        stored.domain = crate::validation::certificate::validate_certificate_domain(&cert.domain)
+            .map_err(ConfigError::Validation)?;
+        if let Some(authority_id) = cert.adcs_authority_id.as_deref() {
+            if Some(authority_id) != local_authority_id.as_deref() {
+                warnings.push(format!(
                     "certificate {} ({}) references AD CS authority {authority_id}, which this \
                      node does not hold; imported as a manual certificate",
                     cert.id, cert.domain
-                );
-                tracing::warn!("{warning}");
-                warnings.push(warning);
-                let mut manual = cert.clone();
-                manual.adcs_authority_id = None;
-                store.create_certificate(&manual)?;
+                ));
+                stored.adcs_authority_id = None;
             }
-            _ => store.create_certificate(cert)?,
         }
+        if let Some(provider_id) = cert.acme_dns_provider_id.as_deref() {
+            if !local_dns_providers.contains(provider_id) {
+                warnings.push(format!(
+                    "certificate {} ({}) references DNS provider {provider_id}, which this node \
+                     does not hold; its DNS-01 renewal will fail until the provider exists",
+                    cert.id, cert.domain
+                ));
+            }
+        }
+        certificates.push(stored);
     }
-    for backend in &data.backends {
-        store.create_backend_unchecked(backend)?;
-    }
-    for route in &data.routes {
-        store.create_route(route)?;
-    }
-    for rb in &data.route_backends {
-        store.link_route_backend_unchecked(&rb.route_id, &rb.backend_id)?;
-    }
-    for stream in &data.streams {
-        store.create_stream_unchecked(stream)?;
-    }
-    for link in &data.stream_backends {
-        store.link_stream_backend_unchecked(link)?;
-    }
-    for nc in &data.notification_configs {
-        store.create_notification_config(nc)?;
-    }
-    for pref in &data.user_preferences {
-        store.create_user_preference(pref)?;
-    }
-    for user in &data.users {
-        store.create_user(user)?;
+    for warning in &warnings {
+        tracing::warn!("{warning}");
     }
 
+    store.in_transaction(|store| {
+        store.apply_import(&ImportRows {
+            settings: &data.global_settings,
+            certificates: &certificates,
+            backends: &data.backends,
+            routes: &data.routes,
+            route_backends: &data.route_backends,
+            streams: &data.streams,
+            stream_backends: &data.stream_backends,
+            notification_configs: &data.notification_configs,
+            user_preferences: &data.user_preferences,
+            users: &data.users,
+        })
+    })?;
     Ok(warnings)
-}
-
-/// Import from a TOML file into the store. Returns the warnings of
-/// [`import_to_store`].
-pub fn import_from_file(store: &ConfigStore, path: &Path) -> Result<Vec<String>> {
-    let content = std::fs::read_to_string(path)?;
-    let data = parse_toml(&content)?;
-    import_to_store(store, &data)
 }
 
 #[cfg(test)]
@@ -843,7 +1037,7 @@ mod tests {
         // nothing was cleared.
         let target = store_with_streams();
         let data: ImportData = toml::from_str(&edited).expect("test setup: raw decode");
-        let err = import_to_store(&target, &data).expect_err("refused before clear_all");
+        let err = import_to_store(&target, &data).expect_err("refused before any write");
         assert!(err.to_string().contains("`game`"), "{err}");
         assert_eq!(target.list_streams().expect("streams").len(), 2);
     }
@@ -870,6 +1064,175 @@ mod tests {
         assert_ne!(widened, toml_text, "test setup: the range is on the file");
         let err = parse_toml(&widened).expect_err("a range above the cap");
         assert!(err.to_string().contains(&sid("s-game")), "{err}");
+    }
+
+    /// A route whose path rule names `backend_id`, and nothing else.
+    fn route_selecting(backend_id: &str) -> Route {
+        let mut route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r-web", "hostname": "web.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "round_robin",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a minimal route");
+        route.path_rules = vec![PathRule {
+            path: "/api".to_string(),
+            backend_ids: Some(vec![backend_id.to_string()]),
+            ..PathRule::default()
+        }];
+        route
+    }
+
+    #[test]
+    fn a_route_naming_a_backend_the_file_drops_is_refused_before_any_write() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_backend(&sample_stream_backend("b-web", "192.0.2.20:80"))
+            .expect("test setup: backend");
+        store
+            .create_route(&route_selecting("b-web"))
+            .expect("test setup: route");
+        let toml_text = export_to_toml(&store).expect("export");
+        parse_toml(&toml_text).expect("the route names a backend the file carries");
+
+        let mut dropped = parse_toml(&toml_text).expect("parses");
+        dropped.backends.clear();
+        let err = import_to_store(&store, &dropped).expect_err("a dangling id");
+        assert!(
+            err.to_string().contains("r-web") && err.to_string().contains("b-web"),
+            "{err}"
+        );
+        assert_eq!(store.list_backends().expect("backends").len(), 1);
+
+        let mut document = exported(&store);
+        let table = document.as_table_mut().expect("the export is a table");
+        assert!(
+            table.remove("backends").is_some(),
+            "test setup: on the file"
+        );
+        let without = toml::to_string(&document).expect("re-encode");
+        let err = parse_toml_for_preview(&without).expect_err("the preview refuses it too");
+        assert!(err.to_string().contains("b-web"), "{err}");
+    }
+
+    fn user(id: &str, username: &str, role: &str) -> User {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "username": username, "password_hash": format!("$argon2id$hash-of-{id}"),
+            "role": role, "must_change_password": false, "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a user")
+    }
+
+    fn certificate(id: &str, domain: &str) -> crate::models::Certificate {
+        let now = chrono::Utc::now();
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "domain": domain,
+            "san_domains": [],
+            "fingerprint": id,
+            "cert_pem": "---CERT---",
+            "key_pem": "---KEY---",
+            "issuer": "test",
+            "not_before": now,
+            "not_after": now + chrono::Duration::days(30),
+            "is_acme": false,
+            "acme_auto_renew": false,
+            "created_at": now,
+        }))
+        .expect("test setup: a certificate")
+    }
+
+    /// A certificate's domain is stored as the rule returns it, trimmed;
+    /// an id that could name another certificate's export directory and
+    /// a domain the rule refuses are refused, naming the certificate.
+    #[test]
+    fn imported_certificates_are_held_to_the_id_and_domain_rules() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut data = parse_toml(&export_to_toml(&store).expect("export")).expect("parses");
+        data.certificates = vec![certificate("c-1", "  padded.example.com ")];
+        import_to_store(&store, &data).expect("imported");
+        let stored = store.get_certificate("c-1").expect("read").expect("stored");
+        assert_eq!(stored.domain, "padded.example.com");
+
+        data.certificates = vec![certificate("a.example.com", "cert-a.example.com")];
+        let err = import_to_store(&store, &data).expect_err("an id with a dot");
+        assert!(
+            err.to_string().contains("certificate 'a.example.com': id"),
+            "{err}"
+        );
+
+        data.certificates = vec![certificate("c-2", "victim.example!")];
+        let err = import_to_store(&store, &data).expect_err("a domain the rule refuses");
+        let message = err.to_string();
+        assert!(message.contains("certificate 'c-2': domain"), "{message}");
+        assert!(message.contains("before 1.11.2"), "{message}");
+    }
+
+    /// The same id twice: the "keep an enabled super admin" rule saw the
+    /// first row, the store would have kept the second.
+    #[test]
+    fn a_row_listed_twice_is_refused() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut data = parse_toml(&export_to_toml(&store).expect("export")).expect("parses");
+        data.users = vec![
+            user("u-1", "root", "super_admin"),
+            user("u-1", "root", "viewer"),
+        ];
+        let err = validate_structure(&data).expect_err("one id twice");
+        assert!(err.to_string().contains("users: id `u-1`"), "{err}");
+
+        data.users = vec![
+            user("u-1", "root", "super_admin"),
+            user("u-2", "root", "viewer"),
+        ];
+        let err = import_to_store(&store, &data).expect_err("one username twice");
+        assert!(err.to_string().contains("username `root`"), "{err}");
+
+        data.users = vec![user("u-1", "root", "super_admin")];
+        data.backends = vec![
+            sample_stream_backend("b-1", "192.0.2.10:80"),
+            sample_stream_backend("b-1", "192.0.2.11:80"),
+        ];
+        let err = validate_structure(&data).expect_err("one backend id twice");
+        assert!(err.to_string().contains("backends: id `b-1`"), "{err}");
+    }
+
+    /// Each secret of each channel, holding the export's placeholder or
+    /// the management API's mask, is refused; the same value in a field
+    /// that holds no secret is not.
+    #[test]
+    fn a_channel_secret_holding_a_placeholder_is_refused() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let with_channel = |channel: NotificationChannel, config: serde_json::Value| {
+            let mut data = parse_toml(&export_to_toml(&store).expect("export")).expect("parses");
+            data.notification_configs = vec![NotificationConfig {
+                id: "n-1".into(),
+                channel,
+                enabled: true,
+                config: config.to_string(),
+                alert_types: vec!["*".into()],
+            }];
+            data
+        };
+        for channel in [
+            NotificationChannel::Email,
+            NotificationChannel::Webhook,
+            NotificationChannel::Slack,
+        ] {
+            for field in channel.secret_fields() {
+                for placeholder in [crate::export::REDACTED, NotificationConfig::MASKED_SECRET] {
+                    let data =
+                        with_channel(channel.clone(), serde_json::json!({ *field: placeholder }));
+                    let err = validate(&data).expect_err("a placeholder secret");
+                    assert!(err.to_string().contains(field), "{field}: {err}");
+                }
+            }
+            let data = with_channel(
+                channel.clone(),
+                serde_json::json!({ "name": NotificationConfig::MASKED_SECRET }),
+            );
+            validate(&data).expect("not a secret field");
+        }
     }
 
     #[test]

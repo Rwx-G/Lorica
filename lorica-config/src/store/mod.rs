@@ -31,9 +31,11 @@ mod ai_crawlers;
 mod automation_environment;
 mod automation_token;
 mod backends;
+pub use backends::BackendDelete;
 pub mod bot_stash;
 mod capture;
 mod cert_export_acls;
+mod certificate_renewals;
 mod certs;
 mod cluster_ca;
 mod cluster_identity;
@@ -42,6 +44,8 @@ mod cluster_replica;
 mod cluster_tokens;
 pub use cluster_nodes::LiveNodeFacts;
 mod dns_providers;
+mod import_apply;
+pub(crate) use import_apply::ImportRows;
 mod loadtest;
 mod notifications;
 mod oidc_issuer;
@@ -209,6 +213,9 @@ const MIGRATIONS: &[Migration] = &[
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
+    (82, migrate_certificate_acme_contact),
+    (83, migrate_certificate_renewals),
+    (84, migrate_certificate_renewal_leaf),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -1631,7 +1638,7 @@ fn migrate_address_spellings(conn: &Connection) -> rusqlite::Result<()> {
 /// only what no setting can change, 1..=65535 and `first <= last`; the
 /// range cap is `STREAM_PORT_RANGE_MAX`, enforced by `Stream::validate`.
 /// Both foreign keys cascade, like `route_backends`, so deleting a
-/// stream or a backend, and `clear_all`, need no ordering. The store
+/// stream or a backend needs no ordering. The store
 /// reads `streams` through `STREAM_COLUMNS`, never `SELECT *`, so a
 /// later story adds a column with its own migration.
 ///
@@ -1957,6 +1964,56 @@ fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()>
         add_column_if_absent(conn, "routes", column, "INTEGER NOT NULL DEFAULT 6")?;
     }
     Ok(())
+}
+
+/// The ACME account contact a certificate was issued with, so its
+/// renewals order with the same one: every order creates a fresh
+/// account, and the address the operator typed was kept nowhere. NULL
+/// for every existing row, which is what each of them renewed with, and
+/// for every certificate ACME does not issue.
+fn migrate_certificate_acme_contact(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "certificates",
+        "acme_contact_email",
+        "TEXT DEFAULT NULL",
+    )
+}
+
+/// The last renewal attempt of each certificate: when, what it came to,
+/// and for a failure the closed word of what failed. A table of its own
+/// rather than columns on `certificates`: that row is replicated to
+/// every follower and compared for drift, while an attempt is the
+/// issuing node's own state, written on every attempt. A certificate's
+/// row goes with it when it is deleted, whichever binary deletes it.
+fn migrate_certificate_renewals(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS certificate_renewals (
+            certificate_id TEXT PRIMARY KEY
+                REFERENCES certificates(id) ON DELETE CASCADE,
+            attempted_at TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            error_class TEXT
+        );",
+    )
+}
+
+/// The fingerprint of the leaf each renewal attempt was made on, so a
+/// failure stops describing a certificate as soon as it serves another
+/// leaf, however that leaf arrived: a renewal, an upload, an import, or
+/// a release that kept no record. Comparing the attempt's time with the
+/// new leaf's `notBefore` did not hold: a CA that backdates `notBefore`
+/// (Let's Encrypt sets it an hour early) made a failure recorded just
+/// before a successful renewal look newer than the leaf it preceded.
+/// NULL for an attempt recorded before it, which is then never shown as
+/// a failure.
+fn migrate_certificate_renewal_leaf(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "certificate_renewals",
+        "leaf_fingerprint",
+        "TEXT DEFAULT NULL",
+    )
 }
 
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
@@ -2767,65 +2824,6 @@ impl ConfigStore {
             }
         }
     }
-
-    /// Clear all importable data before applying a TOML import.
-    ///
-    /// "Importable" here means : every table whose rows are part of
-    /// the `ExportData` shape that `import_to_store` round-trips. The
-    /// import contract is "wipe + replace" against the imported set ;
-    /// that's why this function exists.
-    ///
-    /// **Tables NOT in the delete set, by intent** (audit M-25
-    /// closure - the previous absence of this list was the bug) :
-    ///
-    /// - `sessions` : operator stays logged in across an import.
-    ///   Wiping would drop the active session that just triggered
-    ///   the import, breaking the redirect-to-dashboard flow.
-    /// - `bot_pending_challenges` : ephemeral, expires on its own
-    ///   via `prune_expired` ; wiping would invalidate in-flight
-    ///   browser challenges and force every visitor to re-solve.
-    /// - `probe_configs` + `probe_results` : observability data.
-    ///   Probes are operator-local infra config (intentionally NOT
-    ///   in the TOML export shape - operators run different probe
-    ///   sets per environment) ; results are historical telemetry
-    ///   the operator pays for collecting.
-    /// - `sla_buckets` + `load_test_configs` + `load_test_results` :
-    ///   same shape as probes - environment-local config + historical
-    ///   telemetry, not part of the portable TOML.
-    /// - `cert_export_acls` : operator-local filesystem ACL
-    ///   configuration (target uid / gid live on the destination
-    ///   host, not in source-of-truth config). NOT in the TOML
-    ///   export today by design.
-    /// - `adcs_authority` : a control-plane object holding a service
-    ///   account credential, absent from the export (Epic 13 PRD
-    ///   D14). An import keeps the node's authority, and a certificate
-    ///   naming another one is imported as manual.
-    /// - `route_protection_records` : what routes deleted through the
-    ///   automation plane served (backlog #93), a bound on this node's
-    ///   automation tokens rather than configuration, absent from the
-    ///   export like the tokens it bounds. An import keeps them; an
-    ///   operator clears one in the dashboard.
-    ///
-    /// `dns_providers` IS in the delete set because the TOML export
-    /// carries DNS-provider credentials (in scrubbed form per audit
-    /// L-5) ; an operator importing a previously-exported config
-    /// expects the provider list to round-trip.
-    pub fn clear_all(&self) -> Result<()> {
-        self.conn.execute_batch(
-            "DELETE FROM stream_backends;
-             DELETE FROM streams;
-             DELETE FROM route_backends;
-             DELETE FROM routes;
-             DELETE FROM backends;
-             DELETE FROM certificates;
-             DELETE FROM notification_configs;
-             DELETE FROM dns_providers;
-             DELETE FROM user_preferences;
-             DELETE FROM users;
-             DELETE FROM global_settings;",
-        )?;
-        Ok(())
-    }
 }
 
 /// Generate a new UUID v4 string.
@@ -3121,6 +3119,48 @@ mod migration_tests {
                 expected
             );
         }
+    }
+
+    /// A certificate stored by 1.11.1, before migration 82, reads back
+    /// once it has run (twice) with no contact, which is what it renewed
+    /// with; the column then takes one.
+    #[test]
+    fn a_certificate_stored_before_migration_82_reads_with_no_contact() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute(
+                "ALTER TABLE certificates DROP COLUMN acme_contact_email",
+                [],
+            )
+            .expect("test setup: back to the 1.11.1 shape");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     acme_method)
+                 VALUES ('c-1', 'shop.example.com', '[\"shop.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=R11', '2026-11-01T00:00:00+00:00',
+                     '2027-01-30T00:00:00+00:00', 1, 1, '2026-11-01T00:00:00+00:00', 'http01');",
+            )
+            .expect("test setup: a 1.11.1 row");
+        for _ in 0..2 {
+            migrate_certificate_acme_contact(&store.conn).expect("migration 82 runs");
+        }
+        let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.acme_contact_email, None);
+        assert_eq!(read.acme_method.as_deref(), Some("http01"));
+
+        read.acme_contact_email = Some("admin@example.com".to_string());
+        store
+            .update_certificate(&read)
+            .expect("the column takes a contact");
+        let read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(
+            read.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
     }
 
     /// A stream and a link written with the 12.1 columns only read back,

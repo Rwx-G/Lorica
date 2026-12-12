@@ -1,6 +1,6 @@
 [package]
 name = "lorica-config"
-version = "1.11.1"
+version = "1.11.2"
 authors = ["Rwx-G"]
 license = "Apache-2.0"
 edition = "2021"
@@ -10,7 +10,7 @@ description = "Configuration state and persistence for Lorica reverse proxy"
 [dependencies]
 # The automation scope vocabulary and the MCP tier table the token
 # model and the OIDC issuer entry validate against.
-lorica-automation-policy = { version = "1.11.1", path = "../lorica-automation-policy" }
+lorica-automation-policy = { version = "1.11.2", path = "../lorica-automation-policy" }
 base64 = "0.23"
 ipnet = "2"
 # AES-256-GCM of the keys at rest, token HMACs, digests and the random
@@ -25,6 +25,13 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 tracing = "0.1"
 strum = { version = "0.28", features = ["derive"] }
+# The route write rules (`validation::route`) compile every regex a
+# route carries, with the engine the proxy matches it with, so the API
+# and the TOML import refuse a pattern the proxy could not run.
+regex = "1"
+# The IP blocklist source URL is checked by the parser reqwest fetches
+# it with (issue #74), already in the tree through it.
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

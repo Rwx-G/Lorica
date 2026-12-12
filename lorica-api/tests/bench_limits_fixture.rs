@@ -17,7 +17,8 @@
 //! `bench-limits.generated.ts`.
 //!
 //! The module is rendered here from the constants of
-//! `lorica_config::models` and compared with the committed file byte for
+//! `lorica_config::models` and `lorica_config::validation::backend` and
+//! compared with the committed file byte for
 //! byte, the way `health_check_template_fixture.rs` holds its own: a
 //! bound moved in Rust turns this red until the file is replaced with
 //! what the failure prints. Nothing is auto-written.
@@ -31,6 +32,7 @@ use lorica_config::models::{
     PROBE_INTERVAL_S_MIN, PROBE_METHODS, PROBE_PATH_MAX_BYTES, PROBE_REQUEST_TIMEOUT_MS_MAX,
     PROBE_REQUEST_TIMEOUT_MS_MIN,
 };
+use lorica_config::validation::backend::HEALTH_CHECK_PATH_MAX_BYTES;
 
 /// The generated module, read through `include_str!` so a rename or a
 /// move is a compile error naming the path.
@@ -65,6 +67,11 @@ fn bounds() -> Vec<(&'static str, &'static str, String)> {
             "BACKEND_HEALTH_CHECK_INTERVAL_S_MAX",
             "longest health check interval of a backend (s)",
             BACKEND_HEALTH_CHECK_INTERVAL_S_MAX.to_string(),
+        ),
+        (
+            "HEALTH_CHECK_PATH_MAX_BYTES",
+            "longest path of a backend's HTTP health check (bytes)",
+            HEALTH_CHECK_PATH_MAX_BYTES.to_string(),
         ),
         (
             "PROBE_INTERVAL_S_MIN",
@@ -170,7 +177,8 @@ fn rendered_module() -> String {
     );
     out.push_str(
         "// The bounds the management API holds backends, active probes and load tests\n\
-         // to, by their Rust names (`lorica_config::models`).\n",
+         // to, by their Rust names (`lorica_config::models` and\n\
+         // `lorica_config::validation::backend`).\n",
     );
     for (name, bounds, value) in bounds() {
         out.push_str(&format!(
@@ -359,6 +367,11 @@ fn the_openapi_schemas_state_each_bound_and_method_list() {
     assert_eq!(
         documented(&path_lines, "maxLength"),
         Some(PROBE_PATH_MAX_BYTES.to_string())
+    );
+    let health_path_lines = property_lines("HttpHealthCheck", "path");
+    assert_eq!(
+        documented(&health_path_lines, "maxLength"),
+        Some(HEALTH_CHECK_PATH_MAX_BYTES.to_string())
     );
     for (schema, methods) in [
         ("ProbeConfig", &PROBE_METHODS[..]),

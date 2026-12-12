@@ -142,6 +142,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -783,6 +784,117 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    /// A health check path and custom preset names stored before their
+    /// rules (1.11.2): the node reopens over them, an edit that leaves
+    /// the path as it is goes through, a write that sets one is held to
+    /// the rule, and an import of the node's own export is refused naming
+    /// the row and saying what to change in the file, as a certificate
+    /// domain from before its rule is.
+    #[test]
+    fn values_stored_before_their_write_rules_load_and_an_import_of_them_is_refused() {
+        let file = NamedTempFile::new().expect("test setup: database file");
+        let mut backend = make_backend();
+        backend.set_health_check(HealthCheck::Http {
+            path: "/healthz".into(),
+        });
+        {
+            let store = ConfigStore::open(file.path(), None).expect("test setup: opens");
+            store.create_backend(&backend).expect("test setup: backend");
+            store
+                .conn
+                .execute(
+                    "UPDATE backends SET health_check_path = '/a b', \
+                     health_check_json = '{\"kind\":\"http\",\"path\":\"/a b\"}' WHERE id = ?1",
+                    rusqlite::params![backend.id],
+                )
+                .expect("test setup: a path from before the rule");
+            let mut settings = store.get_global_settings().expect("test setup: settings");
+            settings.custom_security_presets = ["my preset", "dup", "dup"]
+                .iter()
+                .map(|name| SecurityHeaderPreset {
+                    name: (*name).to_string(),
+                    headers: std::collections::HashMap::new(),
+                })
+                .collect();
+            store
+                .update_global_settings(&settings)
+                .expect("the store holds no name rule");
+        }
+
+        let store = ConfigStore::open(file.path(), None).expect("the node reopens over them");
+        assert_eq!(
+            store
+                .get_global_settings()
+                .expect("the settings load")
+                .custom_security_presets
+                .len(),
+            3
+        );
+        let mut stored = store
+            .list_backends()
+            .expect("the backends load")
+            .pop()
+            .expect("stored");
+        assert_eq!(stored.health_check_path.as_deref(), Some("/a b"));
+
+        stored.weight = 50;
+        stored.lifecycle_state = LifecycleState::Closing;
+        store
+            .update_backend(&stored)
+            .expect("an edit leaving the path as it is");
+        let mut moved = stored.clone();
+        moved.set_health_check(HealthCheck::Http {
+            path: "/a c".into(),
+        });
+        let refused = store
+            .update_backend(&moved)
+            .expect_err("a path a write sets");
+        assert!(
+            refused.to_string().contains("health_check.path"),
+            "{refused}"
+        );
+        let mut fresh = make_backend();
+        fresh.set_health_check(HealthCheck::Http {
+            path: "/a b".into(),
+        });
+        assert!(
+            store.create_backend(&fresh).is_err(),
+            "a create sets its path"
+        );
+
+        let exported = export_to_toml(&store).expect("the node exports");
+        let refused = parse_toml(&exported).expect_err("an import sets every value");
+        let message = refused.to_string();
+        assert!(
+            message.contains("custom_security_presets[my preset]") && message.contains("1.11.2"),
+            "{message}"
+        );
+        let mut settings = store.get_global_settings().expect("settings");
+        settings.custom_security_presets.remove(0);
+        store
+            .update_global_settings(&settings)
+            .expect("the twins left");
+        let refused = parse_toml(&export_to_toml(&store).expect("exports"))
+            .expect_err("the twins are still there");
+        assert!(
+            refused.to_string().contains("custom_security_presets[dup]"),
+            "{refused}"
+        );
+        settings.custom_security_presets.clear();
+        store
+            .update_global_settings(&settings)
+            .expect("presets cleared");
+        let refused = parse_toml(&export_to_toml(&store).expect("exports"))
+            .expect_err("the path is still there");
+        let message = refused.to_string();
+        assert!(
+            message.contains(&format!("backend '{}'", stored.id))
+                && message.contains("health_check.path")
+                && message.contains("1.11.2"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1579,6 +1691,73 @@ created_at = "2026-01-01T00:00:00Z"
         assert_eq!(fetched.proxy_protocol_http, ProxyProtocolMode::Optional);
         assert_eq!(fetched.proxy_protocol_https, ProxyProtocolMode::Required);
         assert_eq!(fetched.proxy_protocol_trusted_cidrs, ["192.0.2.0/28"]);
+    }
+
+    /// A certificate's ACME contact survives an export and an import,
+    /// and an export written before the field existed imports with no
+    /// contact.
+    #[test]
+    fn test_a_certificate_s_acme_contact_survives_export_and_import() {
+        let store1 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut cert = make_certificate();
+        cert.is_acme = true;
+        cert.acme_method = Some("http01".into());
+        cert.acme_contact_email = Some("admin@example.com".into());
+        store1
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        // The export redacts the key; the operator puts it back.
+        let toml_str = export_to_toml(&store1)
+            .expect("test setup: toml export succeeds")
+            .replace("**REDACTED**", &cert.key_pem.replace('\n', "\\n"));
+
+        let data = parse_toml(&toml_str).expect("the export parses");
+        let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        import_to_store(&store2, &data).expect("test setup: import succeeds");
+        let imported = store2
+            .get_certificate(&cert.id)
+            .expect("reads")
+            .expect("imported");
+        assert_eq!(
+            imported.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+
+        let older: String = toml_str
+            .lines()
+            .filter(|line| !line.starts_with("acme_contact_email"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(older, toml_str, "test setup: the field was in the export");
+        let data = parse_toml(&older).expect("an export without the field parses");
+        assert_eq!(data.certificates[0].acme_contact_email, None);
+    }
+
+    /// A certificate domain the API refuses is refused in a file too,
+    /// naming the certificate, before anything is written.
+    #[test]
+    fn test_import_refuses_a_certificate_domain_the_api_refuses() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let cert = make_certificate();
+        store
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        let toml_str = export_to_toml(&store)
+            .expect("test setup: toml export succeeds")
+            .replace("**REDACTED**", &cert.key_pem.replace('\n', "\\n"));
+        let mut data = parse_toml(&toml_str).expect("the export parses");
+        data.certificates[0].domain = "victim.example!".into();
+        let err = import_to_store(&store, &data).expect_err("a domain outside the charset");
+        assert!(err.to_string().contains(&cert.id), "{err}");
+        assert!(err.to_string().contains("domain"), "{err}");
+        assert_eq!(
+            store
+                .get_certificate(&cert.id)
+                .expect("reads")
+                .expect("kept")
+                .domain,
+            cert.domain
+        );
     }
 
     #[test]
@@ -2532,42 +2711,12 @@ backend_id = "also-nonexistent"
         crate::export::export_to_file(&store1, tmp.path()).expect("test setup: value present");
 
         let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
-        crate::import::import_from_file(&store2, tmp.path()).expect("test setup: value present");
+        let content = std::fs::read_to_string(tmp.path()).expect("test setup: file reads");
+        import_to_store(&store2, &parse_toml(&content).expect("parses")).expect("imports");
 
         let routes = store2.list_routes().expect("test setup: routes listed");
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].hostname, route.hostname);
-    }
-
-    // ---- Clear all ----
-
-    #[test]
-    fn test_clear_all() {
-        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
-        store
-            .create_route(&make_route())
-            .expect("test setup: route inserts");
-        store
-            .create_backend(&make_backend())
-            .expect("test setup: backend inserts");
-        store
-            .create_certificate(&make_certificate())
-            .expect("test setup: certificate inserts");
-
-        store.clear_all().expect("test setup: value present");
-
-        assert!(store
-            .list_routes()
-            .expect("test setup: routes listed")
-            .is_empty());
-        assert!(store
-            .list_backends()
-            .expect("test setup: backends listed")
-            .is_empty());
-        assert!(store
-            .list_certificates()
-            .expect("test setup: certificates listed")
-            .is_empty());
     }
 
     // ---- Encryption at rest ----
@@ -3280,7 +3429,7 @@ cert_critical_days = 3
             "error message must mention the redacted state, got: {msg}"
         );
         assert!(
-            msg.contains("Slack") || msg.contains("webhook"),
+            msg.contains(NotificationChannel::Slack.as_str()),
             "error message must name the channel kind, got: {msg}"
         );
     }
@@ -3765,8 +3914,8 @@ cert_critical_days = 3
         assert!(err.contains("hostname contains a character"), "{err}");
 
         let twin = exported.replace("\"b.example.com\"", "\"A.example.com\"");
-        let err = import_to_store(&target, &parse_toml(&twin).expect("parses"))
-            .expect_err("two spellings of one name are one name")
+        let err = parse_toml(&twin)
+            .expect_err("two spellings of one name are one name, refused before any write")
             .to_string();
         assert!(err.contains("already used"), "{err}");
     }

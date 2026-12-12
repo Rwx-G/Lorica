@@ -20,3 +20,16 @@ export function sortedByKey<T>(
     .sort((a, b) => (a.key < b.key ? -sign : a.key > b.key ? sign : 0))
     .map(({ row }) => row);
 }
+
+/**
+ * The sort a click on the header of `clicked` leads to: the column
+ * already sorted on flips its direction, any other starts ascending.
+ */
+export function nextSort(
+  column: string,
+  direction: 'asc' | 'desc',
+  clicked: string,
+): { column: string; direction: 'asc' | 'desc' } {
+  if (column === clicked) return { column, direction: direction === 'asc' ? 'desc' : 'asc' };
+  return { column: clicked, direction: 'asc' };
+}

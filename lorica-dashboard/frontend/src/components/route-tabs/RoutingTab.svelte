@@ -9,6 +9,7 @@
     type CertificateResponse,
   } from '../../lib/api';
   import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { LOAD_BALANCING_LABELS } from '../../lib/proxy-wording';
   import { findUncoveredHostnames } from '../../lib/cert-san-match';
   import {
     adcsIpHostnameNotice,
@@ -41,13 +42,7 @@
 
   let { form = $bindable(), backends, certificates = $bindable(), importedFields }: Props = $props();
 
-  const loadBalancingOptions = [
-    { value: 'round_robin', label: 'Weighted Round Robin' },
-    { value: 'consistent_hash', label: 'Consistent Hash' },
-    { value: 'random', label: 'Random' },
-    { value: 'peak_ewma', label: 'Peak EWMA' },
-    { value: 'least_conn', label: 'Least Connections' },
-  ];
+  const loadBalancingOptions = Object.entries(LOAD_BALANCING_LABELS).map(([value, label]) => ({ value, label }));
 
   let activeHelp = $state<
     | null
@@ -249,7 +244,7 @@
         {/if}
         {#if adcsOffered}
           <div class="adcs-offer" role="note" data-testid="adcs-route-offer">
-            <span>
+            <span class="adcs-offer-text">
               No stored certificate covers
               {hostnamesNeedingCert.length === 1 ? 'this hostname' : 'these hostnames'}:
               {hostnamesNeedingCert.join(', ')}.
@@ -329,10 +324,10 @@
   <section class="subsection">
     <SubsectionHeader
       title="Header-based routes"
-      description="Route by request header value (exact / prefix / regex) to alternate backend pools. First to evaluate; overrides every other routing decision below."
+      description="Route by request header value (exact / prefix / regex) to alternate backend pools. A matching rule's backends skip the traffic splits; a path rule's own backends still replace them."
       accent="purple"
       order={1}
-      orderLabel="Evaluated 1st. First match wins and short-circuits everything else."
+      orderLabel="Evaluated 1st. The first matching rule decides; one with no backend leaves the request to the traffic splits."
       onhelp={() => { activeHelp = 'section:header_rules'; }}
     />
     <div class="subsection-body subsection-body-panel">
@@ -438,8 +433,12 @@
   <HelpModal title="Header-based routes" onclose={() => { activeHelp = null; }}>
     <p>
       Route a request to an alternate backend pool when a specific header
-      matches a rule. First match wins; evaluated <strong>before</strong>
-      traffic splits and path-based overrides.
+      matches a rule. Rules are evaluated <strong>before</strong> traffic
+      splits and path-based overrides, and the first matching rule decides.
+      A rule with backends sets the pool and the traffic splits are
+      skipped; a rule with no backend leaves the request to the splits. A
+      matching path rule with its own backends replaces the pool either
+      way.
     </p>
     <p>Match types:</p>
     <ul>
@@ -461,8 +460,8 @@
     <p>
       Per-path overrides that apply after the backend pool is selected
       (by default / header-rule / traffic-split) and before the upstream
-      call. Each rule declares a path match (prefix or exact) and any
-      subset of these overrides:
+      call; a rule's own backends replace that pool. Each rule declares a
+      path match (prefix or exact) and any subset of these overrides:
     </p>
     <ul>
       <li><strong>Backend override</strong> - send matching requests to a
@@ -545,25 +544,25 @@
     <p>Algorithm used to pick one backend per request:</p>
     <ul>
       <li>
-        <strong>Weighted Round Robin</strong> (default) - rotates through
+        <strong>{LOAD_BALANCING_LABELS.round_robin}</strong> (default) - rotates through
         backends respecting their weight. Simple, fair, predictable.
       </li>
       <li>
-        <strong>Consistent Hash</strong> - hashes client IP (or a custom
+        <strong>{LOAD_BALANCING_LABELS.consistent_hash}</strong> - hashes client IP (or a custom
         header) and maps to the same backend. Good when backends hold
         per-client state and sticky-cookie is not usable.
       </li>
       <li>
-        <strong>Random</strong> - uniformly random pick. Useful under
+        <strong>{LOAD_BALANCING_LABELS.random}</strong> - uniformly random pick. Useful under
         heavy load when state-of-art LB matters less than lock contention.
       </li>
       <li>
-        <strong>Peak EWMA</strong> - picks the backend with the lowest
+        <strong>{LOAD_BALANCING_LABELS.peak_ewma}</strong> - picks the backend with the lowest
         exponentially-weighted moving average of response time. Adapts to
         backend latency drift.
       </li>
       <li>
-        <strong>Least Connections</strong> - sends the next request to the
+        <strong>{LOAD_BALANCING_LABELS.least_conn}</strong> - sends the next request to the
         backend with the fewest in-flight requests. Good for long-lived
         connections (WebSockets, streaming).
       </li>
@@ -621,8 +620,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
   .warn-banner {
     margin-top: 0.5rem;
     padding: 0.5rem 0.75rem;
@@ -635,8 +632,11 @@
   }
   .warn-banner strong { color: var(--color-text-heading); }
 
+  /* Wraps: a long hostname list moves the actions under the text
+     rather than pushing them out of the drawer. */
   .adcs-offer {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
@@ -655,6 +655,11 @@
     line-height: 1.45;
   }
   .adcs-result.ok { color: var(--color-green); }
+  .adcs-offer-text {
+    flex: 1 1 16rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
   .adcs-offer-actions .btn { flex: none; }
   .adcs-offer-actions {
     display: flex;
@@ -695,79 +700,5 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  /* Wraps an embedded tab component (Canary / HeaderRules /
-     PathRules). The child paints its own tab-content wrapper with no
-     outer padding, so we add breathing room around it on all sides -
-     otherwise inline buttons like "Add rule" end up flush against
-     the panel edge. */
-  .subsection-body-panel {
-    padding: 0.75rem 0.875rem 1rem;
-  }
-
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .form-group select {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
-
-  .form-group select:focus {
-    outline: none;
-    border-color: var(--color-primary);
-  }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { display: block; font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; margin-top: 0.25rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

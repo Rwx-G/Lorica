@@ -55,6 +55,14 @@ use crate::models::Route;
 /// claims.
 pub const CATCH_ALL_HOSTNAME: &str = "_";
 
+/// Longest DNS name a hostname field takes, in characters (RFC 1035
+/// section 2.3.4, without the trailing dot).
+pub const DNS_NAME_MAX_LEN: usize = 253;
+
+/// Longest DNS label a hostname field takes, in characters (RFC 1035
+/// section 2.3.4).
+pub const DNS_LABEL_MAX_LEN: usize = 63;
+
 /// `name` in the one form names are compared, keyed and stored in:
 /// ASCII letters lowercased and at most one trailing dot removed, and a
 /// bracketed IPv6 literal written as RFC 5952 writes the address
@@ -207,7 +215,8 @@ pub fn wildcard_precedence(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// RFC 1123-shaped hostname validation for every field that takes a
 /// bare hostname: no scheme, path, port, query, fragment, userinfo or
-/// whitespace, at most 253 characters, every label 1 to 63 ASCII
+/// whitespace, at most [`DNS_NAME_MAX_LEN`] characters, every label 1 to
+/// [`DNS_LABEL_MAX_LEN`] ASCII
 /// alphanumerics and inner hyphens, plus what `shape` allows. Returns
 /// the input trimmed, or the refusal as a sentence naming the field.
 ///
@@ -284,8 +293,10 @@ pub fn validate_hostname_syntax(raw: &str, shape: HostnameShape<'_>) -> Result<S
              (whitespace, `?`, `#`, `:`, `@`)"
         ));
     }
-    if trimmed.len() > 253 {
-        return Err(format!("{label} is longer than 253 characters (DNS limit)"));
+    if trimmed.len() > DNS_NAME_MAX_LEN {
+        return Err(format!(
+            "{label} is longer than {DNS_NAME_MAX_LEN} characters (DNS limit)"
+        ));
     }
     if trimmed.starts_with('.') || trimmed.ends_with('.') {
         return Err(format!("{label} must not start or end with a dot"));
@@ -301,9 +312,9 @@ pub fn validate_hostname_syntax(raw: &str, shape: HostnameShape<'_>) -> Result<S
                 "{label} contains an empty DNS label (consecutive dots)"
             ));
         }
-        if dns_label.len() > 63 {
+        if dns_label.len() > DNS_LABEL_MAX_LEN {
             return Err(format!(
-                "{label} contains a DNS label longer than 63 characters"
+                "{label} contains a DNS label longer than {DNS_LABEL_MAX_LEN} characters"
             ));
         }
         if dns_label.starts_with('-') || dns_label.ends_with('-') {

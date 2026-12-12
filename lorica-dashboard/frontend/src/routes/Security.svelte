@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, type WafEvent, type WafStatsResponse, type WafRuleSummary, type BlocklistStatus, type CustomWafRule, type BanEntry, type AuditRecord, type AuditVerifyReport, type AuditQuery } from '../lib/api';
+  import { api, type WafEvent, type WafStatsResponse, type WafRuleSummary, type BlocklistStatus, type SettingsFieldSchema, type CustomWafRule, type BanEntry, type AuditRecord, type AuditVerifyReport, type AuditQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import NodeFilter from '../components/NodeFilter.svelte';
   import { showToast } from '../lib/toast';
   import { canReadFleet, canWrite, canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
-  import { ALL_AUDIT_CHAINS, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
+  import { ALL_AUDIT_CHAINS, FLEET_BAN_MAX_MINUTES, nodeScope, type FleetBanRow, type NodeScope } from '../lib/cluster';
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
   import Modal from '../components/Modal.svelte';
+  import { WAF_CUSTOM_RULE_DEFAULT_SEVERITY, WAF_SEVERITY_MAX, WAF_SEVERITY_MIN } from '../lib/route-bounds.generated';
 
   /**
    * The events table. On a control plane showing followers the rows
@@ -49,8 +50,27 @@
   );
   let rules: WafRuleSummary[] = $state([]);
   let rulesEnabled = $state(0);
-  let blocklist: BlocklistStatus = $state({ enabled: false, ip_count: 0, source: '' });
+  let blocklist: BlocklistStatus = $state({
+    enabled: false,
+    ip_count: 0,
+    excluded_count: 0,
+    source: '',
+    source_plaintext: false,
+    default_source: '',
+    refresh_interval_s: 0,
+    last_error: null,
+    last_refreshed_at: null,
+  });
+  /** A status has landed: until then the form's drafts read as untouched, so the first load fills them. */
+  let blocklistRead = $state(false);
   let blocklistLoading = $state(false);
+  /** The source field: empty stands for the built-in feed. */
+  let blocklistSourceDraft = $state('');
+  let blocklistIntervalDraft: number | null = $state(null);
+  /** The interval's bounds and default, as the settings schema publishes them. */
+  let blocklistIntervalSchema: SettingsFieldSchema | null = $state(null);
+  let blocklistSchemaRequested = false;
+  let blocklistSaving = $state(false);
   let customRules: CustomWafRule[] = $state([]);
   /** Every category an event can carry, as `GET /waf/rules` publishes it. */
   let eventCategories: string[] = $state([]);
@@ -140,7 +160,7 @@
   let crDescription = $state('');
   let crCategory = $state('sql_injection');
   let crPattern = $state('');
-  let crSeverity = $state(3);
+  let crSeverity = $state(WAF_CUSTOM_RULE_DEFAULT_SEVERITY);
   let crError = $state('');
   let crSubmitting = $state(false);
   let deletingCustomRule: CustomWafRule | null = $state(null);
@@ -213,7 +233,10 @@
     }
 
     if (blRes.data) {
+      const editing = blocklistDirty;
       blocklist = blRes.data;
+      blocklistRead = true;
+      if (!editing) syncBlocklistDrafts();
     }
 
     if (crRes.data) {
@@ -386,6 +409,76 @@
     }
   }
 
+  /**
+   * What the source field shows for `status`: empty when it is the
+   * built-in feed, or withheld (a Viewer, who has no form anyway).
+   */
+  function sourceDraftOf(status: BlocklistStatus): string {
+    return status.source === null || status.source === status.default_source ? '' : status.source;
+  }
+
+  let blocklistDirty = $derived(
+    blocklistRead &&
+      (blocklistSourceDraft.trim() !== sourceDraftOf(blocklist) ||
+        blocklistIntervalDraft !== blocklist.refresh_interval_s),
+  );
+
+  function syncBlocklistDrafts() {
+    blocklistSourceDraft = sourceDraftOf(blocklist);
+    blocklistIntervalDraft = blocklist.refresh_interval_s;
+  }
+
+  /** `seconds` in the largest whole unit that holds it. */
+  function formatInterval(seconds: number): string {
+    if (seconds % 3600 === 0) return `${seconds / 3600} h`;
+    if (seconds % 60 === 0) return `${seconds / 60} min`;
+    return `${seconds} s`;
+  }
+
+  async function refreshBlocklistStatus() {
+    const res = await api.getBlocklistStatus();
+    if (res.data) {
+      blocklist = res.data;
+      blocklistRead = true;
+      syncBlocklistDrafts();
+    }
+  }
+
+  // The settings write is the super admin's, so only that session needs
+  // the bounds the interval field is held to.
+  $effect(() => {
+    if (activeTab === 'blocklist' && $isSuperAdmin && !blocklistSchemaRequested) {
+      blocklistSchemaRequested = true;
+      void api.getSettingsSchema().then((res) => {
+        const field = res.data?.ip_blocklist_refresh_interval_s;
+        if (field && typeof field === 'object' && !Array.isArray(field)) {
+          blocklistIntervalSchema = field;
+        }
+      });
+    }
+  });
+
+  function resetBlocklistSource() {
+    blocklistSourceDraft = '';
+    const fallback = blocklistIntervalSchema?.default;
+    if (typeof fallback === 'number') blocklistIntervalDraft = fallback;
+  }
+
+  async function saveBlocklistSource() {
+    blocklistSaving = true;
+    const res = await api.updateSettings({
+      ip_blocklist_source_url: blocklistSourceDraft.trim(),
+      ...(blocklistIntervalDraft !== null ? { ip_blocklist_refresh_interval_s: blocklistIntervalDraft } : {}),
+    });
+    blocklistSaving = false;
+    if (res.error) {
+      showToast(`Blocklist source not saved: ${res.error.message}`, 'error');
+      return;
+    }
+    showToast('Blocklist source saved. Every node applies it on the reload it triggers.', 'success');
+    await refreshBlocklistStatus();
+  }
+
   async function toggleBlocklist(input: HTMLInputElement) {
     const newState = !blocklist.enabled;
     blocklistLoading = true;
@@ -405,15 +498,18 @@
       } else {
         showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
       }
+      await refreshBlocklistStatus();
     }
   }
 
   function openCustomForm() {
-    crId = 10000 + customRules.length;
+    // One past the highest custom id, so a deleted rule's gap is never
+    // offered again as a fresh id that collides with a survivor.
+    crId = Math.max(10000, ...customRules.map((r) => r.id + 1));
     crDescription = '';
     crCategory = customCategories[0] ?? '';
     crPattern = '';
-    crSeverity = 3;
+    crSeverity = WAF_CUSTOM_RULE_DEFAULT_SEVERITY;
     crError = '';
     showCustomForm = true;
   }
@@ -421,6 +517,22 @@
   async function handleCreateCustomRule() {
     if (!crDescription.trim() || !crPattern.trim()) {
       crError = 'Description and pattern are required';
+      return;
+    }
+    if (!Number.isInteger(crId) || crId < 0 || crId > 4_294_967_295) {
+      crError = 'Rule ID must be a whole number';
+      return;
+    }
+    if (rules.some((r) => r.id === crId)) {
+      crError = `Rule ID ${crId} is a built-in rule; pick another`;
+      return;
+    }
+    if (customRules.some((r) => r.id === crId)) {
+      crError = `Rule ID ${crId} is already a custom rule`;
+      return;
+    }
+    if (!Number.isInteger(crSeverity) || crSeverity < WAF_SEVERITY_MIN || crSeverity > WAF_SEVERITY_MAX) {
+      crError = `Severity must be a whole number from ${WAF_SEVERITY_MIN} to ${WAF_SEVERITY_MAX}, the built-in scale`;
       return;
     }
     crSubmitting = true;
@@ -464,6 +576,7 @@
     } else if (res.error) {
       showToast(`Blocklist not reloaded: ${res.error.message}`, 'error');
     }
+    await refreshBlocklistStatus();
   }
 
   function severityClass(s: number): string {
@@ -722,7 +835,7 @@
                 <td><span class="action-badge" class:action-blocked={event.action === 'blocked'} class:action-detected={event.action === 'detected'}>{event.action || '-'}</span></td>
                 <td class="mono">{event.rule_id}</td>
                 <td><span class="category-badge">{categoryLabel(event.category)}</span></td>
-                <td><span class={severityClass(event.severity)}>{event.severity}/5</span></td>
+                <td><span class={severityClass(event.severity)}>{event.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td class="mono">{event.matched_field}</td>
                 <td class="mono matched-value" title={event.matched_value}>{event.matched_value}</td>
                 <td>{event.description}</td>
@@ -753,7 +866,7 @@
               <tr class:disabled-rule={!rule.enabled}>
                 <td class="mono">{rule.id}</td>
                 <td><span class="category-badge">{categoryLabel(rule.category)}</span></td>
-                <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
+                <td><span class={severityClass(rule.severity)}>{rule.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td>{rule.description}</td>
                 <td>
                   <label class="toggle">
@@ -800,7 +913,7 @@
               <tr>
                 <td class="mono">{rule.id}</td>
                 <td><span class="category-badge">{categoryLabel(rule.category)}</span></td>
-                <td><span class={severityClass(rule.severity)}>{rule.severity}/5</span></td>
+                <td><span class={severityClass(rule.severity)}>{rule.severity}/{WAF_SEVERITY_MAX}</span></td>
                 <td>{rule.description}</td>
                 <td class="mono matched-value" title={rule.pattern}>{rule.pattern}</td>
                 <td class="col-actions">
@@ -841,8 +954,8 @@
             <input id="custom-rule-id" type="number" bind:value={crId} min="10000" />
           </div>
           <div class="form-group">
-            <label for="custom-rule-severity">Severity (1-5)</label>
-            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min="1" max="5" />
+            <label for="custom-rule-severity">Severity ({WAF_SEVERITY_MIN}-{WAF_SEVERITY_MAX})</label>
+            <input id="custom-rule-severity" type="number" bind:value={crSeverity} min={WAF_SEVERITY_MIN} max={WAF_SEVERITY_MAX} />
           </div>
         </div>
 
@@ -881,7 +994,13 @@
         <div class="blocklist-header">
           <div>
             <h3>IPv4 Blocklist</h3>
-            <p class="text-muted">Blocks known malicious IP addresses from accessing the proxy. Sourced from Data-Shield and refreshed every 6 hours.</p>
+            <p class="text-muted">
+              Blocks known malicious IP addresses from accessing the proxy.
+              {#if blocklist.refresh_interval_s}
+                Fetched from {blocklist.source === blocklist.default_source ? 'the Data-Shield feed' : 'the configured source'}
+                every {formatInterval(blocklist.refresh_interval_s)}.
+              {/if}
+            </p>
           </div>
           <label class="toggle">
             <input type="checkbox" checked={blocklist.enabled} disabled={!$canWrite || blocklistLoading} aria-label="IP blocklist enabled" onchange={(e) => toggleBlocklist(e.currentTarget)} />
@@ -898,12 +1017,84 @@
             <span class="blocklist-stat-value">{blocklist.enabled ? 'Active' : 'Disabled'}</span>
             <span class="blocklist-stat-label">Status</span>
           </div>
+          {#if blocklist.excluded_count > 0}
+            <div class="blocklist-stat" title="Loopback, unspecified and link-local addresses, and addresses inside the trusted proxies or the PROXY protocol peers, are never blocked: a broken or hostile feed must not cut the node off from what is in front of it">
+              <span class="blocklist-stat-value">{blocklist.excluded_count.toLocaleString()}</span>
+              <span class="blocklist-stat-label">Listed but never blocked</span>
+            </div>
+          {/if}
         </div>
 
         <div class="blocklist-source">
           <span class="source-label">Source:</span>
-          <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
+          {#if blocklist.source === null}
+            <span class="text-muted">a configured source, shown to operators and administrators</span>
+          {:else}
+            <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
+            {#if blocklist.source === blocklist.default_source}
+              <span class="text-muted">(default)</span>
+            {/if}
+          {/if}
         </div>
+
+        {#if blocklist.source_plaintext}
+          <div class="error-banner blocklist-error" role="alert">
+            The source is fetched over plaintext HTTP: anyone on the path can rewrite the list and choose who this node blocks. Use an https URL.
+          </div>
+        {/if}
+
+        {#if blocklist.last_error}
+          <div class="error-banner blocklist-error" role="alert">
+            Last fetch failed ({blocklist.last_error.class}): {blocklist.last_error.message}. The list in place stays.
+          </div>
+        {/if}
+
+        {#if $isSuperAdmin}
+          <form class="blocklist-config" onsubmit={(e) => { e.preventDefault(); void saveBlocklistSource(); }}>
+            <label class="blocklist-field">
+              <span class="source-label">Source URL</span>
+              <input
+                type="text"
+                class="mono"
+                bind:value={blocklistSourceDraft}
+                placeholder={blocklist.default_source}
+                aria-describedby="blocklist-source-hint"
+                disabled={blocklistSaving}
+              />
+            </label>
+            <p id="blocklist-source-hint" class="text-muted blocklist-hint">
+              An https URL serving one IP address per line, with no user:password@ in it; plain http is accepted
+              but lets anyone on the path rewrite the list. Each node fetches the list once per interval, from its own
+              network, so every node must reach this URL. No redirect is followed, the answer is capped in size and in
+              addresses, and nothing it returns is ever shown. The URL is stored and shown to operators and
+              administrators, so it is not a place for a secret. Leave empty for the default feed.
+            </p>
+            <label class="blocklist-field">
+              <span class="source-label">Refresh interval (seconds)</span>
+              <input
+                type="number"
+                bind:value={blocklistIntervalDraft}
+                min={blocklistIntervalSchema?.min}
+                max={blocklistIntervalSchema?.max}
+                step="1"
+                disabled={blocklistSaving}
+              />
+            </label>
+            {#if blocklistIntervalSchema && typeof blocklistIntervalSchema.min === 'number' && typeof blocklistIntervalSchema.max === 'number'}
+              <p class="text-muted blocklist-hint">
+                From {formatInterval(blocklistIntervalSchema.min)} to {formatInterval(blocklistIntervalSchema.max)}{#if typeof blocklistIntervalSchema.default === 'number'}, {formatInterval(blocklistIntervalSchema.default)} by default{/if}.
+              </p>
+            {/if}
+            <div class="blocklist-actions">
+              <button type="submit" class="btn btn-primary" disabled={blocklistSaving || !blocklistDirty}>
+                {blocklistSaving ? 'Saving...' : 'Save source'}
+              </button>
+              <button type="button" class="btn btn-secondary" onclick={resetBlocklistSource} disabled={blocklistSaving}>
+                Reset to default
+              </button>
+            </div>
+          </form>
+        {/if}
 
         {#if $canWrite}
           <div class="blocklist-actions">
@@ -938,8 +1129,8 @@
           <label for="fleet-ban-ip">Ban across the fleet</label>
           <input id="fleet-ban-ip" type="text" placeholder="192.0.2.10" bind:value={fleetBanIp} />
           <label for="fleet-ban-minutes">for (minutes)</label>
-          <input id="fleet-ban-minutes" type="number" min="1" bind:value={fleetBanMinutes} />
-          <button class="btn btn-danger btn-sm" type="submit" disabled={fleetBanning || !fleetBanIp.trim() || fleetBanMinutes < 1}>
+          <input id="fleet-ban-minutes" type="number" min="1" max={FLEET_BAN_MAX_MINUTES} bind:value={fleetBanMinutes} />
+          <button class="btn btn-danger btn-sm" type="submit" disabled={fleetBanning || !fleetBanIp.trim() || !(fleetBanMinutes >= 1 && fleetBanMinutes <= FLEET_BAN_MAX_MINUTES)}>
             {fleetBanning ? 'Banning...' : 'Ban on every node'}
           </button>
         </form>
@@ -1562,6 +1753,35 @@
   .blocklist-actions {
     display: flex;
     gap: var(--space-3);
+  }
+
+  .blocklist-error {
+    margin-bottom: var(--space-5);
+  }
+
+  .blocklist-config {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    margin-bottom: var(--space-5);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .blocklist-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .blocklist-field input {
+    width: 100%;
+  }
+
+  .blocklist-hint {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
   }
 
   /* Custom rules */

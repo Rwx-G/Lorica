@@ -1,5 +1,7 @@
 //! Probe configuration and result persistence on `ConfigStore`.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::row_to_probe_config;
@@ -156,23 +158,40 @@ impl ConfigStore {
              FROM probe_results WHERE probe_id = ?1
              ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![probe_id, limit as i64], |row| {
-            Ok(ProbeResultRow {
-                id: row.get(0)?,
-                probe_id: row.get(1)?,
-                route_id: row.get(2)?,
-                status_code: row.get::<_, i64>(3)? as u16,
-                latency_ms: row.get::<_, i64>(4)? as u64,
-                success: row.get(5)?,
-                error: row.get(6)?,
-                executed_at: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![probe_id, limit as i64], row_to_probe_result)?;
         let mut results = Vec::new();
         for r in rows {
             results.push(r?);
         }
         Ok(results)
+    }
+
+    /// The newest result of each of `probe_ids` that has one, by probe
+    /// id: the newest row is the highest id, as in
+    /// [`ConfigStore::list_probe_results`]. A probe without a result is
+    /// absent from the map.
+    ///
+    /// One lookup per id rather than a `GROUP BY` over the table: the
+    /// `(probe_id)` index carries the rowid, so each lookup is a seek to
+    /// the end of one probe's run of rows, and the cost follows the
+    /// probes asked for, not the history every probe has accumulated.
+    /// Results left behind by deleted probes are never read, since only
+    /// the caller's ids are looked up.
+    pub fn latest_probe_results(
+        &self,
+        probe_ids: &[&str],
+    ) -> Result<HashMap<String, ProbeResultRow>> {
+        let mut stmt = self.conn.prepare(LATEST_PROBE_RESULT_SQL)?;
+        let mut latest = HashMap::new();
+        for probe_id in probe_ids {
+            if let Some(row) = stmt
+                .query_row(params![probe_id], row_to_probe_result)
+                .optional()?
+            {
+                latest.insert(row.probe_id.clone(), row);
+            }
+        }
+        Ok(latest)
     }
 
     /// Purge old probe results, keeping at most `max_per_probe` entries per probe.
@@ -204,5 +223,73 @@ impl ConfigStore {
             }
         }
         Ok(total_deleted)
+    }
+}
+
+/// The newest `probe_results` row of the probe bound to `?1`.
+const LATEST_PROBE_RESULT_SQL: &str =
+    "SELECT id, probe_id, route_id, status_code, latency_ms, success, error, executed_at
+     FROM probe_results WHERE probe_id = ?1
+     ORDER BY id DESC LIMIT 1";
+
+/// A `probe_results` row selected as `id, probe_id, route_id,
+/// status_code, latency_ms, success, error, executed_at`.
+fn row_to_probe_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProbeResultRow> {
+    Ok(ProbeResultRow {
+        id: row.get(0)?,
+        probe_id: row.get(1)?,
+        route_id: row.get(2)?,
+        status_code: row.get::<_, i64>(3)? as u16,
+        latency_ms: row.get::<_, i64>(4)? as u64,
+        success: row.get(5)?,
+        error: row.get(6)?,
+        executed_at: row.get(7)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_latest_result_is_read_only_for_the_probes_asked_for() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store");
+        for (probe, status) in [("a", 200), ("a", 503), ("b", 200), ("gone", 500)] {
+            store
+                .insert_probe_result(probe, "route", status, 10, status == 200, None)
+                .expect("test setup: result stored");
+        }
+
+        let latest = store
+            .latest_probe_results(&["a", "b", "never-ran"])
+            .expect("latest results");
+
+        assert_eq!(latest["a"].status_code, 503, "the newest run of a");
+        assert_eq!(latest["b"].status_code, 200);
+        assert!(!latest.contains_key("never-ran"), "no run, no entry");
+        assert!(
+            !latest.contains_key("gone"),
+            "a probe nobody asked for, such as a deleted one, is not read"
+        );
+    }
+
+    #[test]
+    fn the_latest_result_lookup_seeks_the_probe_id_index() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store");
+        let plan: Vec<String> = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_PROBE_RESULT_SQL}"))
+            .expect("plan prepared")
+            .query_map(params!["a"], |row| row.get::<_, String>(3))
+            .expect("plan read")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan rows");
+        let plan = plan.join("\n");
+        assert!(
+            plan.contains("USING INDEX idx_probe_results_probe_id")
+                || plan.contains("USING COVERING INDEX idx_probe_results_probe_id"),
+            "a full scan of probe_results: {plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "a sort per lookup: {plan}");
     }
 }

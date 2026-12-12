@@ -26,7 +26,7 @@ When bumping the version, update ALL of these files:
 
 ## Internal dependency references (cross-crate deps)
 - [ ] `lorica/Cargo.toml` - lorica-config, lorica-api, lorica-adcs, lorica-bench, lorica-worker, lorica-command, lorica-cluster, lorica-fleet, lorica-stream, lorica-shmem, lorica-geoip, lorica-challenge, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
-- [ ] `lorica-api/Cargo.toml` - lorica-acme, lorica-adcs, lorica-config, lorica-dashboard, lorica-bench, lorica-cluster, lorica-fleet, lorica-stream, lorica-metrics, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
+- [ ] `lorica-api/Cargo.toml` - lorica-acme, lorica-adcs, lorica-config, lorica-dashboard, lorica-bench, lorica-cluster, lorica-fleet, lorica-stream, lorica-geoip, lorica-metrics, lorica-waf, lorica-notify, lorica-mcp, lorica-automation-policy versions
 - [ ] `lorica-config/Cargo.toml` - lorica-automation-policy version
 - [ ] `lorica-mcp/Cargo.toml` - lorica-automation-policy version
 - [ ] `lorica-fleet/Cargo.toml` - lorica-cluster, lorica-config versions
@@ -220,11 +220,12 @@ for d in $(sed -n '/^members = \[/,/^]/p' Cargo.toml \
 done | sort -k2
 grep -n 'workspace with .* crates' README.md CONTRIBUTING.md
 
-# IP blocklist size (~80k today, sourced from Data-Shield IPv4
-# Blocklist). The ~80k figure tracks the upstream feed ; if a
-# major refresh moves the count by an order of magnitude, the
-# docs follow.
-grep -rn '80k\|800k\|known malicious IPs' README.md docs/ CHANGELOG.md
+# IP blocklist size (about 107k on 2026-12-11, sourced from the
+# Data-Shield IPv4 Blocklist; `BLOCKLIST_MAX_BYTES` in
+# lorica-api/src/waf.rs records the same day). The figure tracks the
+# upstream feed ; if a major refresh moves the count by an order of
+# magnitude, the docs follow.
+grep -rn '107k\|80k\|800k\|known malicious IPs' README.md docs/ CHANGELOG.md
 ```
 
 Past drifts caught by this audit :

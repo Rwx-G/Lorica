@@ -18,12 +18,20 @@ use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_config::models::{
-    default_compression_encodings, CompressionEncoding, DEFAULT_COMPRESSION_LEVEL,
+    default_compression_encodings, CompressionEncoding, LoadBalancing, WafMode,
+    ACCESS_LOG_ENABLED_DEFAULT, AUTO_BAN_DURATION_S_DEFAULT, CACHE_ENABLED_DEFAULT,
+    CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CASE_INSENSITIVE_PATHS_DEFAULT,
+    COMPRESSION_ENABLED_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT, DEFAULT_COMPRESSION_LEVEL,
+    FORCE_HTTPS_DEFAULT, PATH_PREFIX_DEFAULT, READ_TIMEOUT_S_DEFAULT, SECURITY_HEADERS_DEFAULT,
+    SEND_TIMEOUT_S_DEFAULT, SERVE_ROBOTS_TXT_DEFAULT, SLOWLORIS_THRESHOLD_MS_DEFAULT,
+    STALE_IF_ERROR_S_DEFAULT, STALE_WHILE_REVALIDATE_S_DEFAULT, STICKY_SESSION_DEFAULT,
+    WAF_ENABLED_DEFAULT, WEBSOCKET_ENABLED_DEFAULT,
 };
 use lorica_config::route_selection::{
     canonical_hostname, same_name, validate_hostname_syntax, HostnameShape, ROUTE_ALIAS_SHAPE,
     ROUTE_HOSTNAME_SHAPE, ROUTE_REDIRECT_HOSTNAME_SHAPE,
 };
+use lorica_config::validation::route::{HEADER_NAME_MAX_LEN, HEADER_VALUE_MAX_BYTES};
 
 use super::forward_auth::{build_forward_auth, ForwardAuthConfigRequest};
 use super::header_rules::{build_header_rule, HeaderRuleRequest};
@@ -35,41 +43,15 @@ use super::response_rewrite::{
 };
 use super::traffic_splits::{build_traffic_split, validate_traffic_splits, TrafficSplitRequest};
 
-/// Upper bound for `capacity` and `refill_per_sec`. Chosen to be large
-/// enough for any realistic proxy workload while still rejecting
-/// accidental values (e.g. u32::MAX) that would overflow downstream
-/// arithmetic in the token-bucket refill path.
-///
-/// `pub` so the OpenAPI generator + future SDK builders can read the
-/// same upper bound the validator enforces (audit L-23) - operators
-/// who hit the limit see "rate_limit.capacity must be <= 1000000"
-/// from the API today, but the documented contract should match.
-pub const RATE_LIMIT_MAX: u32 = 1_000_000;
-
-/// Maximum bot-protection cookie TTL (7 days) accepted by the API.
-pub const BOT_COOKIE_TTL_MAX: u32 = 604_800;
-
-/// Minimum bot-protection PoW difficulty (bits of leading-zero
-/// constraint on the SHA-256 challenge digest). Below this the
-/// challenge is trivially solvable on a phone CPU.
-pub const BOT_POW_DIFFICULTY_MIN: u8 = 14;
-
-/// Maximum PoW difficulty. Above this, even a desktop browser may
-/// take seconds to solve the challenge - bad UX.
-pub const BOT_POW_DIFFICULTY_MAX: u8 = 22;
-
-/// Minimum captcha alphabet length. Below 10, the answer space is
-/// too small to be useful.
-pub const BOT_CAPTCHA_ALPHABET_MIN: usize = 10;
-/// Maximum captcha alphabet length. Above 128, the rendered image
-/// gets unreadable.
-pub const BOT_CAPTCHA_ALPHABET_MAX: usize = 128;
-
-/// Maximum entries per bot-protection bypass category (paths /
-/// hostnames / countries / IPs / user-agent regexes). Above this,
-/// the per-request bypass-matrix evaluation cost crosses into
-/// "single broad config can DoS the proxy" territory.
-pub const BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY: usize = 500;
+// The bounds the route validators enforce, `pub` so the OpenAPI
+// generator and SDK builders read the limits the API applies (audit
+// L-23). They live with the validators in `lorica-config`, which the
+// TOML import calls too.
+pub use lorica_config::validation::route::{
+    BOT_CAPTCHA_ALPHABET_MAX, BOT_CAPTCHA_ALPHABET_MIN, BOT_COOKIE_TTL_MAX,
+    BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY, BOT_POW_DIFFICULTY_MAX, BOT_POW_DIFFICULTY_MIN,
+    RATE_LIMIT_MAX,
+};
 
 /// Validate a per-route `GeoIpConfig` for API acceptance:
 /// [`GeoIpConfig::normalised`](lorica_config::models::GeoIpConfig::normalised),
@@ -81,244 +63,13 @@ fn validate_geoip(
 }
 
 /// Validate a `BotProtectionConfig` for API acceptance (v1.4.0 Epic
-/// 3 story 3.3). Normalises country codes to uppercase, compiles
-/// user-agent regexes to surface parse errors at write time rather
-/// than on the first request, and bounds every numeric knob so a
-/// hand-crafted JSON blob cannot stash an out-of-spec config that
-/// the request-filter would then have to defend against.
-///
-/// Error messages are plain-English and include the offending
-/// value so the dashboard can surface them directly to the operator.
+/// 3 story 3.3) with the shared
+/// [`validate_bot_protection`](lorica_config::validation::route::validate_bot_protection),
+/// returning it normalised; a refusal is a 400.
 fn validate_bot_protection(
     cfg: &lorica_config::models::BotProtectionConfig,
 ) -> Result<lorica_config::models::BotProtectionConfig, ApiError> {
-    use lorica_config::models::{BotBypassRules, BotProtectionConfig};
-
-    // Hard caps matching `lorica_challenge::pow` constants (the
-    // crate constants are not re-exported here to avoid forcing
-    // lorica-api to depend on lorica-challenge at compile time;
-    // the values are tiny and duplicated as named constants below).
-    // Audit L-23 : the `BOT_*` and `BYPASS_*` constants are public
-    // so OpenAPI / SDK generators can read the same upper bounds
-    // the validators enforce.
-
-    if cfg.cookie_ttl_s == 0 {
-        return Err(ApiError::BadRequest(
-            "bot_protection.cookie_ttl_s must be > 0".into(),
-        ));
-    }
-    if cfg.cookie_ttl_s > BOT_COOKIE_TTL_MAX {
-        return Err(ApiError::BadRequest(format!(
-            "bot_protection.cookie_ttl_s must be <= {BOT_COOKIE_TTL_MAX} (7 days)"
-        )));
-    }
-
-    if !(BOT_POW_DIFFICULTY_MIN..=BOT_POW_DIFFICULTY_MAX).contains(&cfg.pow_difficulty) {
-        return Err(ApiError::BadRequest(format!(
-            "bot_protection.pow_difficulty must be in {BOT_POW_DIFFICULTY_MIN}..={BOT_POW_DIFFICULTY_MAX}"
-        )));
-    }
-
-    // Captcha alphabet: length bounds, ASCII-printable only, no
-    // duplicates. Same rules as `lorica_challenge::captcha::validate_alphabet`
-    // so the API + crate agree on the contract.
-    let alpha_chars: Vec<char> = cfg.captcha_alphabet.chars().collect();
-    if alpha_chars.len() < BOT_CAPTCHA_ALPHABET_MIN {
-        return Err(ApiError::BadRequest(format!(
-            "bot_protection.captcha_alphabet shorter than minimum of \
-             {BOT_CAPTCHA_ALPHABET_MIN} characters"
-        )));
-    }
-    if alpha_chars.len() > BOT_CAPTCHA_ALPHABET_MAX {
-        return Err(ApiError::BadRequest(format!(
-            "bot_protection.captcha_alphabet longer than maximum of \
-             {BOT_CAPTCHA_ALPHABET_MAX} characters"
-        )));
-    }
-    {
-        let mut seen = Vec::<char>::with_capacity(alpha_chars.len());
-        for c in &alpha_chars {
-            if !c.is_ascii_graphic() {
-                return Err(ApiError::BadRequest(
-                    "bot_protection.captcha_alphabet contains non-ASCII-printable \
-                     character (must be ASCII 0x21..=0x7e)"
-                        .into(),
-                ));
-            }
-            if seen.contains(c) {
-                return Err(ApiError::BadRequest(format!(
-                    "bot_protection.captcha_alphabet contains duplicate '{c}'"
-                )));
-            }
-            seen.push(*c);
-        }
-    }
-
-    // Bypass matrix: validate each category independently. All of
-    // these are upper-bounded by a per-category cap so an operator
-    // cannot paste a multi-megabyte blob. Validation is inlined per
-    // category (rather than a shared generic) because each field
-    // carries a different element type (String / u32) and
-    // trimming / normalisation rules.
-    fn check_cap(label: &str, len: usize) -> Result<(), ApiError> {
-        if len > BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.{label}: at most \
-                 {BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY} entries allowed"
-            )));
-        }
-        Ok(())
-    }
-
-    check_cap("ip_cidrs", cfg.bypass.ip_cidrs.len())?;
-    let mut ip_cidrs: Vec<String> = Vec::with_capacity(cfg.bypass.ip_cidrs.len());
-    for raw in &cfg.bypass.ip_cidrs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::BadRequest(
-                "bot_protection.bypass.ip_cidrs: empty entry".into(),
-            ));
-        }
-        if lorica_config::connection_filter::parse_cidr(trimmed).is_err() {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.ip_cidrs: '{trimmed}' is not a valid IP or CIDR"
-            )));
-        }
-        ip_cidrs.push(trimmed.to_string());
-    }
-
-    // ASN-based bypass (v1.4.0 Epic 3). Resolver is
-    // `lorica_geoip::AsnResolver` loaded from
-    // `GlobalSettings.asn_db_path`. When the DB is missing at
-    // request time, `asn_handle().lookup_asn()` returns `None` and
-    // the request falls through to the remaining bypass categories;
-    // the config is accepted, it just does not fire until the
-    // operator points `asn_db_path` at an ASN `.mmdb`.
-    check_cap("asns", cfg.bypass.asns.len())?;
-    for n in &cfg.bypass.asns {
-        if *n == 0 {
-            return Err(ApiError::BadRequest(
-                "bot_protection.bypass.asns: 0 is not a valid ASN (IANA reserves 0)".into(),
-            ));
-        }
-    }
-    let asns = cfg.bypass.asns.clone();
-
-    check_cap("countries", cfg.bypass.countries.len())?;
-    let mut countries: Vec<String> = Vec::with_capacity(cfg.bypass.countries.len());
-    for raw in &cfg.bypass.countries {
-        let trimmed = raw.trim();
-        if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.countries: '{trimmed}' is not a valid ISO 3166-1 alpha-2 code"
-            )));
-        }
-        countries.push(trimmed.to_ascii_uppercase());
-    }
-
-    check_cap("user_agents", cfg.bypass.user_agents.len())?;
-    let mut user_agents: Vec<String> = Vec::with_capacity(cfg.bypass.user_agents.len());
-    for raw in &cfg.bypass.user_agents {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ApiError::BadRequest(
-                "bot_protection.bypass.user_agents: empty pattern".into(),
-            ));
-        }
-        regex::Regex::new(trimmed).map_err(|e| {
-            ApiError::BadRequest(format!(
-                "bot_protection.bypass.user_agents: '{trimmed}' is not a valid regex: {e}"
-            ))
-        })?;
-        user_agents.push(trimmed.to_string());
-    }
-
-    // rDNS-based bypass (v1.4.0 Epic 3). Forward-
-    // confirmation is enforced in-process by
-    // `lorica::bot_rdns::RdnsResolver` (resolve PTR then confirm
-    // one of the resulting names forward-resolves back to the
-    // client IP - without this a hostile resolver could trivially
-    // spoof any PTR and bypass).
-    //
-    // Shape rules: printable ASCII, no leading dot, contains at
-    // least one dot (a bare TLD like `com` would match every
-    // `.com` host and is almost always an operator mistake).
-    // Lowercase the suffix for case-insensitive matching against
-    // the resolved host.
-    check_cap("rdns", cfg.bypass.rdns.len())?;
-    let mut rdns: Vec<String> = Vec::with_capacity(cfg.bypass.rdns.len());
-    for raw in &cfg.bypass.rdns {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if trimmed.is_empty() {
-            return Err(ApiError::BadRequest(
-                "bot_protection.bypass.rdns: empty entry".into(),
-            ));
-        }
-        if !trimmed.chars().all(|c| c.is_ascii_graphic()) {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.rdns: '{trimmed}' contains non-ASCII-printable character"
-            )));
-        }
-        if trimmed.starts_with('.') {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.rdns: '{trimmed}' must not start with a dot"
-            )));
-        }
-        // Allow a trailing dot (canonical DNS form) but require at
-        // least two labels. `com` = 0 internal dots → reject.
-        // `com.` = trailing dot only → reject.
-        let no_trail = trimmed.trim_end_matches('.');
-        if !no_trail.contains('.') {
-            return Err(ApiError::BadRequest(format!(
-                "bot_protection.bypass.rdns: '{trimmed}' must contain at least one \
-                 dot (a bare TLD like 'com' would match every `.com` host and \
-                 is almost always a mistake)"
-            )));
-        }
-        rdns.push(trimmed);
-    }
-
-    // only_country: same shape rules as bypass.countries.
-    let only_country = match cfg.only_country.as_ref() {
-        Some(list) => {
-            if list.is_empty() {
-                return Err(ApiError::BadRequest(
-                    "bot_protection.only_country: empty list; use null instead to \
-                     signal 'challenge applies to all traffic'"
-                        .into(),
-                ));
-            }
-            check_cap("only_country", list.len())?;
-            let mut normalised: Vec<String> = Vec::with_capacity(list.len());
-            for raw in list {
-                let trimmed = raw.trim();
-                if trimmed.len() != 2 || !trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-                    return Err(ApiError::BadRequest(format!(
-                        "bot_protection.only_country: '{trimmed}' is not a valid ISO \
-                         3166-1 alpha-2 code"
-                    )));
-                }
-                normalised.push(trimmed.to_ascii_uppercase());
-            }
-            Some(normalised)
-        }
-        None => None,
-    };
-
-    Ok(BotProtectionConfig {
-        mode: cfg.mode,
-        cookie_ttl_s: cfg.cookie_ttl_s,
-        pow_difficulty: cfg.pow_difficulty,
-        captcha_alphabet: cfg.captcha_alphabet.clone(),
-        bypass: BotBypassRules {
-            ip_cidrs,
-            asns,
-            countries,
-            user_agents,
-            rdns,
-        },
-        only_country,
-    })
+    lorica_config::validation::route::validate_bot_protection(cfg).map_err(ApiError::BadRequest)
 }
 
 /// Validate a `RateLimit` config for API acceptance. Returns the
@@ -327,21 +78,7 @@ fn validate_bot_protection(
 fn validate_rate_limit(
     rl: &lorica_config::models::RateLimit,
 ) -> Result<lorica_config::models::RateLimit, ApiError> {
-    if rl.capacity == 0 {
-        return Err(ApiError::BadRequest(
-            "rate_limit.capacity must be > 0 (use `rate_limit: null` or omit to disable)".into(),
-        ));
-    }
-    if rl.capacity > RATE_LIMIT_MAX {
-        return Err(ApiError::BadRequest(format!(
-            "rate_limit.capacity must be <= {RATE_LIMIT_MAX}"
-        )));
-    }
-    if rl.refill_per_sec > RATE_LIMIT_MAX {
-        return Err(ApiError::BadRequest(format!(
-            "rate_limit.refill_per_sec must be <= {RATE_LIMIT_MAX}"
-        )));
-    }
+    lorica_config::validation::route::validate_rate_limit(rl).map_err(ApiError::BadRequest)?;
     Ok(rl.clone())
 }
 
@@ -354,24 +91,7 @@ fn validate_rate_limit(
 /// to both routes and backends going forward. Returns the trimmed
 /// value.
 pub(crate) fn validate_group_name(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > 64 {
-        return Err(ApiError::BadRequest(
-            "group_name must be <= 64 characters".into(),
-        ));
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-    {
-        return Err(ApiError::BadRequest(
-            "group_name may only contain ASCII lowercase letters, digits, `-` and `_`".into(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    lorica_config::validation::route::validate_group_name(raw).map_err(ApiError::BadRequest)
 }
 
 /// Validate a `node_selector` input for a Route (Story 9.4 AC #13):
@@ -582,61 +302,20 @@ fn validate_redirect_hostname(raw: &str) -> Result<String, ApiError> {
 /// browser URL limit and low enough to reject accidental paste-entire-
 /// document mistakes.
 pub(super) fn validate_redirect_to(raw: &str, field_label: &str) -> Result<String, ApiError> {
-    const MAX_URL_LEN: usize = 2048;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > MAX_URL_LEN {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} is longer than {MAX_URL_LEN} characters"
-        )));
-    }
-    if trimmed.chars().any(|c| c.is_whitespace()) {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must not contain whitespace"
-        )));
-    }
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must start with `http://` or `https://`"
-        )));
-    };
-    // Host ends at the first `/`, `?`, or `#`; must be non-empty.
-    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    if host_end == 0 {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must include a host after the scheme"
-        )));
-    }
-    Ok(trimmed.to_string())
+    lorica_config::validation::route::validate_redirect_to(raw, field_label)
+        .map_err(ApiError::BadRequest)
 }
 
 /// Validate a `path_rewrite_pattern` regex. Shared between `create_route`
 /// and `update_route` so the rule is enforced on both endpoints (the
 /// previous setup only validated on `update`, letting `POST /routes`
-/// silently accept a pattern that the proxy rejects at reload).
-fn validate_path_rewrite_pattern(pattern: &str) -> Result<String, ApiError> {
-    const MAX_PATTERN_LEN: usize = 1024;
-    let trimmed = pattern.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > MAX_PATTERN_LEN {
-        return Err(ApiError::BadRequest(format!(
-            "path_rewrite_pattern must be <= {MAX_PATTERN_LEN} characters"
-        )));
-    }
-    if regex::Regex::new(trimmed).is_err() {
-        return Err(ApiError::BadRequest(format!(
-            "path_rewrite_pattern is not a valid regex: {trimmed}"
-        )));
-    }
-    Ok(trimmed.to_string())
+/// silently accept a pattern that the proxy rejects at reload). `None`
+/// is an empty pattern, which clears it.
+fn validate_path_rewrite_pattern(
+    pattern: &str,
+) -> Result<Option<lorica_config::validation::route::PathRewritePattern>, ApiError> {
+    lorica_config::validation::route::validate_path_rewrite_pattern(pattern)
+        .map_err(ApiError::BadRequest)
 }
 
 /// Validate an HTTP field-name per RFC 7230 §3.2.6 (`token`), exactly
@@ -659,9 +338,9 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
              which an HTTP header name cannot carry"
         )));
     }
-    if name.len() > 256 {
+    if name.len() > HEADER_NAME_MAX_LEN {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header name must be <= 256 characters"
+            "{field_label}: header name must be <= {HEADER_NAME_MAX_LEN} bytes"
         )));
     }
     for c in name.chars() {
@@ -699,11 +378,11 @@ fn validate_http_header_name(name: &str, field_label: &str) -> Result<(), ApiErr
 /// was skipped by the proxy without a word; asking the same function
 /// keeps the two from drifting. CR and LF are among what it refuses,
 /// which keeps response splitting out; UTF-8 is accepted and sent as
-/// its bytes. Length capped at 4096 bytes of UTF-8.
-fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
-    if value.len() > 4096 {
+/// its bytes. Length capped at [`HEADER_VALUE_MAX_BYTES`] bytes of UTF-8.
+pub(crate) fn validate_http_header_value(value: &str, field_label: &str) -> Result<(), ApiError> {
+    if value.len() > HEADER_VALUE_MAX_BYTES {
         return Err(ApiError::BadRequest(format!(
-            "{field_label}: header value must be <= 4096 bytes of UTF-8"
+            "{field_label}: header value must be <= {HEADER_VALUE_MAX_BYTES} bytes of UTF-8"
         )));
     }
     if http::HeaderValue::from_bytes(value.as_bytes()).is_ok() {
@@ -748,23 +427,8 @@ fn validate_http_header_name_list(names: &[String], field_label: &str) -> Result
 /// `PATCH`, `MKCOL`, custom verbs). Rejects lowercase, digits, and
 /// anything that is not a valid RFC 7230 token.
 fn validate_http_method(method: &str, field_label: &str) -> Result<(), ApiError> {
-    if method.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: method must not be empty"
-        )));
-    }
-    if method.len() > 32 {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: method {method:?} is longer than 32 characters"
-        )));
-    }
-    if !method.chars().all(|c| c.is_ascii_uppercase()) {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: method {method:?} must be ASCII uppercase letters only \
-             (e.g. `GET`, `POST`, `PATCH`)"
-        )));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_http_method(method, field_label)
+        .map_err(ApiError::BadRequest)
 }
 
 /// Validate a single hostname alias against [`ROUTE_ALIAS_SHAPE`], the
@@ -788,13 +452,7 @@ fn validate_hostname_alias(raw: &str, field_label: &str) -> Result<String, ApiEr
 /// buffer. Runtime sanitisation still runs on every render; this is
 /// the boundary check.
 fn validate_error_page_html(raw: &str) -> Result<(), ApiError> {
-    const ERROR_PAGE_MAX_BYTES: usize = 128 * 1024;
-    if raw.len() > ERROR_PAGE_MAX_BYTES {
-        return Err(ApiError::BadRequest(format!(
-            "error_page_html must be <= {ERROR_PAGE_MAX_BYTES} bytes (128 KiB)"
-        )));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_error_page_html(raw).map_err(ApiError::BadRequest)
 }
 
 /// Validate a path-prefix-style field (route-level `path_prefix`,
@@ -802,47 +460,8 @@ fn validate_error_page_html(raw: &str) -> Result<(), ApiError> {
 /// whitespace, length cap 1024. Empty => returns empty (caller
 /// interprets as "clear").
 fn validate_route_path(raw: &str, field_label: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if !trimmed.starts_with('/') {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must start with '/'"
-        )));
-    }
-    if trimmed.len() > 1024 {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must be <= 1024 characters"
-        )));
-    }
-    if trimmed.chars().any(|c| c.is_whitespace()) {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must not contain whitespace"
-        )));
-    }
-    if trimmed.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} contains a control character"
-        )));
-    }
-    Ok(trimmed.to_string())
-}
-
-/// Tiny helper for inline integer-range checks. Lets each call site
-/// spell its own range + field label without a macro.
-fn check_range<T: PartialOrd + std::fmt::Display>(
-    value: T,
-    min: T,
-    max: T,
-    field_label: &str,
-) -> Result<(), ApiError> {
-    if value < min || value > max {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label} must be in {min}..={max}"
-        )));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_route_path(raw, field_label)
+        .map_err(ApiError::BadRequest)
 }
 
 /// Route-level numeric bounds, shared between `create_route` and
@@ -868,123 +487,49 @@ fn validate_route_numeric_bounds(
     cors_max_age_s: Option<i32>,
     max_request_body_bytes: Option<u64>,
 ) -> Result<(), ApiError> {
-    if let Some(v) = connect_timeout_s {
-        check_range(v, 1, 3600, "connect_timeout_s")?;
+    lorica_config::validation::route::RouteNumbers {
+        connect_timeout_s,
+        read_timeout_s,
+        send_timeout_s,
+        cache_ttl_s,
+        cache_max_bytes,
+        max_connections,
+        slowloris_threshold_ms,
+        auto_ban_threshold,
+        auto_ban_duration_s,
+        return_status,
+        retry_attempts,
+        stale_while_revalidate_s,
+        stale_if_error_s,
+        cors_max_age_s,
+        max_request_body_bytes,
+        ..Default::default()
     }
-    if let Some(v) = read_timeout_s {
-        check_range(v, 1, 3600, "read_timeout_s")?;
-    }
-    if let Some(v) = send_timeout_s {
-        check_range(v, 1, 3600, "send_timeout_s")?;
-    }
-    // `cache_ttl_s == 0` is a valid HTTP cache configuration :
-    // `response_cache_filter` computes `fresh_until = now + ttl_s`
-    // so a zero TTL stores the entry but marks it already expired,
-    // forcing revalidation on every hit (equivalent to the origin
-    // sending `Cache-Control: max-age=0`, useful paired with
-    // stale-while-revalidate). `cache_max_bytes == 0` is the
-    // "no per-entry size cap" sentinel in `request_cache_filter`
-    // (the `cache_max_bytes > 0` guard skips
-    // `set_max_file_size_bytes`). Both legitimate values were
-    // rejected by the v1.5.0 lower-bound-1 validator.
-    if let Some(v) = cache_ttl_s {
-        check_range(v, 0, 31_536_000, "cache_ttl_s")?;
-    }
-    if let Some(v) = cache_max_bytes {
-        check_range(v, 0, 137_438_953_472, "cache_max_bytes")?; // 128 GiB
-    }
-    // `max_connections` and `auto_ban_threshold` treat `0` as the
-    // "clear / disabled / no limit" sentinel on `update_route` (the
-    // handler normalises `Some(0) => None` before writing to the
-    // DB ; the dashboard relies on this via `empty(0)` in
-    // `route-form.ts` to re-clear an optional field). Extend the
-    // lower bound to 0 here so the clear path is not mistaken for
-    // a bad value ; any non-zero value still has to land inside
-    // the documented bounds.
-    if let Some(v) = max_connections {
-        check_range(v, 0, 1_000_000, "max_connections")?;
-    }
-    if let Some(v) = slowloris_threshold_ms {
-        check_range(v, 100, 600_000, "slowloris_threshold_ms")?;
-    }
-    if let Some(v) = auto_ban_threshold {
-        check_range(v, 0, 10_000, "auto_ban_threshold")?;
-    }
-    if let Some(v) = auto_ban_duration_s {
-        check_range(v, 1, 31_536_000, "auto_ban_duration_s")?;
-    }
-    // `return_status` uses the same "0 = clear" convention, but
-    // unlike the two fields above, non-zero values MUST be a valid
-    // HTTP status code (100..=599). Extending the range to
-    // `0..=599` would let `return_status: 42` through and emit a
-    // malformed response line on the wire. Bypass the range check
-    // for 0 explicitly so the clear path works while the HTTP
-    // range stays strict for every other value.
-    if let Some(v) = return_status {
-        if v != 0 {
-            check_range(v, 100, 599, "return_status")?;
-        }
-    }
-    if let Some(v) = retry_attempts {
-        check_range(v, 0, 10, "retry_attempts")?;
-    }
-    if let Some(v) = stale_while_revalidate_s {
-        check_range(v, 0, 86_400, "stale_while_revalidate_s")?;
-    }
-    if let Some(v) = stale_if_error_s {
-        check_range(v, 0, 86_400, "stale_if_error_s")?;
-    }
-    if let Some(v) = cors_max_age_s {
-        check_range(v, 0, 86_400, "cors_max_age_s")?;
-    }
-    if let Some(v) = max_request_body_bytes {
-        // Upper bound = 128 GiB. Zero is legal (means "unlimited",
-        // translated to None by `update_route` and `create_route`).
-        check_range(v, 0, 137_438_953_472, "max_request_body_bytes")?;
-    }
-    Ok(())
+    .validate()
+    .map_err(ApiError::BadRequest)
 }
 
 /// Rate-limit bounds kept in a dedicated helper so the main
 /// numeric-bounds validator does not grow past `#[allow(clippy::
 /// too_many_arguments)]`. `rate_limit_rps` and `rate_limit_burst`
 /// use the same "0 = clear" convention as `max_connections` (the
-/// handler normalises `Some(0) => None` before persisting), so the
-/// lower bound is 0. The 1_000_000 ceiling mirrors `max_connections`
-/// and keeps `rps + burst` well inside u32 at the proxy level
-/// (`proxy_wiring::rate_limit` adds them as a `u32` to derive
-/// `effective_limit`).
+/// handler normalises `Some(0) => None` before persisting); their
+/// bounds are [`RouteNumbers::validate`](lorica_config::validation::route::RouteNumbers::validate)'s.
 fn validate_rate_limit_bounds(
     rate_limit_rps: Option<u32>,
     rate_limit_burst: Option<u32>,
 ) -> Result<(), ApiError> {
-    if let Some(v) = rate_limit_rps {
-        check_range(v, 0, 1_000_000, "rate_limit_rps")?;
+    lorica_config::validation::route::RouteNumbers {
+        rate_limit_rps,
+        rate_limit_burst,
+        ..Default::default()
     }
-    if let Some(v) = rate_limit_burst {
-        check_range(v, 0, 1_000_000, "rate_limit_burst")?;
-    }
-    Ok(())
+    .validate()
+    .map_err(ApiError::BadRequest)
 }
 
-/// Smallest `waf_body_scan_max_bytes` a route may set: 4 KiB.
-///
-/// Below this the window is narrower than a single TLS record and most
-/// real JSON payloads, so every inspected body would be truncated and
-/// the WAF would report oversize on traffic it was asked to scan. A
-/// floor is friendlier than letting an operator configure a cap that
-/// can only produce false oversize.
-const WAF_BODY_SCAN_MAX_BYTES_MIN: u64 = 4_096;
-
-/// Largest `waf_body_scan_max_bytes` a route may set: 64 MiB.
-///
-/// The ceiling exists because the cost is `value x concurrent
-/// inspectable requests on the route`: 64 MiB against 500 concurrent
-/// requests is already 32 GB of buffers. The global
-/// `waf_body_scan_max_inflight_bytes` budget is what actually bounds
-/// that total; this bound only keeps one route from asking for an
-/// absurd shape.
-const WAF_BODY_SCAN_MAX_BYTES_MAX: u64 = 67_108_864;
+#[cfg(test)]
+use lorica_config::validation::route::{WAF_BODY_SCAN_MAX_BYTES_MAX, WAF_BODY_SCAN_MAX_BYTES_MIN};
 
 /// Validate the per-route WAF body-scan window (Story 10.6 AC #5).
 ///
@@ -1018,16 +563,8 @@ const WAF_BODY_SCAN_MAX_BYTES_MAX: u64 = 67_108_864;
 /// the "not being swept" set, so the twin is followed on shape and the
 /// rule on status.
 fn validate_waf_body_scan_max_bytes(value: Option<u64>) -> Result<(), ApiError> {
-    let Some(v) = value else {
-        return Ok(());
-    };
-    if v == 0 || (WAF_BODY_SCAN_MAX_BYTES_MIN..=WAF_BODY_SCAN_MAX_BYTES_MAX).contains(&v) {
-        return Ok(());
-    }
-    Err(ApiError::Unprocessable(format!(
-        "waf_body_scan_max_bytes must be 0 (use the built-in 1 MiB default) or in \
-         {WAF_BODY_SCAN_MAX_BYTES_MIN}..={WAF_BODY_SCAN_MAX_BYTES_MAX}"
-    )))
+    lorica_config::validation::route::validate_waf_body_scan_max_bytes(value)
+        .map_err(ApiError::Unprocessable)
 }
 
 #[cfg(test)]
@@ -1091,81 +628,23 @@ mod waf_body_scan_bounds_tests {
 /// CORS spec only attaches meaning to origin-equality, so an origin
 /// with a path is always a mistake.
 fn validate_cors_origin(origin: &str, field_label: &str) -> Result<(), ApiError> {
-    if origin == "*" || origin == "null" {
-        return Ok(());
-    }
-    if origin.len() > 2048 {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: origin {origin:?} is longer than 2048 characters"
-        )));
-    }
-    if origin.chars().any(|c| c.is_whitespace()) {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: origin {origin:?} contains whitespace"
-        )));
-    }
-    let rest = if let Some(r) = origin.strip_prefix("http://") {
-        r
-    } else if let Some(r) = origin.strip_prefix("https://") {
-        r
-    } else {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: origin {origin:?} must be `*`, `null`, or a full \
-             `http(s)://host[:port]` URL"
-        )));
-    };
-    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: origin {origin:?} must not contain a path, query, or fragment"
-        )));
-    }
-    if rest.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "{field_label}: origin {origin:?} must include a host after the scheme"
-        )));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_cors_origin(origin, field_label)
+        .map_err(ApiError::BadRequest)
 }
 
 /// Validate a `path_rewrite_replacement` string. Bounded-length guard
-/// (2048 chars, same ceiling as URLs). Rejects regex replacements that
-/// reference capture groups not present in the pattern (`$1` when the
-/// pattern has no groups) because those would silently emit the literal
-/// `$1` to the backend at runtime - a correctness footgun the operator
-/// can't diagnose from the proxy log.
+/// (same ceiling as URLs). Rejects regex replacements that reference
+/// capture groups not present in the pattern (`$1` when the pattern has
+/// no groups) because those would silently emit the literal `$1` to the
+/// backend at runtime - a correctness footgun the operator can't
+/// diagnose from the proxy log. `captures_len` is the pattern's, `None`
+/// without one.
 fn validate_path_rewrite_replacement(
     replacement: &str,
-    pattern: Option<&str>,
+    captures_len: Option<usize>,
 ) -> Result<String, ApiError> {
-    const MAX_REPLACEMENT_LEN: usize = 2048;
-    if replacement.len() > MAX_REPLACEMENT_LEN {
-        return Err(ApiError::BadRequest(format!(
-            "path_rewrite_replacement must be <= {MAX_REPLACEMENT_LEN} characters"
-        )));
-    }
-    if let Some(p) = pattern.filter(|p| !p.is_empty()) {
-        let captures = regex::Regex::new(p).map(|r| r.captures_len()).unwrap_or(1);
-        // captures_len() counts the implicit group-0 (the whole match)
-        // plus each `(...)`. A pattern with N explicit groups allows
-        // references `$0..$N`.
-        let max_ref = captures.saturating_sub(1);
-        // `$$` in a regex replacement is a literal `$`. Strip those
-        // pairs first so a legitimate `$$5` (meant as literal `$5`)
-        // does not get flagged as an invalid `$5` reference.
-        let scan = replacement.replace("$$", "");
-        let ref_re = regex::Regex::new(r"\$(\d+)").expect("static regex");
-        for cap in ref_re.captures_iter(&scan) {
-            let n: usize = cap[1].parse().unwrap_or(0);
-            if n > max_ref {
-                return Err(ApiError::BadRequest(format!(
-                    "path_rewrite_replacement references `${n}` but the pattern has \
-                     only {max_ref} capture group{s}",
-                    s = if max_ref == 1 { "" } else { "s" }
-                )));
-            }
-        }
-    }
-    Ok(replacement.to_string())
+    lorica_config::validation::route::validate_path_rewrite_replacement(replacement, captures_len)
+        .map_err(ApiError::BadRequest)
 }
 
 #[cfg(test)]
@@ -1530,7 +1009,7 @@ mod route_name_patch_tests {
         body: serde_json::Value,
     ) -> Result<lorica_config::models::Route, ApiError> {
         let body: UpdateRouteRequest = serde_json::from_value(body).expect("test setup: a patch");
-        apply_route_patch(route, body, None, None)
+        apply_route_patch(route, body, None, None, &[])
     }
 
     #[test]
@@ -1593,6 +1072,72 @@ mod route_name_patch_tests {
         assert!(validate_route_hostname("[fe80::1%25eth0]").is_err());
         assert!(validate_hostname_alias("_", "f").is_err());
         assert!(validate_hostname_alias("[2001:db8::1]", "f").is_err());
+    }
+
+    #[test]
+    fn a_patch_is_held_to_the_whole_route_rules_the_import_runs() {
+        // The stored replacement names the pattern's second group; a
+        // patch narrowing the pattern alone sends no replacement for the
+        // field check to see, and left `$2` sent literally until the
+        // route was checked whole.
+        let mut route = stored("app.example.com", &[]);
+        route.path_rewrite_pattern = Some(r"^/(a)/(b)$".into());
+        route.path_rewrite_replacement = Some("/$2".into());
+        let reason = match patched(
+            route.clone(),
+            serde_json::json!({ "path_rewrite_pattern": "^/(a)$" }),
+        ) {
+            Err(ApiError::BadRequest(reason)) => reason,
+            other => panic!("expected BadRequest, got {other:?}"),
+        };
+        assert!(reason.contains("path_rewrite_replacement"), "{reason}");
+        let import = lorica_config::validation::route::validate_route(
+            &{
+                let mut imported = route;
+                imported.path_rewrite_pattern = Some("^/(a)$".into());
+                imported
+            },
+            &[],
+        )
+        .expect_err("the import refuses the same row");
+        assert_eq!(import, reason, "one composition, one reason");
+    }
+
+    #[test]
+    fn a_rule_the_stored_row_already_broke_does_not_block_an_unrelated_patch() {
+        // A name without a hash, stored before the Basic auth pair was
+        // checked: the maintenance toggle still applies.
+        let mut route = stored("app.example.com", &[]);
+        route.basic_auth_username = Some("user01".into());
+        let toggled = patched(
+            route.clone(),
+            serde_json::json!({ "maintenance_mode": true }),
+        )
+        .expect("the defect is not the patch's doing");
+        assert!(toggled.maintenance_mode);
+        // A defect of its own the patch brings is refused all the same.
+        assert!(matches!(
+            patched(
+                route,
+                serde_json::json!({ "ip_denylist": ["not-an-address"] })
+            ),
+            Err(ApiError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn a_patch_that_turns_the_stored_defect_into_another_one_is_refused() {
+        let mut route = stored("app.example.com", &[]);
+        route.basic_auth_username = Some("user01".into());
+        route.path_rewrite_pattern = Some(r"^/(a)/(b)$".into());
+        route.path_rewrite_replacement = Some("/$2".into());
+        assert!(matches!(
+            patched(
+                route,
+                serde_json::json!({ "path_rewrite_pattern": "^/(a)$" })
+            ),
+            Err(ApiError::BadRequest(_))
+        ));
     }
 }
 
@@ -2524,18 +2069,26 @@ mod redirect_to_validation_tests {
 mod path_rewrite_validation_tests {
     use super::*;
 
+    /// The capture groups of `pattern`, as a handler hands them on.
+    fn captures(pattern: &str) -> Option<usize> {
+        validate_path_rewrite_pattern(pattern)
+            .expect("test setup: a valid pattern")
+            .map(|p| p.captures_len)
+    }
+
     #[test]
-    fn pattern_empty_returns_empty_string() {
-        assert_eq!(validate_path_rewrite_pattern("").unwrap(), "");
-        assert_eq!(validate_path_rewrite_pattern("   ").unwrap(), "");
+    fn pattern_empty_clears() {
+        assert!(validate_path_rewrite_pattern("").unwrap().is_none());
+        assert!(validate_path_rewrite_pattern("   ").unwrap().is_none());
     }
 
     #[test]
     fn pattern_accepts_valid_regex() {
-        assert_eq!(
-            validate_path_rewrite_pattern(r"^/api/v1/(.*)$").unwrap(),
-            r"^/api/v1/(.*)$"
-        );
+        let checked = validate_path_rewrite_pattern(r" ^/api/v1/(.*)$ ")
+            .unwrap()
+            .expect("a pattern");
+        assert_eq!(checked.pattern, r"^/api/v1/(.*)$");
+        assert_eq!(checked.captures_len, 2, "group 0 and one group");
     }
 
     #[test]
@@ -2567,7 +2120,7 @@ mod path_rewrite_validation_tests {
     #[test]
     fn replacement_accepts_no_group_reference_when_pattern_has_none() {
         assert_eq!(
-            validate_path_rewrite_replacement("/static/$0", Some(r"^/api/")).unwrap(),
+            validate_path_rewrite_replacement("/static/$0", captures(r"^/api/")).unwrap(),
             "/static/$0"
         );
     }
@@ -2575,18 +2128,18 @@ mod path_rewrite_validation_tests {
     #[test]
     fn replacement_accepts_in_range_group_references() {
         assert_eq!(
-            validate_path_rewrite_replacement("/v2/$1", Some(r"^/api/v1/(.*)$")).unwrap(),
+            validate_path_rewrite_replacement("/v2/$1", captures(r"^/api/v1/(.*)$")).unwrap(),
             "/v2/$1"
         );
         assert_eq!(
-            validate_path_rewrite_replacement("/$1/$2/$3", Some(r"^/(a)/(b)/(c)$")).unwrap(),
+            validate_path_rewrite_replacement("/$1/$2/$3", captures(r"^/(a)/(b)/(c)$")).unwrap(),
             "/$1/$2/$3"
         );
     }
 
     #[test]
     fn replacement_rejects_out_of_range_group_references() {
-        match validate_path_rewrite_replacement("/v2/$3", Some(r"^/api/v1/(.*)$")) {
+        match validate_path_rewrite_replacement("/v2/$3", captures(r"^/api/v1/(.*)$")) {
             Err(ApiError::BadRequest(m)) => {
                 assert!(m.contains("$3"));
                 assert!(m.contains("only 1"));
@@ -2601,7 +2154,7 @@ mod path_rewrite_validation_tests {
         // `$$5` means "$5" as a literal string; the validator must not
         // flag it as a group reference.
         assert_eq!(
-            validate_path_rewrite_replacement("price: $$5", Some(r"^/x$")).unwrap(),
+            validate_path_rewrite_replacement("price: $$5", captures(r"^/x$")).unwrap(),
             "price: $$5"
         );
     }
@@ -3406,34 +2959,26 @@ pub struct CreateRouteRequest {
 /// address or a CIDR. The proxy drops such an entry when it compiles the
 /// list, so a typo in a denylist would leave that client admitted.
 fn validate_ip_list(entries: &[String], field: &str) -> Result<(), ApiError> {
-    for entry in entries {
-        lorica_config::connection_filter::parse_cidr(entry)
-            .map_err(|reason| ApiError::BadRequest(format!("{field}: {reason}")))?;
-    }
-    Ok(())
+    lorica_config::validation::route::validate_ip_list(entries, field).map_err(ApiError::BadRequest)
 }
 
 /// Refuse a `security_headers` value that names no preset, built-in or
-/// custom. The proxy sends no security header at all for a name it
+/// `custom`. The proxy sends no security header at all for a name it
 /// cannot find, so a typo would silently strip them.
-async fn validate_security_headers_preset(state: &AppState, name: &str) -> Result<(), ApiError> {
-    if lorica_config::models::builtin_security_presets()
-        .iter()
-        .any(|preset| preset.name == name)
-    {
-        return Ok(());
-    }
+fn validate_security_headers_preset(
+    name: &str,
+    custom: &[lorica_config::models::SecurityHeaderPreset],
+) -> Result<(), ApiError> {
+    lorica_config::validation::route::validate_security_headers_preset(name, custom)
+        .map_err(ApiError::BadRequest)
+}
+
+/// The custom security header presets a route may name, as stored.
+async fn custom_security_presets(
+    state: &AppState,
+) -> Result<Vec<lorica_config::models::SecurityHeaderPreset>, ApiError> {
     let settings = db_blocking(&state.store, |store| store.get_global_settings()).await?;
-    if settings
-        .custom_security_presets
-        .iter()
-        .any(|preset| preset.name == name)
-    {
-        return Ok(());
-    }
-    Err(ApiError::BadRequest(format!(
-        "security_headers: `{name}` names no built-in or custom security header preset"
-    )))
+    Ok(settings.custom_security_presets)
 }
 
 /// Refuse a route whose header fields the proxy could not send or strip:
@@ -3456,6 +3001,12 @@ pub(crate) fn validate_route_headers(
         &label("response_headers_remove"),
     )?;
     validate_http_header_name_list(&route.cache_vary_headers, &label("cache_vary_headers"))?;
+    if let Some(forward_auth) = &route.forward_auth {
+        validate_http_header_name_list(
+            &forward_auth.response_headers,
+            &label("forward_auth.response_headers"),
+        )?;
+    }
     for (i, rule) in route.path_rules.iter().enumerate() {
         if let Some(ref h) = rule.response_headers {
             validate_http_headers_map(h, &label(&format!("path_rules[{i}].response_headers")))?;
@@ -3470,17 +3021,85 @@ pub(crate) fn validate_route_headers(
     Ok(())
 }
 
+/// Refuse a route built outside the write handlers (the TOML import)
+/// that breaks a rule this crate holds because it needs a parser
+/// `lorica-config` does not carry: the header names and values
+/// ([`validate_route_headers`]), the forward-auth address and limits
+/// ([`build_forward_auth`]) and the mTLS CA bundle
+/// ([`build_mtls_config`]). The same functions the create and update
+/// handlers run; `lorica_config::validation::route::validate_route`
+/// covers the rest. The error names the field after `label_prefix`.
+pub(crate) fn validate_route_with_api_parsers(
+    route: &lorica_config::models::Route,
+    label_prefix: &str,
+) -> Result<(), ApiError> {
+    validate_route_headers(route, label_prefix)?;
+    let prefixed = |error: ApiError| match error {
+        ApiError::BadRequest(reason) => ApiError::BadRequest(format!("{label_prefix}{reason}")),
+        other => other,
+    };
+    if let Some(forward_auth) = &route.forward_auth {
+        build_forward_auth(&ForwardAuthConfigRequest {
+            address: forward_auth.address.clone(),
+            timeout_ms: forward_auth.timeout_ms,
+            response_headers: forward_auth.response_headers.clone(),
+            verdict_cache_ttl_ms: forward_auth.verdict_cache_ttl_ms,
+        })
+        .map_err(prefixed)?;
+    }
+    if let Some(mtls) = &route.mtls {
+        build_mtls_config(&MtlsConfigRequest {
+            ca_cert_pem: mtls.ca_cert_pem.clone(),
+            required: mtls.required,
+            allowed_organizations: mtls.allowed_organizations.clone(),
+        })
+        .map_err(prefixed)?;
+    }
+    Ok(())
+}
+
+/// Refuse `route`, about to be stored by a create or an update, when it
+/// breaks a rule of the whole-route entry point the TOML import runs
+/// too: [`lorica_config::validation::route::validate_route`] and
+/// [`validate_route_with_api_parsers`]. The handlers check each field
+/// they are sent first, for the more specific refusal; this is what
+/// holds the handlers and the import to one composition of the rules,
+/// so a rule added there reaches both.
+///
+/// `stored` is the row an update patches. A rule it already broke is
+/// not the patch's doing: when the stored row is refused for the same
+/// reason, the patch is let through, so a row stored before a rule
+/// existed can still take an unrelated edit (the maintenance toggle in
+/// an incident). A create has no stored row and is held to every rule.
+fn validate_whole_route(
+    route: &lorica_config::models::Route,
+    stored: Option<&lorica_config::models::Route>,
+    custom_presets: &[lorica_config::models::SecurityHeaderPreset],
+) -> Result<(), ApiError> {
+    let check = |route: &lorica_config::models::Route| -> Result<(), ApiError> {
+        lorica_config::validation::route::validate_route(route, custom_presets)
+            .map_err(ApiError::BadRequest)?;
+        validate_route_with_api_parsers(route, "")
+    };
+    let Err(refusal) = check(route) else {
+        return Ok(());
+    };
+    let same_refusal =
+        |stored_refusal: ApiError| format!("{stored_refusal:?}") == format!("{refusal:?}");
+    if stored
+        .and_then(|stored| check(stored).err())
+        .is_some_and(same_refusal)
+    {
+        return Ok(());
+    }
+    Err(refusal)
+}
+
 /// Refuse a route whose Basic auth names a user but holds no password
 /// hash. The proxy enforces Basic auth only with both, so such a row
 /// would show as protected while it lets every request through.
 fn validate_basic_auth_pair(route: &lorica_config::models::Route) -> Result<(), ApiError> {
-    if route.basic_auth_username.is_some() && route.basic_auth_password_hash.is_none() {
-        return Err(ApiError::BadRequest(
-            "basic_auth_password is required when basic_auth_username is set; clear the username to turn Basic auth off"
-                .into(),
-        ));
-    }
-    Ok(())
+    lorica_config::validation::route::validate_basic_auth_pair(route).map_err(ApiError::BadRequest)
 }
 
 /// Read a route patch field that tells an absent key from a JSON
@@ -4032,10 +3651,13 @@ pub(crate) async fn create_route_as(
     };
 
     let path_prefix = {
-        let raw = body.path_prefix.clone().unwrap_or_else(|| "/".to_string());
+        let raw = body
+            .path_prefix
+            .clone()
+            .unwrap_or_else(|| PATH_PREFIX_DEFAULT.to_string());
         let v = validate_route_path(&raw, "path_prefix")?;
         if v.is_empty() {
-            "/".to_string()
+            PATH_PREFIX_DEFAULT.to_string()
         } else {
             v
         }
@@ -4065,39 +3687,35 @@ pub(crate) async fn create_route_as(
         None => None,
     };
 
-    let path_rewrite_pattern = match body.path_rewrite_pattern.as_deref() {
-        Some(p) => {
-            let v = validate_path_rewrite_pattern(p)?;
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        }
+    let path_rewrite = match body.path_rewrite_pattern.as_deref() {
+        Some(p) => validate_path_rewrite_pattern(p)?,
         None => None,
     };
 
     let path_rewrite_replacement = match body.path_rewrite_replacement.as_deref() {
         Some(r) => Some(validate_path_rewrite_replacement(
             r,
-            path_rewrite_pattern.as_deref(),
+            path_rewrite.as_ref().map(|p| p.captures_len),
         )?),
         None => None,
     };
+    let path_rewrite_pattern = path_rewrite.map(|p| p.pattern);
 
     let lb = body
         .load_balancing
         .as_deref()
-        .unwrap_or("round_robin")
-        .parse::<lorica_config::models::LoadBalancing>()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map(str::parse::<LoadBalancing>)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .unwrap_or_default();
 
     let waf_mode = body
         .waf_mode
         .as_deref()
-        .unwrap_or("detection")
-        .parse::<lorica_config::models::WafMode>()
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map(str::parse::<WafMode>)
+        .transpose()
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .unwrap_or_default();
 
     if let Some(ref origins) = body.cors_allowed_origins {
         for o in origins {
@@ -4115,23 +3733,33 @@ pub(crate) async fn create_route_as(
     if let Some(ref entries) = body.ip_denylist {
         validate_ip_list(entries, "ip_denylist")?;
     }
+    let custom_presets = custom_security_presets(state).await?;
     if let Some(ref preset) = body.security_headers {
-        validate_security_headers_preset(state, preset).await?;
+        validate_security_headers_preset(preset, &custom_presets)?;
     }
     validate_route_numeric_bounds(
         body.connect_timeout_s,
         body.read_timeout_s,
         body.send_timeout_s,
-        Some(body.cache_ttl_s.unwrap_or(300)),
-        Some(body.cache_max_bytes.unwrap_or(52_428_800)),
+        Some(body.cache_ttl_s.unwrap_or(CACHE_TTL_S_DEFAULT)),
+        Some(body.cache_max_bytes.unwrap_or(CACHE_MAX_BYTES_DEFAULT)),
         body.max_connections,
-        Some(body.slowloris_threshold_ms.unwrap_or(5000)),
+        Some(
+            body.slowloris_threshold_ms
+                .unwrap_or(SLOWLORIS_THRESHOLD_MS_DEFAULT),
+        ),
         body.auto_ban_threshold,
-        Some(body.auto_ban_duration_s.unwrap_or(3600)),
+        Some(
+            body.auto_ban_duration_s
+                .unwrap_or(AUTO_BAN_DURATION_S_DEFAULT),
+        ),
         body.return_status,
         body.retry_attempts,
-        Some(body.stale_while_revalidate_s.unwrap_or(10)),
-        Some(body.stale_if_error_s.unwrap_or(60)),
+        Some(
+            body.stale_while_revalidate_s
+                .unwrap_or(STALE_WHILE_REVALIDATE_S_DEFAULT),
+        ),
+        Some(body.stale_if_error_s.unwrap_or(STALE_IF_ERROR_S_DEFAULT)),
         body.cors_max_age_s,
         body.max_request_body_bytes,
     )?;
@@ -4168,10 +3796,10 @@ pub(crate) async fn create_route_as(
         path_prefix,
         certificate_id: body.certificate_id,
         load_balancing: lb,
-        waf_enabled: body.waf_enabled.unwrap_or(false),
+        waf_enabled: body.waf_enabled.unwrap_or(WAF_ENABLED_DEFAULT),
         waf_mode,
         enabled: true,
-        force_https: body.force_https.unwrap_or(false),
+        force_https: body.force_https.unwrap_or(FORCE_HTTPS_DEFAULT),
         redirect_hostname,
         redirect_to,
         hostname_aliases: {
@@ -4189,15 +3817,17 @@ pub(crate) async fn create_route_as(
         response_headers: body.response_headers.unwrap_or_default(),
         security_headers: body
             .security_headers
-            .unwrap_or_else(|| "moderate".to_string()),
-        connect_timeout_s: body.connect_timeout_s.unwrap_or(5),
-        read_timeout_s: body.read_timeout_s.unwrap_or(60),
-        send_timeout_s: body.send_timeout_s.unwrap_or(60),
+            .unwrap_or_else(|| SECURITY_HEADERS_DEFAULT.to_string()),
+        connect_timeout_s: body.connect_timeout_s.unwrap_or(CONNECT_TIMEOUT_S_DEFAULT),
+        read_timeout_s: body.read_timeout_s.unwrap_or(READ_TIMEOUT_S_DEFAULT),
+        send_timeout_s: body.send_timeout_s.unwrap_or(SEND_TIMEOUT_S_DEFAULT),
         strip_path_prefix,
         add_path_prefix,
         path_rewrite_pattern,
         path_rewrite_replacement,
-        access_log_enabled: body.access_log_enabled.unwrap_or(true),
+        access_log_enabled: body
+            .access_log_enabled
+            .unwrap_or(ACCESS_LOG_ENABLED_DEFAULT),
         proxy_headers_remove: body.proxy_headers_remove.unwrap_or_default(),
         response_headers_remove: body.response_headers_remove.unwrap_or_default(),
         // Six fields below honour the "0 = clear" convention that
@@ -4213,7 +3843,7 @@ pub(crate) async fn create_route_as(
         // (no retries / preflight-uncached).
         max_request_body_bytes: body.max_request_body_bytes.filter(|&v| v != 0),
         waf_body_scan_max_bytes: body.waf_body_scan_max_bytes.filter(|&v| v != 0),
-        websocket_enabled: body.websocket_enabled.unwrap_or(true),
+        websocket_enabled: body.websocket_enabled.unwrap_or(WEBSOCKET_ENABLED_DEFAULT),
         rate_limit_rps: body.rate_limit_rps.filter(|&v| v != 0),
         rate_limit_burst: body.rate_limit_burst.filter(|&v| v != 0),
         ip_allowlist: body.ip_allowlist.unwrap_or_default(),
@@ -4221,7 +3851,9 @@ pub(crate) async fn create_route_as(
         cors_allowed_origins: body.cors_allowed_origins.unwrap_or_default(),
         cors_allowed_methods: body.cors_allowed_methods.unwrap_or_default(),
         cors_max_age_s: body.cors_max_age_s,
-        compression_enabled: body.compression_enabled.unwrap_or(false),
+        compression_enabled: body
+            .compression_enabled
+            .unwrap_or(COMPRESSION_ENABLED_DEFAULT),
         compression_encodings: body
             .compression_encodings
             .unwrap_or_else(default_compression_encodings),
@@ -4235,23 +3867,29 @@ pub(crate) async fn create_route_as(
             .compression_zstd_level
             .unwrap_or(DEFAULT_COMPRESSION_LEVEL),
         retry_attempts: body.retry_attempts,
-        cache_enabled: body.cache_enabled.unwrap_or(false),
-        cache_ttl_s: body.cache_ttl_s.unwrap_or(300),
-        cache_max_bytes: body.cache_max_bytes.unwrap_or(52428800),
+        cache_enabled: body.cache_enabled.unwrap_or(CACHE_ENABLED_DEFAULT),
+        cache_ttl_s: body.cache_ttl_s.unwrap_or(CACHE_TTL_S_DEFAULT),
+        cache_max_bytes: body.cache_max_bytes.unwrap_or(CACHE_MAX_BYTES_DEFAULT),
         max_connections: body.max_connections.filter(|&v| v != 0),
-        slowloris_threshold_ms: body.slowloris_threshold_ms.unwrap_or(5000),
+        slowloris_threshold_ms: body
+            .slowloris_threshold_ms
+            .unwrap_or(SLOWLORIS_THRESHOLD_MS_DEFAULT),
         auto_ban_threshold: body.auto_ban_threshold.filter(|&v| v != 0),
-        auto_ban_duration_s: body.auto_ban_duration_s.unwrap_or(3600),
+        auto_ban_duration_s: body
+            .auto_ban_duration_s
+            .unwrap_or(AUTO_BAN_DURATION_S_DEFAULT),
         path_rules,
         return_status: body.return_status.filter(|&v| v != 0),
-        sticky_session: body.sticky_session.unwrap_or(false),
+        sticky_session: body.sticky_session.unwrap_or(STICKY_SESSION_DEFAULT),
         basic_auth_username: body
             .basic_auth_username
             .clone()
             .filter(|username| !username.is_empty()),
         basic_auth_password_hash,
-        stale_while_revalidate_s: body.stale_while_revalidate_s.unwrap_or(10),
-        stale_if_error_s: body.stale_if_error_s.unwrap_or(60),
+        stale_while_revalidate_s: body
+            .stale_while_revalidate_s
+            .unwrap_or(STALE_WHILE_REVALIDATE_S_DEFAULT),
+        stale_if_error_s: body.stale_if_error_s.unwrap_or(STALE_IF_ERROR_S_DEFAULT),
         retry_on_methods: {
             let raw = body.retry_on_methods.clone().unwrap_or_default();
             for m in &raw {
@@ -4332,8 +3970,10 @@ pub(crate) async fn create_route_as(
         // server-side check beyond passthrough.
         ai_bot_policy: body.ai_bot_policy,
         ai_bot_spoofed_fallback: body.ai_bot_spoofed_fallback,
-        serve_robots_txt: body.serve_robots_txt.unwrap_or(false),
-        case_insensitive_paths: body.case_insensitive_paths.unwrap_or(false),
+        serve_robots_txt: body.serve_robots_txt.unwrap_or(SERVE_ROBOTS_TXT_DEFAULT),
+        case_insensitive_paths: body
+            .case_insensitive_paths
+            .unwrap_or(CASE_INSENSITIVE_PATHS_DEFAULT),
         // The dashboard and the operator API only ever create
         // operator-managed rows; the automation API sets the mark.
         managed_by: None,
@@ -4346,6 +3986,7 @@ pub(crate) async fn create_route_as(
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
     validate_basic_auth_pair(&route)?;
+    validate_whole_route(&route, None, &custom_presets)?;
     route.canonicalise_names();
     guard.restore_withheld(None, &mut route)?;
     let backend_ids = body.backend_ids.unwrap_or_default();
@@ -4362,6 +4003,7 @@ pub(crate) async fn create_route_as(
                 backend_ids: Some(&backend_ids),
             },
         )?;
+        refuse_unknown_backend_references(store, &route)?;
         if mode.previews() {
             return Ok::<_, ApiError>((route, backend_ids, Vec::new()));
         }
@@ -4414,6 +4056,22 @@ pub(crate) async fn create_route_as(
     record_settled(state, actor, settled).await;
 
     Ok(json_data_with_status(StatusCode::CREATED, response))
+}
+
+/// Refuse a route whose path rules, header rules, traffic splits or
+/// mirror name a backend the store does not hold
+/// ([`lorica_config::validation::references::validate_backend_references`]),
+/// the rule the TOML import holds a file's routes to. Run under the lock
+/// the write takes, so the backends weighed are the ones the row lands
+/// beside.
+fn refuse_unknown_backend_references(
+    store: &lorica_config::ConfigStore,
+    route: &lorica_config::models::Route,
+) -> Result<(), ApiError> {
+    let backends = store.backend_ids()?;
+    let known: std::collections::HashSet<&str> = backends.iter().map(String::as_str).collect();
+    lorica_config::validation::references::validate_backend_references(route, &known)
+        .map_err(ApiError::BadRequest)
 }
 
 /// The audit rows a route guard's settle answered, recorded beside the
@@ -4508,8 +4166,9 @@ pub(crate) async fn update_route_as(
     guard: crate::target::RouteGuard,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_client_managed_by(body.managed_by.as_ref())?;
+    let custom_presets = custom_security_presets(state).await?;
     if let Some(ref preset) = body.security_headers {
-        validate_security_headers_preset(state, preset).await?;
+        validate_security_headers_preset(preset, &custom_presets)?;
     }
     // Read before the update closure takes the store lock, and only
     // when the patch actually touches the pinning.
@@ -4569,6 +4228,7 @@ pub(crate) async fn update_route_as(
         body.clone(),
         node_roster.as_deref(),
         basic_auth_password_hash.clone(),
+        &custom_presets,
     )?;
     let snapshot_view = serde_json::to_value(&snapshot).ok();
 
@@ -4604,6 +4264,7 @@ pub(crate) async fn update_route_as(
                     body,
                     node_roster.as_deref(),
                     basic_auth_password_hash,
+                    &custom_presets,
                 )?
             };
             guard.restore_withheld(Some(&before_route), &mut route)?;
@@ -4615,6 +4276,7 @@ pub(crate) async fn update_route_as(
                     backend_ids: linked.as_deref(),
                 },
             )?;
+            refuse_unknown_backend_references(store, &route)?;
 
             if mode.previews() {
                 let before_backend_ids = store.list_backends_for_route(&id)?;
@@ -4698,13 +4360,17 @@ pub(crate) async fn update_route_as(
 /// `basic_auth_password_hash` is `body.basic_auth_password` as the
 /// caller already hashed it, off the async worker: `None` leaves the
 /// hash alone, `Some(None)` clears it (an empty password), and
-/// `Some(Some(hash))` sets it.
+/// `Some(Some(hash))` sets it. `custom_presets` are the stored custom
+/// security header presets, which the patched route is checked against
+/// whole ([`validate_whole_route`]), with `route` as the stored row.
 fn apply_route_patch(
     mut route: lorica_config::models::Route,
     body: UpdateRouteRequest,
     node_roster: Option<&[lorica_config::models::ClusterNode]>,
     basic_auth_password_hash: Option<Option<String>>,
+    custom_presets: &[lorica_config::models::SecurityHeaderPreset],
 ) -> Result<lorica_config::models::Route, ApiError> {
+    let stored = route.clone();
     validate_route_numeric_bounds(
         body.connect_timeout_s,
         body.read_timeout_s,
@@ -4814,18 +4480,32 @@ fn apply_route_patch(
         let v = validate_route_path(&add_path_prefix, "add_path_prefix")?;
         route.add_path_prefix = if v.is_empty() { None } else { Some(v) };
     }
+    // The groups of the pattern the patch sets, compiled once; without
+    // one, the stored pattern's, compiled only when a replacement needs
+    // them.
+    let mut rewrite_captures = None;
     if let Some(ref pattern) = body.path_rewrite_pattern {
-        let v = validate_path_rewrite_pattern(pattern)?;
-        if v.is_empty() {
-            route.path_rewrite_pattern = None;
-            route.path_rewrite_replacement = None;
-        } else {
-            route.path_rewrite_pattern = Some(v);
+        match validate_path_rewrite_pattern(pattern)? {
+            None => {
+                route.path_rewrite_pattern = None;
+                route.path_rewrite_replacement = None;
+            }
+            Some(checked) => {
+                rewrite_captures = Some(checked.captures_len);
+                route.path_rewrite_pattern = Some(checked.pattern);
+            }
         }
     }
     if let Some(replacement) = body.path_rewrite_replacement {
-        let v =
-            validate_path_rewrite_replacement(&replacement, route.path_rewrite_pattern.as_deref())?;
+        let captures_len = match (rewrite_captures, route.path_rewrite_pattern.as_deref()) {
+            (Some(captures_len), _) => Some(captures_len),
+            (None, Some(stored_pattern)) => validate_path_rewrite_pattern(stored_pattern)
+                .ok()
+                .flatten()
+                .map(|p| p.captures_len),
+            (None, None) => None,
+        };
+        let v = validate_path_rewrite_replacement(&replacement, captures_len)?;
         route.path_rewrite_replacement = if v.is_empty() && route.path_rewrite_pattern.is_none() {
             None
         } else {
@@ -5120,6 +4800,7 @@ fn apply_route_patch(
     route
         .validate_compression()
         .map_err(ApiError::Unprocessable)?;
+    validate_whole_route(&route, Some(&stored), custom_presets)?;
     // Names the patch left as stored stay as stored, so the twin of a
     // name another route holds can still be switched off and edited
     // (`ConfigStore::update_route`); names it changed are canonical.

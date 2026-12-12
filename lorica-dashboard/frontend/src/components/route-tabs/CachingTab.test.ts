@@ -62,6 +62,19 @@ describe('CachingTab purge', () => {
   });
 });
 
+describe('CachingTab cache and rewrite', () => {
+  it('says the requests the cache bypasses are still rewritten', () => {
+    const form = routeForm({
+      cache_enabled: true,
+      response_rewrite_rules: [{ pattern: 'a', replacement: 'b', is_regex: false, max_replacements: '' }],
+    });
+    render(CachingTab, { props: { form, routeId: 'r1' } });
+    const text = (document.body.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain('A request the cache bypasses is still rewritten');
+    expect(text).not.toContain('mutually exclusive');
+  });
+});
+
 describe('CachingTab max size', () => {
   it('describes a per-response cap, not a route total', () => {
     render(CachingTab, { props: { form: routeForm() } });

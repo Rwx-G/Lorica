@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use chrono::Datelike;
+use lorica_api::metrics::NotifierDropReason;
 use lorica_api::middleware::auth::SessionStore;
 use lorica_api::middleware::rate_limit::RateLimiter;
 use lorica_api::server::AppState;
@@ -97,22 +98,34 @@ pub(crate) struct AlertingStack {
 /// - The alert-dispatcher `JoinHandle` was discarded at both original
 ///   call sites (`let _alert_dispatcher = ...`), so it is dropped
 ///   here; dropping a `JoinHandle` detaches the task.
+/// - The certificate alerts the sender holds for a digest are
+///   dispatched when the shutdown begins, on `tracker`, so the exit
+///   waits for them ([`spawn_held_alerts_flush_at_exit`]).
 pub(crate) async fn start_alerting_stack(
     store: &Arc<Mutex<ConfigStore>>,
     alert_sender: &lorica_notify::AlertSender,
     log_store: lorica_api::server::LogStoreSlot,
+    tracker: &tokio_util::task::TaskTracker,
 ) -> AlertingStack {
-    // Create notification dispatcher from DB configs
     let notify_dispatcher = {
         let s = store.lock().await;
-        build_notify_dispatcher(&s)
+        alert_dispatcher_for(&s, alert_sender)
     };
     let notification_history = notify_dispatcher.history();
     let notify_dispatcher = Arc::new(Mutex::new(notify_dispatcher));
 
     // Bridge: alert_sender (broadcast) -> NotifyDispatcher (async dispatch) + DB persistence
-    let _alert_dispatcher =
-        spawn_persisted_alert_dispatcher(alert_sender, Arc::clone(&notify_dispatcher), log_store);
+    let _alert_dispatcher = spawn_persisted_alert_dispatcher(
+        alert_sender,
+        Arc::clone(&notify_dispatcher),
+        log_store.clone(),
+    );
+    spawn_held_alerts_flush_at_exit(
+        alert_sender,
+        Arc::clone(&notify_dispatcher),
+        log_store,
+        tracker,
+    );
 
     // Start active probe scheduler
     let probe_store = Arc::clone(store);
@@ -205,11 +218,10 @@ pub(crate) fn start_load_test_engine(
 ///   fixes one order: session store + rate limiter first.
 /// - Renewal checks every 12 h and renews at 30 days before expiry;
 ///   the expiry notifier also runs every 12 h. Both alert through
-///   `alert_sender`.
+///   `state.alerts`.
 pub(crate) async fn run_api_server(
     management_port: u16,
     state: AppState,
-    alert_sender: lorica_notify::AlertSender,
     inherited_listener: Option<std::net::TcpListener>,
 ) {
     let session_store = SessionStore::new(Arc::clone(&state.store))
@@ -250,7 +262,6 @@ pub(crate) async fn run_api_server(
         // the moment the leave completes.
         let mut left = follower.left.subscribe();
         let mut standalone = state.clone();
-        let alerts = alert_sender.clone();
         // Tracked, so it must end with the shutdown rather than wait on
         // a leave that will never come and hold the drain open.
         state.task_tracker.spawn(async move {
@@ -267,10 +278,10 @@ pub(crate) async fn run_api_server(
             }
             standalone.cluster = standalone.cluster.current();
             info!("left the fleet: certificate issuance, renewal and expiry alerting start on this node");
-            start_issuance_duties(&standalone, alerts).await;
+            start_issuance_duties(&standalone).await;
         });
     } else {
-        start_issuance_duties(&state, alert_sender).await;
+        start_issuance_duties(&state).await;
     }
 
     // `start_server` returns only when the listener could not start:
@@ -304,7 +315,7 @@ pub(crate) async fn run_api_server(
 /// it: the orphan purge, the Kerberos configuration AD CS reads, ACME
 /// renewal and expiry alerting. Started at boot on a node that is not a
 /// follower, and when a follower leaves the fleet.
-async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::AlertSender) {
+async fn start_issuance_duties(state: &AppState) {
     // One-shot purge of superseded orphan ACME certs (fix 1.5.12).
     // Shared by both modes here so single-process and supervisor cannot
     // drift, exactly like the renewal spawn below.
@@ -318,12 +329,10 @@ async fn start_issuance_duties(state: &AppState, alert_sender: lorica_notify::Al
         state.clone(),
         std::time::Duration::from_secs(12 * 3600),
         30,
-        Some(alert_sender.clone()),
     );
     let _cert_expiry_check = lorica_api::acme::spawn_cert_expiry_check_task(
         state.clone(),
         std::time::Duration::from_secs(12 * 3600),
-        alert_sender,
     );
 }
 
@@ -459,7 +468,7 @@ pub(crate) fn spawn_retention_loop(
     let retention_config_store = config_store;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
-        let mut last_sla_purge_day: u32 = 0;
+        let mut last_sla_purge: Option<chrono::NaiveDate> = None;
         while lorica_api::shutdown::tick_on(&mut interval, &shutdown).await {
             let retention_log_store = log_store.store();
             let (retention, waf_retention, audit_retention_days, stream_retention) = {
@@ -772,7 +781,7 @@ pub(crate) fn spawn_retention_loop(
                     }
                 }
             }
-            last_sla_purge_day = run_sla_purge(&retention_config_store, last_sla_purge_day).await;
+            last_sla_purge = run_sla_purge(&retention_config_store, last_sla_purge).await;
         }
     })
 }
@@ -988,6 +997,7 @@ pub(crate) fn init_geo_resolver_handles(
 ) {
     lorica::geoip::set_handle(Arc::clone(geoip));
     lorica::geoip::set_asn_handle(Arc::clone(asn));
+    lorica_api::security_summary::register_geo_resolvers(Arc::clone(geoip), Arc::clone(asn));
     let Some(prefix) = rdns_log_prefix else {
         return;
     };
@@ -1003,28 +1013,43 @@ pub(crate) fn init_geo_resolver_handles(
     }
 }
 
-/// Run the SLA data purge if enabled and the schedule matches today.
-/// Returns the day-of-month on which the last purge ran (used as guard to run once per day).
-async fn run_sla_purge(store: &Arc<Mutex<ConfigStore>>, last_purge_day: u32) -> u32 {
-    let today = chrono::Utc::now().day();
-    if today == last_purge_day {
-        return last_purge_day;
+/// Whether the SLA purge on `schedule` is due `today`, the last purge
+/// having run on `last` (`None`: not yet in this process).
+///
+/// Due on a day the schedule names (`daily`, `first_of_month`, or a day
+/// of the month as a number) and at most once that day. The guard is
+/// the whole date, not the day of the month: a day number alone reads
+/// the next month's matching day as the day already purged, which left
+/// a monthly schedule purging once per process lifetime.
+pub(crate) fn sla_purge_due(
+    schedule: &str,
+    last: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+) -> bool {
+    if last == Some(today) {
+        return false;
     }
+    match schedule {
+        "daily" => true,
+        "first_of_month" => today.day() == 1,
+        other => other.parse::<u32>().is_ok_and(|d| d == today.day()),
+    }
+}
+
+/// Run the SLA data purge if enabled and [`sla_purge_due`] today.
+/// Returns the date of the last purge, the guard for the next call.
+async fn run_sla_purge(
+    store: &Arc<Mutex<ConfigStore>>,
+    last_purge: Option<chrono::NaiveDate>,
+) -> Option<chrono::NaiveDate> {
+    let today = chrono::Utc::now().date_naive();
     let s = store.lock().await;
     let gs = match s.get_global_settings() {
         Ok(gs) => gs,
-        Err(_) => return last_purge_day,
+        Err(_) => return last_purge,
     };
-    if !gs.sla_purge_enabled {
-        return last_purge_day;
-    }
-    let should_run = match gs.sla_purge_schedule.as_str() {
-        "daily" => true,
-        "first_of_month" => today == 1,
-        other => other.parse::<u32>().is_ok_and(|d| d == today),
-    };
-    if !should_run {
-        return last_purge_day;
+    if !gs.sla_purge_enabled || !sla_purge_due(&gs.sla_purge_schedule, last_purge, today) {
+        return last_purge;
     }
     let cutoff = chrono::Utc::now() - chrono::Duration::days(gs.sla_purge_retention_days as i64);
     match s.prune_sla_buckets(&cutoff) {
@@ -1040,7 +1065,7 @@ async fn run_sla_purge(store: &Arc<Mutex<ConfigStore>>, last_purge_day: u32) -> 
         }
         _ => {}
     }
-    today
+    Some(today)
 }
 
 /// Spawn alert dispatcher that also persists events to the log store
@@ -1066,11 +1091,14 @@ fn spawn_persisted_alert_dispatcher(
                             dropped = n,
                             "alert dispatcher lagged, some notifications were dropped"
                         );
-                        lorica_api::metrics::inc_notifier_events_dropped("lag", n);
+                        lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::Lag, n);
                         continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        lorica_api::metrics::inc_notifier_events_dropped("closed", 1);
+                        lorica_api::metrics::inc_notifier_events_dropped(
+                            NotifierDropReason::Closed,
+                            1,
+                        );
                         break;
                     }
                 },
@@ -1083,6 +1111,69 @@ fn spawn_persisted_alert_dispatcher(
             }
         }
     })
+}
+
+/// How long the exit path spends at most dispatching the certificate
+/// alerts held for a digest: within [`BACKGROUND_TASK_DRAIN_TIMEOUT`],
+/// so what could not be sent is counted and logged before the drain
+/// stops waiting.
+const HELD_ALERTS_EXIT_TIMEOUT: Duration =
+    Duration::from_secs(BACKGROUND_TASK_DRAIN_TIMEOUT.as_secs() * 3 / 4);
+
+/// Dispatch the certificate alerts `alert_sender` holds for a digest as
+/// soon as the process's shutdown begins, a stop or a hot upgrade alike
+/// (`lorica_notify::AlertLedger::close_digests`). A digest leaves a
+/// window after its first held event, and a process that exits before
+/// that lost the events without a trace; the next generation does not
+/// raise them again, a failed renewal least of all.
+///
+/// On `tracker`, so [`drain_for_exit`] waits for the sends. What is not
+/// sent within [`HELD_ALERTS_EXIT_TIMEOUT`] is counted on
+/// `lorica_notifier_events_dropped_total{reason="exit"}` and logged.
+fn spawn_held_alerts_flush_at_exit(
+    alert_sender: &lorica_notify::AlertSender,
+    dispatcher: Arc<Mutex<lorica_notify::NotifyDispatcher>>,
+    log_store: lorica_api::server::LogStoreSlot,
+    tracker: &tokio_util::task::TaskTracker,
+) {
+    let ledger = alert_sender.ledger().clone();
+    tracker.spawn(async move {
+        lorica_api::shutdown::token().cancelled().await;
+        dispatch_held_alerts_at_exit(&ledger, &dispatcher, &log_store, HELD_ALERTS_EXIT_TIMEOUT)
+            .await;
+    });
+}
+
+/// The body of [`spawn_held_alerts_flush_at_exit`], once the shutdown
+/// has begun: returns how many held events were not sent in `budget`.
+async fn dispatch_held_alerts_at_exit(
+    ledger: &lorica_notify::AlertLedger,
+    dispatcher: &Mutex<lorica_notify::NotifyDispatcher>,
+    log_store: &lorica_api::server::LogStoreSlot,
+    budget: Duration,
+) -> u64 {
+    let mut unsent: std::collections::VecDeque<lorica_notify::AlertEvent> =
+        ledger.close_digests().into();
+    let sent = tokio::time::timeout(budget, async {
+        while let Some(event) = unsent.front() {
+            let outcome = dispatcher.lock().await.dispatch(event).await;
+            ledger.record_delivery(&event.alert_type, outcome);
+            if let Some(event) = unsent.pop_front() {
+                persist_notification(log_store, event).await;
+            }
+        }
+    })
+    .await;
+    if sent.is_ok() {
+        return 0;
+    }
+    let lost: u64 = unsent.iter().map(lorica_notify::digest::events_in).sum();
+    warn!(
+        events = lost,
+        "certificate alerts held for a digest were not sent before the exit"
+    );
+    lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::Exit, lost);
+    lost
 }
 
 /// Persist one dispatched alert to the log store, when one is open.
@@ -1111,18 +1202,38 @@ async fn persist_notification(
         Ok((insert, retention)) => {
             if let Err(e) = insert {
                 tracing::warn!(error = %e, "failed to persist notification event");
-                lorica_api::metrics::inc_notifier_events_dropped("persist_failed", 1);
+                lorica_api::metrics::inc_notifier_events_dropped(
+                    NotifierDropReason::PersistFailed,
+                    1,
+                );
             }
             if let Err(e) = retention {
                 tracing::warn!(error = %e, "notification retention enforcement failed");
-                lorica_api::metrics::inc_notifier_events_dropped("retention_failed", 1);
+                lorica_api::metrics::inc_notifier_events_dropped(
+                    NotifierDropReason::RetentionFailed,
+                    1,
+                );
             }
         }
         Err(e) => {
             tracing::warn!(error = %e, "notification persistence task join failed");
-            lorica_api::metrics::inc_notifier_events_dropped("join_failed", 1);
+            lorica_api::metrics::inc_notifier_events_dropped(NotifierDropReason::JoinFailed, 1);
         }
     }
+}
+
+/// The dispatcher `alert_sender`'s events go through, built from the
+/// stored notification channels, with the sender holding its
+/// certificate alerts to that dispatcher's own rate limit
+/// (`lorica_notify::digest`): one built on a different limit would hold
+/// them to a budget the channels do not have.
+fn alert_dispatcher_for(
+    store: &lorica_config::ConfigStore,
+    alert_sender: &lorica_notify::AlertSender,
+) -> lorica_notify::NotifyDispatcher {
+    let dispatcher = build_notify_dispatcher(store);
+    alert_sender.follow_rate_limit_of(&dispatcher);
+    dispatcher
 }
 
 /// Build a NotifyDispatcher from database notification configs.
@@ -1147,6 +1258,13 @@ pub(crate) fn build_notify_dispatcher(
 /// released before the dispatcher lock is taken, because the alert
 /// bridge holds the dispatcher lock across network sends. A store
 /// that cannot be read keeps the current channels.
+///
+/// What a channel's sends achieved (`lorica_notify::deliveries`) is
+/// forgotten here for each channel whose endpoint or credentials
+/// changed, or which is gone, on every node and whatever made the
+/// change: the save on this node or a replicated one. Under the
+/// dispatcher lock, after the new channels are in, so no send made
+/// with the previous configuration can record after the clear.
 pub(crate) async fn reload_notify_dispatcher(
     store: &Arc<Mutex<ConfigStore>>,
     dispatcher: &Mutex<lorica_notify::NotifyDispatcher>,
@@ -1160,39 +1278,67 @@ pub(crate) async fn reload_notify_dispatcher(
         }
     };
     let mut dispatcher = dispatcher.lock().await;
+    let before = dispatcher.channel_endpoints();
     dispatcher.clear_channels();
     register_notify_channels(&mut dispatcher, configs);
+    let after = dispatcher.channel_endpoints();
+    for (id, endpoint) in &before {
+        if after.get(id) != Some(endpoint) {
+            lorica_notify::deliveries::ledger().forget(id);
+        }
+    }
 }
 
+/// Add each stored channel to `dispatcher`. A channel whose stored
+/// config does not deserialise for its kind is left out with a warning
+/// naming it: silently, its alerts would never be sent and nothing would
+/// say why.
 fn register_notify_channels(
     dispatcher: &mut lorica_notify::NotifyDispatcher,
     configs: Vec<lorica_config::models::NotificationConfig>,
 ) {
+    use lorica_config::models::NotificationChannel;
+    use lorica_notify::channels::{EmailConfig, WebhookConfig};
     for nc in configs {
         let config_json = &nc.config;
-        match nc.channel {
-            lorica_config::models::NotificationChannel::Email => {
-                if let Ok(email_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::EmailConfig>(config_json)
-                {
-                    dispatcher.add_email_channel(nc.id, email_cfg, nc.alert_types, nc.enabled);
+        let refused = match nc.channel {
+            NotificationChannel::Email => match serde_json::from_str::<EmailConfig>(config_json) {
+                Ok(cfg) => {
+                    dispatcher.add_email_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                    continue;
+                }
+                Err(e) => e,
+            },
+            NotificationChannel::Webhook => {
+                match serde_json::from_str::<WebhookConfig>(config_json) {
+                    Ok(cfg) => {
+                        dispatcher.add_webhook_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                        continue;
+                    }
+                    Err(e) => e,
                 }
             }
-            lorica_config::models::NotificationChannel::Webhook => {
-                if let Ok(webhook_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::WebhookConfig>(config_json)
-                {
-                    dispatcher.add_webhook_channel(nc.id, webhook_cfg, nc.alert_types, nc.enabled);
+            NotificationChannel::Slack => {
+                match serde_json::from_str::<WebhookConfig>(config_json) {
+                    Ok(cfg) => {
+                        dispatcher.add_slack_channel(nc.id, cfg, nc.alert_types, nc.enabled);
+                        continue;
+                    }
+                    Err(e) => e,
                 }
             }
-            lorica_config::models::NotificationChannel::Slack => {
-                if let Ok(slack_cfg) =
-                    serde_json::from_str::<lorica_notify::channels::WebhookConfig>(config_json)
-                {
-                    dispatcher.add_slack_channel(nc.id, slack_cfg, nc.alert_types, nc.enabled);
-                }
-            }
-        }
+        };
+        // The error's class and position, not its message: serde quotes
+        // the offending value in it, and a channel config holds secrets
+        // (an SMTP password, a webhook token in a URL).
+        warn!(
+            channel_id = %nc.id,
+            channel = ?nc.channel,
+            error_class = ?refused.classify(),
+            line = refused.line(),
+            column = refused.column(),
+            "notification channel left out: its stored config does not parse, no alert goes to it"
+        );
     }
 }
 
@@ -1639,6 +1785,7 @@ mod tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -1777,6 +1924,101 @@ mod tests {
         }
     }
 
+    /// The certificate alerts are held to the limit of the dispatcher
+    /// startup builds for them, whatever that limit is.
+    #[test]
+    fn the_alert_sender_follows_the_dispatchers_rate_limit() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: config store");
+        let alert_sender = lorica_notify::AlertSender::new(4);
+        // Off the default first, so the assertion holds only if startup
+        // binds the sender, not because both sides start on the default.
+        alert_sender.follow_rate_limit_of(&lorica_notify::NotifyDispatcher::with_rate_limit(
+            lorica_notify::RateLimitConfig {
+                max_per_window: 1,
+                window: std::time::Duration::from_secs(1),
+            },
+        ));
+        let dispatcher = super::alert_dispatcher_for(&store, &alert_sender);
+        assert_eq!(&alert_sender.digest_rate_limit(), dispatcher.rate_limit());
+    }
+
+    /// A sender holding `burst` reminders past the at-once share, as a
+    /// large expiry sweep leaves it.
+    fn sender_holding(burst: usize) -> lorica_notify::AlertSender {
+        let sender = lorica_notify::AlertSender::new(burst * 2);
+        for n in 0..burst {
+            sender.send(
+                lorica_notify::AlertEvent::new(
+                    lorica_notify::events::AlertType::CertExpiring,
+                    format!("c{n} expires"),
+                )
+                .with_detail("cert_id", format!("c{n}")),
+            );
+        }
+        sender
+    }
+
+    /// What a sweep left held leaves when the shutdown begins, before
+    /// its digest window has passed, and nothing is held after it.
+    #[tokio::test]
+    async fn held_certificate_alerts_are_dispatched_at_exit() {
+        let burst = 40;
+        let sender = sender_holding(burst);
+        let dispatcher = tokio::sync::Mutex::new(lorica_notify::NotifyDispatcher::new());
+        let lost = super::dispatch_held_alerts_at_exit(
+            sender.ledger(),
+            &dispatcher,
+            &lorica_api::server::LogStoreSlot::failed("none".to_string()),
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(lost, 0);
+        let history = dispatcher.lock().await.recent_history(10);
+        assert_eq!(history.len(), 1, "one digest");
+        let rate = lorica_notify::RateLimitConfig::default();
+        assert_eq!(
+            lorica_notify::digest::events_in(&history[0]),
+            (burst - lorica_notify::digest::at_once_per_window(&rate)) as u64
+        );
+        assert!(
+            sender.ledger().close_digests().is_empty(),
+            "nothing is held once the exit began"
+        );
+    }
+
+    /// A channel that does not answer within the exit's budget: what
+    /// was not sent is counted, not dropped without a trace.
+    #[tokio::test]
+    async fn held_alerts_not_sent_in_time_are_counted() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = silent.local_addr().expect("test setup: addr").port();
+        let mut dispatcher = lorica_notify::NotifyDispatcher::new();
+        dispatcher.add_webhook_channel(
+            "silent".into(),
+            lorica_notify::channels::WebhookConfig {
+                url: format!("http://127.0.0.1:{port}/hook"),
+                auth_header: None,
+            },
+            vec![],
+            true,
+        );
+        let burst = 40;
+        let sender = sender_holding(burst);
+        let lost = super::dispatch_held_alerts_at_exit(
+            sender.ledger(),
+            &tokio::sync::Mutex::new(dispatcher),
+            &lorica_api::server::LogStoreSlot::failed("none".to_string()),
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        let rate = lorica_notify::RateLimitConfig::default();
+        assert_eq!(
+            lost,
+            (burst - lorica_notify::digest::at_once_per_window(&rate)) as u64
+        );
+        drop(silent);
+    }
+
     /// The history ring is aliased by `AppState` at boot; a reload that
     /// swapped in a new dispatcher would leave that alias reading a ring
     /// nothing writes to any more.
@@ -1819,6 +2061,123 @@ mod tests {
             Arc::ptr_eq(&history_at_boot, &d.history()),
             "the boot-time history alias still points at the live ring"
         );
+    }
+
+    /// A reload forgets the delivery record of a channel whose endpoint
+    /// changed or that is gone, and keeps the record of one left as it
+    /// was, whoever saved the change.
+    #[tokio::test]
+    async fn a_reload_forgets_the_deliveries_of_the_channels_it_changed() {
+        use std::sync::Arc;
+        let ledger = lorica_notify::deliveries::ledger();
+        let store = Arc::new(tokio::sync::Mutex::new(
+            lorica_config::ConfigStore::open_in_memory().expect("test setup: config store"),
+        ));
+        let ids = ["nc-ledger-kept", "nc-ledger-moved", "nc-ledger-gone"];
+        {
+            let s = store.lock().await;
+            for id in ids {
+                s.create_notification_config(&webhook_config(id, true))
+                    .expect("test setup: notification config");
+            }
+        }
+        let dispatcher = {
+            let s = store.lock().await;
+            tokio::sync::Mutex::new(super::build_notify_dispatcher(&s))
+        };
+        let failed = Err(lorica_notify::deliveries::FailureClass::Timeout);
+        for id in ids {
+            ledger.record(id, failed, chrono::Utc::now());
+        }
+        {
+            let s = store.lock().await;
+            let mut moved = webhook_config("nc-ledger-moved", true);
+            moved.config =
+                r#"{"url":"https://hooks.example.com/moved","auth_header":null}"#.to_string();
+            s.update_notification_config(&moved)
+                .expect("test setup: update");
+            s.delete_notification_config("nc-ledger-gone")
+                .expect("test setup: delete");
+        }
+        super::reload_notify_dispatcher(&store, &dispatcher).await;
+
+        let failures = |id: &str| ledger.status(id, chrono::Utc::now()).failures_in_window;
+        assert_eq!(failures("nc-ledger-kept"), 1, "unchanged, kept");
+        assert_eq!(failures("nc-ledger-moved"), 0, "endpoint changed");
+        assert_eq!(failures("nc-ledger-gone"), 0, "deleted");
+    }
+
+    #[test]
+    fn a_channel_whose_config_does_not_parse_is_left_out_and_the_rest_registered() {
+        let mut broken = webhook_config("nc-broken", true);
+        broken.config = r#"{"endpoint":"https://hooks.example.com/alerts"}"#.to_string();
+        let mut dispatcher = lorica_notify::NotifyDispatcher::new();
+        super::register_notify_channels(
+            &mut dispatcher,
+            vec![broken, webhook_config("nc-good", true)],
+        );
+        assert_eq!(dispatcher.channel_count(), 1);
+    }
+
+    /// A webhook whose auth header was saved before the header value
+    /// rule (1.11.2) is still registered at boot: the rule holds a
+    /// write, never a load, and the channel's sends report the header
+    /// the way they always did.
+    #[test]
+    fn a_channel_whose_auth_header_predates_its_rule_is_registered() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: config store");
+        let mut legacy = webhook_config("nc-legacy", true);
+        legacy.config =
+            r#"{"url":"https://hooks.example.com/alerts","auth_header":"Bearer a\rb"}"#.to_string();
+        store
+            .create_notification_config(&legacy)
+            .expect("test setup: a channel from before the rule");
+        assert_eq!(super::build_notify_dispatcher(&store).channel_count(), 1);
+    }
+
+    fn date(y: i32, m: u32, d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(y, m, d).expect("a calendar date")
+    }
+
+    #[test]
+    fn a_monthly_sla_purge_runs_every_month_across_a_year_boundary() {
+        use super::sla_purge_due;
+        // The purge of the last first of the month must not read as
+        // today's, which a day-of-month guard did.
+        let last = Some(date(2025, 12, 1));
+        assert!(sla_purge_due("first_of_month", last, date(2026, 1, 1)));
+        assert!(sla_purge_due("first_of_month", None, date(2026, 1, 1)));
+        assert!(!sla_purge_due("first_of_month", last, date(2026, 1, 2)));
+        assert!(
+            !sla_purge_due("first_of_month", Some(date(2026, 1, 1)), date(2026, 1, 1)),
+            "once a day"
+        );
+
+        let last = Some(date(2026, 1, 15));
+        assert!(sla_purge_due("15", last, date(2026, 2, 15)));
+        assert!(!sla_purge_due("15", last, date(2026, 2, 14)));
+        assert!(!sla_purge_due(
+            "15",
+            Some(date(2026, 2, 15)),
+            date(2026, 2, 15)
+        ));
+    }
+
+    #[test]
+    fn a_daily_sla_purge_runs_once_each_day_and_an_unknown_schedule_never() {
+        use super::sla_purge_due;
+        assert!(sla_purge_due(
+            "daily",
+            Some(date(2025, 12, 31)),
+            date(2026, 1, 1)
+        ));
+        assert!(sla_purge_due("daily", None, date(2026, 1, 1)));
+        assert!(!sla_purge_due(
+            "daily",
+            Some(date(2026, 1, 1)),
+            date(2026, 1, 1)
+        ));
+        assert!(!sla_purge_due("weekly", None, date(2026, 1, 1)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1865,9 +2224,16 @@ mod tests {
         let store = Arc::new(Mutex::new(
             lorica_config::ConfigStore::open_in_memory().expect("test setup: store"),
         ));
+        let (_blocklist_source, follow) =
+            tokio::sync::watch::channel(lorica_api::waf::BlocklistSource {
+                refresh_interval: IDLE,
+                ..lorica_api::waf::BlocklistSource::from_settings(
+                    &lorica_config::models::GlobalSettings::default(),
+                )
+            });
         let blocklist = lorica_api::waf::spawn_blocklist_refresh(
             Arc::new(lorica_waf::WafEngine::new()),
-            IDLE,
+            follow,
             &tracker,
         );
         let sessions = lorica_api::middleware::auth::SessionStore::new(Arc::clone(&store))

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RouteFormState, TrafficSplitFormState } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
+  import { TRAFFIC_SPLIT_NAME_MAX } from '../../lib/route-bounds.generated';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import Icon from '../Icon.svelte';
 
@@ -81,13 +82,14 @@
   }
 
   /**
-   * Per-split field errors. Matches `build_traffic_split` server-side
-   * rules (name <= 128 chars, no control chars; weight 0..100).
+   * Per-split field errors. Matches the server-side rules of
+   * `validate_traffic_split` (trimmed name at most
+   * `TRAFFIC_SPLIT_NAME_MAX`, no control chars; weight 0..100).
    */
   function splitErrors(split: TrafficSplitFormState) {
-    const name = split.name;
+    const name = split.name.trim();
     let nameErr: string | null = null;
-    if (name.length > 128) nameErr = 'name longer than 128 characters';
+    if (name.length > TRAFFIC_SPLIT_NAME_MAX) nameErr = `name longer than ${TRAFFIC_SPLIT_NAME_MAX} characters`;
     else {
       for (const c of name) {
         const code = c.codePointAt(0) ?? 0;
@@ -120,11 +122,13 @@
     {#if isImported('traffic_splits')}<span class="imported-badge">imported</span>{/if}
   </div>
 
-  <div class="intro">
+  <div class="intro" data-testid="canary-intro">
     Divert a percentage of traffic to alternate backend groups. Assignment is
     sticky by client IP (per-route), so the same user stays on the same
-    version across requests. Header rules always win over splits; path rules
-    still override after splits. Cumulative weight must not exceed 100%.
+    version across requests. A matching header rule that lists backends
+    takes the request out of the splits; one that lists none leaves it to
+    them. A matching path rule with its own backends replaces the pool a
+    split picked. Cumulative weight must not exceed 100%.
   </div>
 
   {#if form.traffic_splits.length === 0}
@@ -138,7 +142,7 @@
       <span class="dot"></span>
       <span>Default backends: <strong>{defaultWeight}%</strong></span>
       {#if totalWeight > 100}
-        <span class="warn">(&gt; 100% - the last splits will be clamped)</span>
+        <span class="warn">(over 100%: Save refuses it, lower a weight)</span>
       {/if}
     </div>
 
@@ -252,7 +256,6 @@
   .override-section { padding: 0.5rem; background: var(--color-bg); border-radius: 0.25rem; }
   .override-title { display: block; font-size: 0.75rem; font-weight: 600; color: var(--color-text-muted); margin-bottom: 0.375rem; text-transform: uppercase; letter-spacing: 0.05em; }
 
-  .imported-badge { display: inline-block; padding: 0.0625rem 0.375rem; border-radius: 9999px; font-size: 0.625rem; font-weight: 600; text-transform: uppercase; background: rgba(59, 130, 246, 0.15); color: var(--color-primary-text); vertical-align: middle; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
+  .imported-badge { margin-left: 0; }
   .invalid { border-color: var(--color-red) !important; }
 </style>

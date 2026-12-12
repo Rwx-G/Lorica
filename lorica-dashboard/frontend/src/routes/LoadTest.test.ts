@@ -127,6 +127,36 @@ describe('Load Testing page: the form', () => {
     expect(update.mock.calls[0][1].schedule_cron).toBe('');
   });
 
+  it('leaves the stored headers alone on edit', async () => {
+    const update = vi.spyOn(api, 'updateLoadTestConfig').mockResolvedValue({ data: config() });
+    await openEdit(config({ headers: { Authorization: 'Bearer <TOKEN>' } }));
+    await fireEvent.input(screen.getByLabelText(/^Name/), { target: { value: 'Nightly renamed' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1]).not.toHaveProperty('headers');
+  });
+
+  it('pauses the schedule through the enabled box, and sends it only when changed', async () => {
+    const update = vi.spyOn(api, 'updateLoadTestConfig').mockResolvedValue({ data: config() });
+    await openEdit(config({ schedule_cron: '0 3 * * *' }));
+    const enabled = screen.getByLabelText('Enable scheduled runs') as HTMLInputElement;
+    expect(enabled.checked).toBe(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[0][1]).not.toHaveProperty('enabled');
+    await fireEvent.click(await screen.findByRole('button', { name: 'Edit Nightly' }));
+    await fireEvent.click(screen.getByLabelText('Enable scheduled runs'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update.mock.calls[1][1].enabled).toBe(false);
+  });
+
+  it('shows a paused schedule as paused', async () => {
+    vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({
+      data: [config({ schedule_cron: '0 3 * * *', enabled: false })],
+    });
+    render(LoadTest);
+    expect(await screen.findByText('0 3 * * * (UTC), paused')).toBeInTheDocument();
+  });
+
   it('targets the path under the route prefix, and reads it back on edit', async () => {
     const create = vi.spyOn(api, 'createLoadTestConfig').mockResolvedValue({ data: config() });
     vi.spyOn(api, 'listLoadTestConfigs').mockResolvedValue({ data: [] });

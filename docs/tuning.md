@@ -105,7 +105,7 @@ Each worker runs an independent proxy engine. SO_REUSEPORT is enabled automatica
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `max_global_connections` | 0 (unlimited) | Cap on requests being proxied to a backend at once, across the node's routes. 503 when exceeded. It counts requests, not client sockets: a connection waiting for a request, reading a header or holding a body back is not counted. |
+| `max_global_connections` | 0 (unlimited) | Cap on requests being proxied to a backend at once, across the node's routes. 503 when exceeded. It counts requests, not client sockets: a connection waiting for a request, reading a header or holding a body back is not counted. **Counted per worker process**: under `--workers N` the node admits up to `N` times this value. |
 | `connection_limits_per_ip` | None (off) | Cap on live client connections from one source IP, enforced at accept. **Counted per worker**: the effective ceiling is this value times `--workers`. It is the only bound on how many sockets one client holds (the timeouts below bound how long each lives), so set it on internet-facing nodes. Size it above what one legitimate source opens, divided by the worker count: a browser opens about six HTTP/1.1 connections per host, and a NAT gateway or corporate proxy carries many users behind one address. |
 | `flood_threshold_rps` | 0 (disabled) | While the node takes more requests per second than this (over the latest completed second, every worker together), per-IP rate limits tighten: each request costs `flood_threshold_rps / flood_strict_rps` tokens, 2 with the default `flood_strict_rps`, which halves them. Before 1.11.0 each worker compared its own share to this value, so the defence engaged at about `--workers` times it. |
 | `header_timeout_s` | 10 | Time an HTTP/1.1 client has to send its whole request header, from its first byte, before it is answered 408 and disconnected, on every route. Enforced while the header is read, so a client trickling header bytes is cut at this bound however short its gaps; the wait before the first byte belongs to `downstream_idle_timeout_s`. Applies to the next request after a save, no restart. 1 to 3600, no "off" value: per-route thresholds are judged only once a header is complete and cannot cut one still arriving. Before 1.9.0 it was measured after the header had been read and cut nothing. |
@@ -119,7 +119,7 @@ Each worker runs an independent proxy engine. SO_REUSEPORT is enabled automatica
 |---------|---------|--------|
 | `rate_limit_rps` | None | Per-client-IP request rate. Set to avoid a single client saturating a route. |
 | `rate_limit_burst` | None | Extra requests allowed above RPS before throttling. |
-| `max_connections` | None | Per-route connection cap. 503 when exceeded. |
+| `max_connections` | None | Per-route cap on requests in flight on the route at once. 503 when exceeded. **Counted per worker process**: under `--workers N` the route admits up to `N` times this value. |
 | `slowloris_threshold_ms` | 5000 | A request whose header took longer than this, from its first byte, is answered 408 and never reaches the backend. Judged once the header is complete (the route is only known then); a header that never completes is cut by the global `header_timeout_s`. HTTP/1.1 only. 0 = off. Before 1.9.0 it was measured after the header had been read and refused nothing. |
 | `cache_enabled` | false | Enables in-memory response cache. Reduces backend load for cacheable content. |
 | `cache_ttl_s` | 300 | Cache lifetime in seconds. |
@@ -239,7 +239,7 @@ rather than stored in the settings:
 
 ### Dashboard
 
-The Overview page shows request rate sparklines and top routes. Use it to identify bottlenecks before diving into Prometheus.
+The Overview page shows this node's HTTP requests in flight, stream connections and their rates, and the route and stream SLA and latency over the last hour, and lists what needs attention (backends down, SLA breaches, a nearly full disk, unhealthy workers). It holds no per-route breakdown and no history: for those, the SLA page and Prometheus.
 
 ### NFR Validation
 

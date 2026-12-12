@@ -32,6 +32,8 @@ fn main() {
     // error if a provider was already installed (e.g. by a linked library),
     // since that is also valid.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // Before any HTTP client is built, workers and every subcommand included.
+    lorica_tls::http_client::set_user_agent(lorica::OUTBOUND_USER_AGENT);
 
     let cli = Cli::parse();
 

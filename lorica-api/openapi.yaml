@@ -2,7 +2,7 @@ openapi: 3.0.3
 info:
   title: Lorica API
   description: REST API for Lorica reverse proxy management
-  version: "1.11.1"
+  version: "1.11.2"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -349,7 +349,10 @@ paths:
               properties:
                 username:
                   type: string
-                  description: 3-32 chars, lowercase alphanumeric plus '._-', starting alphanumeric.
+                  minLength: 3
+                  maxLength: 32
+                  pattern: "^[a-z0-9][a-z0-9._\\-]*$"
+                  description: Lowercase alphanumeric plus '._-', starting alphanumeric.
                 password:
                   type: string
                   description: Validated against the password policy.
@@ -1807,10 +1810,11 @@ paths:
         certificate its issuing CA signed. Revert it to manual first; its
         `acme_auto_renew` stays editable.
 
-        The domain is trimmed and must not be empty. `acme_method` and
-        `acme_dns_provider_id` apply to ACME certificates only; the method
-        is `http01`, `dns01-manual` or `dns01-<provider>`, and the last
-        needs a DNS provider of that type. A new `cert_pem` or `key_pem`
+        The domain is trimmed and must not be empty. `acme_method`,
+        `acme_dns_provider_id` and `acme_contact_email` apply to ACME
+        certificates only; the method is `http01`, `dns01-manual` or
+        `dns01-<provider>`, and the last needs a DNS provider of that
+        type. The contact is one address, and an empty string removes it. A new `cert_pem` or `key_pem`
         is exported to the certificate export zone, rotates the bot
         cookie secret and is pushed to the followers holding the key; an
         auto-renew toggle does none of that.
@@ -1835,6 +1839,11 @@ paths:
                   type: string
                 acme_auto_renew:
                   type: boolean
+                acme_contact_email:
+                  type: string
+                  description: >-
+                    The ACME account contact the certificate's renewals
+                    order with; an empty string removes it.
       responses:
         "200":
           description: Certificate updated
@@ -2244,6 +2253,23 @@ paths:
               properties:
                 domain:
                   type: string
+                staging:
+                  type: boolean
+                  default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
+                contact_email:
+                  type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none; a value that is not one address (a list, a
+                    `mailto:` header) is refused with 400.
       responses:
         "200":
           description: Certificate provisioned
@@ -2284,6 +2310,68 @@ paths:
                   description: >
                     One or more domains (comma-separated). Wildcards supported
                     (e.g. "example.com, *.example.com").
+                staging:
+                  type: boolean
+                  default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
+                contact_email:
+                  type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none; a value that is not one address (a list, a
+                    `mailto:` header) is refused with 400.
+                dns_provider_id:
+                  type: string
+                  description: >-
+                    Id of a stored DNS provider (`/api/v1/dns-providers`)
+                    whose credentials answer the challenge. Give this or
+                    `dns`.
+                dns:
+                  type: object
+                  description: >-
+                    Inline DNS provider credentials, the legacy form; saved
+                    as a DNS provider of their own once the certificate is
+                    issued. Which fields a provider requires is checked by
+                    the handler.
+                  required: [provider]
+                  properties:
+                    provider:
+                      type: string
+                      description: >-
+                        DNS provider name, as `/api/v1/dns-providers` stores
+                        it; an unknown one is refused with 400.
+                    zone_id:
+                      type: string
+                      description: >-
+                        Cloudflare zone id or Route53 hosted zone id; unused
+                        by OVH and Alibaba Cloud, which resolve the zone
+                        from the domain.
+                    api_token:
+                      type: string
+                      description: >-
+                        Cloudflare API token, AWS access key id, OVH
+                        application key or Alibaba Cloud AccessKey id.
+                    api_secret:
+                      type: string
+                      nullable: true
+                      description: >-
+                        AWS secret access key, OVH application secret or
+                        Alibaba Cloud AccessKey secret.
+                    ovh_endpoint:
+                      type: string
+                      nullable: true
+                      description: OVH API endpoint (default `eu.api.ovh.com`).
+                    ovh_consumer_key:
+                      type: string
+                      nullable: true
+                      description: OVH consumer key.
       responses:
         "200":
           description: Certificate provisioned via DNS
@@ -2324,8 +2412,21 @@ paths:
                 staging:
                   type: boolean
                   default: true
+                  description: >-
+                    Order from the Let's Encrypt staging directory. Omitted,
+                    the order goes to staging: a client that forgets the
+                    field gets an untrusted certificate rather than spending
+                    the production rate limit. Send `false` for a trusted
+                    certificate.
                 contact_email:
                   type: string
+                  format: email
+                  description: >-
+                    Contact address of the ACME account, stored with the
+                    certificate so its renewals order with it. Blank means
+                    none, or, with `certificate_id`, the contact that
+                    certificate was issued with. A value that is not one
+                    address is refused with 400.
                 certificate_id:
                   type: string
                   description: >
@@ -3321,10 +3422,86 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/security/summary:
+    get:
+      tags: [WAF]
+      summary: This node's security activity over the last hour and day
+      description: >
+        Bot challenges, AI crawler refusals and GeoIP refusals over the
+        last hour and the last 24 hours, whether the adaptive flood
+        defence tightens admission now, and how old the loaded GeoIP and
+        ASN databases are. The windows are taken from the counters
+        `/metrics` serves, sampled once a minute by the process that
+        serves the API: under `--workers` those are the supervisor's,
+        which carry every worker's through the metrics reports. A process
+        younger than a window answers what it holds and says how much in
+        `covered_seconds`. An ASN never blocks a request on its own (it
+        only exempts a client from bot protection), so there is no ASN
+        count. Viewer, like `/waf/stats`.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Security summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [last_hour, last_24h, flood_defence, geoip_database, asn_database]
+                    properties:
+                      last_hour:
+                        $ref: "#/components/schemas/SecurityWindowCounts"
+                      last_24h:
+                        $ref: "#/components/schemas/SecurityWindowCounts"
+                      flood_defence:
+                        type: object
+                        required: [threshold_rps, proxy_rps, active]
+                        properties:
+                          threshold_rps:
+                            type: integer
+                            description: "`flood_threshold_rps` from the settings; 0 is off."
+                          proxy_rps:
+                            type: number
+                            nullable: true
+                            description: >
+                              Proxy-wide requests per second over the latest
+                              completed second. Null when the defence is off.
+                          active:
+                            type: boolean
+                            nullable: true
+                            description: >
+                              Whether the defence tightens per-IP admission now
+                              (the rate is above the threshold). Null when the
+                              rate is unknown.
+                      geoip_database:
+                        allOf:
+                          - $ref: "#/components/schemas/GeoDatabaseFreshness"
+                        nullable: true
+                        description: The country database, null when none is loaded.
+                      asn_database:
+                        allOf:
+                          - $ref: "#/components/schemas/GeoDatabaseFreshness"
+                        nullable: true
+                        description: The ASN database, null when none is loaded.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /api/v1/waf/blocklist:
     get:
       tags: [WAF]
       summary: Get blocklist status
+      description: >-
+        `source` and `refresh_interval_s` come from the stored settings
+        (issue #74), written through `PUT /api/v1/settings`. `enabled`,
+        `ip_count`, `excluded_count`, `last_error` and `last_refreshed_at`
+        describe the list this node enforces: under `--workers` the
+        supervisor is the one process that fetches it, and it hands every
+        worker a copy, a worker started later included. Nothing the source
+        answered is ever reported: a failure is its class and a sentence of
+        this node's.
       security:
         - sessionCookie: []
       responses:
@@ -3337,19 +3514,76 @@ paths:
                 properties:
                   data:
                     type: object
+                    required: [enabled, ip_count, excluded_count, source, source_plaintext, default_source, refresh_interval_s, last_error, last_refreshed_at]
                     properties:
                       enabled:
                         type: boolean
+                      ip_count:
+                        type: integer
+                      excluded_count:
+                        type: integer
+                        description: >-
+                          How many addresses the source listed that were
+                          left out of the list: loopback, unspecified and
+                          link-local addresses, and addresses inside
+                          `trusted_proxies` or `proxy_protocol_trusted_cidrs`,
+                          which a feed must not be able to ban.
+                      source:
+                        type: string
+                        nullable: true
+                        description: >-
+                          The URL the list is fetched from, the stored one
+                          resolved to `default_source` when none is stored.
+                          `null` for a Viewer when a source is stored: the
+                          URL is shown to Operators and above.
+                      source_plaintext:
+                        type: boolean
+                        description: >-
+                          The source is fetched over plaintext `http`, so
+                          anyone on the path can rewrite the list.
+                      default_source:
+                        type: string
+                        description: >-
+                          The built-in feed, fetched when no source is
+                          stored.
+                      refresh_interval_s:
+                        type: integer
+                        description: >-
+                          Seconds between two fetches by one node, as the
+                          refresh runs it: the stored interval held to its
+                          bounds.
+                      last_error:
+                        allOf:
+                          - $ref: "#/components/schemas/BlocklistLoadError"
+                        nullable: true
+                        description: >-
+                          Why the last fetch failed, `null` once a fetch
+                          loaded the list. The list in place stays on a
+                          failure.
+                      last_refreshed_at:
+                        type: string
+                        format: date-time
+                        nullable: true
+                        description: >
+                          When the list was last loaded, null before the
+                          first load. A failed refresh keeps the previous
+                          list and leaves this time where it was. After a
+                          start, until the first fetch lands, the list
+                          saved before it is enforced with the time it was
+                          loaded then.
         "401":
           $ref: "#/components/responses/Unauthorized"
     put:
       tags: [WAF]
       summary: Toggle blocklist on/off
       description: >
-        Turning it on fetches the list into this process before answering,
-        so `ip_count` is what is enforced; a failed fetch leaves it on and
-        empty and says why in `load_error`. Every worker and a follower
-        fetch their own copy when the configuration reload reaches them.
+        Turning it on fetches the list from the stored source before
+        answering, so `ip_count` is what is enforced; a failed fetch leaves
+        it on with the list it had and says why in `load_error` and
+        `load_error_class`. Under `--workers` the list reaches every worker
+        from the supervisor; a follower fetches its own when the
+        configuration reload reaches it. Turning it off while a fetch runs
+        drops what that fetch brings.
       security:
         - sessionCookie: []
       requestBody:
@@ -3379,7 +3613,12 @@ paths:
                         type: integer
                       load_error:
                         type: string
-                        description: Why the list could not be fetched, when it was turned on.
+                        description: >-
+                          Why the list could not be fetched, when it was
+                          turned on: a sentence of this node's, never text
+                          the source answered.
+                      load_error_class:
+                        $ref: "#/components/schemas/BlocklistLoadErrorClass"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -3388,8 +3627,9 @@ paths:
       tags: [WAF]
       summary: Reload blocklist from source
       description: >
-        Fetches the list into this process and, under `--workers`, has every
-        worker fetch its own copy. Rate limited (6 per minute).
+        Fetches the list from the stored source into the list this node
+        enforces; under `--workers` the supervisor hands the new list to
+        every worker. Rate limited (6 per minute).
       security:
         - sessionCookie: []
       responses:
@@ -3415,8 +3655,21 @@ paths:
           description: Rate limit exceeded
         "502":
           description: >-
-            The source could not be fetched (`blocklist_fetch_failed`); the
-            message gives its answer
+            The source could not be fetched (`blocklist_fetch_failed`).
+            `error.step` is the failure's class (see
+            `BlocklistLoadErrorClass`) and `error.message` a sentence of
+            this node's; nothing the source answered is echoed. The list in
+            place stays.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: >-
+            The blocklist was turned on or off, or its source changed, while
+            the list was fetched (`blocklist_fetch_superseded`): the fetch is
+            dropped and the list in place stays; the load that change started
+            is the one that counts.
           content:
             application/json:
               schema:
@@ -3458,13 +3711,14 @@ paths:
         percentiles.
       parameters:
         - $ref: "#/components/parameters/SlaNode"
+        - $ref: "#/components/parameters/SlaOverviewWindow"
       security:
         - sessionCookie: []
       responses:
         "200":
           description: >-
             The 1h and 24h passive summaries of every route, two rows per
-            route.
+            route; with `?window=`, that window's row of every route.
           content:
             application/json:
               schema:
@@ -3474,6 +3728,8 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/SlaSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -3765,11 +4021,14 @@ paths:
         stream SLA.
       parameters:
         - $ref: "#/components/parameters/SlaNode"
+        - $ref: "#/components/parameters/SlaOverviewWindow"
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Stream SLA overview
+          description: >-
+            Stream SLA overview; with `?window=`, that window's row of
+            every stream listed.
           content:
             application/json:
               schema:
@@ -3779,6 +4038,8 @@ paths:
                     type: array
                     items:
                       type: object
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -4015,6 +4276,13 @@ paths:
                       max_count:
                         type: integer
                         example: 256
+                      max_cidrs:
+                        type: integer
+                        description: >-
+                          The most CIDRs the `ip_ranges` verification of
+                          one custom crawler may list; a write past it is
+                          refused (400) naming the cap.
+                        example: 64
         "401":
           $ref: "#/components/responses/Unauthorized"
     post:
@@ -4696,7 +4964,7 @@ paths:
         - sessionCookie: []
       responses:
         "200":
-          description: The run holding the engine, or `{"active": false}` when none does
+          description: 'The run holding the engine, or `{"active": false}` when none does'
           content:
             application/json:
               schema:
@@ -5161,6 +5429,15 @@ paths:
                     type: boolean
                   exported:
                     type: integer
+                  permissions_skipped:
+                    type: integer
+                    description: |
+                      Of `exported`, the certificates whose owner, group
+                      or ACLs could not be made what the settings say: a
+                      chown refused (no `CAP_CHOWN`, which the shipped
+                      unit denies), when the files stay owner-only, or a
+                      network filesystem (NFS, SMB) whose ACLs Lorica
+                      cannot see or remove.
                   failed:
                     type: integer
                   skipped:
@@ -5172,6 +5449,22 @@ paths:
                       cert is not exported"), so a skip is an intentional
                       operator decision, not an error. Distinct from
                       `failed`.
+                  refused_directories:
+                    type: array
+                    description: |
+                      The per-host directories not written into because
+                      an account other than Lorica or the reader their
+                      pattern names owns them, counted in `failed`. One
+                      left by a former reader before 1.11.2 keeps being
+                      refused until the operator removes it or chowns it.
+                    items:
+                      type: object
+                      required: [directory, owner_uid]
+                      properties:
+                        directory:
+                          type: string
+                        owner_uid:
+                          type: integer
 
   /api/v1/cert-export/orphans:
     get:
@@ -5793,6 +6086,52 @@ paths:
                   total:
                     type: integer
 
+  /api/v1/notifications/deliveries:
+    get:
+      tags: [Notifications]
+      summary: What each notification channel's sends achieved on this node
+      description: >
+        One entry per configured channel: the last send that delivered,
+        the last that failed and the class it is filed under (the
+        `outcome` word of `lorica_notification_dispatch_total`), and the
+        failed sends within the last `window_seconds`. Every send the
+        dispatcher attempts is recorded, and so is a test send from
+        `POST /notifications/{id}/test`; one the rate limiter held back is
+        not an attempt. A change to a channel's endpoint or credentials, or
+        its deletion, clears its record, on every node. The
+        record is held in memory by the process that
+        dispatches: it starts empty with the process (`since`), and on a
+        fleet each node answers for its own sends. Nothing of a message or
+        of a channel's configuration is answered. Viewer, like the channel
+        listing.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Delivery results per channel
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [since, window_seconds, channels]
+                    properties:
+                      since:
+                        type: string
+                        format: date-time
+                        description: When this process started recording; nothing before it is known.
+                      window_seconds:
+                        type: integer
+                        description: The window `failures_in_window` counts over.
+                      channels:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NotificationChannelDeliveries"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   # ---------------------------------------------------------------------------
   # SLA bucket clear (v1.5.1 audit M-14 backfill)
   # ---------------------------------------------------------------------------
@@ -6003,16 +6342,51 @@ paths:
   # ---------------------------------------------------------------------------
   # ACME DNS-01 manual : pre-confirm DNS propagation check
   # ---------------------------------------------------------------------------
+  /api/v1/acme/provision-dns-manual/pending:
+    get:
+      tags: [ACME]
+      summary: List the manual DNS-01 orders waiting for their TXT records
+      description: |
+        The orders the first step created and the confirm step has not
+        completed, soonest to expire first. An order is held in memory
+        by the node that created it, for 10 minutes; an expired one is
+        left out, since its confirm is refused. Operator and above, the
+        role of the flow's other steps: below it the answer is 403. The
+        TXT values, the order and its account stay with the flow.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: The pending orders
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    required: [pending]
+                    properties:
+                      pending:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/PendingDnsChallenge"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /api/v1/acme/provision-dns-manual/check:
     post:
       tags: [ACME]
-      summary: Verify the operator-published TXT record is visible
+      summary: Check whether the published TXT records are visible
       description: |
-        Queries the public DNS for the `_acme-challenge.<domain>`
-        TXT record and reports whether the expected token is
-        present. Used by the dashboard to gate the "Confirm"
-        button so the operator does not finalise the ACME flow
-        before propagation lands.
+        Looks up every `_acme-challenge` TXT record of the pending
+        manual DNS-01 order, through the node's resolver or the DNS
+        server named in `dns_server`, and reports which carry the
+        expected value. Advisory only: it does not gate the confirm
+        step, which the operator may call at any time; the CA
+        validates the records itself.
       security:
         - sessionCookie: []
       requestBody:
@@ -6025,17 +6399,60 @@ paths:
               properties:
                 domain:
                   type: string
+                  description: The primary domain of the pending order.
+                dns_server:
+                  type: string
+                  description: >-
+                    The DNS server to ask instead of the node's resolver,
+                    an IP address (IPv6 possibly in brackets) or a
+                    hostname, which the node's resolver resolves. Anything
+                    else is refused with 400.
       responses:
         "200":
-          description: Probe outcome
+          description: Which records the resolver answers with the expected value
           content:
             application/json:
               schema:
                 type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      all_found:
+                        type: boolean
+                      records:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            domain:
+                              type: string
+                            record_name:
+                              type: string
+                            expected_value:
+                              type: string
+                            found:
+                              type: boolean
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No pending manual DNS-01 order for the domain
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "502":
+          description: >-
+            The lookup failed rather than finding no record
+            (`dns_lookup_failed`): the resolver timed out or refused,
+            or the named DNS server does not resolve. It says nothing
+            about the records, so it is not reported as "not found yet".
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   # ---------------------------------------------------------------------------
   # Certificate ACME renewal
@@ -7036,6 +7453,18 @@ components:
       description: >-
         A follower's node id, on a control plane: the figures are then
         that node's own (Story 9.7 AC #5). Absent or empty: this node.
+    SlaOverviewWindow:
+      name: window
+      in: query
+      required: false
+      schema:
+        type: string
+        enum: ["1h", "24h"]
+      description: >-
+        Only the rows of this window, the label each row carries in
+        `window`. Absent or empty: every window of the overview. Any
+        other value is a 400. A caller that shows one window spares the
+        node computing the other: each row is computed on request.
     ResourceId:
       name: id
       in: path
@@ -7045,6 +7474,104 @@ components:
         format: uuid
 
   schemas:
+    NotificationChannelDeliveries:
+      type: object
+      description: What one configured notification channel's sends achieved on this node.
+      required:
+        - id
+        - channel
+        - enabled
+        - last_success_at
+        - last_failure_at
+        - last_failure_class
+        - failures_in_window
+      properties:
+        id:
+          type: string
+        channel:
+          type: string
+          description: The channel's transport, as the channel listing names it.
+        enabled:
+          type: boolean
+        last_success_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_failure_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_failure_class:
+          type: string
+          nullable: true
+          description: >
+            The `outcome` word `lorica_notification_dispatch_total` files the
+            last failure under.
+        failures_in_window:
+          type: integer
+          description: Failed sends within the response's `window_seconds`.
+    SecurityWindowCounts:
+      type: object
+      description: What was counted over one window.
+      required:
+        - covered_seconds
+        - bot_challenges_shown
+        - bot_challenges_solved
+        - bot_challenges_failed
+        - ai_crawlers_denied
+        - ai_crawlers_spoofed
+        - geoip_blocked_requests
+        - geoip_refused_stream_connections
+      properties:
+        covered_seconds:
+          type: integer
+          description: How much of the window the counts cover; less than the window while the process is younger than it.
+        bot_challenges_shown:
+          type: integer
+          description: Challenge pages served (`lorica_bot_challenge_total{outcome="shown"}`).
+        bot_challenges_solved:
+          type: integer
+          description: >
+            Challenges solved (`lorica_bot_challenge_solved_total`): an answer
+            that verified, or a cookie-mode page that issued its verdict.
+        bot_challenges_failed:
+          type: integer
+          description: Wrong answers and refused verdict cookies (`lorica_bot_challenge_total{outcome="failed"}`).
+        ai_crawlers_denied:
+          type: integer
+          description: AI crawlers refused by a route's deny policy (`lorica_ai_bot_total{action="deny"}`).
+        ai_crawlers_spoofed:
+          type: integer
+          description: >
+            Requests claiming a crawler whose address does not verify
+            (`lorica_ai_bot_total{action="spoofed"}`), refused or not as the
+            route's spoofed fallback says.
+        geoip_blocked_requests:
+          type: integer
+          description: Requests a route's GeoIP list refused (`lorica_geoip_block_total`).
+        geoip_refused_stream_connections:
+          type: integer
+          description: >
+            Stream connections or sessions a stream's GeoIP list refused
+            (`lorica_stream_refused_total{reason="geoip"}`), streams deleted
+            since included.
+    GeoDatabaseFreshness:
+      type: object
+      description: How old a loaded `.mmdb` database is. Its path is not answered.
+      required: [loaded_at, built_at, node_count]
+      properties:
+        loaded_at:
+          type: string
+          format: date-time
+          description: When this process loaded it; a restart or a refresh moves it.
+        built_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When its publisher built it (its metadata), the age of the data itself.
+        node_count:
+          type: integer
+          description: The prefixes it indexes.
     LogEntry:
       type: object
       description: One access-log entry of this node.
@@ -8349,11 +8876,12 @@ components:
             (400). On an update, checked only when the hostname changes.
         path_prefix:
           type: string
+          default: /
           description: >-
             URL path prefix the route matches; the longest prefix wins among the routes of a hostname.
-            Default `/`.
         case_insensitive_paths:
           type: boolean
+          default: false
           description: >-
             Match `path_prefix` and each path rule's `path` with ASCII case
             folded, for a backend that treats paths case-insensitively. On
@@ -8373,15 +8901,16 @@ components:
         load_balancing:
           type: string
           enum: [round_robin, consistent_hash, random, peak_ewma]
-          description: >-
-            Default `round_robin`.
+          default: round_robin
         waf_enabled:
           type: boolean
+          default: false
           description: >-
             Inspect requests with the WAF rule set.
         waf_mode:
           type: string
           enum: [detection, blocking]
+          default: detection
           description: >-
             Detection logs a finding; blocking also refuses the request.
         waf_body_scan_max_bytes:
@@ -8395,6 +8924,7 @@ components:
             other value outside 4096..=67108864 is refused with 422.
         force_https:
           type: boolean
+          default: false
           description: >-
             Answer a plain-HTTP request with a 301 to its HTTPS URL.
         redirect_hostname:
@@ -8425,30 +8955,31 @@ components:
             Headers set on the response sent to the client.
         security_headers:
           type: string
+          default: moderate
           description: >-
             The security header preset the response carries: a built-in one (`GET /api/v1/settings/schema` lists them) or a custom one from the settings.
-            Default `moderate`. A name that is no built-in or custom preset is refused with 400.
+            A name that is no built-in or custom preset is refused with 400.
         connect_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 5
           description: >-
             Seconds to open the connection to a backend.
-            Default 5.
         read_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 60
           description: >-
             Seconds between two reads from the backend.
-            Default 60.
         send_timeout_s:
           type: integer
           minimum: 1
           maximum: 3600
+          default: 60
           description: >-
             Seconds between two writes to the backend.
-            Default 60.
         strip_path_prefix:
           type: string
           description: >-
@@ -8467,9 +8998,9 @@ components:
             Replacement for `path_rewrite_pattern`; `$1`... name its groups.
         access_log_enabled:
           type: boolean
+          default: true
           description: >-
             Write this route's requests to the access log and the dashboard's log. The external log sinks receive them either way.
-            Default true.
         proxy_headers_remove:
           type: array
           items:
@@ -8490,9 +9021,9 @@ components:
             `0` or absent = no limit.
         websocket_enabled:
           type: boolean
+          default: true
           description: >-
             Let a WebSocket upgrade through; off, an upgrade request is answered 403.
-            Default true.
         rate_limit_rps:
           type: integer
           description: >-
@@ -8538,43 +9069,46 @@ components:
             `Access-Control-Max-Age`; `0` = the preflight is not cached, `null` = the header is not sent.
         compression_enabled:
           type: boolean
+          default: false
           description: >-
             Compress eligible responses with one of `compression_encodings`, at
             that encoding's level (`docs/tuning.md`).
-            Default false.
         compression_encodings:
           type: array
           minItems: 1
           uniqueItems: true
           items:
             $ref: '#/components/schemas/CompressionEncoding'
+          default: [gzip, br, zstd]
           description: >-
             The codings compression may use, most preferred first. A response is
             encoded with the first of them the client accepts with a quality
-            above zero, whatever order the client lists them in.
-            Default `[gzip, br, zstd]`. An empty list, or a coding listed
-            twice, is refused with 422.
+            above zero, whatever order the client lists them in. An empty
+            list, or a coding listed twice, is refused with 422.
         compression_gzip_level:
           type: integer
           minimum: 1
           maximum: 9
+          default: 6
           description: >-
             The gzip level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         compression_brotli_level:
           type: integer
           minimum: 1
           maximum: 11
+          default: 6
           description: >-
             The Brotli quality level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         compression_zstd_level:
           type: integer
           minimum: 1
           maximum: 19
+          default: 6
           description: >-
             The zstd level, from fastest to smallest output.
-            Default 6. Any other value is refused with 422.
+            A value outside this range is refused with 422.
         retry_attempts:
           type: integer
           minimum: 0
@@ -8594,24 +9128,24 @@ components:
             The methods `retry_attempts` applies to; a method not listed is never retried. Empty lists every method.
         cache_enabled:
           type: boolean
+          default: false
           description: >-
             Cache responses in memory.
-            Default false.
         cache_ttl_s:
           type: integer
           minimum: 0
           maximum: 31536000
+          default: 300
           description: >-
             Seconds a cached response stays fresh; `0` stores it already expired, so every hit revalidates.
-            Default 300.
         cache_max_bytes:
           type: integer
           format: int64
           minimum: 0
           maximum: 137438953472
+          default: 52428800
           description: >-
             Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
-            Default 52428800.
         max_connections:
           type: integer
           description: >-
@@ -8621,9 +9155,9 @@ components:
           type: integer
           minimum: 100
           maximum: 600000
+          default: 5000
           description: >-
             Milliseconds a client may take to send its request headers.
-            Default 5000.
         auto_ban_threshold:
           type: integer
           description: >-
@@ -8633,9 +9167,9 @@ components:
           type: integer
           minimum: 1
           maximum: 31536000
+          default: 3600
           description: >-
             Seconds an auto-ban lasts. A ban refuses the client on every route.
-            Default 3600.
         path_rules:
           type: array
           items:
@@ -8649,9 +9183,9 @@ components:
             `0` or absent = none.
         sticky_session:
           type: boolean
+          default: false
           description: >-
             Pin a client to a backend with a cookie.
-            Default false.
         basic_auth_username:
           type: string
           description: >-
@@ -8667,16 +9201,16 @@ components:
           type: integer
           minimum: 0
           maximum: 86400
+          default: 10
           description: >-
             Seconds a stale cached response is served while it is refreshed.
-            Default 10.
         stale_if_error_s:
           type: integer
           minimum: 0
           maximum: 86400
+          default: 60
           description: >-
             Seconds a stale cached response is served when the backend fails.
-            Default 60.
         maintenance_mode:
           type: boolean
           description: >-
@@ -8761,9 +9295,9 @@ components:
             What to do with a client claiming an AI crawler it cannot be verified as. `null` = the global default.
         serve_robots_txt:
           type: boolean
+          default: false
           description: >-
             Answer `/robots.txt` from the AI crawler registry instead of the backend.
-            Default false.
         managed_by:
           allOf:
             - $ref: "#/components/schemas/ManagedBy"
@@ -9361,6 +9895,7 @@ components:
           type: integer
           minimum: 1
           maximum: 134217728
+          default: 1048576
         content_type_prefixes:
           type: array
           items:
@@ -9438,10 +9973,13 @@ components:
           enum: [cookie, javascript, captcha]
         cookie_ttl_s:
           type: integer
+          default: 86400
         pow_difficulty:
           type: integer
+          default: 18
         captcha_alphabet:
           type: string
+          default: 23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ
         bypass:
           type: object
           properties:
@@ -10111,7 +10649,16 @@ components:
         path:
           type: string
           minLength: 1
-          description: The request path, query string included, e.g. `/healthz`.
+          maxLength: 1024
+          description: >-
+            The request path, query string included, e.g. `/healthz`:
+            it starts with `/`, holds no whitespace or control character,
+            and is at most `maxLength` bytes of UTF-8. A path breaking
+            one of these is refused (422) naming `health_check.path`,
+            the deprecated `health_check_path` alike, when a write sets
+            it: a create, an update changing it, an import. A path the
+            backend already stores (saved before 1.11.2) is not refused
+            on an update that leaves it as it is.
 
     TcpConnectHealthCheck:
       type: object
@@ -10448,12 +10995,41 @@ components:
             Whether this node's probe scheduler runs it: enabled, and
             within the `max_active_probes` setting (the first enabled
             probes run, the rest wait for room).
+        last_result:
+          allOf:
+            - $ref: "#/components/schemas/ProbeLastResult"
+          nullable: true
+          description: >-
+            The probe's newest run on this node, `null` before its first.
+            On the list reads only (`GET /probes` and
+            `GET /probes/route/{route_id}`), read for every probe in one
+            query; a create or an update answers without it.
         created_at:
           type: string
           format: date-time
         updated_at:
           type: string
           format: date-time
+
+    ProbeLastResult:
+      type: object
+      required: [executed_at, success, status_code, latency_ms, error]
+      properties:
+        executed_at:
+          type: string
+          format: date-time
+        success:
+          type: boolean
+          description: Whether the status matched `expected_status`.
+        status_code:
+          type: integer
+          description: 0 when no answer came.
+        latency_ms:
+          type: integer
+        error:
+          type: string
+          nullable: true
+          description: Why no answer came, when none did.
 
     ProbeRequest:
       type: object
@@ -12414,6 +12990,8 @@ components:
     Certificate:
       type: object
       properties:
+        last_renewal:
+          $ref: "#/components/schemas/CertificateLastRenewal"
         id:
           type: string
           format: uuid
@@ -12456,6 +13034,13 @@ components:
             The DNS provider a DNS-01 renewal reads; absent when none is
             stored, and an automated DNS-01 certificate without one cannot
             renew.
+        acme_contact_email:
+          type: string
+          format: email
+          description: >-
+            The contact address of the ACME account the certificate's
+            orders use, renewals included; absent when there is none. The
+            automation plane does not answer it.
         created_at:
           type: string
           format: date-time
@@ -12673,10 +13258,72 @@ components:
           type: integer
         backends_down:
           type: integer
+        backends_unknown:
+          type: integer
+          description: >-
+            Backends not probed yet or with no active check. Healthy,
+            degraded, down and unknown sum to `backends_count`.
+        backends_draining:
+          type: integer
+          description: >-
+            Backends being drained (`lifecycle_state` `closing`),
+            whatever their health: counted across the four health
+            figures, not beside them.
+        backends_by_use:
+          type: object
+          description: >-
+            The same counts split by what each backend serves. A route
+            serves the backends of its list and the ones its path
+            rules, header rules, traffic splits and mirror name (the
+            list the fleet cut and the backend delete guard read); a
+            stream serves the backends it links (primaries, backups and
+            TLS rules alike). The four sets partition the backends.
+            Counts only: which streams use a backend stays with the
+            stream reads.
+          required: [routes, streams, both, unused]
+          properties:
+            routes:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            streams:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            both:
+              $ref: "#/components/schemas/BackendHealthCounts"
+            unused:
+              $ref: "#/components/schemas/BackendHealthCounts"
         certificates_count:
           type: integer
+        certificates_expired:
+          type: integer
+          description: Certificates past their `not_after`.
+        certificates_critical:
+          type: integer
+          description: >-
+            Certificates not expired with at most `cert_critical_days`
+            whole days left (the setting, as the expiry reminders and
+            the Certificates page read it).
+        certificates_warning:
+          type: integer
+          description: >-
+            Certificates with more than `cert_critical_days` and at most
+            `cert_warning_days` whole days left.
         certificates_expiring_soon:
           type: integer
+          deprecated: true
+          description: >-
+            `certificates_expired`, `certificates_critical` and
+            `certificates_warning` summed. Kept for existing readers;
+            before 1.11.2 it counted a fixed 30 days instead of
+            `cert_warning_days`.
+        cert_warning_days:
+          type: integer
+          description: >-
+            The setting `cert_warning_days` the tiers above were counted
+            on.
+        cert_critical_days:
+          type: integer
+          description: >-
+            The setting `cert_critical_days` the tiers above were counted
+            on.
         log_store:
           type: object
           description: >-
@@ -12693,6 +13340,95 @@ components:
               type: string
               nullable: true
               description: Why the store is not open, while it is not.
+
+    PendingDnsChallenge:
+      type: object
+      required:
+        [domain, domains, record_names, staging, certificate_id, created_at, expires_at]
+      properties:
+        domain:
+          type: string
+          description: The primary domain, the key the check and confirm steps take.
+        domains:
+          type: array
+          items:
+            type: string
+          description: Every name of the order, the primary first.
+        record_names:
+          type: array
+          items:
+            type: string
+          description: The TXT record names to publish, one per name of the order.
+        staging:
+          type: boolean
+        certificate_id:
+          type: string
+          nullable: true
+          description: >-
+            The manual DNS-01 certificate the order renews in place;
+            `null` for a new certificate.
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          description: When the confirm step starts refusing the order.
+
+    CertificateLastRenewal:
+      type: object
+      description: >-
+        The last renewal attempt this node recorded for the certificate:
+        the background loop and the manual renewals, ACME (a manual
+        DNS-01 confirm included) and AD CS. Kept by the node that
+        renews, never replicated, so a follower shows none. On the list
+        and the detail reads, absent when no attempt is recorded and on
+        the answers of writes; the automation plane does not answer it.
+        A failed attempt is answered only while the certificate still
+        serves the leaf it was made on: once another leaf replaced it,
+        however it arrived, the failure describes nothing in service.
+      required: [attempted_at, outcome, error_class]
+      properties:
+        attempted_at:
+          type: string
+          format: date-time
+          description: When the attempt ended.
+        outcome:
+          type: string
+          enum: [renewed, failed, pending]
+          description: >-
+            `pending` is an AD CS request the authority holds for a
+            certificate manager: nothing was stored. After `failed` and
+            `pending` the current certificate stays in service.
+        error_class:
+          type: string
+          nullable: true
+          description: >-
+            For `failed`, a closed word: `rate_limited` when the CA's
+            rate limit refused the order, else the step the renew
+            endpoint names in `error.step` (the ACME steps, and the AD
+            CS steps docs/adcs.md lists), else `configuration` for a
+            certificate that cannot be renewed as stored, or `internal`.
+            `null` otherwise.
+
+    BackendHealthCounts:
+      type: object
+      description: The health counts of one set of backends.
+      required: [total, healthy, degraded, down, unknown, draining]
+      properties:
+        total:
+          type: integer
+        healthy:
+          type: integer
+        degraded:
+          type: integer
+        down:
+          type: integer
+        unknown:
+          type: integer
+        draining:
+          type: integer
+          description: Of `total`, being drained, counted apart from the health.
 
     AdcsSubjectDefaults:
       type: object
@@ -13038,6 +13774,19 @@ components:
       properties:
         name:
           type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_\\-]+$"
+          description: >-
+            What a route names the preset by, used by one custom preset
+            only (compared as written, case included). A custom preset's
+            name breaking this shape, or one another custom preset of the
+            same document already uses, is refused (400) by
+            `PUT /api/v1/settings` and by the import. A name or a twin
+            the stored list already holds (saved before 1.11.2) is not
+            refused on `PUT /api/v1/settings`, so a list from before the
+            rule keeps taking edits; the import refuses it whatever the
+            node stores.
         headers:
           type: object
           additionalProperties:
@@ -13082,7 +13831,13 @@ components:
             for backwards compat. Unknown encryption values are
             rejected with a serde error (v1.5.2 SMTP encryption
             feature). For Webhook / Slack :
-            `{"url", "auth_header"?}`. Channel secrets
+            `{"url", "auth_header"?}`. `auth_header` is sent as the
+            `Authorization` header and is refused (400) when it holds
+            a byte an HTTP header value cannot carry (CR, LF, NUL and
+            the other controls but tab) or is longer than a route's
+            header value may be, 4096 bytes. An update that keeps the
+            stored header (sent back masked or as stored) is not refused
+            for one saved before 1.11.2. Channel secrets
             (`smtp_password`, `url`, `auth_header`) are scrubbed
             to `**REDACTED**` when this struct surfaces through
             `GET /api/v1/config/export`, and to `********` on JSON
@@ -13258,8 +14013,10 @@ components:
         otlp_service_name:
           type: string
           description: >-
-            `service.name` reported to the collector, 1 to 256 characters,
-            no control character.
+            `service.name` reported to the collector, no control
+            character, at least one byte and at most the `max_length`
+            bytes `GET /api/v1/settings/schema` publishes with its
+            default.
         otlp_sampling_ratio:
           type: number
           format: double
@@ -13653,6 +14410,49 @@ components:
             memory, never availability. Per process: under `--workers N`
             the effective fleet ceiling is N times this value.
           example: 268435456
+        ip_blocklist_source_url:
+          type: string
+          description: >-
+            Issue #74. Where the IP blocklist is fetched from: an `http` or
+            `https` URL naming a host, with no credentials (`user:password@`);
+            any other scheme or a URL carrying credentials is a 400. A
+            plaintext `http` URL is accepted and logged at warn level. Empty
+            returns to the built-in feed. The schema endpoint publishes the
+            default, the length bound and the schemes. Every node fetches
+            it once per interval (under `--workers`, the supervisor, which
+            hands the list to its workers), blind: no redirect is followed,
+            the body is capped in size and in addresses and never echoed.
+            Withheld (`null`) from a Viewer; stored and shown to Operators
+            and above, so not a place for a secret. Not writable by an
+            automation token or the MCP tools.
+        ip_blocklist_refresh_interval_s:
+          type: integer
+          description: >-
+            Issue #74. Seconds between two blocklist fetches by one
+            node; applied on the reload the write signals, without a
+            restart. Its bounds and default are the schema endpoint's
+            `ip_blocklist_refresh_interval_s`, outside them a 422. Not
+            writable by an automation token or the MCP tools.
+
+    BlocklistLoadErrorClass:
+      type: string
+      enum: [unreachable, timeout, http_status, too_large, no_address, internal]
+      description: >-
+        Why a blocklist fetch failed: the source could not be reached, did
+        not finish in time, answered a non-success status (redirects
+        included, none is followed), sent more than the size cap or listed
+        more addresses than the address cap, held no IP address this node
+        would block, or this node could not build its HTTP client.
+
+    BlocklistLoadError:
+      type: object
+      required: [class, message]
+      properties:
+        class:
+          $ref: "#/components/schemas/BlocklistLoadErrorClass"
+        message:
+          type: string
+          description: A sentence of this node's, never text the source answered.
 
     SettingsDocument:
       type: object
@@ -13684,6 +14484,11 @@ components:
               type: string
             message:
               type: string
+            step:
+              type: string
+              description: >-
+                Present on the codes that name a stage of their failure
+                (an AD CS enrollment step, a blocklist fetch's class).
 
   responses:
     BadRequest:

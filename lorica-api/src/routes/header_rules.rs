@@ -27,78 +27,26 @@ pub struct HeaderRuleRequest {
     pub disabled: bool,
 }
 
-/// Parse and validate an incoming `HeaderRuleRequest`. Rejects empty header
-/// names, empty Exact/Prefix values (would otherwise match every request),
-/// and malformed regex patterns. Returns the fully-typed `HeaderRule` the
-/// store can persist.
+/// Parse and validate an incoming `HeaderRuleRequest`: an unknown match
+/// type is refused here, the rest by
+/// [`validate_header_rule`](lorica_config::validation::route::validate_header_rule),
+/// the rule the TOML import holds a header rule to as well. Returns the
+/// fully-typed `HeaderRule` the store can persist.
 pub(super) fn build_header_rule(
     body: &HeaderRuleRequest,
 ) -> Result<lorica_config::models::HeaderRule, ApiError> {
-    let header_name = body.header_name.trim();
-    if header_name.is_empty() {
-        return Err(ApiError::BadRequest(
-            "header_rules: header_name must not be empty".into(),
-        ));
-    }
-    if header_name.len() > 256 {
-        return Err(ApiError::BadRequest(
-            "header_rules: header_name must be <= 256 characters".into(),
-        ));
-    }
-    for c in header_name.chars() {
-        let is_token = c.is_ascii_alphanumeric()
-            || matches!(
-                c,
-                '!' | '#'
-                    | '$'
-                    | '%'
-                    | '&'
-                    | '\''
-                    | '*'
-                    | '+'
-                    | '-'
-                    | '.'
-                    | '^'
-                    | '_'
-                    | '`'
-                    | '|'
-                    | '~'
-            );
-        if !is_token {
-            return Err(ApiError::BadRequest(format!(
-                "header_rules: header_name {header_name:?} contains `{c}` which is not a \
-                 valid HTTP field-name character (RFC 7230 token)"
-            )));
-        }
-    }
     let match_type: lorica_config::models::HeaderMatchType = body
         .match_type
         .as_deref()
         .unwrap_or("exact")
         .parse()
         .map_err(|e: strum::ParseError| ApiError::BadRequest(e.to_string()))?;
-    if matches!(
-        match_type,
-        lorica_config::models::HeaderMatchType::Exact
-            | lorica_config::models::HeaderMatchType::Prefix
-    ) && body.value.is_empty()
-    {
-        return Err(ApiError::BadRequest(format!(
-            "header_rules: {} match requires a non-empty value (use regex '.*' if you really want match-all)",
-            match_type.as_str()
-        )));
-    }
-    if matches!(match_type, lorica_config::models::HeaderMatchType::Regex) {
-        regex::Regex::new(&body.value).map_err(|e| {
-            ApiError::BadRequest(format!(
-                "header_rules: invalid regex for header {header_name}: {e}"
-            ))
-        })?;
-    }
-    Ok(lorica_config::models::HeaderRule {
-        header_name: header_name.to_string(),
+    let rule = lorica_config::models::HeaderRule {
+        header_name: body.header_name.trim().to_string(),
         match_type,
         value: body.value.clone(),
         backend_ids: body.backend_ids.clone(),
-    })
+    };
+    lorica_config::validation::route::validate_header_rule(&rule).map_err(ApiError::BadRequest)?;
+    Ok(rule)
 }

@@ -6,7 +6,9 @@ use crate::error::{ConfigError, Result};
 use crate::models::*;
 use crate::store::ConfigStore;
 
-const REDACTED: &str = "**REDACTED**";
+/// The placeholder the export writes in place of a secret, which the
+/// import refuses.
+pub const REDACTED: &str = "**REDACTED**";
 
 const EXPORT_FORMAT_VERSION: u32 = 1;
 
@@ -41,11 +43,9 @@ pub struct ExportData {
     pub stream_backends: Vec<StreamBackend>,
     /// All rows of the `certificates` table (private keys redacted).
     pub certificates: Vec<Certificate>,
-    /// All rows of `notification_configs`. Channel-specific secrets
-    /// are redacted in the embedded JSON `config` blob : Email
-    /// scrubs `smtp_password` ; Webhook + Slack scrub `url` and
-    /// `auth_header` (the URL itself carries the bearer-style
-    /// token in path for Slack / Discord / Teams incoming webhooks).
+    /// All rows of `notification_configs`, each secret of the embedded
+    /// JSON `config` blob ([`NotificationChannel::secret_fields`])
+    /// redacted.
     pub notification_configs: Vec<NotificationConfig>,
     /// All rows of `user_preferences`.
     pub user_preferences: Vec<UserPreference>,
@@ -81,19 +81,10 @@ pub fn export_to_toml(store: &ConfigStore) -> Result<String> {
             // URL can post to the channel) and `auth_header` carries
             // a literal `Bearer <token>` / `Basic <base64>`.
             if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&nc.config) {
-                let mutated = match nc.channel {
-                    NotificationChannel::Email => scrub_secret_field(&mut val, "smtp_password"),
-                    NotificationChannel::Webhook | NotificationChannel::Slack => {
-                        // `url` carries the secret in the path for
-                        // Slack / Discord / Teams webhooks.
-                        // `auth_header` is the bearer / basic
-                        // credential for plain HTTP webhooks. Both
-                        // are scrubbed even when only one is set.
-                        let a = scrub_secret_field(&mut val, "url");
-                        let b = scrub_secret_field(&mut val, "auth_header");
-                        a || b
-                    }
-                };
+                let mut mutated = false;
+                for field in nc.channel.secret_fields() {
+                    mutated |= scrub_secret_field(&mut val, field);
+                }
                 if mutated {
                     nc.config = serde_json::to_string(&val).unwrap_or(nc.config);
                 }
@@ -183,5 +174,33 @@ fn scrub_secret_field(val: &mut serde_json::Value, field: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_secret_setting_is_redacted_and_no_other() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut document = serde_json::to_value(GlobalSettings::default()).expect("serialises");
+        for field in GlobalSettings::SECRET_FIELDS {
+            document[field] = serde_json::json!("s3cret");
+        }
+        let settings: GlobalSettings = serde_json::from_value(document).expect("deserialises");
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+
+        let exported: toml::Value =
+            toml::from_str(&export_to_toml(&store).expect("export")).expect("TOML");
+        let table = exported["global_settings"]
+            .as_table()
+            .expect("the settings table");
+        for (key, value) in table {
+            let secret = GlobalSettings::SECRET_FIELDS.contains(&key.as_str());
+            assert_eq!(value.as_str() == Some(REDACTED), secret, "{key}");
+        }
     }
 }

@@ -16,6 +16,8 @@ import { CERTIFICATE_SOURCE_LABELS } from '../lib/adcs.generated';
 import { testAuthority, testAuthorityState, testCandidate, testCertificate } from '../test-adcs-fixtures';
 import { get } from 'svelte/store';
 import { toasts } from '../lib/toast';
+import { certificateHref } from '../lib/cert-links';
+import { hash } from '../lib/router';
 import Certificates from './Certificates.svelte';
 
 const adcsCert = testCertificate('app.corp.example.org', [], {
@@ -678,5 +680,21 @@ describe('Certificates New Certificate menu', () => {
     as('viewer');
     await rendered([manualCert]);
     expect(screen.queryByRole('button', { name: /New Certificate/ })).toBeNull();
+  });
+});
+
+describe('Certificates opened from a link', () => {
+  afterEach(() => hash.set('/'));
+
+  it('opens the details of the certificate the link names', async () => {
+    served();
+    const detail = vi
+      .spyOn(api, 'getCertificate')
+      .mockResolvedValue({ data: { ...adcsCert, cert_pem: '', associated_routes: [] } });
+    hash.set(certificateHref(adcsCert.id).slice(1));
+    await rendered();
+
+    await waitFor(() => expect(detail).toHaveBeenCalledWith(adcsCert.id));
+    expect(await screen.findByText(`Certificate: ${adcsCert.domain}`)).toBeInTheDocument();
   });
 });

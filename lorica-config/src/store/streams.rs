@@ -1227,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_all_removes_streams_and_their_links() {
+    fn an_import_dropping_a_stream_removes_it_and_its_links() {
         let store = store_with_backends(&[("b-1", "192.0.2.10:25")]);
         store
             .create_stream(&sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25))
@@ -1235,7 +1235,12 @@ mod tests {
         store
             .set_stream_backends(&sid("s-1"), &["b-1".to_string()])
             .expect("link");
-        store.clear_all().expect("clear");
+        let mut data =
+            crate::import::parse_toml(&crate::export::export_to_toml(&store).expect("export"))
+                .expect("parses");
+        data.streams.clear();
+        data.stream_backends.clear();
+        crate::import::import_to_store(&store, &data).expect("imports");
         assert!(store.list_streams().expect("list").is_empty());
         assert!(store.list_stream_backends().expect("links").is_empty());
     }

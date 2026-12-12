@@ -174,6 +174,14 @@ pub(crate) fn run_single_process(cli: Cli) {
 
         // Restore WAF state (IP blocklist, disabled + custom rules) from settings
         restore_waf_state(&store, &waf_engine).await;
+        // The list this node last installed, until the first fetch
+        // lands, and every list fetched from here on saved for the next
+        // start.
+        lorica::blocklist_share::keep_across_restarts(
+            waf_engine.ip_blocklist(),
+            &lorica_api::waf::BlocklistSource::stored(&*store.lock().await),
+            &data_dir,
+        );
 
         // Tracker shared by every background task that must drain on
         // shutdown. The shutdown path below calls `close(); wait().
@@ -181,10 +189,13 @@ pub(crate) fn run_single_process(cli: Cli) {
         // to complete.
         let single_task_tracker = tokio_util::task::TaskTracker::new();
 
-        // Spawn IP blocklist auto-refresh (every 6 hours, matching Data-Shield update frequency)
+        // IP blocklist: the first fetch at once, then the refresh, from
+        // the stored source at the stored interval, both followed across
+        // reloads. Spawned, so an unreachable source delays nothing else
+        // of the start.
         let _blocklist_refresh = lorica_api::waf::spawn_blocklist_refresh(
             Arc::clone(&waf_engine),
-            std::time::Duration::from_secs(6 * 3600),
+            lorica::reload::follow_blocklist_source(&store).await,
             &single_task_tracker,
         );
 
@@ -202,7 +213,13 @@ pub(crate) fn run_single_process(cli: Cli) {
             probe_scheduler,
             sla_collector,
             stream_sla_collector,
-        } = startup::start_alerting_stack(&store, &alert_sender, log_store.clone()).await;
+        } = startup::start_alerting_stack(
+            &store,
+            &alert_sender,
+            log_store.clone(),
+            &single_task_tracker,
+        )
+        .await;
         let _log_store_retry = startup::log_store_health::spawn_log_store_retry(
             log_store.clone(),
             data_dir.clone(),
@@ -260,6 +277,10 @@ pub(crate) fn run_single_process(cli: Cli) {
             &lorica_proxy.asn_resolver,
             Some(""),
         );
+        let flood_rate = Arc::clone(&lorica_proxy.global_rate);
+        lorica_api::security_summary::register_flood_probe(Box::new(move || {
+            lorica::proxy_wiring::filters::local_proxy_rps(&flood_rate)
+        }));
         // Load + auto-update spawn are handled by
         // `apply_supervisor_settings_from_store` further down, after
         // `register_supervisor_reload_trigger`. That call does the
@@ -704,7 +725,8 @@ pub(crate) fn run_single_process(cli: Cli) {
                 mcp_invocations: Arc::new(lorica_api::automation::InvocationLimiter::new()),
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
-                adcs: lorica_api::adcs::AdcsRuntime::new(Some(alert_sender.clone())),
+                alerts: Some(alert_sender.clone()),
+                adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
             };
 
@@ -736,7 +758,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             // + server loop, shared with supervisor mode (audit H-9,
             // see `startup::run_api_server`). No inherited listener:
             // single-process binds the management port fresh.
-            startup::run_api_server(management_port, state, alert_sender, None).await;
+            startup::run_api_server(management_port, state, None).await;
         });
 
         // Hourly retention loop (access logs, probe results, WAF
@@ -937,21 +959,15 @@ async fn load_certs_into_resolver(
     }
 }
 
-/// Restore WAF runtime state from persisted settings: the IP blocklist
-/// (enable flag plus an initial Data-Shield fetch when on), the operator
-/// disabled-rule set, and any custom rules. Single-process mode owns the
-/// blocklist fetch (workers inherit the enable flag only).
+/// Restore WAF runtime state from persisted settings: the IP blocklist's
+/// enable flag and source, the operator disabled-rule set, and any
+/// custom rules. The list itself is fetched by the refresh task
+/// (`spawn_blocklist_refresh`), which loads it at once.
 async fn restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
-    if applied.blocklist_turned_on {
-        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-            Ok(count) => info!(count, "IP blocklist loaded at startup"),
-            Err(e) => warn!(error = %e, "IP blocklist initial load failed"),
-        }
-    }
+    lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
     // From here every reload re-reads the WAF state, so a change
     // replication writes reaches this engine (single-process mode
     // evaluates with the API's engine).

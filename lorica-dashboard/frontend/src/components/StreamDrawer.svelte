@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     api,
     type BackendResponse,
@@ -7,28 +8,34 @@
     type StreamStatus,
   } from '../lib/api';
   import { canWrite } from '../lib/auth';
+  import { readOnlyHint, revealField, type DrawerTab } from '../lib/drawer';
   import {
     STREAM_TABS,
     buildBody,
     buildCreateBody,
+    draftChips,
     draftOf,
+    draftPreview,
+    editDraftError,
     fieldTab,
     fieldsFor,
     newDraft,
+    refusedFieldId,
+    riskyDraftChanges,
     shapeOf,
     tabsFor,
     type StreamDraft,
     type StreamTab,
   } from '../lib/stream-form';
-  import { streamBadges, streamEndpoint } from '../lib/streams';
+  import { streamBadges } from '../lib/streams';
   import { showToast } from '../lib/toast';
+  import Drawer from './Drawer.svelte';
   import GeneralTab from './stream-tabs/GeneralTab.svelte';
   import BackendsTab from './stream-tabs/BackendsTab.svelte';
   import TlsTab from './stream-tabs/TlsTab.svelte';
   import ConnectionTab from './stream-tabs/ConnectionTab.svelte';
   import UdpTab from './stream-tabs/UdpTab.svelte';
   import ProtectionTab from './stream-tabs/ProtectionTab.svelte';
-  import Icon from './Icon.svelte';
 
   interface Props {
     open: boolean;
@@ -38,36 +45,66 @@
     status: StreamStatus | null;
     backends: BackendResponse[];
     certificates: CertificateResponse[];
+    /** Open the stream to read it: every control disabled, no Save. A session that cannot write always reads. */
+    readOnly?: boolean;
     onsave: () => void | Promise<void>;
     onclose: () => void;
   }
 
-  let { open, editing, status, backends, certificates, onsave, onclose }: Props = $props();
+  let { open, editing, status, backends, certificates, readOnly = false, onsave, onclose }: Props = $props();
 
   let draft: StreamDraft = $state(newDraft());
   let activeTab: StreamTab = $state('general');
-  /** The server's refusal, on the tab holding the field it names. */
-  let tabError: { tab: StreamTab; message: string } | null = $state(null);
+  /** The server's refusal, and the tab holding the field it names. */
+  let refusal: { tab: StreamTab; message: string } | null = $state(null);
   let submitting = $state(false);
+  let drawerEl: HTMLElement | undefined = $state();
+  /** The draft as the drawer opened, to tell an edit from none. */
+  let initialDraftJson = $state('');
 
   // A fresh draft each time the drawer opens or turns to another stream.
   $effect(() => {
     if (!open) return;
-    draft = editing ? draftOf(editing) : newDraft();
-    activeTab = 'general';
-    tabError = null;
+    const fresh = editing ? draftOf(editing) : newDraft();
+    untrack(() => {
+      draft = fresh;
+      initialDraftJson = JSON.stringify(fresh);
+      activeTab = 'general';
+      refusal = null;
+    });
   });
+
+  const hasUnsavedChanges = $derived(open && initialDraftJson !== '' && JSON.stringify(draft) !== initialDraftJson);
 
   const creating = $derived(editing === null);
   const shape = $derived(shapeOf(draft));
   const fields = $derived(fieldsFor(shape.protocol, shape.tlsMode));
-  const tabs = $derived(STREAM_TABS.filter((t) => tabsFor(shape.protocol, shape.tlsMode).includes(t.id)));
-  const shownTab = $derived(tabs.some((t) => t.id === activeTab) ? activeTab : 'general');
+  const shownTabs = $derived(STREAM_TABS.filter((t) => tabsFor(shape.protocol, shape.tlsMode).includes(t.id)));
   const badges = $derived(editing ? streamBadges(editing, status) : []);
+  const locked = $derived(readOnly || !$canWrite);
+  const lockedHint = $derived(locked ? readOnlyHint('streams') : '');
+  const risks = $derived(editing && !locked ? riskyDraftChanges(editing, draft) : []);
+
+  // A switch of protocol or TLS mode can hide the tab on show: General,
+  // which every shape has, stands in.
+  const shownTab: StreamTab = $derived(shownTabs.some((t) => t.id === activeTab) ? activeTab : 'general');
+
+  const drawerTabs: DrawerTab[] = $derived(shownTabs.map((t) => ({ ...t, error: refusal?.tab === t.id })));
+
+  function refuse(tab: StreamTab, message: string, fieldId: string | null) {
+    refusal = { tab, message };
+    activeTab = tab;
+    if (drawerEl) revealField(drawerEl, fieldId);
+  }
 
   async function save() {
+    const refused = editing ? editDraftError(draft) : null;
+    if (refused) {
+      refuse(refused.tab, refused.message, null);
+      return;
+    }
     submitting = true;
-    tabError = null;
+    refusal = null;
     const res = editing
       ? await api.updateStream(editing.id, buildBody(draft, 'edit'))
       : await api.createStream(buildCreateBody(draft));
@@ -77,9 +114,8 @@
       // field the stored stream still holds); it is then shown on
       // General, which every shape has, rather than nowhere.
       const named = fieldTab(res.error.message);
-      const tab = tabs.some((t) => t.id === named) ? named : 'general';
-      tabError = { tab, message: res.error.message };
-      activeTab = tab;
+      const tab = shownTabs.some((t) => t.id === named) ? named : 'general';
+      refuse(tab, res.error.message, refusedFieldId(res.error.message));
       return;
     }
     for (const warning of res.data?.warnings ?? []) showToast(`Saved, with a warning: ${warning}`, 'warning', 10_000);
@@ -87,141 +123,71 @@
     await onsave();
     onclose();
   }
-
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') onclose();
-  }
 </script>
 
 {#if open}
-  <div class="drawer-overlay" onkeydown={handleKeydown} role="dialog" aria-modal="true" aria-labelledby="stream-drawer-title" tabindex="-1">
-    <div class="drawer-backdrop" role="presentation" onclick={onclose}></div>
-    <div class="drawer" role="document">
-      <div class="drawer-header">
-        <div class="drawer-header-left">
-          <div class="drawer-title-row">
-            <h2 id="stream-drawer-title">{creating ? 'New Stream' : $canWrite ? 'Edit Stream' : 'Stream'}</h2>
-            {#if editing}
-              <span class="endpoint-preview">{editing.name} on {streamEndpoint(editing.listen_address, editing.port_first, editing.port_last)}</span>
-            {/if}
-          </div>
-          {#if badges.length > 0}
-            <div class="drawer-badges" aria-label="Stream badges">
-              {#each badges as b (b.kind)}
-                <span class="badge {b.className}" title={b.help}>{b.label}</span>
-              {/each}
-            </div>
+  <Drawer
+    title={locked ? 'Stream' : creating ? 'New Stream' : 'Edit Stream'}
+    preview={draftPreview(draft, editing)}
+    chips={draftChips(draft)}
+    badges={badges.length > 0 ? streamBadgeList : undefined}
+    {lockedHint}
+    error={refusal?.message ?? ''}
+    tabs={drawerTabs}
+    {risks}
+    bind:activeTab={() => shownTab, (id) => { activeTab = id as StreamTab; }}
+    bind:panel={drawerEl}
+    dirty={hasUnsavedChanges}
+    {onclose}
+  >
+    {#if shownTab === 'general'}
+      <GeneralTab bind:draft {fields} protocol={shape.protocol} {creating} />
+    {:else if shownTab === 'backends'}
+      <BackendsTab bind:draft {backends} perRule={fields.has('match_rules')} protocol={shape.protocol} />
+    {:else if shownTab === 'tls'}
+      <TlsTab bind:draft {fields} protocol={shape.protocol} {creating} {certificates} />
+    {:else if shownTab === 'connection'}
+      <ConnectionTab bind:draft {fields} protocol={shape.protocol} {creating} />
+    {:else if shownTab === 'udp'}
+      <UdpTab bind:draft {creating} />
+    {:else if shownTab === 'protection'}
+      <ProtectionTab bind:draft {fields} protocol={shape.protocol} {creating} />
+    {/if}
+
+    {#snippet footerNotes()}
+      {#if !locked}
+        <p class="hint footer-hint">
+          {#if creating}
+            Empty fields take the server's default.
+          {:else}
+            An emptied number keeps its current value; an emptied optional limit goes back to its default.
           {/if}
-        </div>
-        <button class="btn-icon" onclick={onclose} title="Close" aria-label="Close drawer">
-          <Icon name="x" size={20} />
+          Every cap and rate applies on each node that binds the stream.
+        </p>
+      {/if}
+    {/snippet}
+
+    {#snippet actions(close: () => void)}
+      <button class="btn btn-cancel" onclick={close}>{locked ? 'Close' : 'Cancel'}</button>
+      {#if !locked}
+        <button class="btn btn-primary" disabled={submitting} onclick={() => void save()}>
+          {submitting ? 'Saving...' : creating ? 'Create' : 'Update'}
         </button>
-      </div>
-
-      <div class="tab-bar" role="tablist">
-        {#each tabs as tab (tab.id)}
-          <button
-            class="tab-btn"
-            role="tab"
-            aria-selected={shownTab === tab.id}
-            class:active={shownTab === tab.id}
-            class:has-error={tabError?.tab === tab.id}
-            onclick={() => (activeTab = tab.id)}
-          >{tab.label}</button>
-        {/each}
-      </div>
-
-      <fieldset class="drawer-body" disabled={!$canWrite}>
-        {#if tabError && tabError.tab === shownTab}
-          <div class="form-error" role="alert">{tabError.message}</div>
-        {/if}
-        {#if shownTab === 'general'}
-          <GeneralTab bind:draft {fields} protocol={shape.protocol} {creating} />
-        {:else if shownTab === 'backends'}
-          <BackendsTab bind:draft {backends} perRule={fields.has('match_rules')} protocol={shape.protocol} />
-        {:else if shownTab === 'tls'}
-          <TlsTab bind:draft {fields} protocol={shape.protocol} {creating} {certificates} />
-        {:else if shownTab === 'connection'}
-          <ConnectionTab bind:draft {fields} protocol={shape.protocol} {creating} />
-        {:else if shownTab === 'udp'}
-          <UdpTab bind:draft {creating} />
-        {:else if shownTab === 'protection'}
-          <ProtectionTab bind:draft {fields} protocol={shape.protocol} {creating} />
-        {/if}
-      </fieldset>
-
-      <div class="drawer-footer">
-        <p class="hint">Empty fields take the server's default. Every cap and rate applies on each node that binds the stream.</p>
-        <div class="drawer-footer-actions">
-          <button class="btn btn-cancel" onclick={onclose}>{$canWrite ? 'Cancel' : 'Close'}</button>
-          {#if $canWrite}
-            <button class="btn btn-primary" disabled={submitting} onclick={() => void save()}>
-              {submitting ? 'Saving...' : creating ? 'Create' : 'Update'}
-            </button>
-          {/if}
-        </div>
-      </div>
-    </div>
-  </div>
+      {/if}
+    {/snippet}
+  </Drawer>
 {/if}
 
+{#snippet streamBadgeList()}
+  <span class="drawer-badges" role="group" aria-label="Stream badges">
+    {#each badges as b (b.kind)}
+      <span class="badge {b.className}" title={b.help}>{b.label}</span>
+    {/each}
+  </span>
+{/snippet}
+
 <style>
-  .drawer-overlay { position: fixed; inset: 0; z-index: 100; display: flex; justify-content: flex-end; }
-  .drawer-backdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.5); }
-  .drawer {
-    position: relative;
-    z-index: 1;
-    width: clamp(760px, 50vw, 1100px);
-    max-width: 100vw;
-    height: 100vh;
-    background: var(--color-bg-card);
-    border-left: 1px solid var(--color-border);
-    display: flex;
-    flex-direction: column;
-  }
-  .drawer-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 1rem 1.5rem;
-    border-bottom: 1px solid var(--color-border);
-    flex-shrink: 0;
-  }
-  .drawer-header-left { display: flex; flex-direction: column; gap: 0.375rem; min-width: 0; flex: 1; }
-  .drawer-title-row { display: flex; align-items: baseline; gap: 1rem; min-width: 0; }
-  .drawer-title-row h2 { margin: 0; white-space: nowrap; }
-  .endpoint-preview { font-size: 0.8125rem; color: var(--color-text-muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .drawer-badges { display: flex; flex-wrap: wrap; gap: 0.3125rem; }
   .drawer-badges .badge { cursor: help; font-size: var(--text-xs); }
-  .tab-bar { display: flex; padding: 0 1.5rem; border-bottom: 1px solid var(--color-border); overflow-x: auto; flex-shrink: 0; }
-  .tab-btn {
-    padding: 0.75rem 1rem;
-    border: none;
-    background: none;
-    color: var(--color-text-muted);
-    font-size: 0.8125rem;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    border-bottom: 2px solid transparent;
-  }
-  .tab-btn:hover { color: var(--color-text); }
-  .tab-btn.active { color: var(--color-primary); border-bottom-color: var(--color-primary); }
-  .tab-btn.has-error { color: var(--color-red-text); }
-  .drawer-body { flex: 1; overflow-y: auto; padding: 1.5rem; border: none; margin: 0; min-width: 0; }
-  .form-error {
-    background: var(--color-red-subtle);
-    border: 1px solid var(--color-red);
-    border-radius: 0.375rem;
-    color: var(--color-red-text);
-    padding: 0.5rem 0.75rem;
-    font-size: 0.8125rem;
-    margin-bottom: var(--space-4);
-  }
-  .drawer-footer { display: flex; flex-direction: column; gap: 0.5rem; padding: 1rem 1.5rem; border-top: 1px solid var(--color-border); flex-shrink: 0; }
-  .drawer-footer .hint { margin: 0; }
-  .drawer-footer-actions { display: flex; justify-content: flex-end; gap: 0.75rem; }
-  @media (max-width: 800px) {
-    .drawer { width: 100vw; }
-  }
+  .footer-hint { margin: 0; }
 </style>

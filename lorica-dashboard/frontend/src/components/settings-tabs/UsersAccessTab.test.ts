@@ -5,6 +5,7 @@ import type { ComponentProps } from 'svelte';
 import { api, type UserResponse } from '../../lib/api';
 import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
+import { USERNAME_MAX_LEN, USERNAME_MIN_LEN, USERNAME_PATTERN } from '../../lib/name-bounds.generated';
 import { reactive } from '../../test-reactive.svelte';
 import UsersAccessTab from './UsersAccessTab.svelte';
 
@@ -29,7 +30,9 @@ function props(overrides: Partial<TabProps> = {}): TabProps {
 }
 
 async function submitNewUser(password: string): Promise<void> {
-  await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+  if (screen.queryByLabelText('Username') === null) {
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+  }
   await fireEvent.input(screen.getByLabelText('Username'), { target: { value: 'jdoe' } });
   await fireEvent.input(screen.getByLabelText('Initial password'), { target: { value: password } });
   await fireEvent.submit(screen.getByRole('button', { name: 'Create' }).closest('form') as HTMLFormElement);
@@ -104,6 +107,61 @@ describe('UsersAccessTab password policy', () => {
     expect(settingsForm.password_min_length).toBe(16);
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
   });
+
+  it('caps a new password at the byte ceiling the schema publishes, not a copy of it', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, {
+      props: props({
+        passwordPolicy: { minLength: 8, requireComplexity: false },
+        schema: { password_min_length: { type: 'integer', min: 8, max: 20 } },
+      }),
+    });
+
+    await submitNewUser('a'.repeat(21));
+    expect(await screen.findByText('Password must not exceed 20 bytes')).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+    await submitNewUser('a'.repeat(20));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  });
+});
+
+describe('UsersAccessTab username bounds', () => {
+  it('holds the username to the bounds and the pattern the server publishes', async () => {
+    render(UsersAccessTab, { props: props() });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    const field = screen.getByLabelText('Username') as HTMLInputElement;
+    expect(field.minLength).toBe(USERNAME_MIN_LEN);
+    expect(field.maxLength).toBe(USERNAME_MAX_LEN);
+    expect(field.pattern).toBe(USERNAME_PATTERN);
+    const hint = (field.parentElement?.textContent ?? '').replace(/\s+/g, ' ');
+    expect(hint).toContain(`${USERNAME_MIN_LEN}-${USERNAME_MAX_LEN} chars`);
+  });
+});
+
+describe('UsersAccessTab first sign-in password change', () => {
+  it('asks a new account to change its password by default', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    expect(screen.getByLabelText('Require a password change at first sign-in')).toBeChecked();
+
+    await submitNewUser('onlylowercaseletters');
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ must_change_password: true })),
+    );
+  });
+
+  it('sends false when the box is cleared', async () => {
+    const create = vi.spyOn(api, 'createUser').mockResolvedValue({ data: user({ id: 'u-2', username: 'jdoe' }) });
+    render(UsersAccessTab, { props: props({ passwordPolicy: { minLength: 8, requireComplexity: false } }) });
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New User' }));
+    await fireEvent.click(screen.getByLabelText('Require a password change at first sign-in'));
+
+    await submitNewUser('onlylowercaseletters');
+    await waitFor(() =>
+      expect(create).toHaveBeenCalledWith(expect.objectContaining({ must_change_password: false })),
+    );
+  });
 });
 
 describe('UsersAccessTab role changes', () => {
@@ -111,6 +169,12 @@ describe('UsersAccessTab role changes', () => {
     render(UsersAccessTab, { props: props() });
     expect(await screen.findByLabelText('Role of admin')).toBeDisabled();
     expect(screen.getByLabelText('Role of jdoe')).toBeEnabled();
+  });
+
+  it('does not offer the signed-in admin a Disable on their own row', async () => {
+    render(UsersAccessTab, { props: props() });
+    expect(await screen.findByRole('button', { name: 'Disable jdoe' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Disable admin' })).toBeNull();
   });
 
   it('asks before changing a role, and keeps the stored one on cancel', async () => {

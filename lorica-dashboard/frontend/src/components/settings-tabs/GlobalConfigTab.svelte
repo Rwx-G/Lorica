@@ -4,11 +4,14 @@
   import {
     integerInRange,
     settingsBound,
+    settingsNumberDefault,
     validateAbsolutePath,
     type SettingsBound,
   } from '../../lib/validators';
+  import { formatByteLimit } from '../../lib/format';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
+  import { HEALTH_PROBE_MIN_INTERVAL_S } from '../../lib/health-probe';
   import ScopeBadge from '../settings/ScopeBadge.svelte';
 
   interface SettingsFormShape {
@@ -46,9 +49,9 @@
   interface Props {
     settingsForm: SettingsFormShape;
     /**
-     * Server-authoritative field bounds (Story 8.10 AC #7). Empty
-     * before the schema loads, so every input falls back to its UI
-     * default via `settingsBound()`.
+     * Server-authoritative field bounds and defaults (Story 8.10 AC #7).
+     * Empty if the schema could not be read: the inputs then hold no
+     * range of their own and the server's answer names it.
      */
     schema: SettingsFieldBounds;
     expanded: boolean;
@@ -71,34 +74,42 @@
     onSave,
   }: Props = $props();
 
-  // The fallbacks are UI-only caps, used before the schema loads and
-  // for fields whose validator sets no ceiling (the schema omits `max`).
-  const bound = (field: string, fallbackMin: number, fallbackMax: number): SettingsBound =>
-    settingsBound(schema, field, fallbackMin, fallbackMax);
+  const bound = (field: string): SettingsBound => settingsBound(schema, field);
 
   const c = $derived({
-    hcInterval: bound('default_health_check_interval_s', 1, 3600),
-    healthProbes: bound('health_max_concurrent_probes', 1, 512),
-    certWarn: bound('cert_warning_days', 1, 365),
-    certCrit: bound('cert_critical_days', 1, 365),
-    maxGlobal: bound('max_global_connections', 0, 1_000_000),
-    flood: bound('flood_threshold_rps', 0, 1_000_000),
-    floodStrict: bound('flood_strict_rps', 0, 10_000_000),
-    headerTimeout: bound('header_timeout_s', 1, 3600),
-    idleTimeout: bound('downstream_idle_timeout_s', 1, 3600),
-    drainTimeout: bound('worker_drain_timeout_s', 1, 3600),
-    streamSocketCap: bound('stream_listen_socket_cap', 1, 16_384),
-    wafBanThreshold: bound('waf_ban_threshold', 0, 1000),
-    wafBanDur: bound('waf_ban_duration_s', 0, 2_592_000),
-    wafScanBudget: bound('waf_body_scan_max_inflight_bytes', 1_048_576, 17_179_869_184),
-    logRet: bound('access_log_retention', 0, 100_000_000),
-    wafRet: bound('waf_event_retention', 0, 100_000_000),
-    streamLogRet: bound('stream_access_log_retention', 0, 100_000_000),
-    slaPurge: bound('sla_purge_retention_days', 1, 3650),
-    activeProbes: bound('max_active_probes', 1, 10_000),
-    loadConcurrency: bound('loadtest_max_concurrency', 1, 10_000),
-    loadDuration: bound('loadtest_max_duration_s', 1, 86_400),
-    loadRps: bound('loadtest_max_rps', 1, 1_000_000),
+    hcInterval: bound('default_health_check_interval_s'),
+    healthProbes: bound('health_max_concurrent_probes'),
+    certWarn: bound('cert_warning_days'),
+    certCrit: bound('cert_critical_days'),
+    maxGlobal: bound('max_global_connections'),
+    flood: bound('flood_threshold_rps'),
+    floodStrict: bound('flood_strict_rps'),
+    headerTimeout: bound('header_timeout_s'),
+    idleTimeout: bound('downstream_idle_timeout_s'),
+    drainTimeout: bound('worker_drain_timeout_s'),
+    streamSocketCap: bound('stream_listen_socket_cap'),
+    wafBanThreshold: bound('waf_ban_threshold'),
+    wafBanDur: bound('waf_ban_duration_s'),
+    wafScanBudget: bound('waf_body_scan_max_inflight_bytes'),
+    logRet: bound('access_log_retention'),
+    wafRet: bound('waf_event_retention'),
+    streamLogRet: bound('stream_access_log_retention'),
+    slaPurge: bound('sla_purge_retention_days'),
+    activeProbes: bound('max_active_probes'),
+    loadConcurrency: bound('loadtest_max_concurrency'),
+    loadDuration: bound('loadtest_max_duration_s'),
+    loadRps: bound('loadtest_max_rps'),
+  });
+
+  // The defaults the hints state, as the schema publishes them.
+  const defaultOf = (field: string): number | null => settingsNumberDefault(schema, field);
+  const d = $derived({
+    idleTimeout: defaultOf('downstream_idle_timeout_s'),
+    wafBanThreshold: defaultOf('waf_ban_threshold'),
+    wafBanDur: defaultOf('waf_ban_duration_s'),
+    wafScanBudget: defaultOf('waf_body_scan_max_inflight_bytes'),
+    drainTimeout: defaultOf('worker_drain_timeout_s'),
+    streamSocketCap: defaultOf('stream_listen_socket_cap'),
   });
 
   // Derived rather than set on blur: a value the form holds is judged
@@ -223,6 +234,7 @@
           <option value="warn">warn</option>
           <option value="error">error</option>
         </select>
+        <span class="hint">When the service runs with <code>RUST_LOG</code> set, that variable pins the log filter: the level saved here is stored, and applies only once <code>RUST_LOG</code> is unset.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -231,6 +243,7 @@
         </div>
         <input id="hc-interval" type="number" bind:value={settingsForm.default_health_check_interval_s} min={c.hcInterval.min} max={c.hcInterval.max} />
         {#if hcIntervalErr}<span class="field-error" role="alert">{hcIntervalErr}</span>{/if}
+        <span class="hint">A backend is never probed more often than every {HEALTH_PROBE_MIN_INTERVAL_S} seconds; a shorter interval is stored and probes at that pace.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -263,7 +276,7 @@
         </div>
         <input id="max-global-conn" type="number" bind:value={settingsForm.max_global_connections} min={c.maxGlobal.min} max={c.maxGlobal.max} />
         {#if maxGlobalErr}<span class="field-error" role="alert">{maxGlobalErr}</span>{/if}
-        <span class="hint">0 = unlimited. New requests get 503 when limit is reached.</span>
+        <span class="hint">0 = unlimited. New requests get 503 once the limit is reached. Counted per process: with workers, each worker allows this many, so the node allows up to the worker count times this value.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -299,7 +312,7 @@
         </div>
         <input id="idle-timeout" type="number" bind:value={settingsForm.downstream_idle_timeout_s} min={c.idleTimeout.min} max={c.idleTimeout.max} />
         {#if idleTimeoutErr}<span class="field-error" role="alert">{idleTimeoutErr}</span>{/if}
-        <span class="hint">How long a client connection may sit idle before the proxy closes it: an HTTP/1.1 keep-alive connection between requests, an HTTP/2 connection with no request in flight (default 75, as nginx). A response still streaming and a WebSocket are not idle. There is no "no limit" value. Applies to connections and keep-alive waits that start after the save.</span>
+        <span class="hint">How long a client connection may sit idle before the proxy closes it: an HTTP/1.1 keep-alive connection between requests, an HTTP/2 connection with no request in flight{#if d.idleTimeout !== null} (default {d.idleTimeout}){/if}. A response still streaming and a WebSocket are not idle. There is no "no limit" value. Applies to connections and keep-alive waits that start after the save.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -308,7 +321,7 @@
         </div>
         <input id="waf-ban-threshold" type="number" bind:value={settingsForm.waf_ban_threshold} min={c.wafBanThreshold.min} max={c.wafBanThreshold.max} />
         {#if wafBanThresholdErr}<span class="field-error" role="alert">{wafBanThresholdErr}</span>{/if}
-        <span class="hint">Ban IP after this many WAF blocks per worker (0 = disabled, default 3). With N workers, up to N x threshold requests may pass before the ban triggers.</span>
+        <span class="hint">Ban an IP after this many WAF blocks (0 = disabled{#if d.wafBanThreshold !== null}, default {d.wafBanThreshold}{/if}). With workers, the blocks are counted across all of them, and the ban applies on every worker.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -317,7 +330,7 @@
         </div>
         <input id="waf-ban-duration" type="number" bind:value={settingsForm.waf_ban_duration_s} min={c.wafBanDur.min} max={c.wafBanDur.max} />
         {#if wafBanDurErr}<span class="field-error" role="alert">{wafBanDurErr}</span>{/if}
-        <span class="hint">How long to ban (default 3600 = 1 hour, max {Math.floor(c.wafBanDur.max / 86_400)} days).</span>
+        <span class="hint">How long to ban{#if d.wafBanDur !== null}, default {d.wafBanDur} s{/if}{#if c.wafBanDur.max !== null}, max {Math.floor(c.wafBanDur.max / 86_400)} days{/if}.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -326,7 +339,7 @@
         </div>
         <input id="waf-scan-budget" type="number" bind:value={settingsForm.waf_body_scan_max_inflight_bytes} min={c.wafScanBudget.min} max={c.wafScanBudget.max} />
         {#if wafScanBudgetErr}<span class="field-error" role="alert">{wafScanBudgetErr}</span>{/if}
-        <span class="hint">Ceiling on the bytes held in WAF body-scan buffers at once (default 268435456 = 256 MiB). The budget is per process, so worker mode multiplies it by the worker count. A request that would exceed it is let through UNSCANNED rather than rejected, and raises a skipped-budget WAF event.</span>
+        <span class="hint">Ceiling on the bytes held in WAF body-scan buffers at once{#if d.wafScanBudget !== null} (default {d.wafScanBudget} = {formatByteLimit(d.wafScanBudget)}){/if}. The budget is per process, so worker mode multiplies it by the worker count. A request that would exceed it is let through UNSCANNED rather than rejected, and raises a skipped-budget WAF event.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -373,7 +386,7 @@
         </div>
         <input id="worker-drain-timeout" type="number" bind:value={settingsForm.worker_drain_timeout_s} min={c.drainTimeout.min} max={c.drainTimeout.max} />
         {#if drainTimeoutErr}<span class="field-error" role="alert">{drainTimeoutErr}</span>{/if}
-        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left (default 30, at most {c.drainTimeout.max}). A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
+        <span class="hint">How long a stop, or a stream that is removed, disabled or moved, gives established connections and in-flight requests to finish before closing what is left{#if d.drainTimeout !== null}, default {d.drainTimeout}{/if}{#if c.drainTimeout.max !== null}, at most {c.drainTimeout.max}{/if}. A stop ends as soon as the traffic is gone; under systemd it extends the unit's stop timeout while it drains.</span>
       </div>
       <div class="settings-form-row">
         <div class="settings-field-head">
@@ -382,7 +395,7 @@
         </div>
         <input id="stream-socket-cap" type="number" bind:value={settingsForm.stream_listen_socket_cap} min={c.streamSocketCap.min} max={c.streamSocketCap.max} />
         {#if streamSocketCapErr}<span class="field-error" role="alert">{streamSocketCapErr}</span>{/if}
-        <span class="hint">Listening sockets the streams of one node may hold in all, one per port (default 2048). A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
+        <span class="hint">Listening sockets the streams of one node may hold in all, one per port{#if d.streamSocketCap !== null} (default {d.streamSocketCap}){/if}. A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
       </div>
 
       <h3 class="settings-subheading">Probes and load tests</h3>

@@ -1376,6 +1376,75 @@ pub fn inc_bot_challenge(route_id: &str, mode: &str, outcome: &str) {
         .inc();
 }
 
+/// Counter: bot-protection challenges solved, per route and mode: a
+/// proof-of-work or captcha answer that verified, or a cookie-mode page
+/// that issued its verdict. `outcome="passed"` of
+/// `lorica_bot_challenge_total` cannot say this: it also counts every
+/// later request a valid verdict cookie lets through. Same label bounds
+/// as that counter.
+static BOT_CHALLENGE_SOLVED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "bot_challenge_solved_total",
+        "Bot-protection challenges solved (an answer verified, or a cookie-mode verdict issued)",
+        &["route_id", "mode"],
+    )
+});
+
+/// Count one solved bot-protection challenge. Called once a verdict
+/// cookie has been signed for a challenge, by the solve handler and by
+/// the cookie-mode page: an answer that verified but met no installed
+/// secret, and so was answered 503 without a cookie, is not counted.
+pub fn inc_bot_challenge_solved(route_id: &str, mode: &str) {
+    BOT_CHALLENGE_SOLVED_TOTAL
+        .with_label_values(&[route_id, mode])
+        .inc();
+}
+
+/// The sum of `counter`'s series in this process, over every series
+/// whose `label` is `value`, or over all of them.
+fn counter_vec_sum(counter: &IntCounterVec, matching: Option<(&str, &str)>) -> u64 {
+    use lorica_metrics::prometheus::core::Collector;
+    counter
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            matching.is_none_or(|(label, value)| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.name() == label && pair.value() == value)
+            })
+        })
+        .map(|metric| metric.get_counter().value() as u64)
+        .sum()
+}
+
+/// This process's `lorica_bot_challenge_total` over every route and
+/// mode, for one `outcome`. Under `--workers` the supervisor's counter
+/// carries every worker's, through [`apply_worker_generic_counters`].
+pub fn bot_challenge_total(outcome: &str) -> u64 {
+    counter_vec_sum(&BOT_CHALLENGE_TOTAL, Some(("outcome", outcome)))
+}
+
+/// This process's `lorica_bot_challenge_solved_total` over every route
+/// and mode; aggregated like [`bot_challenge_total`].
+pub fn bot_challenge_solved_total() -> u64 {
+    counter_vec_sum(&BOT_CHALLENGE_SOLVED_TOTAL, None)
+}
+
+/// This process's `lorica_ai_bot_total` over every crawler and route,
+/// for one `action`; aggregated like [`bot_challenge_total`].
+pub fn ai_bot_total(action: &str) -> u64 {
+    counter_vec_sum(&AI_BOT_TOTAL, Some(("action", action)))
+}
+
+/// This process's `lorica_geoip_block_total` over every route, country
+/// and mode; aggregated like [`bot_challenge_total`].
+pub fn geoip_block_total() -> u64 {
+    counter_vec_sum(&GEOIP_BLOCK_TOTAL, None)
+}
+
 // ---------------------------------------------------------------------------
 // Cross-worker counter aggregation (v1.4.0 follow-up).
 //
@@ -1415,6 +1484,7 @@ pub const PER_WORKER_COUNTERS: &[&str] = &[
     "lorica_forward_auth_cache_total",
     "lorica_geoip_block_total",
     "lorica_bot_challenge_total",
+    "lorica_bot_challenge_solved_total",
     // AI-bot counters (Story 8.2). In worker mode check_ai_bot /
     // rebuild run in the workers, so without shipping these the
     // supervisor's /metrics never sees worker-side AI-bot activity -
@@ -1514,6 +1584,10 @@ fn resolve_per_worker_counter(
         "lorica_bot_challenge_total" => Some((
             &["route_id", "mode", "outcome"],
             CounterTarget::Vec(&BOT_CHALLENGE_TOTAL),
+        )),
+        "lorica_bot_challenge_solved_total" => Some((
+            &["route_id", "mode"],
+            CounterTarget::Vec(&BOT_CHALLENGE_SOLVED_TOTAL),
         )),
         "lorica_ai_bot_total" => Some((
             &["crawler", "route_id", "action"],
@@ -1695,21 +1769,55 @@ pub fn reset_generic_counter_snapshot_for_test() {
     lorica_metrics::reset_generic_counter_snapshot_for_test();
 }
 
-/// Counter: notification events dropped by the bounded broadcast
-/// channel, labeled by drop reason (`lag` = subscriber fell behind,
-/// `closed` = channel closed). Bounded-cardinality: only two labels.
+/// Why the notifier dropped alert events: the `reason` label of
+/// `lorica_notifier_events_dropped_total`, which the metric's help
+/// lists from [`VariantArray::VARIANTS`](strum::VariantArray::VARIANTS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "snake_case")]
+pub enum NotifierDropReason {
+    /// The dispatcher fell behind the broadcast channel.
+    Lag,
+    /// The broadcast channel closed.
+    Closed,
+    /// Events held for a digest were not sent before the process
+    /// exited.
+    Exit,
+    /// A dispatched event could not be written to the log store.
+    PersistFailed,
+    /// The notification history retention could not be enforced.
+    RetentionFailed,
+    /// The blocking persistence task did not complete.
+    JoinFailed,
+}
+
+impl NotifierDropReason {
+    /// The label word.
+    pub fn as_str(self) -> &'static str {
+        self.into()
+    }
+}
+
+/// Counter: alert events the notifier dropped, labeled by
+/// [`NotifierDropReason`]. Bounded cardinality: one series per reason.
 static NOTIFIER_EVENTS_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    let reasons: Vec<&str> = <NotifierDropReason as strum::VariantArray>::VARIANTS
+        .iter()
+        .map(|reason| reason.as_str())
+        .collect();
     lorica_metrics::register_int_counter_vec(
         "notifier_events_dropped_total",
-        "Alert events dropped by the notifier broadcast channel (reason=lag|closed)",
+        &format!(
+            "Alert events the notifier dropped (reason={})",
+            reasons.join("|")
+        ),
         &["reason"],
     )
 });
 
 /// Record one or more dropped notification events.
-pub fn inc_notifier_events_dropped(reason: &str, count: u64) {
+pub fn inc_notifier_events_dropped(reason: NotifierDropReason, count: u64) {
     NOTIFIER_EVENTS_DROPPED_TOTAL
-        .with_label_values(&[reason])
+        .with_label_values(&[reason.as_str()])
         .inc_by(count);
 }
 
@@ -3158,6 +3266,25 @@ pub async fn get_metrics(Extension(state): Extension<AppState>) -> impl IntoResp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The help a scrape shows names every reason a series can carry,
+    /// the one the exit flush added included.
+    #[test]
+    fn the_notifier_drop_help_names_every_reason() {
+        inc_notifier_events_dropped(NotifierDropReason::Exit, 0);
+        let families = REGISTRY.gather();
+        let family = families
+            .iter()
+            .find(|family| family.name() == "lorica_notifier_events_dropped_total")
+            .expect("the family is registered once a reason is counted");
+        for reason in <NotifierDropReason as strum::VariantArray>::VARIANTS {
+            assert!(
+                family.help().contains(reason.as_str()),
+                "{reason:?}: {}",
+                family.help()
+            );
+        }
+    }
 
     // ---- Traffic-capture gauges under --workers ----
 

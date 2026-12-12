@@ -70,7 +70,7 @@ pub use capture::{
 pub use cert_export_acl::{resolve as resolve_cert_export_acl, CertExportAcl};
 pub use certificate::{
     resolve_certificate_for_hostname, wildcard_patterns_an_operator_could_provision, Certificate,
-    CertificateSource, DnsProvider,
+    CertificateRenewal, CertificateSource, DnsProvider, RenewalOutcome,
 };
 pub use cluster::{ClusterIdentity, ClusterNode, JoinToken, NodeStatus, RevokedSerial, TokenState};
 pub use compression::{
@@ -109,8 +109,20 @@ pub use probes::{
 pub use route::{
     organizations_admitted, validate_node_selector_names, AiBotPolicy, BotBypassRules,
     BotProtectionConfig, BotProtectionMode, ForwardAuthConfig, GeoIpConfig, GeoIpMode, HeaderRule,
-    MirrorConfig, MtlsConfig, PathRule, RateLimit, RateLimitScope, ResponseRewriteConfig,
-    ResponseRewriteRule, Route, SpoofedFallback, TrafficSplit, NODE_SELECTOR_MAX_ENTRIES,
+    MirrorConfig, MtlsConfig, NamedDefault, PathRule, RateLimit, RateLimitScope,
+    ResponseRewriteConfig, ResponseRewriteRule, Route, SpoofedFallback, TrafficSplit,
+    ACCESS_LOG_ENABLED_DEFAULT, AUTO_BAN_DURATION_S_DEFAULT, BOT_CAPTCHA_ALPHABET_DEFAULT,
+    BOT_COOKIE_TTL_S_DEFAULT, BOT_POW_DIFFICULTY_DEFAULT, CACHE_ENABLED_DEFAULT,
+    CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CASE_INSENSITIVE_PATHS_DEFAULT,
+    COMPRESSION_ENABLED_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT, FORCE_HTTPS_DEFAULT,
+    FORWARD_AUTH_TIMEOUT_MS_DEFAULT, FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT,
+    MIRROR_MAX_BODY_BYTES_DEFAULT, MIRROR_SAMPLE_PERCENT_DEFAULT, MIRROR_TIMEOUT_MS_DEFAULT,
+    MTLS_REQUIRED_DEFAULT, NODE_SELECTOR_MAX_ENTRIES, PATH_PREFIX_DEFAULT, READ_TIMEOUT_S_DEFAULT,
+    RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT, RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
+    ROUTE_FLAG_DEFAULTS, ROUTE_NUMERIC_DEFAULTS, ROUTE_TEXT_DEFAULTS, SECURITY_HEADERS_DEFAULT,
+    SEND_TIMEOUT_S_DEFAULT, SERVE_ROBOTS_TXT_DEFAULT, SLOWLORIS_THRESHOLD_MS_DEFAULT,
+    STALE_IF_ERROR_S_DEFAULT, STALE_WHILE_REVALIDATE_S_DEFAULT, STICKY_SESSION_DEFAULT,
+    WAF_BODY_SCAN_MAX_BYTES_DEFAULT, WAF_ENABLED_DEFAULT, WEBSOCKET_ENABLED_DEFAULT,
 };
 pub use route_protection_record::RouteProtectionRecord;
 pub use settings::{

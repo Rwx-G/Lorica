@@ -628,8 +628,8 @@ fi
 log "=== roles: Operator and Viewer on the capture surface ==="
 OP_PW="CaptureOperator!4242"
 VIEW_PW="CaptureViewer!424242"
-assert_json "$(api_post /api/v1/users "{\"username\":\"cap-op\",\"password\":\"$OP_PW\",\"role\":\"operator\"}")" '.data.role' 'operator' 'operator account created'
-assert_json "$(api_post /api/v1/users "{\"username\":\"cap-view\",\"password\":\"$VIEW_PW\",\"role\":\"viewer\"}")" '.data.role' 'viewer' 'viewer account created'
+assert_json "$(api_post /api/v1/users "{\"username\":\"cap-op\",\"password\":\"$OP_PW\",\"role\":\"operator\",\"must_change_password\":false}")" '.data.role' 'operator' 'operator account created'
+assert_json "$(api_post /api/v1/users "{\"username\":\"cap-view\",\"password\":\"$VIEW_PW\",\"role\":\"viewer\",\"must_change_password\":false}")" '.data.role' 'viewer' 'viewer account created'
 ADMIN_SESSION="$SESSION"
 OP_SESSION=$(login_as cap-op "$OP_PW")
 VIEW_SESSION=$(login_as cap-view "$VIEW_PW")

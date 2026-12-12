@@ -1,6 +1,7 @@
 use super::*;
 use chrono::Utc;
 use lorica_config::models::*;
+use std::collections::HashMap;
 
 pub(super) fn make_route(id: &str, hostname: &str, path: &str, enabled: bool) -> Route {
     let now = Utc::now();
@@ -132,6 +133,7 @@ fn make_certificate(id: &str, domain: &str) -> Certificate {
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     }
 }
 
@@ -5071,6 +5073,94 @@ fn select_index_peak_ewma_matches_the_former_block_when_exploiting() {
     assert_eq!(picks.iter().filter(|&&p| p == 1).count(), 18, "{picks:?}");
 }
 
+// ---- Response header precedence ----
+
+/// Every value `assembled` carries under `name`, compared as header
+/// names are.
+fn assembled_values<'a>(assembled: &[(&'a str, &'a str)], name: &str) -> Vec<&'a str> {
+    assembled
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+        .collect()
+}
+
+#[test]
+fn an_operator_header_beats_every_builtin_preset_header_of_the_same_name() {
+    for preset in builtin_security_presets() {
+        for name in preset.headers.keys() {
+            // The operator spells the name in another case than the
+            // preset: names compare case-insensitively.
+            let operator: HashMap<String, String> =
+                HashMap::from([(name.to_ascii_lowercase(), "operator".to_string())]);
+            let assembled = assemble_response_headers(Some(&preset.headers), &[], &operator, &[]);
+            assert_eq!(
+                assembled_values(&assembled, name),
+                vec!["operator"],
+                "preset {} header {name}",
+                preset.name
+            );
+            for (other, value) in preset.headers.iter().filter(|(n, _)| *n != name) {
+                assert_eq!(
+                    assembled_values(&assembled, other),
+                    vec![value.as_str()],
+                    "preset {} keeps {other} the operator does not set",
+                    preset.name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_operator_header_beats_the_cors_answer_and_cors_beats_the_preset() {
+    let preset: HashMap<String, String> = HashMap::from([(
+        "Access-Control-Allow-Origin".to_string(),
+        "https://preset.example.com".to_string(),
+    )]);
+    let cors = [
+        ("Access-Control-Allow-Origin".to_string(), "*".to_string()),
+        (
+            "Access-Control-Allow-Methods".to_string(),
+            "GET, POST".to_string(),
+        ),
+    ];
+    let no_operator_header = HashMap::new();
+    let assembled = assemble_response_headers(Some(&preset), &cors, &no_operator_header, &[]);
+    assert_eq!(
+        assembled_values(&assembled, "access-control-allow-origin"),
+        vec!["*"]
+    );
+
+    let operator: HashMap<String, String> = HashMap::from([(
+        "ACCESS-CONTROL-ALLOW-ORIGIN".to_string(),
+        "https://operator.example.com".to_string(),
+    )]);
+    let assembled = assemble_response_headers(Some(&preset), &cors, &operator, &[]);
+    assert_eq!(
+        assembled_values(&assembled, "access-control-allow-origin"),
+        vec!["https://operator.example.com"]
+    );
+    assert_eq!(
+        assembled_values(&assembled, "access-control-allow-methods"),
+        vec!["GET, POST"],
+        "a CORS header the operator does not name is kept"
+    );
+}
+
+#[test]
+fn the_rate_limit_headers_beat_an_operator_header_of_the_same_name() {
+    let operator: HashMap<String, String> =
+        HashMap::from([("x-ratelimit-limit".to_string(), "999".to_string())]);
+    let rate_limit = [("X-RateLimit-Limit".to_string(), "10".to_string())];
+    let assembled = assemble_response_headers(None, &[], &operator, &rate_limit);
+    assert_eq!(
+        assembled_values(&assembled, "X-RateLimit-Limit"),
+        vec!["10"]
+    );
+    assert_eq!(assembled.len(), 1);
+}
+
 // ---- Story 12.8: the client address of a PROXY-protocol connection ----
 
 mod proxy_protocol_client_address {
@@ -5511,6 +5601,54 @@ mod route_stage_hooks {
     }
 
     #[tokio::test]
+    async fn the_client_receives_the_operator_header_over_the_preset_and_cors() {
+        let preset = builtin_security_presets()
+            .into_iter()
+            .find(|p| p.name == "moderate")
+            .expect("the default preset is built in");
+        let overridden = preset
+            .headers
+            .keys()
+            .next()
+            .expect("the default preset sets headers")
+            .clone();
+        let mut route = make_route("r-headers", "headers.example.com", "/", true);
+        assert_eq!(route.security_headers, preset.name);
+        route.cors_allowed_origins = vec!["*".into()];
+        route.response_headers = HashMap::from([
+            (overridden.to_ascii_uppercase(), "operator".to_string()),
+            (
+                "access-control-allow-origin".to_string(),
+                "https://app.example.com".to_string(),
+            ),
+        ]);
+        let request = "GET / HTTP/1.1\r\nHost: headers.example.com\r\n\r\n";
+        let (mut session, _client) = open_session(request).await;
+        let proxy = proxy(vec![], vec![]);
+        let mut ctx = proxy.new_ctx();
+        ctx.route_snapshot = Some(Arc::new(route));
+        let mut response =
+            lorica_http::ResponseHeader::build(200, None).expect("test setup: header");
+        proxy
+            .response_filter(&mut session, &mut response, &mut ctx)
+            .await
+            .expect("the filter runs");
+
+        assert_eq!(header_values(&response, &overridden), vec!["operator"]);
+        for (name, value) in preset.headers.iter().filter(|(n, _)| **n != overridden) {
+            assert_eq!(
+                header_values(&response, name),
+                vec![value.clone()],
+                "the preset still sets {name}"
+            );
+        }
+        assert_eq!(
+            header_values(&response, "access-control-allow-origin"),
+            vec!["https://app.example.com"]
+        );
+    }
+
+    #[tokio::test]
     async fn the_retry_hooks_follow_the_route_budget() {
         let mut route = make_route("r-retry", "retry.example.com", "/", true);
         route.retry_on_methods = vec!["GET".into()];
@@ -5545,5 +5683,61 @@ mod route_stage_hooks {
             );
             assert_eq!(e.retry(), connect_retried, "{retries:?} retries, {method}");
         }
+    }
+
+    /// The backend ids `request_filter` picked for `request` on a route
+    /// with a header rule sending `X-Version: beta` to `b-header` and a
+    /// path rule sending `/api` to `b-path`.
+    async fn selected_backends(request: &str) -> Option<Vec<String>> {
+        let mut route = make_route("r-select", "select.example.com", "/", true);
+        route.header_rules = vec![HeaderRule {
+            header_name: "X-Version".into(),
+            value: "beta".into(),
+            backend_ids: vec!["b-header".into()],
+            ..HeaderRule::default()
+        }];
+        route.path_rules = vec![PathRule {
+            path: "/api".into(),
+            backend_ids: Some(vec!["b-path".into()]),
+            ..PathRule::default()
+        }];
+        let backends = vec![
+            make_backend("b-default", "127.0.0.1:1"),
+            make_backend("b-header", "127.0.0.1:2"),
+            make_backend("b-path", "127.0.0.1:3"),
+        ];
+        let proxy = proxy(vec![route], backends);
+        let (mut session, _client) = open_session(request).await;
+        let mut ctx = proxy.new_ctx();
+        let answered = proxy
+            .request_filter(&mut session, &mut ctx)
+            .await
+            .expect("the filter runs");
+        assert!(!answered, "the request is proxied");
+        ctx.matched_backends
+            .map(|backends| backends.into_iter().map(|b| b.id).collect())
+    }
+
+    #[tokio::test]
+    async fn a_path_rule_with_backends_replaces_the_pool_a_header_rule_chose() {
+        let header_and_path =
+            "GET /api/x HTTP/1.1\r\nHost: select.example.com\r\nX-Version: beta\r\n\r\n";
+        assert_eq!(
+            selected_backends(header_and_path).await,
+            Some(vec!["b-path".to_string()])
+        );
+        // Controls: each rule on its own picks its pool, so the answer
+        // above is the order, not a rule that never matched.
+        let header_only =
+            "GET /other HTTP/1.1\r\nHost: select.example.com\r\nX-Version: beta\r\n\r\n";
+        assert_eq!(
+            selected_backends(header_only).await,
+            Some(vec!["b-header".to_string()])
+        );
+        let path_only = "GET /api/x HTTP/1.1\r\nHost: select.example.com\r\n\r\n";
+        assert_eq!(
+            selected_backends(path_only).await,
+            Some(vec!["b-path".to_string()])
+        );
     }
 }

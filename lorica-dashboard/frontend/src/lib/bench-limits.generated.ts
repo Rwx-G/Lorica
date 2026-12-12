@@ -3,7 +3,8 @@
 // the file with that output; never edit it by hand.
 
 // The bounds the management API holds backends, active probes and load tests
-// to, by their Rust names (`lorica_config::models`).
+// to, by their Rust names (`lorica_config::models` and
+// `lorica_config::validation::backend`).
 /** The lowest load-balancing weight of a backend. */
 export const BACKEND_WEIGHT_MIN = 1;
 /** The highest load-balancing weight of a backend. */
@@ -12,6 +13,8 @@ export const BACKEND_WEIGHT_MAX = 1000;
 export const BACKEND_HEALTH_CHECK_INTERVAL_S_MIN = 1;
 /** The longest health check interval of a backend (s). */
 export const BACKEND_HEALTH_CHECK_INTERVAL_S_MAX = 3600;
+/** The longest path of a backend's HTTP health check (bytes). */
+export const HEALTH_CHECK_PATH_MAX_BYTES = 1024;
 /** The shortest interval between two runs of an active probe (s). */
 export const PROBE_INTERVAL_S_MIN = 5;
 /** The longest interval between two runs of an active probe (s). */

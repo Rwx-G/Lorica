@@ -97,7 +97,7 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await screen.findByText('3 active');
   });
 
-  it('searches over name, group and endpoint', async () => {
+  it('searches over name, group, endpoint and id', async () => {
     render(Streams);
     await screen.findByText('[::]:53');
     const search = screen.getByLabelText('Search streams');
@@ -106,6 +106,48 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     await fireEvent.input(search, { target: { value: '5432' } });
     expect(screen.queryByText('[::]:53')).toBeNull();
     expect(screen.getByText('0.0.0.0:5432')).toBeInTheDocument();
+    await fireEvent.input(search, { target: { value: 'dns-id' } });
+    expect(screen.queryByText('0.0.0.0:5432')).toBeNull();
+    expect(screen.getByText('[::]:53')).toBeInTheDocument();
+  });
+
+  it('sorts by name, and reverses on a second click', async () => {
+    render(Streams);
+    await screen.findByText('[::]:53');
+    const order = () => screen.getAllByRole('button', { name: /^Edit / }).map((b) => b.getAttribute('aria-label'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Stream' }));
+    expect(order()).toEqual(['Edit dns', 'Edit pg']);
+    await fireEvent.click(screen.getByRole('button', { name: /^Stream/ }));
+    expect(order()).toEqual(['Edit pg', 'Edit dns']);
+  });
+
+  it('shows the TLS mode as a badge beside the protocol', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, tls_mode: 'passthrough' }, DNS] } });
+    render(Streams);
+    await screen.findByText('[::]:53');
+    const tls = within(rowOf('pg')).getByText('TLS passthrough');
+    expect(tls).toHaveClass('badge', 'badge-green');
+    expect(tls.getAttribute('title')).toContain('SNI');
+    expect(within(rowOf('pg')).getByText('TCP')).toBeInTheDocument();
+    expect(within(rowOf('dns')).queryByText(/^TLS /)).toBeNull();
+  });
+
+  it('says when the counters were read and how often, and reads everything again on demand', async () => {
+    render(Streams);
+    await screen.findByText('[::]:53');
+    expect(await screen.findByText(/^Last update:/)).toHaveAttribute('title', 'Refreshed every 5s');
+    expect(api.listStreams).toHaveBeenCalledTimes(1);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(api.listStreams).toHaveBeenCalledTimes(2));
+    expect(api.getStreamStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('dims a disabled stream', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({ data: { streams: [{ ...PG, enabled: false }, DNS] } });
+    render(Streams);
+    await screen.findByText('[::]:53');
+    expect(rowOf('pg')).toHaveClass('row-disabled');
+    expect(rowOf('dns')).not.toHaveClass('row-disabled');
   });
 
   it('links each stream to its log table and its SLA', async () => {
@@ -115,11 +157,25 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
     expect(within(rowOf('dns')).getByRole('link', { name: 'SLA of dns' })).toHaveAttribute('href', streamSlaHref('dns-id'));
   });
 
-  it('sends enabled alone to disable a stream', async () => {
+  it('confirms a disable, which drains the connections, then sends enabled alone', async () => {
     const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: { ...PG, enabled: false } });
     render(Streams);
+    await waitFor(() => expect(api.getSettings).toHaveBeenCalled());
     await fireEvent.click(await screen.findByRole('button', { name: 'Disable pg' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('drain for 45 s');
+    expect(update).not.toHaveBeenCalled();
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Disable' }));
     expect(update).toHaveBeenCalledWith('pg-id', { enabled: false });
+  });
+
+  it('leaves a stream enabled when the disable is cancelled', async () => {
+    const update = vi.spyOn(api, 'updateStream');
+    render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Disable pg' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(update).not.toHaveBeenCalled();
   });
 
   it('sends enabled alone to enable one', async () => {
@@ -195,6 +251,30 @@ describe('Streams page (Story 12.10 Lot D1)', () => {
       expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('certificates'))).toBe(true),
     );
     expect(screen.queryByRole('heading', { name: 'New Stream' })).toBeNull();
+  });
+
+  it('shows the error alone when the streams cannot be read, not "no streams"', async () => {
+    vi.mocked(api.listStreams).mockResolvedValue({
+      error: { code: 'internal_error', message: 'store unavailable', status: 500 },
+    });
+    render(Streams);
+    expect(await screen.findByText(/Could not read the streams: store unavailable/)).toBeInTheDocument();
+    expect(screen.queryByText(/No streams configured yet/)).toBeNull();
+  });
+
+  it('toasts a failed delete and keeps the list', async () => {
+    vi.spyOn(api, 'deleteStream').mockResolvedValue({
+      error: { code: 'conflict', message: 'stream is busy', status: 409 },
+    });
+    toasts.set([]);
+    render(Streams);
+    await fireEvent.click(await screen.findByRole('button', { name: 'Delete pg' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' }));
+    await waitFor(() =>
+      expect(get(toasts).some((t) => t.type === 'error' && t.message.includes('stream is busy'))).toBe(true),
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('0.0.0.0:5432')).toBeInTheDocument();
   });
 
   it('says the bind states could not be read rather than showing them unbound', async () => {

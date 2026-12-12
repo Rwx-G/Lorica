@@ -166,7 +166,31 @@
     return body;
   }
 
+  /**
+   * Why the dialog cannot save as typed, or `''`. An emptied field would
+   * be left out of the body, which the server reads as "keep", so the
+   * save would change nothing while looking done.
+   */
+  function configError(): string {
+    if (cfgTarget === null) return 'Enter a target availability';
+    if (measuresConnect) {
+      if (cfgLatency === null) return 'Enter a max connect latency';
+      if (!Number.isInteger(cfgLatency)) return 'Max connect latency must be a whole number of milliseconds';
+    }
+    return '';
+  }
+
   async function saveConfig() {
+    cfgError = configError();
+    if (cfgError) return;
+    const unchanged =
+      config !== null &&
+      cfgTarget === config.target_pct &&
+      (!measuresConnect || cfgLatency === config.max_connect_latency_ms);
+    if (unchanged) {
+      showConfig = false;
+      return;
+    }
     cfgSaving = true;
     const res = await api.updateStreamSlaConfig(selectedId, configBody());
     cfgSaving = false;
@@ -389,7 +413,7 @@
       {#if measuresConnect}
         <div class="form-group">
           <label for="stream-sla-latency">Max connect latency (ms)</label>
-          <input id="stream-sla-latency" type="number" bind:value={cfgLatency} />
+          <input id="stream-sla-latency" type="number" step="1" bind:value={cfgLatency} />
           <span class="hint">A connection that connects slower than this counts as a failure.</span>
         </div>
       {/if}

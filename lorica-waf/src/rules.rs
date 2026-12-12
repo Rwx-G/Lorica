@@ -15,6 +15,15 @@
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// The severity scale every WAF rule is scored on, built-in and custom:
+/// higher is more severe. A custom rule outside it is refused at the API.
+pub const SEVERITY_SCALE: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// The severity a custom rule takes when it is created without one, on
+/// [`SEVERITY_SCALE`]. The API applies it and the dashboard's rule
+/// dialog starts from it (`route-bounds.generated.ts`).
+pub const DEFAULT_CUSTOM_RULE_SEVERITY: u8 = 3;
+
 /// Attack category aligned with OWASP CRS rule groups.
 ///
 /// One name per category on every surface: [`RuleCategory::as_str`] is
@@ -126,7 +135,7 @@ pub struct WafRule {
     pub category: RuleCategory,
     /// Precompiled regex pattern.
     pub pattern: Regex,
-    /// Severity score (1-5, higher = more severe).
+    /// Severity score on [`SEVERITY_SCALE`], higher = more severe.
     pub severity: u8,
 }
 
@@ -179,7 +188,7 @@ pub struct HeaderScopedRule {
     pub category: RuleCategory,
     /// Precompiled regex pattern, applied to the header VALUE only.
     pub pattern: Regex,
-    /// Severity score (1-5, higher = more severe).
+    /// Severity score on [`SEVERITY_SCALE`], higher = more severe.
     pub severity: u8,
     /// Header names this rule applies to (case-insensitive,
     /// lowercase). Multi-element when the same protection applies
@@ -789,6 +798,24 @@ mod tests {
         let rs = RuleSet::default_crs();
         assert!(!rs.is_empty());
         assert!(rs.len() >= 15);
+    }
+
+    /// The scale the API holds custom rules to is the one the built-in
+    /// rules are scored on.
+    #[test]
+    fn every_builtin_severity_is_on_the_scale() {
+        let rs = RuleSet::default_crs();
+        for rule in rs.rules() {
+            assert!(SEVERITY_SCALE.contains(&rule.severity), "rule {}", rule.id);
+        }
+        for rule in rs.header_scoped() {
+            assert!(SEVERITY_SCALE.contains(&rule.severity), "rule {}", rule.id);
+        }
+    }
+
+    #[test]
+    fn the_default_custom_rule_severity_is_on_the_scale() {
+        assert!(SEVERITY_SCALE.contains(&DEFAULT_CUSTOM_RULE_SEVERITY));
     }
 
     #[test]

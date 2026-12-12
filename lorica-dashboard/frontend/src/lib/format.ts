@@ -50,6 +50,24 @@ export function formatBytes(
   return `${value.toFixed(precision)} ${suffixes[exp]}`;
 }
 
+/**
+ * A byte limit as a hint states it: in the largest IEC unit the value
+ * is a whole number of (`4096` is `4 KiB`, `1048576` is `1 MiB`), in
+ * bytes when no unit divides it. Never rounded, unlike
+ * {@link formatBytes}, so a hint rendered from a server bound states
+ * that bound exactly.
+ */
+export function formatByteLimit(bytes: number): string {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let value = bytes;
+  let unit = 0;
+  while (unit < units.length - 1 && value >= 1024 && value % 1024 === 0) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value} ${units[unit]}`;
+}
+
 function parsedDate(value: string | null | undefined): Date | null {
   if (!value) return null;
   const date = new Date(value);

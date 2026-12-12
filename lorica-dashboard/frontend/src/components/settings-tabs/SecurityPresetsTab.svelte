@@ -7,7 +7,7 @@
   } from '../../lib/api';
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import { showToast } from '../../lib/toast';
-  import { validateHeadersMapText } from '../../lib/validators';
+  import { validateHeadersMapText, validateSecurityPresetName } from '../../lib/validators';
   import { isSuperAdmin } from '../../lib/auth';
   import Icon from '../Icon.svelte';
   import Modal from '../Modal.svelte';
@@ -44,23 +44,24 @@
   let presetSaving = $state(false);
   let deletingPresetIdx: number | null = $state(null);
 
-  // Blur-time validators. Preset name: 1..64 ASCII letters/digits/
-  // dash/underscore (it's a DB key referenced by routes); header
-  // map: same rule as the route-level `response_headers` textarea.
+  // Blur-time validators. Preset name: the server's rule, rendered
+  // into name-bounds.generated.ts (a route names its preset by it);
+  // header map: same rule as the route-level `response_headers`
+  // textarea.
   let presetNameError = $state<string | null>(null);
   let presetHeadersError = $state<string | null>(null);
   function checkPresetName() {
     const s = presetName.trim();
-    if (s === '') { presetNameError = 'name must not be empty'; return; }
-    if (s.length > 64) { presetNameError = 'name must be <= 64 characters'; return; }
-    if (!/^[A-Za-z0-9_-]+$/.test(s)) {
-      presetNameError = 'name may only contain ASCII letters, digits, `-` and `_`';
-      return;
-    }
+    presetNameError = validateSecurityPresetName(s);
+    if (presetNameError) return;
     // A route names its preset, so two presets of one name are one too
-    // many: the server stores the list as sent and does not check it.
+    // many; the server refuses a twin too, compared as written. A
+    // custom preset already stored under a built-in's name (through the
+    // API or an import) overrides that built-in at runtime; editing it
+    // under the same name stays possible.
+    const keepsStoredName = presetEditing !== null && customPresets[presetEditing]?.name === s;
     const taken =
-      (builtinPresets ?? []).some((p) => p.name === s) ||
+      (!keepsStoredName && (builtinPresets ?? []).some((p) => p.name === s)) ||
       customPresets.some((p, i) => p.name === s && i !== presetEditing);
     if (taken) { presetNameError = `a preset named ${s} already exists`; return; }
     presetNameError = null;

@@ -20,7 +20,7 @@ use axum::extract::{Extension, Path};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use lorica_config::models::CertificateSource;
+use lorica_config::models::{CertificateRenewal, CertificateSource, RenewalOutcome};
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
@@ -128,6 +128,150 @@ impl Drop for InFlightRenewal<'_> {
     }
 }
 
+/// The error class of a renewal the CA's rate limit refused.
+pub const RENEWAL_RATE_LIMITED: &str = "rate_limited";
+/// The error class of a certificate that cannot be renewed as stored:
+/// its method, its DNS provider, its request.
+pub const RENEWAL_CONFIGURATION: &str = "configuration";
+/// The error class of a failure that names no step and no cause above.
+pub const RENEWAL_INTERNAL: &str = "internal";
+
+/// The error class a failed renewal records
+/// ([`CertificateRenewal::error_class`]): [`RENEWAL_RATE_LIMITED`] when
+/// the CA's rate limit refused the order ([`cooldown_from_error`] reads
+/// one), else the step the error names, the word the renew endpoint
+/// answers in `error.step` (the ACME and the AD CS step words), else
+/// [`RENEWAL_CONFIGURATION`] for a refusal of the request and
+/// [`RENEWAL_INTERNAL`] for the rest.
+pub(crate) fn renewal_error_class(err: &ApiError) -> String {
+    if cooldown_from_error(&err.to_string(), Utc::now()).is_some() {
+        return RENEWAL_RATE_LIMITED.to_string();
+    }
+    match err {
+        ApiError::Coded {
+            step: Some(step), ..
+        } => step.clone(),
+        ApiError::BadRequest(_) | ApiError::NotFound(_) | ApiError::Unprocessable(_) => {
+            RENEWAL_CONFIGURATION.to_string()
+        }
+        _ => RENEWAL_INTERNAL.to_string(),
+    }
+}
+
+/// Record the renewal attempt on `cert_id` that just ended, for the
+/// certificate views and the Overview. Best effort: a store failure is
+/// logged and never fails the renewal it describes.
+pub(crate) async fn record_renewal(
+    state: &AppState,
+    cert_id: &str,
+    outcome: RenewalOutcome,
+    error_class: Option<String>,
+) {
+    let renewal = CertificateRenewal {
+        certificate_id: cert_id.to_string(),
+        attempted_at: Utc::now(),
+        outcome,
+        error_class,
+    };
+    if let Err(err) = db_blocking(&state.store, move |store| {
+        store.record_certificate_renewal(&renewal)
+    })
+    .await
+    {
+        warn!(cert_id = %cert_id, error = %err, "certificate renewal: the attempt could not be recorded");
+    }
+}
+
+/// Raise `cert_issuance_failed` for a background ACME renewal of `cert`
+/// that failed with `err`, classed as the renewal record classes it.
+///
+/// Once per attempt: the loop attempts a certificate once per tick, and
+/// not at all while the CA's rate limit holds it in a cooldown, so a
+/// certificate failing on every tick alerts once per tick. The manual
+/// paths raise nothing: their caller reads the error in the answer.
+fn alert_acme_renewal_failed(
+    state: &AppState,
+    cert: &lorica_config::models::Certificate,
+    err: &ApiError,
+) {
+    let Some(alerts) = &state.alerts else {
+        return;
+    };
+    let class = renewal_error_class(err);
+    alerts.send(
+        lorica_notify::AlertEvent::new(
+            lorica_notify::events::AlertType::CertIssuanceFailed,
+            format!(
+                "ACME renewal of {} failed ({class}); the current certificate stays in service",
+                cert.domain
+            ),
+        )
+        .with_detail("cert_id", cert.id.clone())
+        .with_detail("domain", cert.domain.clone())
+        .with_detail("source", "acme")
+        .with_detail("error_class", class)
+        .with_detail("message", err.to_string())
+        .with_detail(
+            lorica_notify::digest::NOT_AFTER_DETAIL,
+            cert.not_after.to_rfc3339(),
+        ),
+    );
+}
+
+/// [`record_renewal`] of the outcome of an ACME order.
+async fn record_acme_renewal<T>(state: &AppState, cert_id: &str, ordered: &Result<T, ApiError>) {
+    match ordered {
+        Ok(_) => record_renewal(state, cert_id, RenewalOutcome::Renewed, None).await,
+        Err(err) => {
+            let class = renewal_error_class(err);
+            record_renewal(state, cert_id, RenewalOutcome::Failed, Some(class)).await;
+        }
+    }
+}
+
+/// Forget the failed attempt of each of `certs` the loop will not retry
+/// ([`retried_by_the_loop`] on `bound_ids`): the certificate unbound, its
+/// auto-renew off, reverted to manual. Nothing would ever replace it, so
+/// it would keep the certificate views and the Overview red for good.
+async fn forget_failures_not_retried(
+    state: &AppState,
+    certs: &[lorica_config::models::Certificate],
+    bound_ids: &HashSet<String>,
+) {
+    let not_retried: Vec<String> = certs
+        .iter()
+        .filter(|cert| !retried_by_the_loop(cert, bound_ids))
+        .map(|cert| cert.id.clone())
+        .collect();
+    if let Err(e) = db_blocking(&state.store, move |store| {
+        let ids: Vec<&str> = not_retried.iter().map(String::as_str).collect();
+        store.forget_failed_certificate_renewals(&ids)
+    })
+    .await
+    {
+        warn!(error = %e, "certificate renewal: failed to forget the failures nothing retries");
+    }
+}
+
+/// [`forget_failures_not_retried`] at the start of the renewal task, on
+/// the certificates read without their keys: the first tick runs a whole
+/// interval later.
+pub(crate) async fn forget_failures_not_retried_at_start(state: &AppState) {
+    let read = db_blocking(&state.store, |store| {
+        Ok::<_, ApiError>((
+            store.list_certificates_without_private_keys()?,
+            store.certificate_ids_in_use()?,
+        ))
+    })
+    .await;
+    match read {
+        Ok((certs, bound_ids)) => forget_failures_not_retried(state, &certs, &bound_ids).await,
+        Err(e) => {
+            warn!(error = %e, "certificate renewal: failed to read the certificates at start");
+        }
+    }
+}
+
 /// The error code a token gets for an AD CS certificate (Epic 13 D6).
 pub const ADCS_NOT_ON_AUTOMATION_PLANE: &str = crate::adcs::NOT_ON_AUTOMATION_PLANE.code;
 
@@ -209,6 +353,21 @@ pub(super) fn should_auto_renew_adcs(
 /// route's certificate and every certificate a stream names.
 pub(super) fn is_bound(cert_id: &str, bound_ids: &HashSet<String>) -> bool {
     bound_ids.contains(cert_id)
+}
+
+/// Pure predicate : will the loop attempt `cert` again when it is due?
+/// Only a certificate bound to a route or a stream ([`is_bound`]),
+/// issued by ACME or AD CS, opted in with `acme_auto_renew`, and not
+/// renewed by hand (`dns01-manual`). A failed attempt on any other
+/// stays the last attempt for good, since nothing retries it.
+pub(super) fn retried_by_the_loop(
+    cert: &lorica_config::models::Certificate,
+    bound_ids: &HashSet<String>,
+) -> bool {
+    is_bound(&cert.id, bound_ids)
+        && cert.acme_auto_renew
+        && cert.source() != CertificateSource::Manual
+        && cert.acme_method.as_deref() != Some("dns01-manual")
 }
 
 /// Pure classifier : when `msg` is a Let's Encrypt rate-limit error,
@@ -317,13 +476,15 @@ use super::dns01::provision_with_acme_dns;
 use super::http01::provision_with_acme;
 
 /// Spawn a background task that checks ACME and AD CS certificates
-/// for renewal, every `check_interval`; see [`renewal_tick`]. Ends when
-/// the process's shutdown begins ([`crate::shutdown`]).
+/// for renewal, every `check_interval`; see [`renewal_tick`]. At once,
+/// before the first wait, it forgets the failures nothing will retry
+/// ([`forget_failures_not_retried`]), so one left by an earlier run or
+/// release does not stay on the certificate views until the first tick.
+/// Ends when the process's shutdown begins ([`crate::shutdown`]).
 pub fn spawn_renewal_task(
     state: AppState,
     check_interval: std::time::Duration,
     renewal_threshold_days: i64,
-    alert_sender: Option<lorica_notify::AlertSender>,
 ) -> tokio::task::JoinHandle<()> {
     let tracker = state.task_tracker.clone();
     tracker.spawn(async move {
@@ -331,8 +492,9 @@ pub fn spawn_renewal_task(
         // `state.renewals`, shared with the manual renewal path, so a
         // token asking for a certificate this loop is ordering or the
         // CA has refused is told so. Not persisted across restarts.
+        forget_failures_not_retried_at_start(&state).await;
         while crate::shutdown::sleep(check_interval).await {
-            renewal_tick(&state, renewal_threshold_days, alert_sender.as_ref()).await;
+            renewal_tick(&state, renewal_threshold_days).await;
         }
     })
 }
@@ -343,20 +505,23 @@ pub fn spawn_renewal_task(
 /// Both sources renew the certificates a route or a stream uses
 /// (unbound certs are never auto-renewed, see [`is_bound`]), opted in
 /// with `acme_auto_renew`, with at most `renewal_threshold_days` left.
+/// That window decides when to renew, not when to remind: the loop
+/// sends no `CertExpiring` for either source, `check_cert_expiry` is
+/// the one sender, on the operator's thresholds. It used to send its
+/// own for every ACME certificate inside this window, so an operator
+/// who set a shorter warning threshold was still reminded at the
+/// window's edge, and twice per sweep inside both.
 ///
 /// - AD CS ([`should_auto_renew_adcs`]): handed, after the ACME arm,
 ///   to `crate::adcs::renew_due`, which renews them in place one at a
-///   time on one session under the D15 guard and breaker, and sends no
-///   `CertExpiring`: `check_cert_expiry` speaks for them (Story 13.4
+///   time on one session under the D15 guard and breaker (Story 13.4
 ///   AC #6, decided in the `adcs::renew` module docs).
-/// - ACME: on a Let's Encrypt rate-limit error the cert is put on a
-///   per-process cooldown (see [`cooldown_from_error`]) so the loop
-///   stops hammering the ACME endpoint until the quota window reopens.
-pub(crate) async fn renewal_tick(
-    state: &AppState,
-    renewal_threshold_days: i64,
-    alert_sender: Option<&lorica_notify::AlertSender>,
-) {
+/// - ACME: a failure raises `cert_issuance_failed`
+///   ([`alert_acme_renewal_failed`]), as an AD CS one does; on a Let's
+///   Encrypt rate-limit error the cert is also put on a per-process
+///   cooldown (see [`cooldown_from_error`]) so the loop stops hammering
+///   the ACME endpoint until the quota window reopens.
+pub(crate) async fn renewal_tick(state: &AppState, renewal_threshold_days: i64) {
     let certs = match db_blocking(&state.store, |store| store.list_certificates()).await {
         Ok(c) => c,
         Err(e) => {
@@ -376,12 +541,19 @@ pub(crate) async fn renewal_tick(
             }
         };
 
+    forget_failures_not_retried(state, &certs, &bound_ids).await;
+
     let now = chrono::Utc::now();
     // Drop expired cooldown entries so the map stays bounded by
     // the count of currently rate-limited certs (a cert that is
     // decommissioned mid-cooldown is swept once its window ends).
     state.renewals.sweep_cooldowns(now);
 
+    // Soonest expiry first, in both arms: the failures a tick raises
+    // leave in that order, so the ones the alert digest lets through at
+    // once are the most urgent (`lorica_notify::digest`).
+    let mut certs = certs;
+    certs.sort_by_key(|cert| cert.not_after);
     for cert in &certs {
         // Skip certs not bound to any route. An unbound cert
         // is never served, so renewing it is pure quota waste
@@ -390,15 +562,8 @@ pub(crate) async fn renewal_tick(
             continue;
         }
 
-        // Pre-filter via the pure `should_auto_renew` helper so
-        // the branching stays unit-testable. The helper already
-        // rules out non-ACME, opt-out, dns01-manual, and out-of-
-        // window certs ; we add a separate notification arm
-        // below for the "inside window but not eligible for
-        // auto" case (dns01-manual), which the helper collapses
-        // to `false` but the operator still wants to be alerted
-        // about. Only the ACME source from here on: the AD CS
-        // certificates were dispatched above.
+        // Only the ACME source from here on: the AD CS certificates
+        // are dispatched after this arm.
         if cert.source() != CertificateSource::Acme || !cert.acme_auto_renew {
             continue;
         }
@@ -427,27 +592,9 @@ pub(crate) async fn renewal_tick(
             "ACME certificate approaching expiry, attempting renewal"
         );
 
-        // Dispatch cert_expiring notification (fires for both
-        // auto-renewable and dns01-manual certs, since the
-        // operator wants to know about the upcoming expiry in
-        // both cases).
-        if let Some(sender) = alert_sender {
-            sender.send(
-                lorica_notify::AlertEvent::new(
-                    lorica_notify::events::AlertType::CertExpiring,
-                    format!(
-                        "Certificate for {} expires in {} days",
-                        cert.domain, days_remaining
-                    ),
-                )
-                .with_detail("domain", cert.domain.clone())
-                .with_detail("days_remaining", days_remaining.to_string())
-                .with_detail("cert_id", cert.id.clone()),
-            );
-        }
-
-        // Skip dns01-manual certs from the ACME renewal call
-        // itself - the operator must confirm the new TXT.
+        // A dns01-manual certificate is renewed by its operator, who
+        // must publish the new TXT record; the expiry check reminds
+        // them inside their warning threshold, as for any other.
         if !should_auto_renew(cert, now, renewal_threshold_days) {
             info!(
                 domain = %cert.domain,
@@ -456,18 +603,8 @@ pub(crate) async fn renewal_tick(
             continue;
         }
 
-        let config = AcmeConfig {
-            staging: cert.issuer.contains("STAGING"),
-            contact_email: None,
-        };
-
-        // Renew with all domains (primary + SANs), deduplicated
-        let mut all_domains = vec![cert.domain.clone()];
-        for d in &cert.san_domains {
-            if !all_domains.contains(d) {
-                all_domains.push(d.clone());
-            }
-        }
+        let config = renewal_acme_config(cert);
+        let all_domains = renewal_domains(cert);
         // One order per certificate at a time, across this loop
         // and the manual path: a manual renewal of this id that
         // is still open is left to finish.
@@ -483,7 +620,9 @@ pub(crate) async fn renewal_tick(
         // In-place renewal : the leaf is written back onto the
         // same row (`Some(cert.id)`), so the id and every route
         // binding survive. No reassign, no delete, no orphan.
-        match renew_with_method(state, cert, &config, &all_domains, Some(&cert.id)).await {
+        let ordered = renew_with_method(state, cert, &config, &all_domains, Some(&cert.id)).await;
+        record_acme_renewal(state, &cert.id, &ordered).await;
+        match ordered {
             Ok(_) => {
                 state.renewals.clear_cooldown(&cert.id);
                 state.rotate_bot_hmac_on_cert_event().await;
@@ -513,6 +652,7 @@ pub(crate) async fn renewal_tick(
                     acme_method = ?cert.acme_method,
                     "ACME renewal failed - existing cert still active"
                 );
+                alert_acme_renewal_failed(state, cert, &e);
             }
         }
     }
@@ -683,20 +823,16 @@ pub(crate) async fn renew_certificate_as(
         (None, RenewalBudget::Unbounded) => None,
     };
 
-    let config = AcmeConfig {
-        staging: cert.issuer.contains("STAGING") || cert.issuer.contains("(staging)"),
-        contact_email: None,
-    };
-
     // In-place renewal : same id, route bindings untouched (AC1).
     let ordered = execute_renewal(
         state,
-        &config,
+        &renewal_acme_config(&cert),
         &renewal_domains(&cert),
         plan,
         Some(&cert.id),
     )
     .await;
+    record_acme_renewal(state, &cert.id, &ordered).await;
     if let Err(e) = ordered {
         // The CA's refusal is the CA's, whoever asked: recording it
         // here is what keeps the loop and the next token away from
@@ -796,6 +932,21 @@ fn seconds_until(now: DateTime<Utc>, until: DateTime<Utc>) -> u64 {
     u64::try_from((until - now).num_seconds())
         .unwrap_or(0)
         .max(1)
+}
+
+/// The ACME account a renewal of `cert` orders with, for both renewal
+/// paths, the background loop and the manual renewal.
+///
+/// The directory is the one the certificate came from, read off its
+/// issuer: a staging CA names itself `(STAGING) ...`. The contact is
+/// the one stored with the certificate: every order creates a fresh
+/// account, so a renewal ordered without it would leave the CA with no
+/// one to write to about the certificate.
+pub(super) fn renewal_acme_config(cert: &lorica_config::models::Certificate) -> AcmeConfig {
+    AcmeConfig {
+        staging: cert.issuer.to_ascii_uppercase().contains("STAGING"),
+        contact_email: cert.acme_contact_email.clone(),
+    }
 }
 
 /// Every name a renewal orders: the primary and the SANs, deduplicated.

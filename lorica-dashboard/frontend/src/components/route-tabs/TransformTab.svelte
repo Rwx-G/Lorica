@@ -7,7 +7,15 @@
     toggleCompressionEncoding,
     validateCompressionSettings,
   } from '../../lib/route-form';
-  import { COMPRESSION_ENCODINGS, type CompressionEncodingSpec } from '../../lib/compression.generated';
+  import {
+    COMPRESSION_ENCODINGS,
+    DEFAULT_COMPRESSION_LEVEL,
+    type CompressionEncodingSpec,
+  } from '../../lib/compression.generated';
+  import {
+    RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
+    ROUTE_FIELD_BOUNDS,
+  } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -80,9 +88,9 @@
 
   // Setting Access-Control-* in the free-form Response headers block
   // clashes with the dedicated CORS subsection, which already emits
-  // those headers when origins are configured. The merge is
-  // last-write-wins so the result is order-dependent and surprising.
-  // (Resolves UXUI.md finding #24.)
+  // those headers when origins are configured. The route's own
+  // headers win, so the fixed value replaces the one CORS computes per
+  // request. (Resolves UXUI.md finding #24.)
   let corsInResponseHeaders = $derived.by(() => {
     const hasCors = /(^|\n)\s*access-control-/i.test(form.response_headers);
     const corsConfigured = form.cors_allowed_origins.trim().length > 0;
@@ -117,12 +125,13 @@
   function checkRespHeadersRemove() { respHeadersRemoveError = validateHttpHeaderNameList(form.response_headers_remove); }
   function checkCorsOrigins() { corsOriginsError = validateCorsOriginList(form.cors_allowed_origins); }
   function checkCorsMethods() { corsMethodsError = validateHttpMethodList(form.cors_allowed_methods); }
+  const corsMaxAgeBound = ROUTE_FIELD_BOUNDS.cors_max_age_s;
   function checkCorsMaxAge() {
     const raw = form.cors_max_age_s.trim();
     if (raw === '') { corsMaxAgeError = null; return; }
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < 0 || n > 86_400) {
-      corsMaxAgeError = 'must be an integer in 0..86400 (1 day)';
+    if (!Number.isInteger(n) || n < corsMaxAgeBound.min || n > corsMaxAgeBound.max) {
+      corsMaxAgeError = `must be an integer in ${corsMaxAgeBound.min}..${corsMaxAgeBound.max}`;
     } else {
       corsMaxAgeError = null;
     }
@@ -180,8 +189,8 @@
           <strong>CORS clash detected.</strong>
           You have CORS origins configured (subsection below) and
           <code>Access-Control-*</code> headers listed here.
-          The response filter merges both with last-write-wins semantics, so the final
-          headers are order-dependent. Configure CORS below and leave
+          The headers listed here win over the ones CORS computes, so each response carries
+          the fixed value from this list instead of the per-request one. Configure CORS below and leave
           <code>Access-Control-*</code> out of this list.
         </div>
       {/if}
@@ -192,7 +201,7 @@
           placeholder={RESPONSE_HEADERS_PLACEHOLDER} onblur={checkRespHeaders} oninput={checkRespHeaders}></textarea>
         {#if respHeadersError}<span class="field-error" role="alert">{respHeadersError}</span>{/if}
         <span class="hint">
-          Format: <code>key=value</code>, one per line. Avoid <code>Access-Control-*</code> here - set them via the CORS subsection below.
+          Format: <code>key=value</code>, one per line. A header listed here wins over the same header from the security preset or CORS. Avoid <code>Access-Control-*</code> here - set them via the CORS subsection below.
         </span>
       </div>
       <div class="form-group" class:modified={isModified('response_headers_remove')}>
@@ -231,7 +240,7 @@
         <div class="form-group" class:modified={isModified('cors_max_age_s')}>
           <label for="cors-max-age">Max age (s)</label>
           {#if isImported('cors_max_age_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cors-max-age" type="number" min="0" max="86400" bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
+          <input id="cors-max-age" type="number" min={corsMaxAgeBound.min} max={corsMaxAgeBound.max} bind:value={() => form.cors_max_age_s, (v) => { form.cors_max_age_s = numberInputText(v); }} placeholder="Not sent" onblur={checkCorsMaxAge} oninput={checkCorsMaxAge} />
           {#if corsMaxAgeError}<span class="field-error" role="alert">{corsMaxAgeError}</span>{/if}
           <span class="hint">0 = preflight not cached. Empty = header not sent.</span>
         </div>
@@ -427,9 +436,18 @@
       preset</strong> which ships curated defaults.
     </p>
     <p>
-      Do NOT set <code>Access-Control-*</code> headers here - they are
-      emitted by the CORS subsection below and a clash causes
-      last-write-wins ambiguity.
+      Lorica writes the response headers in layers, in this order: the
+      security-header preset, then the CORS subsection, then the headers
+      listed here, then the <code>X-RateLimit-*</code> headers of a
+      rate-limited route. A later layer replaces a header of the same
+      name (in any case) set by an earlier one, so a header listed here
+      wins over the preset and CORS, and the rate-limit headers win over
+      it.
+    </p>
+    <p>
+      Do NOT set <code>Access-Control-*</code> headers here - the CORS
+      subsection below computes them per request, and a fixed value
+      listed here would replace that answer on every response.
     </p>
   </HelpModal>
 {:else if activeHelp === 'section:cors'}
@@ -502,8 +520,8 @@
     <p>
       Globally you control <code>max_body_bytes</code> (responses bigger
       than this pass through unmodified) and
-      <code>content_type_prefixes</code> (which MIME types to touch -
-      default <code>text/</code> + <code>application/json</code>).
+      <code>content_type_prefixes</code> (which MIME types to touch; left
+      empty, <code>{RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT}</code> alone).
     </p>
     <p>
       <strong>Mutually exclusive with caching</strong>. If a rule exists
@@ -567,8 +585,8 @@
     <p>
       Each encoding has its own scale: gzip and zstd levels and Brotli
       quality do not cost the same at the same number. Higher means
-      smaller responses for more CPU per response. The default is 6 for
-      all three, what Lorica used before levels were a setting.
+      smaller responses for more CPU per response. The default is
+      {DEFAULT_COMPRESSION_LEVEL} for all three, what Lorica used before levels were a setting.
     </p>
   </HelpModal>
 {:else if activeHelp === 'path_rewrite_regex'}
@@ -598,30 +616,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  /* Wraps an embedded tab component (ResponseRewriteTab etc.). The
-     child paints its own content but has no outer padding, so we
-     add comfortable breathing room around it. */
-  .subsection-body-panel {
-    padding: 0.75rem 0.875rem 1rem;
-  }
-
   .warn-banner {
     margin-bottom: 1rem;
     padding: 0.5rem 0.75rem;
@@ -635,83 +629,19 @@
   .warn-banner strong { color: var(--color-text-heading); }
   .warn-banner code { background: rgba(0,0,0,0.08); padding: 0 0.25rem; border-radius: 2px; }
 
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .form-group input[type="text"],
-  .form-group input[type="number"] {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
-
-  .form-group input:focus { outline: none; border-color: var(--color-primary); }
 
   .form-group input.invalid {
     border-color: var(--color-red, #ef4444);
     background: rgba(239, 68, 68, 0.05);
   }
 
-  .field-error {
-    display: block;
-    margin-top: 0.25rem;
-    font-size: 0.6875rem;
-    color: var(--color-red, #ef4444);
-  }
-
   .form-group textarea {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
     font-size: 0.8125rem;
     font-family: var(--font-mono, ui-monospace, monospace);
     resize: vertical;
   }
 
-  .form-group textarea:focus { outline: none; border-color: var(--color-primary); }
-
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { display: block; font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; margin-top: 0.25rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
   .field-label {
     display: flex;
     align-items: center;
@@ -749,5 +679,6 @@
 
   .form-group .compression-level input[type="number"] { width: 4.5rem; }
 
-  .compression-level .hint { margin-top: 0; }
+  /* A hint inside a label: the label's weight is for the label alone. */
+  .compression-level .hint { margin-top: 0; font-weight: 400; }
 </style>

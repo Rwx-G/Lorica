@@ -71,11 +71,11 @@ pub fn builtin_security_presets() -> Vec<SecurityHeaderPreset> {
     ]
 }
 
-/// Resolve a preset name against the given presets list.
-///
-/// Searches builtin presets first, then custom presets. Returns `None` when the
-/// name does not match any known preset (the caller should skip header injection
-/// in that case, matching the previous "none or anything else" fallback).
+/// Find the preset named `name` in `custom_presets`, and only there: a
+/// caller that also accepts the builtin presets checks
+/// [`builtin_security_presets`] itself. Returns `None` when no preset of
+/// the slice has that name (the caller should skip header injection in
+/// that case, matching the previous "none or anything else" fallback).
 pub fn resolve_security_preset<'a>(
     name: &str,
     custom_presets: &'a [SecurityHeaderPreset],
@@ -130,6 +130,25 @@ pub struct GlobalSettings {
     /// Whether the IP blocklist is enabled. Persisted so it survives restarts.
     #[serde(default)]
     pub ip_blocklist_enabled: bool,
+    /// Where the IP blocklist is fetched from: a plain-text list, one
+    /// address per line, over `http` or `https`, with no credentials in
+    /// the URL. `None` is the built-in feed,
+    /// [`Self::DEFAULT_IP_BLOCKLIST_SOURCE_URL`], so a node that never
+    /// set it follows the feed a later release ships rather than the one
+    /// stored on its first settings save. Every process of every node
+    /// fetches its own copy, blind: what it reports is a count and an
+    /// error class, never the body. Replicated fleet policy, beside
+    /// `ip_blocklist_enabled`, and outside what an automation token may
+    /// write (issue #74).
+    #[serde(default)]
+    pub ip_blocklist_source_url: Option<String>,
+    /// Seconds between two fetches of the IP blocklist by one process.
+    /// Default [`Self::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S`], bounded
+    /// by `validation::settings::bounds::IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN`
+    /// and `_MAX`. A change applies on the next configuration reload,
+    /// without a restart. Replicated fleet policy.
+    #[serde(default = "default_ip_blocklist_refresh_interval_s")]
+    pub ip_blocklist_refresh_interval_s: u32,
     /// Global flood detection threshold (requests per second).
     /// When the proxy-wide RPS exceeds this value, per-IP rate limits are
     /// tightened to provide stricter protection. 0 = disabled (default).
@@ -324,9 +343,12 @@ pub struct GlobalSettings {
     #[serde(default)]
     pub asn_auto_update_enabled: bool,
     /// Enable the filesystem certificate export (v1.4.1). When true,
-    /// every time an ACME cert is issued or renewed (and at startup
-    /// for already-issued certs) Lorica writes the PEM + key under
-    /// `cert_export_dir/<hostname>/` so external tools (Ansible, a
+    /// every time a certificate is stored (ACME or AD CS issuance and
+    /// renewal, an upload or update by hand, a cluster follower
+    /// installing one) Lorica writes the PEM + key under
+    /// `cert_export_dir/<hostname>/`. Nothing is written at startup:
+    /// certificates stored before the export was enabled are written by
+    /// `POST /api/v1/cert-export/reapply`. External tools (Ansible, a
     /// HAProxy sidecar, a backup job) can read the live bundle
     /// directly from disk. Requires `cert_export_dir` to be set; the
     /// dashboard surfaces a warning banner before the operator turns
@@ -668,6 +690,35 @@ impl GlobalSettings {
     /// rows: the HTTP access log's default.
     pub const DEFAULT_STREAM_ACCESS_LOG_RETENTION: i64 = 100_000;
 
+    /// The IP blocklist source a node uses while
+    /// [`GlobalSettings::ip_blocklist_source_url`] is unset: the
+    /// [Data-Shield IPv4 Blocklist](https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist).
+    pub const DEFAULT_IP_BLOCKLIST_SOURCE_URL: &'static str =
+        "https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/refs/heads/main/prod_data-shield_ipv4_blocklist.txt";
+
+    /// The shipped [`GlobalSettings::ip_blocklist_refresh_interval_s`]:
+    /// six hours, the cadence the default feed is updated at.
+    pub const DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S: u32 = 21_600;
+
+    /// The URL the IP blocklist is fetched from: the stored source, or
+    /// [`Self::DEFAULT_IP_BLOCKLIST_SOURCE_URL`] when none is stored.
+    ///
+    /// ```
+    /// use lorica_config::models::GlobalSettings;
+    /// let mut settings = GlobalSettings::default();
+    /// assert_eq!(
+    ///     settings.ip_blocklist_source(),
+    ///     GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL
+    /// );
+    /// settings.ip_blocklist_source_url = Some("https://mirror.example.com/list.txt".into());
+    /// assert_eq!(settings.ip_blocklist_source(), "https://mirror.example.com/list.txt");
+    /// ```
+    pub fn ip_blocklist_source(&self) -> &str {
+        self.ip_blocklist_source_url
+            .as_deref()
+            .unwrap_or(Self::DEFAULT_IP_BLOCKLIST_SOURCE_URL)
+    }
+
     /// The smallest [`GlobalSettings::password_min_length`] the API and an
     /// import accept: the NIST SP 800-63B floor for a memorised secret.
     /// Below it the policy stops being one, and an administrator
@@ -679,6 +730,16 @@ impl GlobalSettings {
     /// that leaves a password anyone can set. The cap guards the Argon2
     /// hasher against DoS-sized inputs.
     pub const PASSWORD_MAX_LENGTH: u32 = 128;
+
+    /// The fields that carry a credential. The export writes a
+    /// placeholder in their place and the import preview never renders
+    /// their values; a test holds the export to this list.
+    pub const SECRET_FIELDS: [&'static str; 4] = [
+        "bot_hmac_secret_hex",
+        "prometheus_scrape_token",
+        "syslog_tls_client_key_pem",
+        "otlp_logs_auth_header",
+    ];
 
     /// Refuse a password policy no account could satisfy, or one that
     /// is no policy at all.
@@ -709,6 +770,10 @@ fn default_stream_listen_socket_cap() -> u32 {
 
 fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
+}
+
+fn default_ip_blocklist_refresh_interval_s() -> u32 {
+    GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
 }
 
 /// `true` since v1.7.0. See the field doc on
@@ -957,6 +1022,8 @@ impl Default for GlobalSettings {
             loadtest_max_duration_s: 60,
             loadtest_max_rps: 1000,
             ip_blocklist_enabled: false,
+            ip_blocklist_source_url: None,
+            ip_blocklist_refresh_interval_s: default_ip_blocklist_refresh_interval_s(),
             max_global_connections: 0,
             flood_threshold_rps: 0,
             flood_strict_rps: 0,

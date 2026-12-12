@@ -896,13 +896,13 @@ accepts, and how far it lets each one move:
 
 | Setting | Tier bound | Management API | Reach | Takes effect |
 |---|---|---|---|---|
-| `access_log_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
-| `stream_access_log_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
-| `waf_event_retention` | raise-only, 1..=1000000 | 0.. | fleet | live |
+| `access_log_retention` | raise-only, 1..=1000000 | 0..=1000000000 | fleet | live |
+| `stream_access_log_retention` | raise-only, 1..=1000000 | 0..=1000000000 | fleet | live |
+| `waf_event_retention` | raise-only, 1..=1000000 | 0..=1000000000 | fleet | live |
 | `sla_purge_retention_days` | raise-only, 1..=3650 | 1..=3650 | fleet | live |
-| `cert_warning_days` | 14..=365 | 1.. | fleet | live |
-| `cert_critical_days` | 3..=365 | 1.. | fleet | live |
-| `waf_ban_threshold` | 3..=100 | 0.. | fleet | live |
+| `cert_warning_days` | 14..=365 | 1..=3650 | fleet | live |
+| `cert_critical_days` | 3..=365 | 1..=3650 | fleet | live |
+| `waf_ban_threshold` | 3..=100 | 0..=10000 | fleet | live |
 | `waf_ban_duration_s` | 60..=86400 | 0..=2592000 | fleet | live |
 | `default_health_check_interval_s` | 5..=60 | 1..=3600 | fleet | live |
 | `health_max_concurrent_probes` | 16..=512 | 1..=512 | fleet | live |
@@ -920,7 +920,7 @@ The tier bound is what an automation token may set, through
 `PUT /automation/v1/settings` or `lorica_settings_update`. The
 "Management API" column is what `PUT /api/v1/settings`, the dashboard's
 settings page, accepts from a session, as `GET /api/v1/settings/schema`
-publishes it; `0..` and `1..` have no upper bound. The same test pins
+publishes it. The same test pins
 that column against the schema. Each tier bound sits inside the
 management range, so a value a token may set is always one the
 dashboard accepts, and a value only the dashboard accepts is set
@@ -1009,6 +1009,11 @@ the story that built the tier names every field:
 - **`audit_log_retention_days`**, although it reads as retention:
   shortening it destroys the trail that tells a model's actions from a
   person's.
+- **The IP blocklist family** (`ip_blocklist_*`, since 1.11.2): its
+  source is a URL every process of every node fetches, which a model
+  reading attacker-authored text must not be able to point anywhere,
+  and its interval is how often that fetch runs. Held out by prefix, so
+  a later blocklist setting stays out under any name.
 - **`max_active_probes` and the load-test ceilings, the flood strict
   rate and the header timeout.** They were left out because the
   dashboard's form could not write them, so a value set here could not

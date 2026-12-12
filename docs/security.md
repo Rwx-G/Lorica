@@ -173,7 +173,13 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   default 32, `mirror_max_concurrent_global` default 4096): shadow /
   mirror sub-requests use a per-route semaphore plus a coarse global
   net, so one slow shadow target cannot starve every other route's
-  mirrors. Since v1.11.0 a mirror copy is set up only after every
+  mirrors. Both are sized from the settings and resized on reload: a
+  change applies to the next mirror without a restart, and a mirror
+  already in flight keeps its slot, so a lower value takes full effect
+  within one mirror timeout. Both are held per process, so under
+  `--workers` each worker has its own. Before v1.11.2 the global net
+  was fixed at 4096 whatever `mirror_max_concurrent_global` said.
+  Since v1.11.0 a mirror copy is set up only after every
   stage that can refuse the request on security grounds, the WAF
   included, so a shadow backend never sees a request the primary was
   protected from. Before v1.11.0 it was set up right after backend
@@ -612,7 +618,7 @@ answer different questions.
 | Setting | Scope | Default | Range | Answers |
 |---|---|---|---|---|
 | `max_request_body_bytes` | per route | unset | | what the proxy accepts at all |
-| `waf_body_scan_max_bytes` | per route | 1 MiB | 4 KiB to 64 MiB | how much of an accepted, inspectable body the WAF reads |
+| `waf_body_scan_max_bytes` | per route | 1 MiB | `WAF_BODY_SCAN_MAX_BYTES_MIN` to `WAF_BODY_SCAN_MAX_BYTES_MAX` (`lorica_config::validation::route`) | how much of an accepted, inspectable body the WAF reads |
 | `waf_body_scan_max_inflight_bytes` | global | 256 MiB | 1 MiB to 16 GiB | how much the node holds in scan buffers at once |
 
 A body the `Content-Type` rules above exclude is never buffered, so
@@ -729,6 +735,163 @@ waf_mode               = blocking
 untouched. The JSON and form endpoints on the same host keep full
 WAF coverage, because those bodies are inspectable and under the scan
 window.
+
+### IP blocklist source (v1.11.2)
+
+The IP blocklist is a plain-text list of addresses, one per line,
+that every node fetches for itself. Under `--workers` the supervisor
+is the one process that fetches it: every list it loads is handed to
+each worker on the command channel, packed and in parts
+(`lorica-command/src/blocklist.rs`), and a worker started later is
+sent the list in place, so every process of a node enforces the same
+list and `GET /api/v1/waf/blocklist` describes all of them. Up to
+1.11.1 the supervisor and each worker fetched their own copy on their
+own schedule. Up to 1.11.1 its URL was also a constant; since 1.11.2
+two settings decide it (issue #74):
+
+| Setting | Meaning | Bounds |
+|---|---|---|
+| `ip_blocklist_source_url` | The URL fetched. Empty is the built-in Data-Shield feed (`GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL`) | `http` or `https`, a host, no `user:password@`, at most `IP_BLOCKLIST_SOURCE_URL_MAX_LEN` characters |
+| `ip_blocklist_refresh_interval_s` | Seconds between two fetches by one node | `IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN` to `IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX` |
+
+The bounds are the constants in `lorica_config::validation::settings`,
+which `GET /api/v1/settings/schema` publishes and the dashboard, the
+settings write, the configuration import and a follower's check of a
+replicated blob all enforce. A super admin edits both on the Security
+page; a change reaches every process on the reload it signals, without
+a restart: a new interval reschedules the refresh, a new URL is fetched
+at once when the blocklist is on. The status reports the interval the
+refresh runs on, the stored one held to its bounds. The first fetch
+after a start runs in the background: an unreachable source delays the
+list, never the start of the node.
+
+**Between a start and the first fetch.** The process that fetches (the
+supervisor, or the single process) saves every list it installs in the
+data directory, `ip-blocklist.saved` (written whole or not at all,
+mode `0600`), and puts it back at the next start, a hot upgrade
+included, before the first fetch is spawned. Until that fetch lands the
+node enforces the list it had, and the status reports its age through
+`last_refreshed_at`; if the source is down at start, it keeps enforcing
+it, as after any failed refresh. Up to this release a start enforced an
+empty list until the first fetch landed, a whole interval when the
+source was down then. The saved list is put back only when the
+blocklist is on and the list was fetched for the source and the
+protected networks the settings hold now: a change of either leaves it
+aside, since it holds the old source's addresses or an address now
+trusted. The file names its source by a SHA-256 digest of the URL and
+the networks, not by the URL, which may carry a key. A missing,
+unreadable or foreign file is left aside (logged) and overwritten by
+the next fetch (`lorica/src/blocklist_share.rs`).
+
+A fetch that was in flight when the blocklist was turned off, when its
+source changed, or when `trusted_proxies` or
+`proxy_protocol_trusted_cidrs` changed, is dropped when it lands rather
+than installed: it neither turns the blocklist back on, nor puts the
+old source's list over the new one's, nor installs a list that still
+holds an address the operator just declared trusted
+(`IpBlocklist::begin_load` and `install` in
+`lorica-waf/src/ip_blocklist.rs`, checked against the `ListOrigin`
+of the fetch). A manual reload that loses that race answers 409
+`blocklist_fetch_superseded`.
+
+**Both settings are fleet policy.** They replicate with the enable
+flag, so the nodes behind one load balancer refuse the same addresses.
+Every node fetches the URL from its own network, so it must be one
+every node reaches; a site whose egress differs serves the list from a
+mirror. A follower holds a replicated URL to the same rule as the API
+before applying the blob, and refuses the round otherwise.
+
+**The fetch is blind.** Whoever can set the URL can make every node
+send a GET to an address of their choosing, so what comes back is
+fenced so that the request can only ever download a list:
+
+- no redirect is followed (a 3xx is a failure), so a source cannot
+  bounce the fetch to an internal address;
+- the body is read in chunks and the fetch fails past
+  `BLOCKLIST_MAX_BYTES` (`lorica-api/src/waf.rs`, sized at about ten
+  times the default feed), whatever length it declares, within a
+  timeout of `BLOCKLIST_FETCH_TIMEOUT`;
+- the fetch also fails past `BLOCKLIST_MAX_ADDRESSES` distinct
+  addresses (class `too_large`): short IPv6 forms fit about three times
+  as many addresses in the byte cap as IPv4 lines do, and every node
+  holds the whole set in memory;
+- a listed address the node must never block is left out and counted:
+  loopback, unspecified and link-local addresses, and any address
+  inside `trusted_proxies` or `proxy_protocol_trusted_cidrs`, so a
+  broken or hostile feed cannot cut the node off from its load balancer
+  or its own health checks. The count is `excluded_count` on the status
+  and on the Security page, and each load that leaves some out logs one
+  line saying how many;
+- a body that holds no address the node would block loads nothing;
+- on any failure the list in place stays, and what is reported is a
+  class from a closed vocabulary (`BlocklistFetchError::CLASSES`) and a
+  sentence of the node's own: `last_error` on
+  `GET /api/v1/waf/blocklist`, `load_error` on the toggle and
+  `error.step` on the reload's 502. Nothing the source answered is
+  echoed, logged or stored, so the URL cannot be used to read a page
+  the node can reach and the operator cannot.
+
+**The URL is not a secret store.** It is stored as typed and shown to
+Operators and above. A Viewer reads `null` for a stored source, on
+`GET /api/v1/waf/blocklist` and `GET /api/v1/settings` alike, as for
+the log pipeline's topology: an internal mirror's address, or a feed
+whose query string carries a key, is not shown to the least-trusted
+role. A failed transfer is logged without the URL. A key in the query
+string is still readable by every Operator: serve the list where no key
+is needed, from a mirror the nodes alone reach.
+
+**Plaintext is accepted, and said.** An `http://` source is allowed
+(an internal mirror may have no certificate), but anyone on the path
+can then rewrite the list and choose who the fleet blocks. Saving one
+logs a warning, and the status (`source_plaintext`) and the Security
+page flag it.
+
+**Not writable by automation.** Neither key is on the admin tier's
+settings allowlist: an automation token or an MCP tool that names one
+is refused (403 on the plane, an invalid-params error from the tool)
+before anything is written. The family is held out by prefix, so a
+later blocklist setting stays out too (`docs/mcp.md`).
+
+### Outbound requests and their User-Agent (v1.11.2)
+
+Every HTTP request the `lorica` binary makes on its own initiative
+carries `User-Agent: Lorica/<major>.<minor>` (`Lorica/1.11` on any
+1.11.x), so a forward proxy, a firewall or the remote server can tell
+this traffic apart and audit it (issue #74): the IP blocklist and
+GeoIP downloads, notifications (webhook, Slack), AD CS enrollment, OCSP,
+OIDC key sets, the ACME client and the DNS-01 provider APIs, the load
+test and active probes, OTLP export over HTTP, and the HTTP health
+checks of backends. The value is `lorica::OUTBOUND_USER_AGENT`, built
+from the crate version at compile time and installed once at start in
+the shared client builder (`lorica_tls::http_client::set_user_agent`),
+which every outbound `reqwest` client starts from. `lorica-mcp` names
+itself `lorica-mcp/<major>.<minor>` to the automation listener, so the
+audit tells its requests apart.
+
+The patch number is left out on purpose. RFC 9110 section 10.1.5 asks
+a user agent not to send needlessly fine-grained detail, and Lorica's
+security fixes ship in patch releases: `Lorica/1.11.1` would tell a
+third-party feed, a webhook receiver or anyone on the path exactly
+which advisories the node has not applied. The major and minor version
+still say which line, and so which behaviour, a request comes from.
+
+The ACME library (instant-acme) takes a hyper client rather than a
+`reqwest` one and writes its own `User-Agent` on every request it
+builds. The client Lorica hands it puts `Lorica/<major>.<minor>` in
+front of that value on the way out (`lorica-acme`, `driver.rs`), so an
+ACME request reads `Lorica/<major>.<minor> instant-acme/<version>`: a
+rule matching
+`Lorica/` matches it, and RFC 8555 section 6.1, which asks an ACME
+client to name its software and the HTTP client under it, is met. The
+instant-acme version is the one the library itself sends.
+
+Two kinds of request keep another value:
+
+- a request made on a client's behalf, the forward-auth subrequest and
+  a mirrored request, carries the client's own `User-Agent` when it sent
+  one, and `Lorica/<major>.<minor>` only when it sent none;
+- OTLP over gRPC goes through tonic rather than the shared builder and
+  sends the gRPC library's value.
 
 ### Database
 - SQLite with WAL mode for crash safety

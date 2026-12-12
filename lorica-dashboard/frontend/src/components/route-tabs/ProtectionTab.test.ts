@@ -7,6 +7,7 @@ import {
   validateRouteFormWithTab,
   type RouteFormState,
 } from '../../lib/route-form';
+import { GEOIP_MODE_LABELS } from '../../lib/proxy-wording';
 import { reactive } from '../../test-reactive.svelte';
 import ProtectionTab from './ProtectionTab.svelte';
 
@@ -56,6 +57,14 @@ describe('ProtectionTab number inputs keep the form text-typed', () => {
   });
 });
 
+describe('ProtectionTab max connections copy', () => {
+  it('says the limit is counted per process', () => {
+    render(ProtectionTab, { props: { form: routeForm() } });
+    const text = input('max-connections').parentElement?.textContent ?? '';
+    expect(text).toContain('counted per process');
+  });
+});
+
 describe('ProtectionTab auto-ban copy', () => {
   it('names the rate limit as the trigger, not the WAF', () => {
     render(ProtectionTab, { props: { form: routeForm() } });
@@ -73,5 +82,15 @@ describe('ProtectionTab auto-ban copy', () => {
       props: { form: routeForm({ auto_ban_threshold: '3', rate_limit_capacity: 10, rate_limit_refill_per_sec: 5 }) },
     });
     expect(screen.queryByText('Auto-ban counts rate-limit refusals.')).not.toBeInTheDocument();
+  });
+});
+
+describe('ProtectionTab GeoIP mode', () => {
+  it('offers every mode under the label the stream editor uses', () => {
+    render(ProtectionTab, { props: { form: routeForm() } });
+    const select = document.getElementById('geoip-mode');
+    if (!(select instanceof HTMLSelectElement)) throw new Error('no select #geoip-mode');
+    const offered = Array.from(select.options, (option) => [option.value, option.textContent?.trim()]);
+    expect(offered).toEqual(Object.entries(GEOIP_MODE_LABELS));
   });
 });

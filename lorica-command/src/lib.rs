@@ -21,6 +21,7 @@
 #![warn(clippy::all)]
 // Note: unsafe code needed for from_raw_fd (Unix socket FD passing between processes)
 
+pub mod blocklist;
 pub mod channel;
 pub mod coalesce;
 pub mod generation;
@@ -32,14 +33,14 @@ pub use generation::{GenerationGate, StaleGeneration};
 
 pub use channel::CommandChannel;
 pub use messages::{
-    command, envelope, response, BackendConnEntry, BanReportEntry, BreakerDecision, BreakerQuery,
-    BreakerReport, BreakerResult, Command, CommandType, ConfigReloadAbort, ConfigReloadCommit,
-    ConfigReloadPrepare, Envelope, EwmaReportEntry, ForwardAuthHeader, GenericCounterEntry,
-    MetricsReport, RateLimitDelta, RateLimitDeltaResult, RateLimitEntry, RateLimitQuery,
-    RateLimitResult, RateLimitSnapshot, RequestCountEntry, Response, ResponseStatus,
-    StreamBackendCountersEntry, StreamCountersEntry, StreamCountersReport, StreamLinkCountersEntry,
-    StreamRuleCountersEntry, TelemetryClear, Verdict, VerdictLookup, VerdictPush, VerdictResult,
-    WafCountEntry,
+    command, envelope, response, BackendConnEntry, BanReportEntry, BlocklistChunk, BreakerDecision,
+    BreakerQuery, BreakerReport, BreakerResult, Command, CommandType, ConfigReloadAbort,
+    ConfigReloadCommit, ConfigReloadPrepare, Envelope, EwmaReportEntry, ForwardAuthHeader,
+    GenericCounterEntry, MetricsReport, RateLimitDelta, RateLimitDeltaResult, RateLimitEntry,
+    RateLimitQuery, RateLimitResult, RateLimitSnapshot, RequestCountEntry, Response,
+    ResponseStatus, StreamBackendCountersEntry, StreamCountersEntry, StreamCountersReport,
+    StreamLinkCountersEntry, StreamRuleCountersEntry, TelemetryClear, Verdict, VerdictLookup,
+    VerdictPush, VerdictResult, WafCountEntry,
 };
 pub use rpc::{
     Frame, FrameKind, IncomingCommand, IncomingCommands, IncomingRequest, IncomingRequests,

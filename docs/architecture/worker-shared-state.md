@@ -729,8 +729,14 @@ After the commit, the worker runs the per-process reload bundle
 `ConfigReload` fallback and the supervisor's own reload run. It
 includes the WAF engine's state: the disabled built-in rules, the
 custom rules and the IP blocklist's enable flag, re-read from the
-store, with a fetch of the list itself when the flag has just turned
-on. Before v1.11.0 only the legacy fallback re-read the WAF state, so a
+store. In the supervisor (and in single-process mode) the bundle also
+fetches the list itself when the flag has just turned on, publishes
+the blocklist's source and refresh interval to the refresh task
+(`reload::follow_blocklist_source`), which reschedules at once, and
+fetches the list when the source URL or the trusted networks the list
+leaves out moved while the blocklist is on. A worker does none of that
+since v1.11.2 (`reload::take_blocklist_from_supervisor`): its list
+comes from the supervisor (below). Before v1.11.0 only the legacy fallback re-read the WAF state, so a
 reload the workers committed left their engines as they were at start.
 
 Since v1.11.0 that bundle also includes the route SLA configs a worker judges requests
@@ -740,16 +746,46 @@ reload the edit signals.
 
 ### Operator directives
 
-Two operator actions act on state each worker holds, not on the
-configuration: lifting a ban (`DELETE /api/v1/bans/{ip}`) and fetching
-the IP blocklist again (`POST /api/v1/waf/blocklist/reload`). The API
-hands them to the supervisor as `lorica_api::workers::WorkerDirective`s
-on a broadcast every per-worker command task subscribes to, which sends
-`UnbanIp` or `BlocklistRefresh` on the worker's legacy command channel,
-beside `BanIp`. The worker answers at once; the blocklist fetch runs in
-the background and swaps the list in when it lands. The unban also
+Lifting a ban (`DELETE /api/v1/bans/{ip}`) acts on state each worker
+holds, not on the configuration. The API hands it to the supervisor as
+a `lorica_api::workers::WorkerDirective` on a broadcast every
+per-worker command task subscribes to, which sends `UnbanIp` on the
+worker's legacy command channel, beside `BanIp`. The unban also
 drops the address from the aggregated ban listing, so the dashboard
 does not show it until the workers' next metrics report.
+
+### The IP blocklist (v1.11.2)
+
+The supervisor is the only process that fetches the IP blocklist: at
+start (in the background), on every refresh, on a toggle, a source
+change or `POST /api/v1/waf/blocklist/reload`. Every list it loads is
+published on a watch channel (`lorica/src/blocklist_share.rs`), cut
+once into `BlocklistChunk`s that fit the legacy channel's frame cap
+(`lorica-command/src/blocklist.rs`: addresses packed as 4 or 16 bytes,
+at most half a frame per part). Each per-worker command task sends the
+parts in order and waits for each answer; the worker reassembles them
+and installs the list when the last part of one list arrives. Only the
+latest list matters: a task that falls behind sends the newest whole,
+and a worker drops a list whose parts stop for a newer one. A part
+that does not get through, or that the worker refuses, has the task
+send the list again from its first part once a heartbeat answers; a
+first part always starts a list over on the worker. A new command
+task, a respawned worker's included, starts by sending the list in
+place. Up to 1.11.1 each worker fetched its own copy, so a node sent
+the source one request per process and its workers could enforce
+different lists. The supervisor also saves each list it loads for its
+next start (`docs/security.md`, "IP blocklist source").
+
+The legacy command channel carries frames larger than a socket buffer
+since these parts. Its framing survives a timeout part way through a
+frame (`lorica-command/src/channel.rs`): a send that times out mid-frame
+is finished by the next send, a receive that times out keeps the bytes
+it read. Every frame a worker sends on it is a `Response`, the metrics
+report included (inside the answer to `MetricsRequest`), and the
+supervisor matches each answer to its command by sequence and drops a
+late answer to a command whose wait timed out, so a heartbeat is proven
+by its own answer only. A command type the worker does not know is
+answered with an error rather than left unanswered.
 
 ### Telemetry clear (v1.11.0)
 

@@ -3,22 +3,13 @@
 
 use axum::extract::Extension;
 use axum::Json;
+use lorica_config::validation::route::{
+    FORWARD_AUTH_TIMEOUT_MS_MAX, FORWARD_AUTH_TIMEOUT_MS_MIN, FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
 use crate::server::AppState;
-
-/// Upper bound of `forward_auth.timeout_ms`: a longer subrequest
-/// timeout stalls the request pipeline. The dashboard's route form
-/// reads this value from this file in a test, so the two cannot drift.
-pub const FORWARD_AUTH_TIMEOUT_CEILING_MS: u32 = 60_000;
-
-/// Upper bound of `forward_auth.verdict_cache_ttl_ms`. A cached "Allow"
-/// verdict survives a session revocation for up to its TTL, so anything
-/// longer turns the cache into an authentication bypass after logout.
-/// 0 disables the cache (the strict zero-trust default). The dashboard's
-/// route form reads this value from this file in a test.
-pub const FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS: u32 = 60_000;
 
 /// Forward-auth subrequest configuration (address, timeout, propagated headers, verdict cache TTL).
 #[derive(Serialize, Deserialize, Clone)]
@@ -32,21 +23,28 @@ pub struct ForwardAuthConfigRequest {
     /// request.
     #[serde(default)]
     pub response_headers: Vec<String>,
-    /// Cache `Allow` verdicts for this many milliseconds. Hard-capped
-    /// at 60 000. `0` = disabled.
-    #[serde(default)]
+    /// Cache `Allow` verdicts for this many milliseconds, up to
+    /// `FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX`. `0` = disabled.
+    #[serde(default = "default_forward_auth_verdict_cache_ttl_ms")]
     pub verdict_cache_ttl_ms: u32,
 }
 
-/// Default forward-auth timeout (5 s).
+/// The forward-auth timeout a request leaves out, the stored model's.
 pub(super) fn default_forward_auth_timeout_ms() -> u32 {
-    5_000
+    lorica_config::models::FORWARD_AUTH_TIMEOUT_MS_DEFAULT
+}
+
+/// The verdict cache TTL a request leaves out, the stored model's.
+fn default_forward_auth_verdict_cache_ttl_ms() -> u32 {
+    lorica_config::models::FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT
 }
 
 /// Validate and convert a `ForwardAuthConfigRequest` to the stored
 /// model. Rejects obvious operator mistakes at write time rather than at
 /// the first request: empty address, non-absolute URL, zero or absurd
-/// timeout, malformed response-header names.
+/// timeout, blank response-header names. Each response-header name is
+/// checked as an HTTP field name with the rest of the route's headers,
+/// by `crud::validate_route_headers`, which the TOML import runs too.
 pub(super) fn build_forward_auth(
     body: &ForwardAuthConfigRequest,
 ) -> Result<lorica_config::models::ForwardAuthConfig, ApiError> {
@@ -101,14 +99,15 @@ pub(super) fn build_forward_auth(
             "forward_auth.address must include a host (scheme://host/path)".into(),
         ));
     }
-    if body.timeout_ms == 0 {
-        return Err(ApiError::BadRequest(
-            "forward_auth.timeout_ms must be > 0".into(),
-        ));
-    }
-    if body.timeout_ms > FORWARD_AUTH_TIMEOUT_CEILING_MS {
+    if body.timeout_ms < FORWARD_AUTH_TIMEOUT_MS_MIN {
         return Err(ApiError::BadRequest(format!(
-            "forward_auth.timeout_ms must be <= {FORWARD_AUTH_TIMEOUT_CEILING_MS} (60 seconds); longer timeouts stall the request pipeline"
+            "forward_auth.timeout_ms must be >= {FORWARD_AUTH_TIMEOUT_MS_MIN}"
+        )));
+    }
+    if body.timeout_ms > FORWARD_AUTH_TIMEOUT_MS_MAX {
+        return Err(ApiError::BadRequest(format!(
+            "forward_auth.timeout_ms must be <= {FORWARD_AUTH_TIMEOUT_MS_MAX} ({} seconds); longer timeouts stall the request pipeline",
+            FORWARD_AUTH_TIMEOUT_MS_MAX / 1_000
         )));
     }
     for name in &body.response_headers {
@@ -118,9 +117,10 @@ pub(super) fn build_forward_auth(
             ));
         }
     }
-    if body.verdict_cache_ttl_ms > FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS {
+    if body.verdict_cache_ttl_ms > FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX {
         return Err(ApiError::BadRequest(format!(
-            "forward_auth.verdict_cache_ttl_ms must be <= {FORWARD_AUTH_VERDICT_CACHE_TTL_CEILING_MS} (60s); longer TTLs delay session-revocation too much. Use 0 to disable caching."
+            "forward_auth.verdict_cache_ttl_ms must be <= {FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX} ({} seconds); longer TTLs delay session-revocation too much. Use 0 to disable caching.",
+            FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX / 1_000
         )));
     }
     Ok(lorica_config::models::ForwardAuthConfig {
@@ -296,13 +296,20 @@ mod tests {
     #[test]
     fn build_forward_auth_rejects_zero_timeout() {
         let err = build_forward_auth(&fa_req("http://a/", 0, vec![])).expect_err("test setup");
-        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains("> 0")));
+        let floor = format!(">= {FORWARD_AUTH_TIMEOUT_MS_MIN}");
+        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains(&floor)));
     }
 
     #[test]
     fn build_forward_auth_rejects_over_one_minute_timeout() {
-        let err = build_forward_auth(&fa_req("http://a/", 60_001, vec![])).expect_err("test setup");
-        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains("60000")));
+        let err = build_forward_auth(&fa_req(
+            "http://a/",
+            FORWARD_AUTH_TIMEOUT_MS_MAX + 1,
+            vec![],
+        ))
+        .expect_err("test setup");
+        let ceiling = FORWARD_AUTH_TIMEOUT_MS_MAX.to_string();
+        assert!(matches!(err, ApiError::BadRequest(ref m) if m.contains(&ceiling)));
     }
 
     #[test]
@@ -342,11 +349,17 @@ mod tests {
 
     #[test]
     fn build_forward_auth_rejects_verdict_cache_over_cap() {
-        let err = build_forward_auth(&fa_req_with_cache("https://a/v", 1000, vec![], 60_001))
-            .expect_err("test setup");
+        let err = build_forward_auth(&fa_req_with_cache(
+            "https://a/v",
+            1000,
+            vec![],
+            FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX + 1,
+        ))
+        .expect_err("test setup");
+        let ceiling = FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX.to_string();
         assert!(
-            matches!(err, ApiError::BadRequest(ref m) if m.contains("60s") || m.contains("60000")),
-            "expected 60s cap message, got: {err:?}"
+            matches!(err, ApiError::BadRequest(ref m) if m.contains(&ceiling)),
+            "expected the cap in the message, got: {err:?}"
         );
     }
 

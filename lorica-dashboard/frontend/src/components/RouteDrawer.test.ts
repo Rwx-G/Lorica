@@ -1,8 +1,9 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { api, type RouteResponse, type RouteProtectionRecord, type GlobalSettingsResponse } from '../lib/api';
 import { auth } from '../lib/auth';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
 import RouteDrawer from './RouteDrawer.svelte';
 
 function route(overrides: Partial<RouteResponse> = {}): RouteResponse {
@@ -88,7 +89,14 @@ function record(hostname: string): RouteProtectionRecord {
   };
 }
 
-function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolean }> = {}) {
+type DrawerProps = {
+  editing: RouteResponse | null;
+  readOnly: boolean;
+  onsave: () => void | Promise<void>;
+  onclose: () => void;
+};
+
+function drawer(props: Partial<DrawerProps> = {}) {
   return render(RouteDrawer, {
     props: {
       open: true,
@@ -96,8 +104,8 @@ function drawer(props: Partial<{ editing: RouteResponse | null; readOnly: boolea
       readOnly: props.readOnly ?? false,
       backends: [],
       certificates: [],
-      onsave: () => {},
-      onclose: () => {},
+      onsave: props.onsave ?? (() => {}),
+      onclose: props.onclose ?? (() => {}),
     },
   });
 }
@@ -114,10 +122,11 @@ beforeEach(() => {
 
 afterEach(() => {
   auth.set({ status: 'unauthenticated' });
+  clusterStatus.set(null);
 });
 
-// RouteDrawer is a listed exception in dialog-shell.test.ts, so it owes
-// the naming Modal would have given it.
+// RouteDrawer opens the Drawer shell, a listed exception in
+// dialog-shell.test.ts, so it owes the naming Modal would have given it.
 describe('RouteDrawer dialog', () => {
   it('is a modal dialog named after its heading', () => {
     drawer({ editing: null });
@@ -139,6 +148,50 @@ describe('RouteDrawer read-only view', () => {
   it('does not read the protection records for a read-only view', () => {
     drawer({ readOnly: true });
     expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
+  });
+
+  it('locks itself for a session that cannot write, whatever the caller passed', () => {
+    auth.set({ status: 'authenticated', username: 'viewer', role: 'viewer' });
+    drawer({ readOnly: false });
+    expect(screen.getByRole('heading', { name: 'Route' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Update' })).not.toBeInTheDocument();
+    expect(document.getElementById('hostname')).toBeDisabled();
+  });
+
+  it('locks itself on a follower, even for an Operator', () => {
+    const follower: ClusterStatus = {
+      role: 'follower',
+      build_version: '1.11.2',
+      node_id: 'n2',
+      node_name: 'edge-02',
+      control_plane: 'cp.example.com:8444',
+      connection_state: 'connected',
+      applied_config_generation: 1,
+      applied_config_hash: 'abc',
+      break_glass_until: null,
+      fleet: [],
+    };
+    clusterStatus.set(follower);
+    drawer({ readOnly: false });
+    expect(screen.getByRole('note')).toHaveTextContent('Read-only');
+    expect(api.listRouteProtectionRecords).not.toHaveBeenCalled();
+  });
+});
+
+describe('RouteDrawer unsaved edits', () => {
+  it('asks before Cancel discards an edit, and closes at once without one', async () => {
+    const onclose = vi.fn();
+    drawer({ onclose });
+    const dialog = screen.getByRole('dialog', { name: 'Edit Route' });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(onclose).toHaveBeenCalledTimes(1);
+
+    await fireEvent.input(document.getElementById('hostname') as HTMLInputElement, { target: { value: 'other.example.com' } });
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    const confirm = screen.getByRole('dialog', { name: 'Discard Unsaved Changes' });
+    expect(onclose).toHaveBeenCalledTimes(1);
+    await fireEvent.click(within(confirm).getByRole('button', { name: 'Discard' }));
+    expect(onclose).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -170,7 +223,7 @@ describe('RouteDrawer validation banner', () => {
     });
     const jump = screen.getByRole('button', { name: 'Go to Routing' });
     await fireEvent.click(jump);
-    expect(screen.getByRole('button', { name: /^Routing/ })).toHaveClass('active');
+    expect(screen.getByRole('tab', { name: /^Routing/ })).toHaveAttribute('aria-selected', 'true');
   });
 
   it('puts a new route on its empty hostname, which shows no error of its own yet', async () => {
@@ -189,6 +242,58 @@ describe('RouteDrawer validation banner', () => {
     expect(hostname.closest('.form-group')).toHaveClass('field-flash');
     await fireEvent.focusOut(hostname);
     expect(hostname.closest('.form-group')).not.toHaveClass('field-flash');
+  });
+});
+
+describe('RouteDrawer tabs', () => {
+  it('marks the tab holding the validation error and dots a tab with non-default values', () => {
+    drawer({ editing: route({ hostname: '', waf_enabled: true }) });
+    expect(screen.getByRole('tablist')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /^General/ })).toHaveClass('has-error');
+    expect(screen.getByRole('tab', { name: /^Security/ })).not.toHaveClass('has-error');
+    expect(screen.getByRole('tab', { name: /^Security/ })).toHaveAccessibleName('Security This tab has non-default values');
+  });
+
+  it('marks the tab a server refusal names', async () => {
+    vi.spyOn(api, 'updateRoute').mockResolvedValue({
+      error: { code: 'bad_request', message: 'path_rewrite_pattern: regex parse error' },
+    });
+    drawer();
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await vi.waitFor(() => expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveClass('has-error'));
+    expect(screen.getByRole('tab', { name: /^Transform/ })).toHaveAttribute('aria-selected', 'true');
+  });
+});
+
+describe('RouteDrawer save', () => {
+  it('closes only once the list reload it triggers has finished', async () => {
+    vi.spyOn(api, 'updateRoute').mockResolvedValue({ data: route() });
+    let reloaded: () => void = () => {};
+    const onsave = vi.fn(() => new Promise<void>((resolve) => { reloaded = resolve; }));
+    const onclose = vi.fn();
+    drawer({ onsave, onclose });
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    await vi.waitFor(() => expect(onsave).toHaveBeenCalled());
+    expect(onclose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Saving...' })).toBeDisabled();
+    reloaded();
+    await vi.waitFor(() => expect(onclose).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('RouteDrawer regex fields (Rust syntax)', () => {
+  it('sends a Rust-only pattern the browser engine refuses, and shows the API answer', async () => {
+    const update = vi.spyOn(api, 'updateRoute').mockResolvedValue({
+      error: { code: 'bad_request', message: 'path_rewrite_pattern: regex parse error: look-around is not supported' },
+    });
+    drawer({
+      editing: route({ path_rewrite_pattern: '(?i)^/api/(?P<rest>.*)', path_rewrite_replacement: '/v2/$1' }),
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls[0][1].path_rewrite_pattern).toBe('(?i)^/api/(?P<rest>.*)');
+    expect(await screen.findByText(/look-around is not supported/)).toBeInTheDocument();
   });
 });
 

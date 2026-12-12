@@ -21,11 +21,15 @@ use strum::{EnumString, IntoStaticStr};
 /// a `strum::ParseError` that callers wrap into `ConfigError::Validation`.
 ///
 /// [`Route::load_balancing`]: super::route::Route::load_balancing
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, EnumString, IntoStaticStr)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, EnumString, IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum LoadBalancing {
-    /// Rotate through backends in declaration order.
+    /// Rotate through backends in declaration order. What a create that
+    /// names no policy gets.
+    #[default]
     RoundRobin,
     /// Hash the client IP (or a configured key) to a backend for
     /// session stickiness.
@@ -92,11 +96,15 @@ impl Role {
 
 /// WAF enforcement mode for a route. `Detection` logs hits but lets the
 /// request through; `Blocking` denies the request with a 403.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, EnumString, IntoStaticStr)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, EnumString, IntoStaticStr,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum WafMode {
-    /// Log rule hits without rejecting the request.
+    /// Log rule hits without rejecting the request. What a create that
+    /// names no mode gets.
+    #[default]
     Detection,
     /// Reject matching requests with 403.
     Blocking,
@@ -207,6 +215,19 @@ impl NotificationChannel {
     /// `serde` and `FromStr` form).
     pub fn as_str(&self) -> &'static str {
         self.into()
+    }
+
+    /// The keys of a channel's JSON `config` that carry a credential:
+    /// the SMTP password, and a webhook's URL (Slack, Discord and Teams
+    /// put the token in its path) and `Authorization` value. Every
+    /// surface that withholds a channel secret reads this list: the TOML
+    /// export redacts them, the import refuses their placeholders, and
+    /// the import preview never compares their values.
+    pub fn secret_fields(&self) -> &'static [&'static str] {
+        match self {
+            NotificationChannel::Email => &["smtp_password"],
+            NotificationChannel::Webhook | NotificationChannel::Slack => &["url", "auth_header"],
+        }
     }
 }
 

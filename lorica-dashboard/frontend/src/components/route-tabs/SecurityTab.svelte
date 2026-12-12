@@ -1,6 +1,13 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { FORWARD_AUTH_TIMEOUT_MAX_MS, FORWARD_AUTH_VERDICT_CACHE_MAX_MS, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { formatByteLimit } from '../../lib/format';
+  import {
+    FORWARD_AUTH_TIMEOUT_MS_MAX,
+    FORWARD_AUTH_TIMEOUT_MS_MIN,
+    FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+    MTLS_CA_PEM_MAX_BYTES,
+  } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import ChipListInput from '../ChipListInput.svelte';
   import {
@@ -40,6 +47,10 @@
     backends = [],
     initialMtlsCaCertPem = '',
   }: Props = $props();
+
+  // An attribute renders `\n` as two characters; the newline has to
+  // come from a JS string.
+  const MTLS_ORGS_PLACEHOLDER = 'Example Corp\nExample, Inc.';
 
   // True only when the operator is editing an already-configured
   // mtls route and changed the CA PEM bytes. Required + org
@@ -108,8 +119,8 @@
   }
   function checkForwardAuthTimeout() {
     const n = Number(form.forward_auth_timeout_ms);
-    if (!Number.isInteger(n) || n < 1 || n > FORWARD_AUTH_TIMEOUT_MAX_MS) {
-      forwardAuthTimeoutError = `must be an integer in 1..${FORWARD_AUTH_TIMEOUT_MAX_MS} (ms)`;
+    if (!Number.isInteger(n) || n < FORWARD_AUTH_TIMEOUT_MS_MIN || n > FORWARD_AUTH_TIMEOUT_MS_MAX) {
+      forwardAuthTimeoutError = `must be an integer in ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX} (ms)`;
     } else {
       forwardAuthTimeoutError = null;
     }
@@ -346,20 +357,20 @@
   </div>
 
   <div class="form-row">
-    <div class="form-group" class:modified={form.forward_auth_timeout_ms !== 5000}>
+    <div class="form-group" class:modified={form.forward_auth_timeout_ms !== ROUTE_DEFAULTS.forward_auth_timeout_ms}>
       <label for="fa-timeout">Timeout (ms)</label>
       <input
         id="fa-timeout"
         type="number"
-        min="1"
-        max={FORWARD_AUTH_TIMEOUT_MAX_MS}
+        min={FORWARD_AUTH_TIMEOUT_MS_MIN}
+        max={FORWARD_AUTH_TIMEOUT_MS_MAX}
         bind:value={form.forward_auth_timeout_ms}
         disabled={!form.forward_auth_address}
         title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
         onblur={checkForwardAuthTimeout} oninput={checkForwardAuthTimeout}
       />
       {#if forwardAuthTimeoutError}<span class="field-error" role="alert">{forwardAuthTimeoutError}</span>{/if}
-      <span class="hint">Per-request total timeout. 1..{FORWARD_AUTH_TIMEOUT_MAX_MS} ms. Default 5000.</span>
+      <span class="hint">Per-request total timeout. {FORWARD_AUTH_TIMEOUT_MS_MIN}..{FORWARD_AUTH_TIMEOUT_MS_MAX} ms. Default {ROUTE_DEFAULTS.forward_auth_timeout_ms}.</span>
     </div>
     <div class="form-group" class:modified={form.forward_auth_response_headers !== ''}>
       <label for="fa-response-headers">Response headers to inject</label>
@@ -375,13 +386,13 @@
     </div>
   </div>
 
-  <div class="form-group" class:modified={form.forward_auth_verdict_cache_ttl_ms !== 0}>
+  <div class="form-group" class:modified={form.forward_auth_verdict_cache_ttl_ms !== ROUTE_DEFAULTS.forward_auth_verdict_cache_ttl_ms}>
     <label for="fa-verdict-cache">Cache allow verdicts (ms)</label>
     <input
       id="fa-verdict-cache"
       type="number"
       min="0"
-      max={FORWARD_AUTH_VERDICT_CACHE_MAX_MS}
+      max={FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX}
       bind:value={form.forward_auth_verdict_cache_ttl_ms}
       disabled={!form.forward_auth_address}
       title={!form.forward_auth_address ? 'Set an auth service URL above to enable this option' : ''}
@@ -390,7 +401,7 @@
       How long an allow answer is reused for an identical request (same
       method, host, path, client, cookie and authorization) before the auth
       service is asked again; a request without a cookie is always asked. 0 = ask on every request (default). At most
-      {FORWARD_AUTH_VERDICT_CACHE_MAX_MS} ms; a session revoked at the auth
+      {FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX} ms; a session revoked at the auth
       service stays admitted until its cached verdict expires.
     </span>
   </div>
@@ -418,7 +429,7 @@
     {#if mtlsPemError}<span class="field-error" role="alert">{mtlsPemError}</span>{/if}
     <span class="hint">
       One or more <code>-----BEGIN CERTIFICATE-----</code> blocks. Empty = feature
-      disabled. Max 1 MiB. Every certificate pasted here is trusted on its
+      disabled. Max {formatByteLimit(MTLS_CA_PEM_MAX_BYTES)}. Every certificate pasted here is trusted on its
       own: paste the issuing CAs this route accepts, not their root, since
       a root trusts every CA it signed.
     </span>
@@ -491,18 +502,19 @@
     </div>
     <div class="form-group" class:modified={form.mtls_allowed_organizations !== ''}>
       <label for="mtls-orgs">Allowed organizations</label>
-      <input
+      <textarea
         id="mtls-orgs"
-        type="text"
+        rows="3"
         bind:value={form.mtls_allowed_organizations}
-        placeholder="Acme Corp, Beta Inc"
+        placeholder={MTLS_ORGS_PLACEHOLDER}
         disabled={form.mtls_ca_cert_pem.trim() === ''}
         title={form.mtls_ca_cert_pem.trim() === '' ? 'Paste a client CA bundle above to enable this option' : ''}
         onblur={checkMtlsOrgs} oninput={checkMtlsOrgs}
-      />
+      ></textarea>
       {#if mtlsOrgsError}<span class="field-error" role="alert">{mtlsOrgsError}</span>{/if}
       <span class="hint">
-        Comma or newline-separated exact matches against each
+        One organization per line, a comma included (<code>Example, Inc.</code>
+        is one entry). Exact, case-sensitive matches against each
         <code>O=</code> value of the cert subject, checked once the cert
         chains to this route's bundle. Empty = accept any cert that does.
         With <em>Required</em> off, it restricts only clients that present
@@ -515,38 +527,8 @@
 </div>
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  /* Subsection shell + body, same pattern as Routing / Transform /
-     Protection. Each subsection is a card with a SubsectionHeader
-     (coloured top-border + tinted background) and a form body
-     below. */
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
 
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
   /* Disabled inputs: explicit token colors rather than opacity so
      the resulting text still meets WCAG 4.5:1 on both light and
      dark themes. Opacity:0.5 on already-muted text falls below AA. */
@@ -561,55 +543,18 @@
      parent feature is off; the label text is still readable. */
   .form-group input[type="checkbox"]:disabled + span { color: var(--color-text-muted); }
 
-  .checkbox-item { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; cursor: pointer; padding: 0.25rem 0; }
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
+  .checkbox-item { padding: 0.25rem 0; }
   code { font-family: ui-monospace, monospace; font-size: 0.75rem; background: var(--color-bg-input); padding: 0.05rem 0.25rem; border-radius: 0.25rem; }
-
-  .form-group select,
-  .form-group input[type="number"],
-  .form-group input[type="text"],
-  .form-group input[type="password"] {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
-
-  .form-group select:focus,
-  .form-group input:focus { outline: none; border-color: var(--color-primary); }
 
   .form-group input.invalid {
     border-color: var(--color-red, #ef4444);
     background: rgba(239, 68, 68, 0.05);
   }
 
-  .field-error {
-    display: block;
-    margin-top: 0.25rem;
-    font-size: 0.6875rem;
-    color: var(--color-red, #ef4444);
-  }
-
   .form-group textarea {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
     font-family: var(--mono);
     resize: vertical;
   }
-
-  .form-group textarea:focus { outline: none; border-color: var(--color-primary); }
-
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-
-  .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
 
   /* Inline action row: small button + trailing result badge, used
      by the Test connection / Validate PEM affordances. Kept low-key
@@ -644,17 +589,4 @@
   .warn-banner code { background: rgba(0,0,0,0.08); padding: 0 0.25rem; border-radius: 2px; }
   .restart-hints { margin: 0.5rem 0; padding-left: 1.25rem; list-style: disc; }
   .restart-hints li { margin: 0.125rem 0; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

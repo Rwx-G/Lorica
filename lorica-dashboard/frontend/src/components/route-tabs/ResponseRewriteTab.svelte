@@ -1,6 +1,12 @@
 <script lang="ts">
   import type { RouteFormState, ResponseRewriteRuleFormState } from '../../lib/route-form';
   import Icon from '../Icon.svelte';
+  import { formatByteLimit } from '../../lib/format';
+  import {
+    RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
+    RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT,
+    RESPONSE_REWRITE_MAX_BODY_CEILING,
+  } from '../../lib/route-bounds.generated';
 
   interface Props {
     form: RouteFormState;
@@ -104,10 +110,10 @@
           id="rr-max-body"
           type="number"
           min="1"
-          max="134217728"
+          max={RESPONSE_REWRITE_MAX_BODY_CEILING}
           bind:value={form.response_rewrite_max_body_bytes}
         />
-        <span class="hint">Responses larger than this stream through unchanged. Default 1 MiB, max 128 MiB.</span>
+        <span class="hint">Responses larger than this stream through unchanged. Default {formatByteLimit(RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT)}, max {formatByteLimit(RESPONSE_REWRITE_MAX_BODY_CEILING)}.</span>
       </div>
       <div class="form-group">
         <label for="rr-ct">Content-Type prefixes (CSV)</label>
@@ -117,7 +123,7 @@
           bind:value={form.response_rewrite_content_type_prefixes}
           placeholder="text/, application/json"
         />
-        <span class="hint">Only responses matching one of these prefixes are rewritten. Empty defaults to <code>text/</code>.</span>
+        <span class="hint">Only responses matching one of these prefixes are rewritten. Empty matches <code>{RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT}</code> alone.</span>
       </div>
     </div>
 
@@ -188,18 +194,19 @@
 
   .rule-body { padding: 0.75rem; border-top: 1px solid var(--color-border); display: flex; flex-direction: column; gap: 0.75rem; }
 
+  /* Compact rule fields: small uppercase labels over monospace inputs,
+     unlike the drawer's other forms. */
   .form-group { display: flex; flex-direction: column; gap: 0.25rem; }
   .form-group.inline { flex: 1; }
   .form-group label { font-size: 0.75rem; font-weight: 600; color: var(--color-text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
   .form-group input[type="text"], .form-group input[type="number"] { padding: 0.375rem 0.5rem; border: 1px solid var(--color-border); border-radius: 0.25rem; background: var(--color-bg); color: var(--color-text); font-size: 0.8125rem; font-family: ui-monospace, monospace; }
   .form-group input:focus { outline: none; border-color: var(--color-primary); }
   .form-row { display: flex; gap: 1rem; align-items: flex-start; }
-  .hint { font-size: 0.75rem; color: var(--color-text-muted); font-weight: 400; text-transform: none; letter-spacing: normal; }
+  .hint { font-weight: 400; text-transform: none; letter-spacing: normal; }
 
-  .checkbox-item { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8125rem; cursor: pointer; padding: 0.25rem 0; }
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
+  .checkbox-item { padding: 0.25rem 0; }
 
   code { font-family: ui-monospace, monospace; font-size: 0.75rem; background: var(--color-bg); padding: 0.05rem 0.25rem; border-radius: 0.25rem; }
 
-  .imported-badge { display: inline-block; padding: 0.0625rem 0.375rem; border-radius: 9999px; font-size: 0.625rem; font-weight: 600; text-transform: uppercase; background: rgba(59, 130, 246, 0.15); color: var(--color-primary-text); vertical-align: middle; }
+  .imported-badge { margin-left: 0; }
 </style>

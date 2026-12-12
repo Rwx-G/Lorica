@@ -1,7 +1,14 @@
 <script lang="ts">
-  import { api, type CertExportAclResponse, type CertExportOrphan } from '../../lib/api';
+  import {
+    api,
+    type CertExportAclResponse,
+    type CertExportOrphan,
+    type CertExportRefusedDirectory,
+    type SettingsFieldBounds,
+  } from '../../lib/api';
   import {
     parseOctalMode,
+    settingsNumberDefault,
     validateAbsolutePath,
     validateCertExportPattern,
     validateOctalMode,
@@ -33,6 +40,8 @@
 
   interface Props {
     settingsForm: CertExportFormShape;
+    /** The settings schema, whose defaults the mode hints state. */
+    schema?: SettingsFieldBounds;
     expanded: boolean;
     toggleSection: () => void;
     onSave: () => void | Promise<void>;
@@ -44,6 +53,7 @@
 
   let {
     settingsForm = $bindable(),
+    schema = {},
     expanded,
     toggleSection,
     onSave,
@@ -88,6 +98,11 @@
   let reapplying = $state(false);
   let reapplyMsg = $state('');
   let reapplyOk = $state(false);
+  // Kept until the next re-export, unlike the message: each entry asks
+  // the operator to act, and a list that vanished after ten seconds
+  // would be gone before it was copied.
+  let refusedDirectories: CertExportRefusedDirectory[] = $state([]);
+  let permissionsSkipped = $state(0);
 
   // --- Orphan sweep state ---
   let orphans: CertExportOrphan[] = $state([]);
@@ -179,6 +194,8 @@
     reapplying = true;
     reapplyMsg = '';
     reapplyOk = false;
+    refusedDirectories = [];
+    permissionsSkipped = 0;
     const res = await api.reapplyCertExport();
     if (res.error) {
       reapplyMsg = res.error.message || 'Re-export failed';
@@ -189,10 +206,13 @@
         reapplyOk = false;
       } else {
         const parts: string[] = [`${res.data.exported} exported`];
+        if (res.data.permissions_skipped > 0) parts.push(`${res.data.permissions_skipped} with permissions not applied`);
         if (res.data.skipped > 0) parts.push(`${res.data.skipped} skipped (no ACL)`);
         if (res.data.failed > 0) parts.push(`${res.data.failed} failed`);
         reapplyMsg = parts.join(', ');
-        reapplyOk = res.data.failed === 0;
+        reapplyOk = res.data.failed === 0 && res.data.permissions_skipped === 0;
+        refusedDirectories = res.data.refused_directories;
+        permissionsSkipped = res.data.permissions_skipped;
       }
     }
     reapplying = false;
@@ -204,6 +224,15 @@
     if (n === null) return '';
     return `0o${n.toString(8).padStart(3, '0')}`;
   }
+
+  function octalDefault(field: string): string | null {
+    const mode = settingsNumberDefault(schema, field);
+    return mode === null ? null : mode.toString(8).padStart(3, '0');
+  }
+
+  // The modes a new install writes, as the schema publishes them.
+  const fileModeDefault = $derived(octalDefault('cert_export_file_mode'));
+  const dirModeDefault = $derived(octalDefault('cert_export_dir_mode'));
 
   // Read while the section is open, and refresh the ACL list every 30s
   // then, so two admins editing the same settings page do not drift. A
@@ -328,7 +357,7 @@
         <div class="settings-form-row">
           <div class="settings-field-head">
             <label for="cert-export-file-mode">
-              File mode (octal) <strong>{maskedMode(settingsForm.cert_export_file_mode) || '0o640'}</strong>
+              File mode (octal) <strong>{maskedMode(settingsForm.cert_export_file_mode)}</strong>
             </label>
             <ScopeBadge field="cert_export_file_mode" />
           </div>
@@ -336,13 +365,14 @@
             id="cert-export-file-mode"
             type="text"
             bind:value={settingsForm.cert_export_file_mode}
-            placeholder="640"
+            placeholder={fileModeDefault}
             autocomplete="off"
           />
           {#if fileModeErr}<span class="field-error" role="alert">{fileModeErr}</span>{/if}
           <span class="hint">
-            Applied to every <code>.pem</code> file. Default
-            <code>640</code> (owner rw, group r, world nothing).
+            Applied to every <code>.pem</code> file.
+            {#if fileModeDefault !== null}Default <code>{fileModeDefault}</code>.{/if}
+            <code>640</code> is owner rw, group r, world nothing;
             <code>600</code> if no group reader is needed.
           </span>
         </div>
@@ -350,7 +380,7 @@
         <div class="settings-form-row">
           <div class="settings-field-head">
             <label for="cert-export-dir-mode">
-              Directory mode (octal) <strong>{maskedMode(settingsForm.cert_export_dir_mode) || '0o750'}</strong>
+              Directory mode (octal) <strong>{maskedMode(settingsForm.cert_export_dir_mode)}</strong>
             </label>
             <ScopeBadge field="cert_export_dir_mode" />
           </div>
@@ -358,13 +388,18 @@
             id="cert-export-dir-mode"
             type="text"
             bind:value={settingsForm.cert_export_dir_mode}
-            placeholder="750"
+            placeholder={dirModeDefault}
             autocomplete="off"
           />
           {#if dirModeErr}<span class="field-error" role="alert">{dirModeErr}</span>{/if}
           <span class="hint">
             Applied to the root export directory and every
-            per-hostname subdirectory. Default <code>750</code>.
+            per-hostname subdirectory.{#if dirModeDefault !== null} Default <code>{dirModeDefault}</code>.{/if}
+            When an ACL pattern names a UID or GID other than the
+            ones above, the root also gets search for others
+            (<code>o+x</code>, never <code>o+r</code>) so that
+            pattern's readers can reach their own directory without
+            listing the root.
           </span>
         </div>
       </div>
@@ -518,6 +553,47 @@
             Honours the currently-persisted settings - save first if
             you just changed them.
           </span>
+          {#if permissionsSkipped > 0}
+            <p class="settings-hint" role="note">
+              {permissionsSkipped} exported
+              {permissionsSkipped === 1 ? 'certificate keeps' : 'certificates keep'}
+              an owner, a group or ACLs other than the settings say: a
+              chown was refused (the shipped unit grants no
+              <code>CAP_CHOWN</code>), or the export directory is on a
+              network filesystem whose ACLs Lorica cannot remove. The
+              log names each one.
+            </p>
+          {/if}
+          {#if refusedDirectories.length > 0}
+            <div class="settings-warning refused-directories" role="note">
+              <p>
+                <strong>Not exported:</strong> these per-host directories
+                belong to an account other than Lorica or the reader their
+                pattern names, so Lorica does not write a key into them.
+                Remove each one, or chown it to Lorica's user or to that
+                reader, then re-export. A directory a former reader still
+                owns from before 1.11.2 lands here after an upgrade: see
+                the upgrade note of T9 in
+                <code>docs/security/cert-export-threat-model.md</code>.
+              </p>
+              <table class="settings-table">
+                <thead>
+                  <tr>
+                    <th>Directory</th>
+                    <th>Owner UID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each refusedDirectories as refused (refused.directory)}
+                    <tr>
+                      <td><code>{refused.directory}</code></td>
+                      <td>{refused.owner_uid}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
         </div>
       {/if}
 
@@ -669,6 +745,12 @@
     flex-wrap: wrap;
     gap: 0.75rem;
     margin-bottom: 0.25rem;
+  }
+  .refused-directories {
+    margin-top: 0.75rem;
+  }
+  .refused-directories p {
+    margin: 0 0 0.5rem;
   }
   .orphans-actions {
     display: flex;

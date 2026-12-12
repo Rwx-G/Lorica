@@ -51,6 +51,10 @@ pub struct CertificateResponse {
     /// Global DNS provider ID for DNS-01 renewals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acme_dns_provider_id: Option<String>,
+    /// The contact address of the ACME account the certificate's orders
+    /// use, renewals included; absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_contact_email: Option<String>,
     /// The leaf's subject as issued, an RFC 4514 string, RDNs last to first
     /// as the RFC writes them; empty when the stored PEM cannot be read.
     pub subject: String,
@@ -60,6 +64,34 @@ pub struct CertificateResponse {
     /// The AD CS fields, `null` for every other source.
     #[serde(flatten)]
     pub adcs: AdcsCertificateFields,
+    /// The last renewal attempt this node recorded, on the list read;
+    /// absent when none is recorded, and on the answers of writes. A
+    /// failure is returned only while the certificate still serves the
+    /// leaf it was made on (`ConfigStore::list_certificate_renewals`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_renewal: Option<LastRenewal>,
+}
+
+/// A certificate's last renewal attempt, as the certificate views show
+/// it ([`lorica_config::models::CertificateRenewal`]).
+#[derive(Debug, Serialize)]
+pub struct LastRenewal {
+    /// RFC 3339 instant the attempt ended.
+    pub attempted_at: String,
+    /// What it came to.
+    pub outcome: lorica_config::models::RenewalOutcome,
+    /// For a failure, the closed word of what failed.
+    pub error_class: Option<String>,
+}
+
+impl From<lorica_config::models::CertificateRenewal> for LastRenewal {
+    fn from(renewal: lorica_config::models::CertificateRenewal) -> LastRenewal {
+        LastRenewal {
+            attempted_at: renewal.attempted_at.to_rfc3339(),
+            outcome: renewal.outcome,
+            error_class: renewal.error_class,
+        }
+    }
 }
 
 /// The `adcs_*` columns of a certificate as every certificate view
@@ -121,6 +153,9 @@ pub struct UpdateCertificateRequest {
     pub acme_dns_provider_id: Option<String>,
     /// Toggle auto-renewal for this cert.
     pub acme_auto_renew: Option<bool>,
+    /// New ACME account contact for the certificate's renewals; an
+    /// empty string removes it. ACME certificates only.
+    pub acme_contact_email: Option<String>,
 }
 
 /// Detailed certificate view returned by `GET /api/v1/certificates/:id`,
@@ -161,6 +196,10 @@ pub struct CertificateDetailResponse {
     /// without one an automated DNS-01 certificate cannot renew.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acme_dns_provider_id: Option<String>,
+    /// The contact address of the ACME account the certificate's orders
+    /// use, renewals included; absent when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acme_contact_email: Option<String>,
     /// The leaf's subject as issued, an RFC 4514 string, RDNs last to first
     /// as the RFC writes them; empty when the stored PEM cannot be read.
     pub subject: String,
@@ -169,6 +208,9 @@ pub struct CertificateDetailResponse {
     /// The AD CS fields, `null` for every other source.
     #[serde(flatten)]
     pub adcs: AdcsCertificateFields,
+    /// The last renewal attempt this node recorded; absent when none is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_renewal: Option<LastRenewal>,
 }
 
 pub(crate) fn cert_to_response(c: &lorica_config::models::Certificate) -> CertificateResponse {
@@ -187,9 +229,11 @@ pub(crate) fn cert_to_response(c: &lorica_config::models::Certificate) -> Certif
         created_at: c.created_at.to_rfc3339(),
         acme_method: c.acme_method.clone(),
         acme_dns_provider_id: c.acme_dns_provider_id.clone(),
+        acme_contact_email: c.acme_contact_email.clone(),
         subject: leaf.subject,
         source: c.source(),
         adcs: AdcsCertificateFields::of(c),
+        last_renewal: None,
     }
 }
 
@@ -560,18 +604,28 @@ fn compute_fingerprint_from_pem(cert_pem: &str) -> String {
     hex
 }
 
-/// GET /api/v1/certificates - list every stored certificate (without PEM bodies).
+/// GET /api/v1/certificates - list every stored certificate (without PEM
+/// bodies), each with its last renewal attempt when one is recorded.
 pub async fn list_certificates(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let certs = db_blocking(&state.store, move |store| {
-        store.list_certificates_without_private_keys()
+    let (certs, mut renewals) = db_blocking(&state.store, move |store| {
+        Ok::<_, ApiError>((
+            store.list_certificates_without_private_keys()?,
+            store.list_certificate_renewals()?,
+        ))
     })
     .await?;
     // A certificate not seen yet is parsed for its leaf view: CPU work,
     // kept off the async workers.
     let responses: Vec<CertificateResponse> = tokio::task::spawn_blocking(move || {
-        let responses: Vec<CertificateResponse> = certs.iter().map(cert_to_response).collect();
+        let responses: Vec<CertificateResponse> = certs
+            .iter()
+            .map(|cert| CertificateResponse {
+                last_renewal: renewals.remove(&cert.id).map(LastRenewal::from),
+                ..cert_to_response(cert)
+            })
+            .collect();
         let live: HashSet<[u8; 32]> = certs
             .iter()
             .map(|cert| pem_digest(&cert.cert_pem))
@@ -584,6 +638,16 @@ pub async fn list_certificates(
     Ok(json_data(serde_json::json!({ "certificates": responses })))
 }
 
+/// A certificate's `domain` as a write sets it, held to the shared rule
+/// ([`lorica_config::validation::certificate::validate_certificate_domain`]):
+/// it names the certificate's directory in the export zone, whose ACL is
+/// matched on it. A stored row is never refused for the domain it keeps,
+/// since only a write that sets one calls this.
+fn certificate_domain(raw: &str) -> Result<String, ApiError> {
+    lorica_config::validation::certificate::validate_certificate_domain(raw)
+        .map_err(ApiError::BadRequest)
+}
+
 /// POST /api/v1/certificates - upload a PEM cert + key. Metadata is parsed from the cert.
 pub async fn create_certificate(
     connect_info: crate::audit::ClientConnectInfo,
@@ -592,10 +656,7 @@ pub async fn create_certificate(
     Extension(session): Extension<Session>,
     Json(mut body): Json<CreateCertificateRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    body.domain = body.domain.trim().to_string();
-    if body.domain.is_empty() {
-        return Err(ApiError::BadRequest("domain is required".into()));
-    }
+    body.domain = certificate_domain(&body.domain)?;
     if body.cert_pem.is_empty() || body.key_pem.is_empty() {
         return Err(ApiError::BadRequest(
             "cert_pem and key_pem are required".into(),
@@ -626,6 +687,7 @@ pub async fn create_certificate(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -660,12 +722,13 @@ pub async fn create_certificate(
     Ok(json_data_with_status(StatusCode::CREATED, response))
 }
 
-/// GET /api/v1/certificates/:id - return cert details, PEM body, and associated routes.
+/// GET /api/v1/certificates/:id - return cert details, PEM body,
+/// associated routes, and the last renewal attempt when one is recorded.
 pub async fn get_certificate(
     Extension(state): Extension<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let (cert, associated_routes) = db_blocking(&state.store, move |store| {
+    let (cert, associated_routes, last_renewal) = db_blocking(&state.store, move |store| {
         let cert = store
             .get_certificate(&id)?
             .ok_or_else(|| ApiError::NotFound(format!("certificate {id}")))?;
@@ -677,7 +740,8 @@ pub async fn get_certificate(
             .filter(|r| r.certificate_id.as_deref() == Some(&id))
             .map(|r| r.id.clone())
             .collect();
-        Ok::<_, ApiError>((cert, associated_routes))
+        let last_renewal = store.get_certificate_renewal(&id)?;
+        Ok::<_, ApiError>((cert, associated_routes, last_renewal))
     })
     .await?;
 
@@ -698,9 +762,11 @@ pub async fn get_certificate(
         associated_routes,
         acme_method: cert.acme_method.clone(),
         acme_dns_provider_id: cert.acme_dns_provider_id.clone(),
+        acme_contact_email: cert.acme_contact_email.clone(),
         subject: leaf.subject,
         source: cert.source(),
         adcs: AdcsCertificateFields::of(&cert),
+        last_renewal: last_renewal.map(LastRenewal::from),
     };
 
     Ok(json_data(response))
@@ -734,11 +800,12 @@ pub async fn update_certificate(
     // The served pair changes: the bot cookie secret rotates, the export
     // zone and the followers holding the key receive the new one.
     let replaces_pair: bool = body.cert_pem.is_some() || body.key_pem.is_some();
-    let domain = match body.domain.as_deref().map(str::trim) {
-        Some("") => return Err(ApiError::BadRequest("domain must not be empty".into())),
-        Some(domain) => Some(domain.to_string()),
-        None => None,
-    };
+    let domain: Option<String> = body.domain.as_deref().map(|raw| raw.trim().to_string());
+    let acme_contact_email: Option<Option<String>> = body
+        .acme_contact_email
+        .as_deref()
+        .map(|raw| crate::acme::acme_contact(Some(raw), "acme_contact_email"))
+        .transpose()?;
     let updated = db_blocking(&state.store, move |store| {
         let mut cert = store
             .get_certificate(&id)?
@@ -749,7 +816,9 @@ pub async fn update_certificate(
         let before_cert = cert.clone();
 
         if let Some(domain) = domain {
-            cert.domain = domain;
+            if domain != cert.domain {
+                cert.domain = certificate_domain(&domain)?;
+            }
         }
         // If either PEM is being replaced, re-validate the full bundle
         // (existing field + incoming field) so an UPDATE that touches
@@ -773,10 +842,17 @@ pub async fn update_certificate(
             cert.key_pem = key_pem;
         }
         let touches_acme = body.acme_method.is_some() || body.acme_dns_provider_id.is_some();
-        if touches_acme && cert.source() != CertificateSource::Acme {
+        if (touches_acme || acme_contact_email.is_some())
+            && cert.source() != CertificateSource::Acme
+        {
             return Err(ApiError::BadRequest(
-                "acme_method and acme_dns_provider_id apply to ACME certificates only".into(),
+                "acme_method, acme_dns_provider_id and acme_contact_email apply to ACME \
+                 certificates only"
+                    .into(),
             ));
+        }
+        if let Some(contact) = acme_contact_email {
+            cert.acme_contact_email = contact;
         }
         if let Some(method) = body.acme_method {
             cert.acme_method = if method.is_empty() {
@@ -800,6 +876,13 @@ pub async fn update_certificate(
         }
 
         store.update_certificate(&cert)?;
+        // The last attempt described the leaf just replaced; a failure
+        // on a certificate no longer auto-renewed is retried by nothing.
+        if replaces_pair {
+            store.forget_certificate_renewal(&cert.id)?;
+        } else if before_cert.acme_auto_renew && !cert.acme_auto_renew {
+            store.forget_failed_certificate_renewals(&[cert.id.as_str()])?;
+        }
         let export_snapshot = if replaces_pair {
             crate::cert_export::snapshot_export_inputs(&*store)
         } else {
@@ -958,10 +1041,7 @@ pub async fn generate_self_signed(
     Extension(session): Extension<Session>,
     Json(mut body): Json<GenerateSelfSignedRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    body.domain = body.domain.trim().to_string();
-    if body.domain.is_empty() {
-        return Err(ApiError::BadRequest("domain is required".into()));
-    }
+    body.domain = certificate_domain(&body.domain)?;
 
     let mut params = rcgen::CertificateParams::new(vec![body.domain.clone()])
         .map_err(|e| ApiError::Internal(format!("failed to create cert params: {e}")))?;
@@ -1000,6 +1080,7 @@ pub async fn generate_self_signed(
         adcs_template: None,
         adcs_template_oid: None,
         adcs_request_id: None,
+        acme_contact_email: None,
     };
 
     let (certificate, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -1363,6 +1444,7 @@ mod download_tests {
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         };
         refresh_derived_metadata(&mut row);
         let parsed = parse_cert_pem(&pem);

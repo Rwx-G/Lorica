@@ -386,8 +386,13 @@ pub(crate) async fn handle_telemetry_clear(
     if clear.access_logs {
         if let Some(writer) = log_store.writer() {
             if writer.flush().await.is_err() {
-                tracing::warn!(worker_id, "TelemetryClear: the access-log writer is gone");
-                let _ = inc.reply_error("the access-log writer is gone").await;
+                tracing::warn!(
+                    worker_id,
+                    "TelemetryClear: the log writer (access-log and WAF event rows) is gone"
+                );
+                let _ = inc
+                    .reply_error("the log writer (access-log and WAF event rows) is gone")
+                    .await;
                 return;
             }
         }

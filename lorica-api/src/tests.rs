@@ -68,7 +68,8 @@ pub(crate) async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: None,
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
@@ -923,6 +924,138 @@ async fn test_viewer_can_read_but_not_mutate() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+/// L-8, decided as intended: a Viewer reads the notification channels
+/// and the cert export ACLs (every GET is Viewer, `authorize.rs`), with
+/// every channel secret masked, and writes neither. The secrets are
+/// planted values asserted absent from the whole body, so the test does
+/// not restate which fields the mask covers.
+#[tokio::test]
+async fn test_viewer_reads_notification_channels_and_export_acls_without_secrets() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let smtp_secret = "planted-smtp-secret-1";
+    let url_secret = "planted-url-token-2";
+    let header_secret = "planted-auth-header-3";
+    let channels = [
+        serde_json::json!({
+            "channel": "email",
+            "config": serde_json::json!({
+                "smtp_host": "mail.example.com",
+                "smtp_username": "lorica",
+                "smtp_password": smtp_secret,
+                "from_address": "lorica@example.com",
+                "to_address": "ops@example.com",
+            })
+            .to_string(),
+            "alert_types": ["backend_down"],
+        }),
+        serde_json::json!({
+            "channel": "webhook",
+            "config": serde_json::json!({
+                "url": format!("https://hooks.example.com/{url_secret}"),
+                "auth_header": format!("Bearer {header_secret}"),
+            })
+            .to_string(),
+            "alert_types": ["backend_down"],
+        }),
+    ];
+    for channel in channels {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/notifications",
+            &admin,
+            Some(channel),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let resp = send(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "POST",
+        "/api/v1/cert-export/acls",
+        &admin,
+        Some(serde_json::json!({ "hostname_pattern": "*.prod.example.com", "allowed_gid": 4100 })),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let viewer = create_user_and_login(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "viewer-l8",
+        lorica_config::models::Role::Viewer,
+    )
+    .await;
+    let get = |uri: &'static str| {
+        send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "GET",
+            uri,
+            &viewer,
+            None,
+        )
+    };
+
+    let resp = get("/api/v1/notifications").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    let channels = body["data"]["notifications"].as_array().expect("channels");
+    assert_eq!(channels.len(), 2, "the viewer sees every channel");
+    let text = body.to_string();
+    for secret in [smtp_secret, url_secret, header_secret] {
+        assert!(!text.contains(secret), "{secret} reached a viewer: {text}");
+    }
+    assert!(
+        text.contains("mail.example.com"),
+        "the metadata is readable"
+    );
+
+    let resp = get("/api/v1/cert-export/acls").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["data"]["acls"][0]["hostname_pattern"],
+        "*.prod.example.com"
+    );
+    assert_eq!(
+        get("/api/v1/cert-export/orphans").await.status(),
+        StatusCode::OK
+    );
+
+    for (method, uri, payload) in [
+        (
+            "POST",
+            "/api/v1/notifications",
+            serde_json::json!({ "channel": "webhook", "config": "{}", "alert_types": [] }),
+        ),
+        (
+            "POST",
+            "/api/v1/cert-export/acls",
+            serde_json::json!({ "hostname_pattern": "*.viewer.example.com" }),
+        ),
+    ] {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            method,
+            uri,
+            &viewer,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
 }
 
 #[tokio::test]
@@ -1996,12 +2129,17 @@ async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
     };
     let (status, _) = put(&manual_id, serde_json::json!({"domain": "   "})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = put(&manual_id, serde_json::json!({"acme_method": "http01"})).await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "ACME settings on a manual cert"
-    );
+    for acme_setting in [
+        serde_json::json!({"acme_method": "http01"}),
+        serde_json::json!({"acme_contact_email": "admin@example.com"}),
+    ] {
+        let (status, _) = put(&manual_id, acme_setting.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "ACME settings on a manual cert: {acme_setting}"
+        );
+    }
 
     let acme_id = {
         let store = state.store.lock().await;
@@ -2041,6 +2179,30 @@ async fn test_certificate_update_validates_and_rotates_only_on_a_new_pair() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+
+    // The ACME contact is one address, shown back, and cleared by "".
+    let (status, _) = put(
+        &acme_id,
+        serde_json::json!({"acme_contact_email": "a@example.com,b@example.com"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "two addresses");
+    let (status, updated) = put(
+        &acme_id,
+        serde_json::json!({"acme_contact_email": " admin@example.com "}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["acme_contact_email"], "admin@example.com");
+    let (status, updated) = put(&acme_id, serde_json::json!({"acme_auto_renew": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updated["data"]["acme_contact_email"], "admin@example.com",
+        "a request without the field keeps it"
+    );
+    let (status, updated) = put(&acme_id, serde_json::json!({"acme_contact_email": ""})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(updated["data"].get("acme_contact_email").is_none());
 
     let secret = |state: &AppState| {
         let store = Arc::clone(&state.store);
@@ -2689,6 +2851,251 @@ created_at = "2025-01-01T00:00:00Z"
 }
 
 // ---- Self-signed certificate generation test ----
+
+/// A failed renewal stops showing once it no longer describes the
+/// certificate: made on a leaf the certificate no longer serves, whatever
+/// replaced it and whatever its `notBefore`, after the PEM is replaced,
+/// after auto-renew is turned off.
+#[tokio::test]
+async fn a_failed_renewal_stops_showing_once_superseded() {
+    use lorica_config::models::{CertificateRenewal, RenewalOutcome};
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": "renewal.example.com" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let cert_pem = {
+        let store = state.store.lock().await;
+        let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+        cert.acme_auto_renew = true;
+        store.update_certificate(&cert).expect("test setup");
+        cert.cert_pem
+    };
+    // Another leaf landing on the row without going through a write
+    // that forgets the record: an import, or a renewal under 1.11.1.
+    // Its `notBefore` is backdated before the failure, as Let's Encrypt
+    // backdates it.
+    let replace_leaf = |fingerprint: &'static str| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            let store = state.store.lock().await;
+            let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+            cert.fingerprint = fingerprint.to_string();
+            cert.not_before = chrono::Utc::now() - chrono::TimeDelta::hours(1);
+            store.update_certificate(&cert).expect("test setup");
+        }
+    };
+    let fail_at = |attempted_at: chrono::DateTime<chrono::Utc>| {
+        let state = state.clone();
+        let id = id.clone();
+        async move {
+            state
+                .store
+                .lock()
+                .await
+                .record_certificate_renewal(&CertificateRenewal {
+                    certificate_id: id,
+                    attempted_at,
+                    outcome: RenewalOutcome::Failed,
+                    error_class: Some("order".into()),
+                })
+                .expect("test setup: recorded");
+        }
+    };
+    let shown = |state: AppState, admin: String, id: String| {
+        let (sessions, limiter) = (sessions.clone(), limiter.clone());
+        async move {
+            let response = send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/certificates",
+                &admin,
+                None,
+            )
+            .await;
+            let body = body_json(response).await;
+            body["data"]["certificates"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .find(|cert| cert["id"] == id.as_str())
+                .expect("listed")["last_renewal"]
+                .clone()
+        }
+    };
+
+    fail_at(chrono::Utc::now()).await;
+    assert_eq!(
+        shown(state.clone(), admin.clone(), id.clone()).await["outcome"],
+        "failed"
+    );
+    replace_leaf("next-leaf").await;
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "a failure on a leaf since replaced"
+    );
+    fail_at(chrono::Utc::now()).await;
+    assert_eq!(
+        shown(state.clone(), admin.clone(), id.clone()).await["outcome"],
+        "failed",
+        "a failure on the leaf in service"
+    );
+
+    let uri = format!("/api/v1/certificates/{id}");
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "acme_auto_renew": false })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "auto-renew turned off"
+    );
+
+    fail_at(chrono::Utc::now()).await;
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "cert_pem": cert_pem })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        shown(state.clone(), admin.clone(), id.clone())
+            .await
+            .is_null(),
+        "the PEM replaced"
+    );
+}
+
+/// A domain outside the hostname charset is refused by every write that
+/// sets one (it names the certificate's export directory, whose ACL is
+/// matched on it), while a row stored before the rule keeps its domain
+/// through an update that does not change it.
+#[tokio::test]
+async fn a_certificate_domain_outside_the_hostname_charset_is_refused() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let refused = "victim.example!";
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": refused })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "self-signed");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates",
+        &admin,
+        Some(serde_json::json!({ "domain": refused, "cert_pem": "x", "key_pem": "y" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "upload");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "POST",
+        "/api/v1/certificates/self-signed",
+        &admin,
+        Some(serde_json::json!({ "domain": "legacy.example.com" })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("an id")
+        .to_string();
+    let uri = format!("/api/v1/certificates/{id}");
+
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "domain": refused })),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "a changed domain"
+    );
+
+    let legacy = "legacy_name.example.com";
+    {
+        let store = state.store.lock().await;
+        let mut cert = store.get_certificate(&id).expect("reads").expect("stored");
+        cert.domain = legacy.into();
+        store
+            .update_certificate(&cert)
+            .expect("test setup: a row from before the rule");
+    }
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "PUT",
+        &uri,
+        &admin,
+        Some(serde_json::json!({ "domain": legacy })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the domain it keeps");
+    let response = send(
+        &state,
+        &sessions,
+        &limiter,
+        "GET",
+        "/api/v1/certificates",
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "the list reads the row");
+}
 
 #[tokio::test]
 async fn test_generate_self_signed_certificate() {
@@ -4469,7 +4876,7 @@ async fn test_notification_crud() {
     let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
     let body = serde_json::json!({
         "channel": "email",
-        "config": "{\"smtp_host\": \"mail.example.com\"}",
+        "config": "{\"smtp_host\": \"mail.example.com\", \"from_address\": \"lorica@example.com\", \"to_address\": \"ops@example.com\"}",
         "alert_types": ["backend_down", "cert_expiring"]
     });
 
@@ -4523,7 +4930,7 @@ async fn test_notification_crud() {
         "channel": "webhook",
         "enabled": false,
         "config": "{\"url\": \"https://hooks.example.com\"}",
-        "alert_types": ["health_change"]
+        "alert_types": ["backend_down"]
     });
 
     let req = Request::builder()
@@ -5677,6 +6084,149 @@ async fn test_a_header_name_with_surrounding_whitespace_is_refused_on_every_writ
     );
 }
 
+/// `PUT /api/v1/settings` carrying `names` as the custom presets, each
+/// with one header: its status and message.
+async fn put_presets(
+    state: &AppState,
+    sessions: &SessionStore,
+    limiter: &RateLimiter,
+    cookie: &str,
+    names: &[&str],
+) -> (StatusCode, String) {
+    let presets: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| serde_json::json!({ "name": name, "headers": { "X-Frame-Options": "DENY" } }))
+        .collect();
+    let response = send(
+        state,
+        sessions,
+        limiter,
+        "PUT",
+        "/api/v1/settings",
+        cookie,
+        Some(serde_json::json!({ "custom_security_presets": presets })),
+    )
+    .await;
+    let status = response.status();
+    let answer = body_json(response).await;
+    let message = answer["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    (status, message)
+}
+
+/// A route names its preset, so two custom presets of one name are
+/// refused naming it, compared as written as the dashboard compares
+/// them; the server used to store the list as sent.
+#[tokio::test]
+async fn two_custom_presets_of_one_name_are_refused_naming_it() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let (status, message) =
+        put_presets(&state, &sessions, &limiter, &admin, &["api", "web", "api"]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+    assert!(
+        message.contains("custom_security_presets[api]"),
+        "{message}"
+    );
+    let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &["api", "API"]).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+}
+
+/// A list saved before the name rules (1.11.2) keeps saving: what it
+/// holds is not refused, a bad name or a twin a write adds is.
+#[tokio::test]
+async fn a_preset_list_saved_before_the_name_rules_keeps_taking_edits() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.custom_security_presets = ["my preset", "dup", "dup"]
+            .iter()
+            .map(|name| lorica_config::models::SecurityHeaderPreset {
+                name: (*name).to_string(),
+                headers: std::collections::HashMap::new(),
+            })
+            .collect();
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: a list from before the rules");
+    }
+    let kept = ["my preset", "dup", "dup", "added"];
+    let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &kept).await;
+    assert_eq!(status, StatusCode::OK, "{message}");
+    for (added, named) in [("other preset", "other preset"), ("dup", "dup")] {
+        let mut names = kept.to_vec();
+        names.push(added);
+        let (status, message) = put_presets(&state, &sessions, &limiter, &admin, &names).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{added}: {message}");
+        assert!(
+            message.contains(&format!("custom_security_presets[{named}]")),
+            "{message}"
+        );
+    }
+}
+
+/// A webhook's auth header saved before its rule (1.11.2) is not
+/// refused for itself: an update sending it back masked, as the
+/// dashboard does, or as stored goes through; one setting another
+/// header the rule refuses is a 400.
+#[tokio::test]
+async fn a_webhook_auth_header_saved_before_its_rule_takes_other_edits() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let url = "https://hooks.example.com/alerts";
+    let stored_header = "Bearer a\rb";
+    let id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: id.clone(),
+                channel: lorica_config::models::NotificationChannel::Webhook,
+                enabled: true,
+                config: serde_json::json!({ "url": url, "auth_header": stored_header }).to_string(),
+                alert_types: vec!["backend_down".to_string()],
+            })
+            .expect("test setup: a channel from before the rule");
+    }
+    let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
+    for (auth_header, expected) in [
+        (masked, StatusCode::OK),
+        (stored_header, StatusCode::OK),
+        ("Bearer c\rd", StatusCode::BAD_REQUEST),
+    ] {
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "PUT",
+            &format!("/api/v1/notifications/{id}"),
+            &admin,
+            Some(serde_json::json!({
+                "channel": "webhook",
+                "enabled": false,
+                "config": serde_json::json!({ "url": url, "auth_header": auth_header })
+                    .to_string(),
+                "alert_types": ["backend_down"],
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "{auth_header:?}");
+    }
+    let stored = state
+        .store
+        .lock()
+        .await
+        .get_notification_config(&id)
+        .expect("reads")
+        .expect("stored");
+    assert!(!stored.enabled, "the edit landed");
+    assert!(stored.config.contains("Bearer a\\rb"), "the header kept");
+}
+
 // ---- Settings Validation Error Tests ----
 
 #[tokio::test]
@@ -5869,31 +6419,21 @@ async fn test_test_notification_email_missing_smtp_host_returns_400() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
-    // Create a notification without smtp_host
-    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
-    let body = serde_json::json!({
-        "channel": "email",
-        "config": r#"{"recipient":"test@test.com"}"#,
-        "alert_types": ["cert_expiry"]
-    });
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/notifications")
-        .header("Content-Type", "application/json")
-        .header("Cookie", &cookie)
-        .body(Body::from(
-            serde_json::to_string(&body).expect("test setup"),
-        ))
-        .expect("test setup");
-
-    let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let resp_body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("test setup");
-    let json: serde_json::Value = serde_json::from_slice(&resp_body).expect("test setup");
-    let notif_id = json["data"]["id"].as_str().expect("test setup").to_string();
+    // A row stored before channel configs were validated at save: the
+    // API now refuses to create it, so it is seeded through the store.
+    let notif_id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: notif_id.clone(),
+                channel: lorica_config::models::NotificationChannel::Email,
+                enabled: true,
+                config: r#"{"recipient":"test@test.com"}"#.to_string(),
+                alert_types: vec!["cert_expiring".to_string()],
+            })
+            .expect("test setup");
+    }
 
     // Test it - should fail
     let router = app(state, session_store, rate_limiter);
@@ -5913,30 +6453,21 @@ async fn test_test_notification_webhook_missing_url_returns_400() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
-    let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
-    let body = serde_json::json!({
-        "channel": "webhook",
-        "config": r#"{"method":"POST"}"#,
-        "alert_types": ["backend_down"]
-    });
-
-    let req = Request::builder()
-        .method("POST")
-        .uri("/api/v1/notifications")
-        .header("Content-Type", "application/json")
-        .header("Cookie", &cookie)
-        .body(Body::from(
-            serde_json::to_string(&body).expect("test setup"),
-        ))
-        .expect("test setup");
-
-    let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let resp_body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("test setup");
-    let json: serde_json::Value = serde_json::from_slice(&resp_body).expect("test setup");
-    let notif_id = json["data"]["id"].as_str().expect("test setup").to_string();
+    // A row stored before channel configs were validated at save: the
+    // API now refuses to create it, so it is seeded through the store.
+    let notif_id = lorica_config::store::new_id();
+    {
+        let store = state.store.lock().await;
+        store
+            .create_notification_config(&lorica_config::models::NotificationConfig {
+                id: notif_id.clone(),
+                channel: lorica_config::models::NotificationChannel::Webhook,
+                enabled: true,
+                config: r#"{"method":"POST"}"#.to_string(),
+                alert_types: vec!["backend_down".to_string()],
+            })
+            .expect("test setup");
+    }
 
     let router = app(state, session_store, rate_limiter);
     let req = Request::builder()
@@ -6323,7 +6854,8 @@ async fn test_state_with_waf() -> (AppState, SessionStore, RateLimiter) {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: None,
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
@@ -6383,7 +6915,8 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
         mcp_invocations: Arc::new(crate::automation::InvocationLimiter::new()),
         renewals: Arc::new(crate::acme::RenewalLedger::new()),
         automation_writes: crate::middleware::rate_limit::RateLimiter::new(),
-        adcs: crate::adcs::AdcsRuntime::new(None),
+        alerts: None,
+        adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
     };
     let session_store = SessionStore::new(store).await;
@@ -8232,9 +8765,9 @@ async fn test_settings_schema_endpoint_shape() {
     assert_eq!(schema["header_timeout_s"]["max"], 3600);
     assert_eq!(schema["header_timeout_s"]["default"], 10);
 
-    // Min-only field: no `max` key (server enforces no ceiling).
+    // The ceiling the API enforces is the one the schema publishes.
     assert_eq!(schema["cert_warning_days"]["min"], 1);
-    assert!(schema["cert_warning_days"].get("max").is_none());
+    assert_eq!(schema["cert_warning_days"]["max"], 3650);
 
     // Enum sourced from the SpoofedFallback model (lowercase serde).
     assert_eq!(

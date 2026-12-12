@@ -11,6 +11,7 @@
   } from '../../lib/cert-usage';
   import { downloadPartRefusal } from '../../lib/adcs-issuance';
   import { CERTIFICATE_SOURCE_LABELS } from '../../lib/adcs.generated';
+  import { nextSort } from '../../lib/sort';
   import Icon from '../Icon.svelte';
   import SortHeader, { type SortDirection } from '../SortHeader.svelte';
 
@@ -68,12 +69,7 @@
   };
 
   function toggleSort(column: string) {
-    if (sortColumn === column) {
-      sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      sortColumn = column;
-      sortDirection = 'asc';
-    }
+    ({ column: sortColumn, direction: sortDirection } = nextSort(sortColumn, sortDirection, column));
   }
 
   const sortedCertificates = $derived.by(() => {

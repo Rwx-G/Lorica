@@ -1,14 +1,32 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
   import {
+    MAX_BODY_MB_MAX,
     ROUTE_DEFAULTS,
+    WAF_BODY_SCAN_MAX_BYTES,
     WAF_BODY_SCAN_MAX_MB,
+    WAF_BODY_SCAN_MIN_BYTES,
     WAF_BODY_SCAN_MIN_MB,
     numberInputText,
     validateWafBodyScanMb,
   } from '../../lib/route-form';
+  import {
+    BOT_CAPTCHA_ALPHABET_MAX,
+    BOT_CAPTCHA_ALPHABET_MIN,
+    BOT_COOKIE_TTL_MAX,
+    BOT_COOKIE_TTL_S_DEFAULT,
+    BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY,
+    BOT_POW_DIFFICULTY_MAX,
+    BOT_POW_DIFFICULTY_MIN,
+    GEOIP_COUNTRIES_MAX,
+    RATE_LIMIT_MAX,
+    ROUTE_FIELD_BOUNDS,
+    WAF_BODY_SCAN_MAX_BYTES_DEFAULT,
+  } from '../../lib/route-bounds.generated';
+  import { formatByteLimit } from '../../lib/format';
   import { api, type AiCrawlerTestResponse, type AiCrawlerStatEntry, type AiCrawlerVerificationKind } from '../../lib/api';
   import { verificationKindLabel } from '../../lib/ai-crawlers';
+  import { GEOIP_MODE_LABELS } from '../../lib/proxy-wording';
   import CountryPicker from '../CountryPicker.svelte';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
@@ -153,31 +171,36 @@
   }
   let rateLimitCapacityError = $state<string | null>(null);
   let rateLimitRefillError = $state<string | null>(null);
-  function checkRateLimitCapacity() { rateLimitCapacityError = rangeErr(form.rate_limit_capacity, 0, 1_000_000, 'value'); }
-  function checkRateLimitRefill() { rateLimitRefillError = rangeErr(form.rate_limit_refill_per_sec, 0, 1_000_000, 'value'); }
+  // A capacity of 0 is the form's "disabled"; the API takes 1 and up.
+  function checkRateLimitCapacity() { rateLimitCapacityError = rangeErr(form.rate_limit_capacity, 0, RATE_LIMIT_MAX, 'value'); }
+  function checkRateLimitRefill() { rateLimitRefillError = rangeErr(form.rate_limit_refill_per_sec, 0, RATE_LIMIT_MAX, 'value'); }
   let maxConnError = $state<string | null>(null);
   let slowlorisError = $state<string | null>(null);
   let maxBodyError = $state<string | null>(null);
   let autoBanThresholdError = $state<string | null>(null);
   let autoBanDurationError = $state<string | null>(null);
   let botCookieTtlError = $state<string | null>(null);
-  function checkMaxConn() { maxConnError = rangeErr(form.max_connections, 1, 1_000_000, 'value'); }
-  function checkSlowloris() { slowlorisError = rangeErr(form.slowloris_threshold_ms, 100, 600_000, 'value', true); }
+  const maxConnBound = ROUTE_FIELD_BOUNDS.max_connections;
+  const slowlorisBound = ROUTE_FIELD_BOUNDS.slowloris_threshold_ms;
+  const autoBanThresholdBound = ROUTE_FIELD_BOUNDS.auto_ban_threshold;
+  const autoBanDurationBound = ROUTE_FIELD_BOUNDS.auto_ban_duration_s;
+  function checkMaxConn() { maxConnError = rangeErr(form.max_connections, maxConnBound.min, maxConnBound.max, 'value'); }
+  function checkSlowloris() { slowlorisError = rangeErr(form.slowloris_threshold_ms, slowlorisBound.min, slowlorisBound.max, 'value', true); }
   function checkMaxBody() {
     const raw = form.max_body_mb.trim();
     if (raw === '') { maxBodyError = null; return; }
     const n = Number(raw);
-    if (!Number.isInteger(n) || n < 0 || n > 131_072) {
-      maxBodyError = 'value must be an integer in 0..131072 (0 = no limit)';
+    if (!Number.isInteger(n) || n < 0 || n > MAX_BODY_MB_MAX) {
+      maxBodyError = `value must be an integer in 0..${MAX_BODY_MB_MAX} (0 = no limit)`;
     } else {
       maxBodyError = null;
     }
   }
   let wafBodyScanError = $state<string | null>(null);
   function checkWafBodyScan() { wafBodyScanError = validateWafBodyScanMb(form.waf_body_scan_max_mb); }
-  function checkAutoBanThreshold() { autoBanThresholdError = rangeErr(form.auto_ban_threshold, 1, 10_000, 'value'); }
-  function checkAutoBanDuration() { autoBanDurationError = rangeErr(form.auto_ban_duration_s, 1, 31_536_000, 'value', true); }
-  function checkBotCookieTtl() { botCookieTtlError = rangeErr(form.bot_cookie_ttl_s, 1, 604_800, 'value', true); }
+  function checkAutoBanThreshold() { autoBanThresholdError = rangeErr(form.auto_ban_threshold, autoBanThresholdBound.min, autoBanThresholdBound.max, 'value'); }
+  function checkAutoBanDuration() { autoBanDurationError = rangeErr(form.auto_ban_duration_s, autoBanDurationBound.min, autoBanDurationBound.max, 'value', true); }
+  function checkBotCookieTtl() { botCookieTtlError = rangeErr(form.bot_cookie_ttl_s, 1, BOT_COOKIE_TTL_MAX, 'value', true); }
 </script>
 
 <div class="tab-content">
@@ -194,14 +217,14 @@
         <div class="form-group" class:modified={isModified('rate_limit_capacity')}>
           <label for="rate-limit-capacity">Capacity (burst tokens)</label>
           {#if isImported('rate_limit_capacity')}<span class="imported-badge">imported</span>{/if}
-          <input id="rate-limit-capacity" type="number" min="0" max="1000000" bind:value={() => form.rate_limit_capacity, (v) => { form.rate_limit_capacity = v ?? ''; }} placeholder="Disabled" onblur={checkRateLimitCapacity} oninput={checkRateLimitCapacity} />
+          <input id="rate-limit-capacity" type="number" min="0" max={RATE_LIMIT_MAX} bind:value={() => form.rate_limit_capacity, (v) => { form.rate_limit_capacity = v ?? ''; }} placeholder="Disabled" onblur={checkRateLimitCapacity} oninput={checkRateLimitCapacity} />
           {#if rateLimitCapacityError}<span class="field-error" role="alert">{rateLimitCapacityError}</span>{/if}
           <span class="hint">Burst size. 0 disables the rate limit entirely.</span>
         </div>
         <div class="form-group" class:modified={isModified('rate_limit_refill_per_sec')}>
           <label for="rate-limit-refill">Refill (tokens/s)</label>
           {#if isImported('rate_limit_refill_per_sec')}<span class="imported-badge">imported</span>{/if}
-          <input id="rate-limit-refill" type="number" min="0" max="1000000" bind:value={() => form.rate_limit_refill_per_sec, (v) => { form.rate_limit_refill_per_sec = v ?? ''; }} placeholder="0 = one-shot" onblur={checkRateLimitRefill} oninput={checkRateLimitRefill} />
+          <input id="rate-limit-refill" type="number" min="0" max={RATE_LIMIT_MAX} bind:value={() => form.rate_limit_refill_per_sec, (v) => { form.rate_limit_refill_per_sec = v ?? ''; }} placeholder="0 = one-shot" onblur={checkRateLimitRefill} oninput={checkRateLimitRefill} />
           {#if rateLimitRefillError}<span class="field-error" role="alert">{rateLimitRefillError}</span>{/if}
           <span class="hint">Steady-state rate. 0 = bucket drains and does not refill.</span>
         </div>
@@ -231,14 +254,14 @@
         <div class="form-group" class:modified={isModified('max_connections')}>
           <label for="max-connections">Max connections</label>
           {#if isImported('max_connections')}<span class="imported-badge">imported</span>{/if}
-          <input id="max-connections" type="number" min="1" max="1000000" bind:value={() => form.max_connections, (v) => { form.max_connections = numberInputText(v); }} placeholder="No limit" onblur={checkMaxConn} oninput={checkMaxConn} />
+          <input id="max-connections" type="number" min={maxConnBound.min} max={maxConnBound.max} bind:value={() => form.max_connections, (v) => { form.max_connections = numberInputText(v); }} placeholder="No limit" onblur={checkMaxConn} oninput={checkMaxConn} />
           {#if maxConnError}<span class="field-error" role="alert">{maxConnError}</span>{/if}
-          <span class="hint">Max concurrent connections for this route. Nginx: <code>limit_conn</code>.</span>
+          <span class="hint">Max concurrent connections for this route, counted per process: with workers, each worker allows this many, so the node allows up to the worker count times this value. Nginx: <code>limit_conn</code>.</span>
         </div>
         <div class="form-group" class:modified={isModified('slowloris_threshold_ms')}>
           <label for="slowloris-threshold">Slowloris threshold (ms)</label>
           {#if isImported('slowloris_threshold_ms')}<span class="imported-badge">imported</span>{/if}
-          <input id="slowloris-threshold" type="number" min="100" max="600000" bind:value={form.slowloris_threshold_ms} placeholder="5000" onblur={checkSlowloris} oninput={checkSlowloris} />
+          <input id="slowloris-threshold" type="number" min={slowlorisBound.min} max={slowlorisBound.max} bind:value={form.slowloris_threshold_ms} placeholder={String(ROUTE_DEFAULTS.slowloris_threshold_ms)} onblur={checkSlowloris} oninput={checkSlowloris} />
           {#if slowlorisError}<span class="field-error" role="alert">{slowlorisError}</span>{/if}
           <span class="hint">Abort a client that has not finished sending headers within this window.</span>
         </div>
@@ -258,7 +281,7 @@
       <div class="form-group" class:modified={isModified('max_body_mb')}>
         <label for="max-body">Max body (MB)</label>
         {#if isImported('max_body_mb')}<span class="imported-badge">imported</span>{/if}
-        <input id="max-body" type="number" min="0" max="131072" step="1" bind:value={() => form.max_body_mb, (v) => { form.max_body_mb = numberInputText(v); }} placeholder="No limit" onblur={checkMaxBody} oninput={checkMaxBody} />
+        <input id="max-body" type="number" min="0" max={MAX_BODY_MB_MAX} step="1" bind:value={() => form.max_body_mb, (v) => { form.max_body_mb = numberInputText(v); }} placeholder="No limit" onblur={checkMaxBody} oninput={checkMaxBody} />
         {#if maxBodyError}<span class="field-error" role="alert">{maxBodyError}</span>{/if}
         <span class="hint">0 or empty = no limit. Nginx equivalent: <code>client_max_body_size</code>.</span>
       </div>
@@ -287,14 +310,14 @@
         <div class="form-group" class:modified={isModified('auto_ban_threshold')}>
           <label for="auto-ban-threshold">Threshold (refusals per second)</label>
           {#if isImported('auto_ban_threshold')}<span class="imported-badge">imported</span>{/if}
-          <input id="auto-ban-threshold" type="number" min="1" max="10000" bind:value={() => form.auto_ban_threshold, (v) => { form.auto_ban_threshold = numberInputText(v); }} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
+          <input id="auto-ban-threshold" type="number" min={autoBanThresholdBound.min} max={autoBanThresholdBound.max} bind:value={() => form.auto_ban_threshold, (v) => { form.auto_ban_threshold = numberInputText(v); }} placeholder="Disabled" onblur={checkAutoBanThreshold} oninput={checkAutoBanThreshold} />
           {#if autoBanThresholdError}<span class="field-error" role="alert">{autoBanThresholdError}</span>{/if}
           <span class="hint">Bans a client refused by the rate limit faster than this, averaged over a minute. Empty or 0 = auto-ban disabled.</span>
         </div>
         <div class="form-group" class:modified={isModified('auto_ban_duration_s')}>
           <label for="auto-ban-duration">Duration (s)</label>
           {#if isImported('auto_ban_duration_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="auto-ban-duration" type="number" min="1" max="31536000" bind:value={form.auto_ban_duration_s} placeholder="3600" onblur={checkAutoBanDuration} oninput={checkAutoBanDuration} />
+          <input id="auto-ban-duration" type="number" min={autoBanDurationBound.min} max={autoBanDurationBound.max} bind:value={form.auto_ban_duration_s} placeholder={String(ROUTE_DEFAULTS.auto_ban_duration_s)} onblur={checkAutoBanDuration} oninput={checkAutoBanDuration} />
           {#if autoBanDurationError}<span class="field-error" role="alert">{autoBanDurationError}</span>{/if}
           <span class="hint">Ban duration after the threshold is hit.</span>
         </div>
@@ -314,10 +337,10 @@
       <div class="form-group" class:modified={isModified('waf_body_scan_max_mb')}>
         <label for="waf-body-scan-max">Scan limit (MB)</label>
         {#if isImported('waf_body_scan_max_mb')}<span class="imported-badge">imported</span>{/if}
-        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={() => form.waf_body_scan_max_mb, (v) => { form.waf_body_scan_max_mb = numberInputText(v); }} placeholder="1 (default)" onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
+        <input id="waf-body-scan-max" type="number" min={WAF_BODY_SCAN_MIN_MB} max={WAF_BODY_SCAN_MAX_MB} step="any" bind:value={() => form.waf_body_scan_max_mb, (v) => { form.waf_body_scan_max_mb = numberInputText(v); }} placeholder={`${WAF_BODY_SCAN_MAX_BYTES_DEFAULT / (1024 * 1024)} (default)`} onblur={checkWafBodyScan} oninput={checkWafBodyScan} />
         {#if wafBodyScanError}<span class="field-error" role="alert">{wafBodyScanError}</span>{/if}
         <span class="hint">
-          Empty = the 1 MB engine default. Accepted range 4 KiB to 64 MiB.
+          Empty = the {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES_DEFAULT)} engine default. Accepted range {formatByteLimit(WAF_BODY_SCAN_MIN_BYTES)} to {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES)}.
           Only bodies the WAF can parse are buffered, so the memory cost is
           this value times the concurrent requests on this route.
         </span>
@@ -338,8 +361,9 @@
         <label for="geoip-mode">Mode</label>
         {#if isImported('geoip_mode')}<span class="imported-badge">imported</span>{/if}
         <select id="geoip-mode" bind:value={form.geoip_mode}>
-          <option value="denylist">Denylist (block listed countries)</option>
-          <option value="allowlist">Allowlist (block everything except listed)</option>
+          {#each Object.entries(GEOIP_MODE_LABELS) as [mode, label] (mode)}
+            <option value={mode}>{label}</option>
+          {/each}
         </select>
         <span class="hint">Empty list + denylist = filter off. Empty list + allowlist = rejected by API.</span>
       </div>
@@ -348,7 +372,7 @@
         <CountryPicker
           label="Countries"
           bind:value={form.geoip_countries}
-          hint="Click a country on the map to toggle. Codes normalised to uppercase, duplicates collapsed. Max 300 entries."
+          hint="Click a country on the map to toggle. Codes normalised to uppercase, duplicates collapsed. Max {GEOIP_COUNTRIES_MAX} entries."
         />
       </div>
     </div>
@@ -384,19 +408,19 @@
             </select>
           </div>
           <div class="form-group" class:modified={isModified('bot_cookie_ttl_s')}>
-            <label for="bot-cookie-ttl">Cookie TTL (seconds, 1..604800)</label>
+            <label for="bot-cookie-ttl">Cookie TTL (seconds, 1..{BOT_COOKIE_TTL_MAX})</label>
             {#if isImported('bot_cookie_ttl_s')}<span class="imported-badge">imported</span>{/if}
-            <input id="bot-cookie-ttl" type="number" min="1" max="604800" bind:value={form.bot_cookie_ttl_s} onblur={checkBotCookieTtl} oninput={checkBotCookieTtl} />
+            <input id="bot-cookie-ttl" type="number" min="1" max={BOT_COOKIE_TTL_MAX} bind:value={form.bot_cookie_ttl_s} onblur={checkBotCookieTtl} oninput={checkBotCookieTtl} />
             {#if botCookieTtlError}<span class="field-error" role="alert">{botCookieTtlError}</span>{/if}
-            <span class="hint">Default 86400 (24 h). API caps at 604800 = 7 days.</span>
+            <span class="hint">Default {BOT_COOKIE_TTL_S_DEFAULT} ({BOT_COOKIE_TTL_S_DEFAULT / 3600} h). API caps at {BOT_COOKIE_TTL_MAX} = {BOT_COOKIE_TTL_MAX / 86400} days.</span>
           </div>
         </div>
 
         {#if form.bot_mode === 'javascript'}
           <div class="form-group" class:modified={isModified('bot_pow_difficulty')}>
-            <label for="bot-pow">PoW difficulty (leading zero bits, 14..22)</label>
+            <label for="bot-pow">PoW difficulty (leading zero bits, {BOT_POW_DIFFICULTY_MIN}..{BOT_POW_DIFFICULTY_MAX})</label>
             {#if isImported('bot_pow_difficulty')}<span class="imported-badge">imported</span>{/if}
-            <input id="bot-pow" type="range" min="14" max="22" bind:value={form.bot_pow_difficulty} />
+            <input id="bot-pow" type="range" min={BOT_POW_DIFFICULTY_MIN} max={BOT_POW_DIFFICULTY_MAX} bind:value={form.bot_pow_difficulty} />
             <span class="hint">
               Current: <strong>{form.bot_pow_difficulty} bits</strong> - expected median solve
               {#if form.bot_pow_difficulty <= 14}~50 ms
@@ -427,7 +451,7 @@
             <label for="bot-alphabet">Captcha alphabet</label>
             {#if isImported('bot_captcha_alphabet')}<span class="imported-badge">imported</span>{/if}
             <input id="bot-alphabet" type="text" bind:value={form.bot_captcha_alphabet} autocomplete="off" spellcheck="false" />
-            <span class="hint">Default excludes confusables (<code>0/O/1/l/I</code>) and glyphs the bundled font cannot render (<code>L/o</code>). Min 10, max 128 ASCII printable, no duplicates.</span>
+            <span class="hint">Default excludes confusables (<code>0/O/1/l/I</code>) and glyphs the bundled font cannot render (<code>L/o</code>). Min {BOT_CAPTCHA_ALPHABET_MIN}, max {BOT_CAPTCHA_ALPHABET_MAX} ASCII printable, no duplicates.</span>
           </div>
         {:else}
           <div class="form-group ghost-hint" aria-hidden="true">
@@ -450,13 +474,14 @@
             placeholder="e.g. 10.0.0.0/8, 2001:db8::/32"
             ariaLabel="Bot bypass IP CIDR list"
           />
-          <span class="hint">Office subnets, health-check probes. Press Enter or comma to add. Max 500 entries.</span>
+          <span class="hint">Office subnets, health-check probes. Press Enter or comma to add. Max {BOT_MAX_BYPASS_ENTRIES_PER_CATEGORY} entries.</span>
         </div>
 
         <div class="form-group" class:modified={isModified('bot_bypass_asns')}>
           <label for="bot-bypass-asns">Bypass - ASNs</label>
           {#if isImported('bot_bypass_asns')}<span class="imported-badge">imported</span>{/if}
           <ChipListInput
+            id="bot-bypass-asns"
             bind:value={form.bot_bypass_asns}
             separator="csv"
             validator={validateAsn}
@@ -748,7 +773,7 @@
       decides which requests the proxy accepts at all, this one decides
       how much of an accepted body the WAF reads. The memory cost is
       this value times the concurrent inspectable requests on the
-      route, which is why the accepted range stops at 64 MiB and why a
+      route, which is why the accepted range stops at {formatByteLimit(WAF_BODY_SCAN_MAX_BYTES)} and why a
       process-wide budget
       (<code>waf_body_scan_max_inflight_bytes</code>) backs it in
       Settings.
@@ -867,23 +892,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
   /* Ghost placeholder for mode-dependent fields. Displayed grayed
      out when the sibling field is hidden behind a mode toggle, so
      an operator knows the field exists without flipping the toggle
@@ -908,75 +916,16 @@
   }
   .warn-banner strong { color: var(--color-text-heading); }
 
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .form-group input[type="text"],
-  .form-group input[type="number"],
-  .form-group select {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
 
   .form-group input[type="range"] {
     width: 100%;
   }
 
   .form-group textarea {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
     font-size: 0.8125rem;
     font-family: var(--font-mono, ui-monospace, monospace);
     resize: vertical;
-  }
-
-  .form-group input:focus,
-  .form-group select:focus,
-  .form-group textarea:focus { outline: none; border-color: var(--color-primary); }
-
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { display: block; font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; margin-top: 0.25rem; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
   }
 
   .ai-inline-row {

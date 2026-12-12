@@ -27,7 +27,7 @@ pub fn validate_password(password: &str, settings: &GlobalSettings) -> Result<()
     }
     if password.len() > PASSWORD_MAX_LENGTH {
         return Err(ApiError::BadRequest(format!(
-            "password must not exceed {PASSWORD_MAX_LENGTH} characters"
+            "password must not exceed {PASSWORD_MAX_LENGTH} bytes"
         )));
     }
     if settings.password_require_complexity {
@@ -102,5 +102,28 @@ mod tests {
         // 14 chars with a multibyte uppercase: passes a char-based
         // minimum even though the byte length differs.
         assert!(validate_password("Éaaaaaaaaaa42!", &settings(14, true)).is_ok());
+    }
+
+    /// L-2: the ceiling counts UTF-8 bytes, and the refusal says so. A
+    /// password of two-byte characters is refused once its bytes, not
+    /// its characters, pass the ceiling.
+    #[test]
+    fn max_length_counts_bytes_and_says_so() {
+        let two_byte = 'é';
+        assert_eq!(two_byte.len_utf8(), 2);
+        let chars = PASSWORD_MAX_LENGTH / 2 + 1;
+        let password: String = std::iter::repeat_n(two_byte, chars).collect();
+        assert!(password.chars().count() <= PASSWORD_MAX_LENGTH);
+        assert!(password.len() > PASSWORD_MAX_LENGTH);
+        let err = validate_password(&password, &settings(14, false)).unwrap_err();
+        let expected = format!("must not exceed {PASSWORD_MAX_LENGTH} bytes");
+        assert!(
+            matches!(&err, ApiError::BadRequest(msg) if msg.contains(&expected)),
+            "{err:?}"
+        );
+
+        let at_the_ceiling: String =
+            std::iter::repeat_n(two_byte, PASSWORD_MAX_LENGTH / 2).collect();
+        assert!(validate_password(&at_the_ceiling, &settings(14, false)).is_ok());
     }
 }

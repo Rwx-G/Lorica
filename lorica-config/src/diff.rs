@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -33,7 +33,7 @@ pub struct ConfigDiff {
 }
 
 /// Per-entity type summary of adds, modifications, and removals.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct EntityDiff {
     /// IDs present in the import but absent from the current store.
     pub added: Vec<String>,
@@ -90,24 +90,24 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let routes = diff_by_id(
         &store.list_routes()?,
         &incoming.routes,
-        |r| r.id.clone(),
-        route_eq,
+        |r| r.id.as_str(),
+        |a, b| unchanged(&with_canonical_names(a), &with_canonical_names(b), &[]),
         |r| format!("{} ({})", r.hostname, r.id),
     );
 
     let backends = diff_by_id(
         &store.list_backends()?,
         &incoming.backends,
-        |b| b.id.clone(),
-        backend_eq,
+        |b| b.id.as_str(),
+        |a, b| unchanged(a, b, BACKEND_OBSERVED_FIELDS),
         |b| format!("{} ({})", b.address, b.id),
     );
 
     let certificates = diff_by_id(
         &store.list_certificates()?,
         &incoming.certificates,
-        |c| c.id.clone(),
-        cert_eq,
+        |c| c.id.as_str(),
+        |a, b| unchanged(a, b, &[]),
         |c| format!("{} ({})", c.domain, c.id),
     );
 
@@ -120,8 +120,8 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let streams = diff_by_id(
         &store.list_streams()?,
         &incoming.streams,
-        |s| s.id.clone(),
-        stream_eq,
+        |s| s.id.as_str(),
+        |a, b| unchanged(a, b, &[]),
         |s| format!("{} ({})", s.name, s.id),
     );
 
@@ -131,26 +131,32 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     let notification_configs = diff_by_id(
         &store.list_notification_configs()?,
         &incoming.notification_configs,
-        |n| n.id.clone(),
-        notif_eq,
+        |n| n.id.as_str(),
+        notification_unchanged,
         |n| format!("{} ({})", n.channel.as_str(), n.id),
     );
 
     let user_preferences = diff_by_id(
         &store.list_user_preferences()?,
         &incoming.user_preferences,
-        |p| p.id.clone(),
-        pref_eq,
+        |p| p.id.as_str(),
+        |a, b| unchanged(a, b, &[]),
         |p| format!("{} ({})", p.preference_key, p.id),
     );
 
-    let users = diff_by_id(
-        &store.list_users()?,
-        &incoming.users,
-        |u| u.id.clone(),
-        user_eq,
-        |u| format!("{} ({})", u.username, u.id),
-    );
+    // A file listing no user leaves the accounts as they are
+    // (`import::import_to_store`): it does not remove them.
+    let users = if incoming.users.is_empty() {
+        EntityDiff::default()
+    } else {
+        diff_by_id(
+            &store.list_users()?,
+            &incoming.users,
+            |u| u.id.as_str(),
+            |a, b| unchanged(a, b, USER_OBSERVED_FIELDS),
+            |u| format!("{} ({})", u.username, u.id),
+        )
+    };
 
     let global_settings = diff_settings(&store.get_global_settings()?, &incoming.global_settings);
 
@@ -168,46 +174,32 @@ pub fn compute_diff(store: &ConfigStore, incoming: &ImportData) -> Result<Config
     })
 }
 
+/// Diff two sets of rows keyed by `id_fn`: each side is indexed once,
+/// so a table of n rows costs n lookups rather than n scans.
 fn diff_by_id<T>(
     current: &[T],
     incoming: &[T],
-    id_fn: impl Fn(&T) -> String,
+    id_fn: fn(&T) -> &str,
     eq_fn: impl Fn(&T, &T) -> bool,
     label_fn: impl Fn(&T) -> String,
 ) -> EntityDiff {
-    let current_ids: HashSet<String> = current.iter().map(&id_fn).collect();
-    let incoming_ids: HashSet<String> = incoming.iter().map(&id_fn).collect();
+    let current_by_id: HashMap<&str, &T> = current.iter().map(|row| (id_fn(row), row)).collect();
+    let incoming_ids: HashSet<&str> = incoming.iter().map(id_fn).collect();
 
-    let added: Vec<String> = incoming
-        .iter()
-        .filter(|item| !current_ids.contains(&id_fn(item)))
-        .map(&label_fn)
-        .collect();
-
-    let removed: Vec<String> = current
-        .iter()
-        .filter(|item| !incoming_ids.contains(&id_fn(item)))
-        .map(&label_fn)
-        .collect();
-
-    let modified: Vec<String> = incoming
-        .iter()
-        .filter(|item| {
-            let id = id_fn(item);
-            if let Some(existing) = current.iter().find(|c| id_fn(c) == id) {
-                !eq_fn(existing, item)
-            } else {
-                false
-            }
-        })
-        .map(&label_fn)
-        .collect();
-
-    EntityDiff {
-        added,
-        modified,
-        removed,
+    let mut diff = EntityDiff::default();
+    for item in incoming {
+        match current_by_id.get(id_fn(item)).copied() {
+            None => diff.added.push(label_fn(item)),
+            Some(existing) if !eq_fn(existing, item) => diff.modified.push(label_fn(item)),
+            Some(_) => {}
+        }
     }
+    diff.removed = current
+        .iter()
+        .filter(|item| !incoming_ids.contains(id_fn(item)))
+        .map(&label_fn)
+        .collect();
+    diff
 }
 
 /// Diff two sets of join rows, each read as its `(owner, backend)` pair.
@@ -256,182 +248,189 @@ fn diff_stream_links(current: &[StreamBackend], incoming: &[StreamBackend]) -> E
     diff
 }
 
+// ---- What a preview compares ----
+//
+// Every serialised field of every entity is compared, so a field added
+// to a model is previewed the day it lands. The exclusions are the
+// constants below and nothing else.
+
+/// Fields no entity's preview compares: an export round trip carries
+/// them and an edit moves them, and neither changes what the row does.
+const TIMESTAMP_FIELDS: &[&str] = &["created_at", "updated_at"];
+
+/// What this node observes about a backend rather than what an
+/// operator configured: the last probe outcome and the live connection
+/// count.
+const BACKEND_OBSERVED_FIELDS: &[&str] = &["health_status", "active_connections"];
+
+/// What this node observes about a user: when they last signed in.
+const USER_OBSERVED_FIELDS: &[&str] = &["last_login_at"];
+
+/// The value the export writes in place of a secret. An incoming
+/// placeholder reads as unchanged: the import refuses it, so it can
+/// never be what lands.
+const REDACTED: &str = crate::export::REDACTED;
+
+/// Whether `text` stands in for a secret rather than being one: the
+/// export's [`REDACTED`] or the management API's mask
+/// ([`NotificationConfig::MASKED_SECRET`]).
+fn is_placeholder(text: &str) -> bool {
+    text == REDACTED || text == NotificationConfig::MASKED_SECRET
+}
+
+/// Whether an import would change a secret, decided without comparing
+/// its value: comparing would tell whoever reads the preview whether a
+/// value they guessed is the one stored. A secret the file sets is a
+/// change unless it is a placeholder; one the file leaves out or empty
+/// is a change when one is stored, since the import clears it. That a
+/// secret is set is no secret: the settings and notification reads
+/// answer a placeholder in its place.
+fn secret_changed(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    match secret_set(incoming) {
+        Some(text) => !is_placeholder(text),
+        None => secret_set(stored).is_some(),
+    }
+}
+
+/// The secret `value` holds, `None` when it holds none (absent, `null`
+/// or empty).
+fn secret_set(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.is_empty())
+}
+
+/// The settings diff: every key of the serialised document whose value
+/// differs. A secret ([`GlobalSettings::SECRET_FIELDS`]) is never
+/// compared ([`secret_changed`]) and its value never rendered.
 fn diff_settings(current: &GlobalSettings, incoming: &GlobalSettings) -> SettingsDiff {
-    let mut changes = Vec::new();
-    if current.management_port != incoming.management_port {
-        changes.push(SettingChange {
-            key: "management_port".to_string(),
-            old_value: current.management_port.to_string(),
-            new_value: incoming.management_port.to_string(),
-        });
-    }
-    if current.log_level != incoming.log_level {
-        changes.push(SettingChange {
-            key: "log_level".to_string(),
-            old_value: current.log_level.clone(),
-            new_value: incoming.log_level.clone(),
-        });
-    }
-    // Story 8.8 AC #4. The bool toggle is safe to surface in the reload
-    // diff; the paired `prometheus_scrape_token` is a secret and is
-    // deliberately never diffed (same policy as `bot_hmac_secret_hex`).
-    if current.metrics_require_auth != incoming.metrics_require_auth {
-        changes.push(SettingChange {
-            key: "metrics_require_auth".to_string(),
-            old_value: current.metrics_require_auth.to_string(),
-            new_value: incoming.metrics_require_auth.to_string(),
-        });
-    }
-    if current.default_health_check_interval_s != incoming.default_health_check_interval_s {
-        changes.push(SettingChange {
-            key: "default_health_check_interval_s".to_string(),
-            old_value: current.default_health_check_interval_s.to_string(),
-            new_value: incoming.default_health_check_interval_s.to_string(),
-        });
-    }
-    if current.cert_warning_days != incoming.cert_warning_days {
-        changes.push(SettingChange {
-            key: "cert_warning_days".to_string(),
-            old_value: current.cert_warning_days.to_string(),
-            new_value: incoming.cert_warning_days.to_string(),
-        });
-    }
-    if current.cert_critical_days != incoming.cert_critical_days {
-        changes.push(SettingChange {
-            key: "cert_critical_days".to_string(),
-            old_value: current.cert_critical_days.to_string(),
-            new_value: incoming.cert_critical_days.to_string(),
-        });
-    }
-    if current.ip_blocklist_enabled != incoming.ip_blocklist_enabled {
-        changes.push(SettingChange {
-            key: "ip_blocklist_enabled".to_string(),
-            old_value: current.ip_blocklist_enabled.to_string(),
-            new_value: incoming.ip_blocklist_enabled.to_string(),
-        });
-    }
-    if current.max_global_connections != incoming.max_global_connections {
-        changes.push(SettingChange {
-            key: "max_global_connections".to_string(),
-            old_value: current.max_global_connections.to_string(),
-            new_value: incoming.max_global_connections.to_string(),
-        });
-    }
-    if current.flood_threshold_rps != incoming.flood_threshold_rps {
-        changes.push(SettingChange {
-            key: "flood_threshold_rps".to_string(),
-            old_value: current.flood_threshold_rps.to_string(),
-            new_value: incoming.flood_threshold_rps.to_string(),
-        });
-    }
-    if current.flood_strict_rps != incoming.flood_strict_rps {
-        changes.push(SettingChange {
-            key: "flood_strict_rps".to_string(),
-            old_value: current.flood_strict_rps.to_string(),
-            new_value: incoming.flood_strict_rps.to_string(),
-        });
-    }
-    if current.header_timeout_s != incoming.header_timeout_s {
-        changes.push(SettingChange {
-            key: "header_timeout_s".to_string(),
-            old_value: current.header_timeout_s.to_string(),
-            new_value: incoming.header_timeout_s.to_string(),
-        });
-    }
-    if current.downstream_idle_timeout_s != incoming.downstream_idle_timeout_s {
-        changes.push(SettingChange {
-            key: "downstream_idle_timeout_s".to_string(),
-            old_value: current.downstream_idle_timeout_s.to_string(),
-            new_value: incoming.downstream_idle_timeout_s.to_string(),
-        });
-    }
-    if current.worker_drain_timeout_s != incoming.worker_drain_timeout_s {
-        changes.push(SettingChange {
-            key: "worker_drain_timeout_s".to_string(),
-            old_value: current.worker_drain_timeout_s.to_string(),
-            new_value: incoming.worker_drain_timeout_s.to_string(),
-        });
-    }
-    if current.stream_listen_socket_cap != incoming.stream_listen_socket_cap {
-        changes.push(SettingChange {
-            key: "stream_listen_socket_cap".to_string(),
-            old_value: current.stream_listen_socket_cap.to_string(),
-            new_value: incoming.stream_listen_socket_cap.to_string(),
-        });
-    }
+    let (current, incoming) = (as_value(current), as_value(incoming));
+    let changes = changed_keys(&current, &incoming, &[], &GlobalSettings::SECRET_FIELDS)
+        .into_iter()
+        .map(|key| {
+            let secret = GlobalSettings::SECRET_FIELDS.contains(&key.as_str());
+            let render = |document: &serde_json::Value| {
+                if secret {
+                    REDACTED.to_string()
+                } else {
+                    rendered(&document[key.as_str()])
+                }
+            };
+            SettingChange {
+                old_value: render(&current),
+                new_value: render(&incoming),
+                key,
+            }
+        })
+        .collect();
     SettingsDiff { changes }
 }
 
-/// Whether an import would leave `a` as `b`; names as the store keeps
-/// them, so a spelling it would store canonical is no change.
-fn route_eq(a: &Route, b: &Route) -> bool {
-    crate::route_selection::same_name(&a.hostname, &b.hostname)
-        && a.path_prefix == b.path_prefix
-        && a.certificate_id == b.certificate_id
-        && a.load_balancing == b.load_balancing
-        && a.waf_enabled == b.waf_enabled
-        && a.waf_mode == b.waf_mode
-        && a.enabled == b.enabled
-        && a.redirect_to == b.redirect_to
-        && a.path_rewrite_pattern == b.path_rewrite_pattern
-        && a.path_rewrite_replacement == b.path_rewrite_replacement
-        && a.path_rules.len() == b.path_rules.len()
-        && a.return_status == b.return_status
-        && a.group_name == b.group_name
-        && a.node_selector == b.node_selector
-        && a.managed_by == b.managed_by
-        && a.compression_enabled == b.compression_enabled
-        && a.compression_encodings == b.compression_encodings
-        && a.compression_gzip_level == b.compression_gzip_level
-        && a.compression_brotli_level == b.compression_brotli_level
-        && a.compression_zstd_level == b.compression_zstd_level
+/// A value as the preview shows it: a string bare, anything else as
+/// JSON.
+fn rendered(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
-fn backend_eq(a: &Backend, b: &Backend) -> bool {
-    a.address == b.address
-        && a.name == b.name
-        && a.group_name == b.group_name
-        && a.weight == b.weight
-        && a.health_check_enabled == b.health_check_enabled
-        && a.health_check_interval_s == b.health_check_interval_s
-        && a.tls_upstream == b.tls_upstream
-        && a.h2_upstream == b.h2_upstream
-        && a.managed_by == b.managed_by
+fn as_value<T: Serialize>(item: &T) -> serde_json::Value {
+    serde_json::to_value(item).unwrap_or_default()
 }
 
-/// Whether an import would leave `a` as `b`: every field but the
-/// timestamps, which an export round trip carries and an edit moves.
-fn stream_eq(a: &Stream, b: &Stream) -> bool {
-    Stream {
-        created_at: b.created_at,
-        updated_at: b.updated_at,
-        ..a.clone()
-    } == *b
+/// The top-level keys of two serialised documents whose values differ,
+/// in the incoming document's order, leaving out [`TIMESTAMP_FIELDS`]
+/// and `ignored`. A key among `secrets` is weighed by [`secret_changed`],
+/// never by its value.
+fn changed_keys(
+    current: &serde_json::Value,
+    incoming: &serde_json::Value,
+    ignored: &[&str],
+    secrets: &[&str],
+) -> Vec<String> {
+    let empty = serde_json::Map::new();
+    let current = current.as_object().unwrap_or(&empty);
+    let incoming = incoming.as_object().unwrap_or(&empty);
+    let null = serde_json::Value::Null;
+    let mut keys: Vec<&String> = incoming.keys().collect();
+    keys.extend(current.keys().filter(|key| !incoming.contains_key(*key)));
+    keys.into_iter()
+        .filter(|key| !TIMESTAMP_FIELDS.contains(&key.as_str()))
+        .filter(|key| !ignored.contains(&key.as_str()))
+        .filter(|key| {
+            let (stored, incoming) = (
+                current.get(*key).unwrap_or(&null),
+                incoming.get(*key).unwrap_or(&null),
+            );
+            if secrets.contains(&key.as_str()) {
+                secret_changed(stored, incoming)
+            } else {
+                !same(stored, incoming)
+            }
+        })
+        .cloned()
+        .collect()
 }
 
-fn cert_eq(a: &Certificate, b: &Certificate) -> bool {
-    a.domain == b.domain
-        && a.san_domains == b.san_domains
-        && a.cert_pem == b.cert_pem
-        && a.issuer == b.issuer
+/// Whether an import would leave `stored` as `incoming`, an incoming
+/// [`REDACTED`] placeholder reading as unchanged at any depth.
+fn same(stored: &serde_json::Value, incoming: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (stored, incoming) {
+        (_, Value::String(text)) if text == REDACTED => true,
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && b.iter()
+                    .all(|(key, value)| a.get(key).is_some_and(|kept| same(kept, value)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
+        }
+        _ => stored == incoming,
+    }
 }
 
-fn notif_eq(a: &NotificationConfig, b: &NotificationConfig) -> bool {
-    a.channel == b.channel
-        && a.enabled == b.enabled
-        && a.config == b.config
-        && a.alert_types == b.alert_types
+/// Whether an import would leave `stored` as `incoming`: every
+/// serialised field compared but the timestamps and `ignored`.
+fn unchanged<T: Serialize>(stored: &T, incoming: &T, ignored: &[&str]) -> bool {
+    changed_keys(&as_value(stored), &as_value(incoming), ignored, &[]).is_empty()
 }
 
-fn pref_eq(a: &UserPreference, b: &UserPreference) -> bool {
-    a.preference_key == b.preference_key && a.value == b.value
+/// `route` with its names as the store keeps them, so a spelling it
+/// would store canonical is no change.
+fn with_canonical_names(route: &Route) -> Route {
+    let mut route = route.clone();
+    route.canonicalise_names();
+    route
 }
 
-fn user_eq(a: &User, b: &User) -> bool {
-    a.username == b.username
-        && a.password_hash == b.password_hash
-        && a.role == b.role
-        && a.disabled_at.is_some() == b.disabled_at.is_some()
+/// [`unchanged`] for a notification channel, its JSON `config` compared
+/// as the document it holds, and the secrets in it
+/// ([`NotificationChannel::secret_fields`]) weighed by
+/// [`secret_changed`], never by their values. A `config` that is not
+/// JSON is reported changed: compared as text, it would be compared
+/// with the secrets in it.
+fn notification_unchanged(stored: &NotificationConfig, incoming: &NotificationConfig) -> bool {
+    let config_of = |config: &NotificationConfig| {
+        serde_json::from_str::<serde_json::Value>(&config.config)
+            .ok()
+            .filter(serde_json::Value::is_object)
+    };
+    let (Some(stored_config), Some(incoming_config)) = (config_of(stored), config_of(incoming))
+    else {
+        return false;
+    };
+    let mut stored_document = as_value(stored);
+    let mut incoming_document = as_value(incoming);
+    stored_document["config"] = stored_config;
+    incoming_document["config"] = incoming_config;
+    changed_keys(&stored_document, &incoming_document, &["config"], &[]).is_empty()
+        && changed_keys(
+            &stored_document["config"],
+            &incoming_document["config"],
+            &[],
+            incoming.channel.secret_fields(),
+        )
+        .is_empty()
 }
 
 #[cfg(test)]
@@ -536,11 +535,12 @@ mod tests {
             .collect();
         let drain_default = GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S.to_string();
         let cap_default = GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP.to_string();
+        // In the serialised document's order.
         assert_eq!(
             changed,
             vec![
-                ("worker_drain_timeout_s", drain_default.as_str(), "120"),
                 ("stream_listen_socket_cap", cap_default.as_str(), "64"),
+                ("worker_drain_timeout_s", drain_default.as_str(), "120"),
             ]
         );
     }
@@ -653,8 +653,240 @@ mod tests {
         let a = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);
         let mut b = a.clone();
         b.updated_at = chrono::Utc::now();
-        assert!(stream_eq(&a, &b));
+        assert!(unchanged(&a, &b, &[]));
         b.port_last = 26;
-        assert!(!stream_eq(&a, &b));
+        assert!(!unchanged(&a, &b, &[]));
+    }
+
+    /// `value` changed into another value of the same JSON shape.
+    fn mutated(value: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Null => Value::String("x".into()),
+            Value::Bool(flag) => Value::Bool(!flag),
+            Value::Number(n) => serde_json::json!(n.as_f64().unwrap_or(0.0) + 1.0),
+            Value::String(text) => Value::String(format!("{text}x")),
+            Value::Array(items) => {
+                let mut items = items.clone();
+                items.push(Value::Null);
+                Value::Array(items)
+            }
+            Value::Object(fields) => {
+                let mut fields = fields.clone();
+                fields.insert("x".into(), Value::Null);
+                Value::Object(fields)
+            }
+        }
+    }
+
+    /// Each serialised key of `document`, mutated in turn, is reported
+    /// by [`changed_keys`], unless it is one of the named exclusions.
+    fn assert_every_key_is_compared(document: &serde_json::Value, ignored: &[&str]) {
+        for key in document.as_object().expect("an object").keys() {
+            let mut incoming = document.clone();
+            incoming[key.as_str()] = mutated(&document[key.as_str()]);
+            let changed = changed_keys(document, &incoming, ignored, &[]);
+            let excluded =
+                TIMESTAMP_FIELDS.contains(&key.as_str()) || ignored.contains(&key.as_str());
+            if excluded {
+                assert!(changed.is_empty(), "{key} is excluded: {changed:?}");
+            } else {
+                assert_eq!(changed, vec![key.clone()], "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_settings_diff_sees_every_serialised_field() {
+        assert_every_key_is_compared(&as_value(&GlobalSettings::default()), &[]);
+    }
+
+    #[test]
+    fn the_route_diff_sees_every_serialised_field() {
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "round_robin",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a minimal route");
+        assert_every_key_is_compared(&as_value(&route), &[]);
+    }
+
+    #[test]
+    fn the_backend_and_stream_diffs_see_every_field_but_the_named_exclusions() {
+        let backend = sample_stream_backend("b-1", "192.0.2.10:25");
+        assert_every_key_is_compared(&as_value(&backend), BACKEND_OBSERVED_FIELDS);
+        let stream = sample_stream("s-1", "smtp", StreamProtocol::Tcp, 25);
+        assert_every_key_is_compared(&as_value(&stream), &[]);
+    }
+
+    #[test]
+    fn a_changed_secret_setting_is_reported_without_its_value_and_a_placeholder_is_no_change() {
+        let stored = GlobalSettings::default();
+        let mut incoming = stored.clone();
+        incoming.prometheus_scrape_token = Some("new-token".into());
+        let diff = diff_settings(&stored, &incoming);
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].key, "prometheus_scrape_token");
+        assert_eq!(diff.changes[0].new_value, REDACTED);
+
+        let mut stored = incoming.clone();
+        stored.prometheus_scrape_token = Some("live-token".into());
+        incoming.prometheus_scrape_token = Some(REDACTED.into());
+        assert!(diff_settings(&stored, &incoming).changes.is_empty());
+    }
+
+    /// The settings document with `field` set to `value`.
+    fn with_secret(field: &str, value: &str) -> GlobalSettings {
+        let mut document = as_value(&GlobalSettings::default());
+        document[field] = serde_json::json!(value);
+        serde_json::from_value(document).expect("test setup: a settings document")
+    }
+
+    /// No secret setting is ever compared: the stored value sent back
+    /// reads as a change exactly as a wrong guess does, a placeholder
+    /// reads as no change, and a secret the file leaves out reads as
+    /// the clearing it is.
+    #[test]
+    fn the_preview_never_tells_whether_a_guessed_secret_setting_is_the_stored_one() {
+        for field in GlobalSettings::SECRET_FIELDS {
+            let stored = with_secret(field, "live-secret");
+            let keys = |incoming: &GlobalSettings| -> Vec<String> {
+                diff_settings(&stored, incoming)
+                    .changes
+                    .into_iter()
+                    .map(|change| change.key)
+                    .collect()
+            };
+            let right_guess = keys(&with_secret(field, "live-secret"));
+            let wrong_guess = keys(&with_secret(field, "wrong-guess"));
+            assert_eq!(right_guess, vec![field.to_string()], "{field}");
+            assert_eq!(right_guess, wrong_guess, "{field}");
+            for placeholder in [REDACTED, NotificationConfig::MASKED_SECRET] {
+                assert!(
+                    keys(&with_secret(field, placeholder)).is_empty(),
+                    "{field}: {placeholder}"
+                );
+            }
+            assert_eq!(
+                keys(&GlobalSettings::default()),
+                vec![field.to_string()],
+                "{field}: cleared"
+            );
+        }
+        assert!(
+            diff_settings(&GlobalSettings::default(), &GlobalSettings::default())
+                .changes
+                .is_empty()
+        );
+    }
+
+    fn channel(channel: NotificationChannel, config: serde_json::Value) -> NotificationConfig {
+        NotificationConfig {
+            id: "n-1".into(),
+            channel,
+            enabled: true,
+            config: config.to_string(),
+            alert_types: vec!["*".into()],
+        }
+    }
+
+    /// The same for each secret of each channel, while a field holding
+    /// no secret is still compared by value.
+    #[test]
+    fn the_preview_never_tells_whether_a_guessed_channel_secret_is_the_stored_one() {
+        for kind in [
+            NotificationChannel::Email,
+            NotificationChannel::Webhook,
+            NotificationChannel::Slack,
+        ] {
+            for field in kind.secret_fields() {
+                let config = |value: &str| serde_json::json!({ "to": "ops", *field: value });
+                let stored = channel(kind.clone(), config("live-secret"));
+                let same_as = |value: &str| {
+                    notification_unchanged(&stored, &channel(kind.clone(), config(value)))
+                };
+                assert!(!same_as("live-secret"), "{field}: the right guess");
+                assert!(!same_as("wrong-guess"), "{field}: a wrong guess");
+                assert!(same_as(REDACTED), "{field}");
+                assert!(same_as(NotificationConfig::MASKED_SECRET), "{field}");
+                let without = channel(kind.clone(), serde_json::json!({ "to": "ops" }));
+                assert!(
+                    !notification_unchanged(&stored, &without),
+                    "{field}: cleared"
+                );
+                assert!(notification_unchanged(&without, &without.clone()));
+
+                let mut elsewhere = config(REDACTED);
+                elsewhere["to"] = serde_json::json!("other");
+                assert!(
+                    !notification_unchanged(&stored, &channel(kind.clone(), elsewhere)),
+                    "{field}: a field holding no secret is compared"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_listing_no_user_previews_no_user_change() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_user(
+                &serde_json::from_value(serde_json::json!({
+                    "id": "u-1", "username": "admin", "password_hash": "$argon2id$hash",
+                    "role": "super_admin", "must_change_password": false,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }))
+                .expect("test setup: a user"),
+            )
+            .expect("test setup: user");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming)
+            .expect("diff")
+            .users
+            .is_empty());
+        incoming.users.clear();
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+    }
+
+    #[test]
+    fn a_setting_the_old_hand_list_missed_is_previewed() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        incoming.global_settings.trusted_proxies = vec!["192.0.2.0/24".into()];
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        let keys: Vec<&str> = diff
+            .global_settings
+            .changes
+            .iter()
+            .map(|c| c.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["trusted_proxies"]);
+        assert!(!diff.is_empty());
+    }
+
+    #[test]
+    fn a_route_field_the_old_hand_list_missed_is_previewed() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "round_robin",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a minimal route");
+        store.create_route(&route).expect("test setup: route");
+        let mut incoming = parse_toml_for_preview(&export_to_toml(&store).expect("export"))
+            .expect("the export parses");
+        assert!(compute_diff(&store, &incoming).expect("diff").is_empty());
+        incoming.routes[0].ip_denylist = vec!["192.0.2.66".into()];
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.routes.modified,
+            vec!["app.example.com (r1)".to_string()]
+        );
     }
 }

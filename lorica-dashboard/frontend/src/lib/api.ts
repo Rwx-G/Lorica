@@ -128,6 +128,22 @@ export function nodeQuery(node?: string): string {
   return node ? `?node=${encodeURIComponent(node)}` : '';
 }
 
+/**
+ * The windows the two SLA overviews compute, by the label their rows
+ * carry (`SlaOverviewWindow` in `openapi.yaml`, which a test pins).
+ */
+export const SLA_OVERVIEW_WINDOWS = ['1h', '24h'] as const;
+export type SlaOverviewWindow = (typeof SLA_OVERVIEW_WINDOWS)[number];
+
+/** `?node=` and `?window=` for an SLA overview; absent ones are not sent. */
+function overviewQuery(node?: string, window?: SlaOverviewWindow): string {
+  const query = new URLSearchParams();
+  if (node) query.set('node', node);
+  if (window) query.set('window', window);
+  const qs = query.toString();
+  return qs ? `?${qs}` : '';
+}
+
 export function fleetQuery(params: FleetQueryParams): string {
   const q = new URLSearchParams();
   if (params.node) q.set('node', params.node);
@@ -361,6 +377,8 @@ export interface CreateUserRequest {
   username: string;
   password: string;
   role: Role;
+  /** Force a change at the first sign-in; the server defaults it to true. */
+  must_change_password?: boolean;
 }
 
 export interface UpdateUserRequest {
@@ -375,9 +393,42 @@ export interface StatusResponse {
   backends_healthy: number;
   backends_degraded: number;
   backends_down: number;
+  /** Not probed yet or no active check; the four health counts sum to `backends_count`. */
+  backends_unknown: number;
+  /** Being drained (`lifecycle_state` `closing`), counted across the four health counts. */
+  backends_draining: number;
+  /** The same counts by what each backend serves; the four sets partition the backends. */
+  backends_by_use: {
+    routes: BackendHealthCounts;
+    streams: BackendHealthCounts;
+    both: BackendHealthCounts;
+    unused: BackendHealthCounts;
+  };
   certificates_count: number;
+  /** Past `not_after`. */
+  certificates_expired: number;
+  /** Not expired, at most `cert_critical_days` whole days left. */
+  certificates_critical: number;
+  /** More than `cert_critical_days`, at most `cert_warning_days` whole days left. */
+  certificates_warning: number;
+  /** @deprecated The three tiers above summed; read them instead. */
   certificates_expiring_soon: number;
+  /** The setting the tiers above were counted on. */
+  cert_warning_days: number;
+  /** The setting the tiers above were counted on. */
+  cert_critical_days: number;
   log_store: LogStoreStatus;
+}
+
+/** The health counts of one set of backends in `StatusResponse.backends_by_use`. */
+export interface BackendHealthCounts {
+  total: number;
+  healthy: number;
+  degraded: number;
+  down: number;
+  unknown: number;
+  /** Of `total`, being drained, counted apart from the health. */
+  draining: number;
 }
 
 /** Whether the node persists its audit trail, access logs and WAF events. */
@@ -916,6 +967,8 @@ export interface CertificateResponse {
   created_at: string;
   acme_method?: string;
   acme_dns_provider_id?: string;
+  /** The ACME account contact its orders and renewals use; absent for none. */
+  acme_contact_email?: string;
   /**
    * Where the certificate comes from, derived by the API (Epic 13 D14);
    * the dashboard reads it and never re-derives it.
@@ -927,6 +980,24 @@ export interface CertificateResponse {
   /** The template OID observed in the issued certificate. */
   adcs_template_oid: string | null;
   adcs_request_id: string | null;
+  /**
+   * The last renewal attempt this node recorded, on the list and detail
+   * reads; absent when none is recorded. Never replicated: a follower
+   * shows none.
+   */
+  last_renewal?: CertificateLastRenewal;
+}
+
+/** A certificate's last renewal attempt. */
+export interface CertificateLastRenewal {
+  attempted_at: string;
+  /** `pending`: an AD CS request the authority holds; nothing was stored. */
+  outcome: 'renewed' | 'failed' | 'pending';
+  /**
+   * For `failed`, a closed word: `rate_limited`, the step `error.step`
+   * names, `configuration` or `internal`; `null` otherwise.
+   */
+  error_class: string | null;
 }
 
 export interface CertificateDetailResponse extends CertificateResponse {
@@ -954,6 +1025,8 @@ export interface UpdateCertificateRequest {
   acme_method?: string;
   acme_dns_provider_id?: string;
   acme_auto_renew?: boolean;
+  /** ACME certificates only; an empty string removes the contact. */
+  acme_contact_email?: string;
 }
 
 export interface GenerateSelfSignedRequest {
@@ -1312,18 +1385,18 @@ export interface GlobalSettingsResponse {
   flood_threshold_rps: number;
   // Per-IP admission rate in flood mode; 0 = auto (half the threshold).
   flood_strict_rps: number;
-  // Global header-phase read timeout (s), 1 to 3600; never 0.
+  // Global header-phase read timeout (s); never 0.
   header_timeout_s: number;
-  // Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2. Default 75; never 0.
+  // Downstream idle timeout (s), HTTP/1.1 keepalive and HTTP/2; never 0.
   downstream_idle_timeout_s: number;
-  // Drain given to connections a stop or a stream removal ends (s), 1 to 3600 (Story 12.2).
+  // Drain given to connections a stop or a stream removal ends (s) (Story 12.2).
   worker_drain_timeout_s: number;
-  // Listening sockets the streams of one node may hold, 1 to 16384 (Story 12.2).
+  // Listening sockets the streams of one node may hold (Story 12.2).
   stream_listen_socket_cap: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   // Process-wide ceiling on the bytes the WAF holds in body-scan
-  // buffers at once (Story 10.6 AC #7). Default 268435456 (256 MiB).
+  // buffers at once (Story 10.6 AC #7).
   waf_body_scan_max_inflight_bytes: number;
   access_log_retention: number;
   waf_event_retention: number;
@@ -1354,21 +1427,21 @@ export interface GlobalSettingsResponse {
   automation_allowed_cidrs: string[];
   // Observability (v1.4.0 OTel). Empty endpoint = exporter off.
   otlp_endpoint?: string | null;
-  otlp_protocol?: string;
-  otlp_service_name?: string;
-  otlp_sampling_ratio?: number;
+  otlp_protocol: string;
+  otlp_service_name: string;
+  otlp_sampling_ratio: number;
   // GeoIP + ASN DBs. Empty path = feature off.
   geoip_db_path?: string | null;
-  geoip_auto_update_enabled?: boolean;
+  geoip_auto_update_enabled: boolean;
   asn_db_path?: string | null;
-  asn_auto_update_enabled?: boolean;
+  asn_auto_update_enabled: boolean;
   // Filesystem certificate export (v1.4.1).
-  cert_export_enabled?: boolean;
+  cert_export_enabled: boolean;
   cert_export_dir?: string | null;
   cert_export_owner_uid?: number | null;
   cert_export_group_gid?: number | null;
-  cert_export_file_mode?: number;
-  cert_export_dir_mode?: number;
+  cert_export_file_mode: number;
+  cert_export_dir_mode: number;
   // Defense-in-depth data-plane bounds (Story 8.9).
   audit_log_retention_days: number;
   connection_limits_per_ip: number | null;
@@ -1378,32 +1451,31 @@ export interface GlobalSettingsResponse {
   mirror_max_concurrent_global: number;
   // Log-export sinks (Story 9.8). Empty endpoint = syslog sink off.
   syslog_endpoint?: string | null;
-  syslog_transport?: string;
-  syslog_facility?: number;
-  syslog_severity_access?: number;
-  syslog_severity_waf?: number;
-  syslog_severity_audit?: number;
-  syslog_access_enabled?: boolean;
-  syslog_waf_enabled?: boolean;
-  syslog_audit_enabled?: boolean;
-  syslog_capture_enabled?: boolean;
+  syslog_transport: string;
+  syslog_facility: number;
+  syslog_severity_access: number;
+  syslog_severity_waf: number;
+  syslog_severity_audit: number;
+  syslog_access_enabled: boolean;
+  syslog_waf_enabled: boolean;
+  syslog_audit_enabled: boolean;
+  syslog_capture_enabled: boolean;
   syslog_tls_ca_pem?: string | null;
   syslog_tls_client_cert_pem?: string | null;
   // SECRET: GET returns "**REDACTED**" when a key is stored.
   syslog_tls_client_key_pem?: string | null;
   syslog_extra_sd?: string | null;
-  otlp_logs_enabled?: boolean;
+  otlp_logs_enabled: boolean;
   // SECRET: GET returns "**REDACTED**" when a header is stored.
   otlp_logs_auth_header?: string | null;
-  // Per-kind OTLP lane toggles (backlog #50); default true server-side.
-  otlp_logs_access_enabled?: boolean;
-  otlp_logs_waf_enabled?: boolean;
-  otlp_logs_audit_enabled?: boolean;
-  otlp_logs_capture_enabled?: boolean;
-  // Stream access-log rows on each sink (Story 12.9); node-local,
-  // default true server-side.
-  syslog_stream_enabled?: boolean;
-  otlp_logs_stream_enabled?: boolean;
+  // Per-kind OTLP lane toggles (backlog #50).
+  otlp_logs_access_enabled: boolean;
+  otlp_logs_waf_enabled: boolean;
+  otlp_logs_audit_enabled: boolean;
+  otlp_logs_capture_enabled: boolean;
+  // Stream access-log rows on each sink (Story 12.9); node-local.
+  syslog_stream_enabled: boolean;
+  otlp_logs_stream_enabled: boolean;
   // AI crawler global policy (Story 8.2): what a crawler whose
   // verification fails is answered, and whether a verified one is
   // announced to the backend in headers.
@@ -1521,18 +1593,25 @@ export interface UpdateSettingsRequest {
   management_key_pem_path?: string;
   password_min_length?: number;
   password_require_complexity?: boolean;
+  // Issue #74. "" returns to the built-in feed. Never in an automation
+  // write: the server refuses both keys to every token.
+  ip_blocklist_source_url?: string;
+  ip_blocklist_refresh_interval_s?: number;
 }
 
 /**
  * Bounds for a single operator-tunable global-settings field
  * (Story 8.10 AC #7). `min` is present on numeric fields; `max` is
  * present only when the server enforces an upper bound; `choices` is
- * present on enum fields. `default` is the server default.
+ * present on enum fields; `max_length`, in bytes of UTF-8, on the
+ * string fields whose length the server bounds. `default` is the
+ * server default.
  */
 export interface SettingsFieldSchema {
   type: 'integer' | 'number' | 'boolean' | 'string' | 'enum';
   min?: number;
   max?: number;
+  max_length?: number;
   default?: number | string | boolean;
   choices?: string[];
 }
@@ -1572,9 +1651,23 @@ export interface CreateCertExportAclRequest {
   allowed_gid?: number | null;
 }
 
+/** A per-host export directory the exporter refused for its owner. */
+export interface CertExportRefusedDirectory {
+  /** Its name under the export root. */
+  directory: string;
+  /** The uid that owns it, neither Lorica's nor the reader's. */
+  owner_uid: number;
+}
+
 export interface CertExportReapplyResponse {
   enabled: boolean;
   exported: number;
+  /**
+   * Of `exported`, the certificates whose owner, group or ACLs could
+   * not be made what the settings say (a chown refused, or a network
+   * filesystem whose ACLs Lorica cannot see).
+   */
+  permissions_skipped: number;
   failed: number;
   /**
    * Certificates skipped because their hostname did not match
@@ -1583,6 +1676,11 @@ export interface CertExportReapplyResponse {
    * operator decision, not an error.
    */
   skipped: number;
+  /**
+   * The per-host directories not written into because another
+   * account owns them, counted in `failed`, sorted by name.
+   */
+  refused_directories: CertExportRefusedDirectory[];
 }
 
 export interface CertExportOrphan {
@@ -1630,6 +1728,26 @@ export interface CreateNotificationRequest {
   alert_types: string[];
 }
 
+/** What one configured channel's sends achieved on this node. */
+export interface ChannelDeliveries {
+  id: string;
+  channel: string;
+  enabled: boolean;
+  last_success_at: string | null;
+  last_failure_at: string | null;
+  /** The `outcome` word `lorica_notification_dispatch_total` files the last failure under. */
+  last_failure_class: string | null;
+  /** Failed sends within `window_seconds`. */
+  failures_in_window: number;
+}
+
+/** `GET /notifications/deliveries`. The record starts with the process (`since`). */
+export interface NotificationDeliveries {
+  since: string;
+  window_seconds: number;
+  channels: ChannelDeliveries[];
+}
+
 // ---- DNS Providers ----
 
 export interface DnsProviderResponse {
@@ -1651,7 +1769,6 @@ export interface DnsProviderConfig {
   // Route53
   aws_access_key_id?: string;
   aws_secret_access_key?: string;
-  aws_region?: string;
   hosted_zone_id?: string;
   // Aliyun
   aliyun_access_key_id?: string;
@@ -1915,6 +2032,8 @@ export interface AiCrawlersCustomResponse {
   entries: CustomCrawler[];
   built_in_count: number;
   max_count: number;
+  /** The most CIDRs an `ip_ranges` verification may list. */
+  max_cidrs: number;
 }
 
 export interface BuiltinCrawler {
@@ -2360,6 +2479,9 @@ export const api = {
   notificationHistory: () =>
     request<{ events: { alert_type: string; summary: string; timestamp: string; details: Record<string, string> }[]; total: number }>('GET', '/notifications/history'),
 
+  notificationDeliveries: () =>
+    request<NotificationDeliveries>('GET', '/notifications/deliveries'),
+
   // DNS Providers
   listDnsProviders: () =>
     request<{ dns_providers: DnsProviderResponse[] }>('GET', '/dns-providers'),
@@ -2486,6 +2608,9 @@ export const api = {
     return request<WafEventsResponse>('GET', `/waf/events${qs ? `?${qs}` : ''}`);
   },
 
+  getSecuritySummary: () =>
+    request<SecuritySummary>('GET', '/security/summary'),
+
   getWafStats: () =>
     request<WafStatsResponse>('GET', '/waf/stats'),
 
@@ -2534,6 +2659,10 @@ export const api = {
   confirmAcmeDnsManual: (body: AcmeDnsManualConfirmRequest) =>
     request<AcmeProvisionResponse>('POST', '/acme/provision-dns-manual/confirm', body),
 
+  /** The manual DNS-01 orders waiting for their TXT records; Operator and above (403 below). */
+  listPendingAcmeDnsManual: () =>
+    request<{ pending: PendingDnsChallenge[] }>('GET', '/acme/provision-dns-manual/pending'),
+
   // Backends CRUD
   getBackend: (id: string) =>
     request<BackendResponse>('GET', `/backends/${id}`),
@@ -2553,8 +2682,9 @@ export const api = {
     request<{ message: string; lifecycle_state?: string }>('DELETE', `/backends/${id}`),
 
   // SLA
-  getSlaOverview: (node?: string) =>
-    request<SlaSummary[]>('GET', `/sla/overview${nodeQuery(node)}`),
+  /** Every route's rows over the overview windows, or `window`'s alone. */
+  getSlaOverview: (node?: string, window?: SlaOverviewWindow) =>
+    request<SlaSummary[]>('GET', `/sla/overview${overviewQuery(node, window)}`),
 
   getRouteSla: (routeId: string, node?: string) =>
     request<SlaSummary[]>('GET', `/sla/routes/${routeId}${nodeQuery(node)}`),
@@ -2600,9 +2730,9 @@ export const api = {
   // Stream SLA (Story 12.9). The three reads take `node` as the route
   // reads do, a follower's own figures read over its session; the
   // configuration, export and clear act on this node only.
-  /** The 1h and 24h summaries of every stream with a target or data. */
-  getStreamSlaOverview: (node?: string) =>
-    request<StreamSlaSummary[]>('GET', `/sla/streams${nodeQuery(node)}`),
+  /** The 1h and 24h summaries of every stream with a target or data, or `window`'s alone. */
+  getStreamSlaOverview: (node?: string, window?: SlaOverviewWindow) =>
+    request<StreamSlaSummary[]>('GET', `/sla/streams${overviewQuery(node, window)}`),
 
   /** One stream's summaries over every standard window. */
   getStreamSla: (streamId: string, node?: string) =>
@@ -2972,6 +3102,47 @@ export interface WafStatsResponse {
   stored_in: WafEventStorage;
 }
 
+/** What was counted over one window of `GET /security/summary`. */
+export interface SecurityWindowCounts {
+  /** How much of the window the counts cover; less while the process is younger than it. */
+  covered_seconds: number;
+  bot_challenges_shown: number;
+  /** An answer that verified, or a cookie-mode page that issued its verdict. */
+  bot_challenges_solved: number;
+  bot_challenges_failed: number;
+  ai_crawlers_denied: number;
+  /** Refused or not as the route's spoofed fallback says. */
+  ai_crawlers_spoofed: number;
+  geoip_blocked_requests: number;
+  geoip_refused_stream_connections: number;
+}
+
+/** How old a loaded `.mmdb` database is. */
+export interface GeoDatabaseFreshness {
+  /** When this process loaded it (RFC 3339). */
+  loaded_at: string;
+  /** When its publisher built it (RFC 3339), null when its metadata holds no valid time. */
+  built_at: string | null;
+  node_count: number;
+}
+
+/** `GET /security/summary`: this node's security activity. */
+export interface SecuritySummary {
+  last_hour: SecurityWindowCounts;
+  last_24h: SecurityWindowCounts;
+  flood_defence: {
+    /** 0 is off. */
+    threshold_rps: number;
+    /** Null when the defence is off. */
+    proxy_rps: number | null;
+    /** Null when the rate is unknown. */
+    active: boolean | null;
+  };
+  /** Null when no database is loaded. */
+  geoip_database: GeoDatabaseFreshness | null;
+  asn_database: GeoDatabaseFreshness | null;
+}
+
 /**
  * `log_store`: the retained table, bounded by `waf_event_retention`.
  * `memory`: no log store is open; the in-memory ring of the most recent
@@ -3007,6 +3178,8 @@ export interface BlocklistToggleResult {
   ip_count: number;
   /** Why the list could not be fetched when it was turned on. */
   load_error?: string;
+  /** The class of that failure, as `BlocklistLoadError.class`. */
+  load_error_class?: string;
 }
 
 /** Body of `POST /api/v1/cluster/bans`. */
@@ -3083,6 +3256,21 @@ export interface AcmeDnsCheckResponse {
   records: { domain: string; record_name: string; expected_value: string; found: boolean }[];
 }
 
+/** A manual DNS-01 order waiting for its TXT records, soonest to expire first. */
+export interface PendingDnsChallenge {
+  /** The primary domain, the key the check and confirm steps take. */
+  domain: string;
+  domains: string[];
+  /** The TXT record names to publish, one per name of the order. */
+  record_names: string[];
+  staging: boolean;
+  /** The certificate the order renews in place; `null` for a new one. */
+  certificate_id: string | null;
+  created_at: string;
+  /** When the confirm step starts refusing the order. */
+  expires_at: string;
+}
+
 export interface DnsManualTxtRecord {
   domain: string;
   name: string;
@@ -3101,10 +3289,47 @@ export interface AcmeDnsManualResponse {
   message: string;
 }
 
+/**
+ * Why a blocklist fetch failed. Nothing the source answered ever reaches
+ * the dashboard: `class` is a short name from the server's closed
+ * vocabulary (`BlocklistFetchError::CLASSES`), shown as is.
+ */
+export interface BlocklistLoadError {
+  class: string;
+  /** A sentence of the server's, never text the source answered. */
+  message: string;
+}
+
+/**
+ * The IP blocklist this node enforces. Under `--workers` the supervisor
+ * fetches the list and hands every worker a copy, so the counts describe
+ * every process of the node.
+ */
 export interface BlocklistStatus {
   enabled: boolean;
   ip_count: number;
-  source: string;
+  /**
+   * How many addresses the source listed that this node never blocks
+   * (loopback, unspecified, link-local, the trusted proxies and PROXY
+   * protocol peers), left out of the list.
+   */
+  excluded_count: number;
+  /**
+   * The URL the list is fetched from: the stored one or the default.
+   * `null` for a Viewer when a source is configured: the server shows
+   * it to the roles that act on the blocklist only.
+   */
+  source: string | null;
+  /** The source is fetched over plaintext `http`. */
+  source_plaintext: boolean;
+  /** The built-in feed, fetched when no source is stored. */
+  default_source: string;
+  /** Seconds between two fetches, as the refresh runs it: the stored interval held to its bounds. */
+  refresh_interval_s: number;
+  /** Why the last fetch failed, null once a fetch loaded the list. */
+  last_error: BlocklistLoadError | null;
+  /** When the list was last loaded (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
+  last_refreshed_at: string | null;
 }
 
 export interface WorkerStatus {
@@ -3591,8 +3816,25 @@ export interface ProbeConfigResponse {
    * `max_active_probes` setting.
    */
   running: boolean;
+  /**
+   * The newest run on this node, `null` before the first. Present on the
+   * list reads only; a create or an update answers without it.
+   */
+  last_result?: ProbeLastResult | null;
   created_at: string;
   updated_at: string;
+}
+
+/** A probe's newest run, as the probe list carries it. */
+export interface ProbeLastResult {
+  executed_at: string;
+  /** Whether the status matched `expected_status`. */
+  success: boolean;
+  /** 0 when no answer came. */
+  status_code: number;
+  latency_ms: number;
+  /** Why no answer came, when none did. */
+  error: string | null;
 }
 
 export interface CreateProbeRequest {

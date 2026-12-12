@@ -15,8 +15,9 @@
 //! no logic change.
 //!
 //! Mirror:
-//!   - `MIRROR_CLIENT` / `MIRROR_SEMAPHORE` statics (shared reqwest
-//!     client and global 256-slot concurrency cap).
+//!   - `MIRROR_CLIENT` / `MIRROR_GLOBAL_SEMAPHORE` statics (shared
+//!     reqwest client and the global concurrency net, sized from the
+//!     settings).
 //!   - `mirror_sample_hit` / `build_mirror_url` /
 //!     `build_mirror_forward_headers` / `request_has_body`.
 //!   - `MirrorPending` + `MirrorBodyState` ctx state.
@@ -61,13 +62,50 @@ pub(crate) fn prepare_client() {
     Lazy::force(&MIRROR_CLIENT);
 }
 
-/// Coarse global safety net on in-flight mirror sub-requests across
-/// ALL routes (Story 8.9 AC #7, `mirror_max_concurrent_global`,
-/// default 4096). Prevents total tokio-task / FD exhaustion even if
-/// many routes each mirror heavily. Sized once at first use; a
-/// running process keeps its net size (a net, not a tuning knob).
-static MIRROR_GLOBAL_SEMAPHORE: Lazy<Arc<tokio::sync::Semaphore>> =
-    Lazy::new(|| Arc::new(tokio::sync::Semaphore::new(4096)));
+/// A semaphore rebuilt whenever it is asked for a size other than the
+/// one it was built with, so a settings change applies on the next
+/// mirror without a restart.
+///
+/// Rebuilding never touches a permit already handed out: an in-flight
+/// mirror keeps the permit of the semaphore it was admitted by, and
+/// releases it there. Until those finish, the new size admits its full
+/// count on top of them, so a shrink takes effect within one mirror
+/// timeout rather than at once. A concurrent rebuild racing here is
+/// harmless: the last writer wins and both hand out valid permits.
+pub(crate) struct ResizableSemaphore {
+    current: arc_swap::ArcSwapOption<(u32, Arc<tokio::sync::Semaphore>)>,
+}
+
+impl ResizableSemaphore {
+    /// A holder with no semaphore yet; the first [`Self::sized`] builds it.
+    pub(crate) const fn new() -> Self {
+        Self {
+            current: arc_swap::ArcSwapOption::const_empty(),
+        }
+    }
+
+    /// The semaphore of `size` permits (at least one), built on the first
+    /// call and rebuilt when `size` differs from the last one.
+    pub(crate) fn sized(&self, size: u32) -> Arc<tokio::sync::Semaphore> {
+        let size = size.max(1);
+        if let Some(current) = self.current.load().as_ref() {
+            if current.0 == size {
+                return Arc::clone(&current.1);
+            }
+        }
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(size as usize));
+        self.current
+            .store(Some(Arc::new((size, Arc::clone(&semaphore)))));
+        semaphore
+    }
+}
+
+/// Global safety net on in-flight mirror sub-requests across every
+/// route of this process (Story 8.9 AC #7), sized from the
+/// `mirror_max_concurrent_global` setting each process carries in its
+/// [`super::ProxyConfig`]. Prevents total tokio-task / FD exhaustion even
+/// if many routes each mirror heavily.
+static MIRROR_GLOBAL_SEMAPHORE: ResizableSemaphore = ResizableSemaphore::new();
 
 /// Per-route mirror concurrency semaphores (Story 8.9 AC #7). A slow
 /// or hung shadow target on route A saturates only route A's
@@ -270,7 +308,8 @@ fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
 ///     (`text/event-stream`, `multipart/x-mixed-replace`,
 ///     `application/grpc[-web[-text]]`)
 ///   - the Content-Type matches one of the configured prefixes
-///     (case-insensitive), or defaults to "text/" when the list is empty
+///     (case-insensitive), or to `RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT`
+///     when the list is empty
 pub(crate) fn should_rewrite_response(
     cfg: &lorica_config::models::ResponseRewriteConfig,
     content_type: &str,
@@ -293,7 +332,10 @@ pub(crate) fn should_rewrite_response(
     // mean "for HTML/text responses". Both branches are allocation-free
     // via the case-insensitive prefix compare.
     if cfg.content_type_prefixes.is_empty() {
-        return starts_with_ignore_ascii_case(content_type, "text/");
+        return starts_with_ignore_ascii_case(
+            content_type,
+            lorica_config::models::RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT,
+        );
     }
     cfg.content_type_prefixes
         .iter()
@@ -435,8 +477,7 @@ pub(crate) fn spawn_mirrors(
     // Per-route semaphore isolates a slow shadow to its own route;
     // the global net caps total in-flight sub-requests across routes.
     let route_sem = route_mirror_semaphore(&route_id, per_route_max);
-    let global_sem = Arc::clone(&MIRROR_GLOBAL_SEMAPHORE);
-    let _ = global_max; // net is sized once at static init (see doc).
+    let global_sem = MIRROR_GLOBAL_SEMAPHORE.sized(global_max);
 
     for backend in resolved_backends {
         let url = match build_mirror_url(&backend.address, &path_and_query) {
@@ -505,5 +546,47 @@ pub(crate) fn spawn_mirrors(
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_size_rebuilds_the_semaphore_and_keeps_permits_in_flight() {
+        let holder = ResizableSemaphore::new();
+        let first = holder.sized(2);
+        assert_eq!(first.available_permits(), 2);
+        assert!(
+            Arc::ptr_eq(&first, &holder.sized(2)),
+            "an unchanged size keeps the semaphore"
+        );
+        let in_flight = Arc::clone(&first)
+            .try_acquire_owned()
+            .expect("a permit is free");
+
+        let resized = holder.sized(5);
+        assert!(!Arc::ptr_eq(&first, &resized));
+        assert_eq!(resized.available_permits(), 5);
+        assert_eq!(
+            first.available_permits(),
+            1,
+            "the mirror admitted before the resize still holds its permit"
+        );
+        drop(in_flight);
+        assert_eq!(first.available_permits(), 2);
+        assert_eq!(
+            resized.available_permits(),
+            5,
+            "a permit of the former size is returned there"
+        );
+
+        assert_eq!(holder.sized(1).available_permits(), 1);
+    }
+
+    #[test]
+    fn a_size_of_zero_still_admits_one_mirror() {
+        assert_eq!(ResizableSemaphore::new().sized(0).available_permits(), 1);
     }
 }

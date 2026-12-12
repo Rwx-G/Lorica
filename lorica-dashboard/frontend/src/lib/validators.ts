@@ -10,10 +10,37 @@
  * per-chip validation inside `ChipListInput` (#8).
  */
 
+import { formatByteLimit } from './format';
+import { HEALTH_CHECK_PATH_MAX_BYTES } from './bench-limits.generated';
 import { HEADER_VALUE_REFUSED_BYTES } from './header-value-refused.generated';
+import { SECURITY_PRESET_NAME_MAX_LEN, SECURITY_PRESET_NAME_PATTERN } from './name-bounds.generated';
+import {
+  ABSOLUTE_PATH_MAX_LEN,
+  CORS_ORIGIN_MAX_LEN,
+  DNS_LABEL_MAX_LEN,
+  DNS_NAME_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  GROUP_NAME_MAX_LEN,
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  HTTP_METHOD_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
+  MTLS_ALLOWED_ORGANIZATIONS_MAX,
+  MTLS_CA_PEM_MAX_BYTES,
+  MTLS_ORGANIZATION_MAX_LEN,
+  ROUTE_PATH_MAX_LEN,
+} from './route-bounds.generated';
 
 const HEADER_VALUE_REFUSED = new Set(HEADER_VALUE_REFUSED_BYTES);
 const UTF8 = new TextEncoder();
+
+/**
+ * The length the API measures a text in: its bytes of UTF-8 (Rust's
+ * `str::len`), where a JavaScript string's `length` counts UTF-16 units.
+ */
+export function utf8Length(s: string): number {
+  return UTF8.encode(s).length;
+}
 
 /**
  * Validate a CIDR block or bare IPv4/IPv6 address. Accepts:
@@ -54,21 +81,72 @@ export function validateCidr(input: string): string | null {
 }
 
 /**
- * Validate a regex pattern by compiling it. Catches operator typos
- * (unterminated groups, bad escapes, lookahead where unsupported).
- * Uses the JS engine which is close enough to Rust's `regex` crate
- * for the typos that matter at this layer; a pattern accepted here
- * that fails server-side still falls back to the API error path.
+ * The structure of a pattern in the Rust `regex` crate's syntax, the
+ * one the proxy compiles: its capturing groups, or the first
+ * structural mistake. Only structure is checked (groups, classes,
+ * escapes); the JS engine is not asked, since it refuses valid Rust
+ * syntax such as `(?i)` and `(?P<name>...)` and accepts constructs Rust
+ * refuses. Anything subtler is the API's answer, a readable 400 the
+ * form shows.
+ */
+function scanRegex(pattern: string): { error: string } | { groups: number } {
+  let groups = 0;
+  let openGroups = 0;
+  let classDepth = 0;
+  let i = 0;
+  // Steps past the `[` (and `^`) opening a class at `i`. A `]` right
+  // after the opening bracket is a literal, not the close.
+  const openClass = () => {
+    classDepth++;
+    i += pattern[i + 1] === '^' ? 2 : 1;
+    if (pattern[i] === ']') i++;
+  };
+  while (i < pattern.length) {
+    const c = pattern[i];
+    if (c === '\\') {
+      if (i + 1 >= pattern.length) return { error: 'trailing backslash escapes nothing' };
+      i += 2;
+      continue;
+    }
+    if (c === '[') {
+      // Rust nests classes (`[a-z[0-9]]`, `[[:alpha:]]`).
+      openClass();
+      continue;
+    }
+    if (classDepth > 0) {
+      if (c === ']') classDepth--;
+      i++;
+      continue;
+    }
+    if (c === '(') {
+      openGroups++;
+      // `(?P<name>` and `(?<name>` capture; every other `(?` form
+      // (flags, `(?:`, lookarounds Rust refuses anyway) does not.
+      if (pattern[i + 1] !== '?') groups++;
+      else if (pattern.startsWith('(?P<', i)) groups++;
+      else if (pattern[i + 2] === '<' && pattern[i + 3] !== '=' && pattern[i + 3] !== '!') groups++;
+    } else if (c === ')') {
+      if (openGroups === 0) return { error: 'unopened group: `)` without a matching `(`' };
+      openGroups--;
+    }
+    i++;
+  }
+  if (classDepth > 0) return { error: 'unclosed character class: `[` without a matching `]`' };
+  if (openGroups > 0) return { error: 'unclosed group: `(` without a matching `)`' };
+  return { groups };
+}
+
+/**
+ * Validate a regex pattern written for the Rust `regex` crate. A
+ * lenient structural pre-check (unbalanced groups or classes, a
+ * trailing backslash): it never refuses valid Rust syntax, and what it
+ * lets through that Rust refuses comes back as the API's error.
  */
 export function validateRegex(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return null;
-  try {
-    new RegExp(s);
-    return null;
-  } catch (e) {
-    return e instanceof Error ? e.message.replace(/^Invalid regular expression:\s*/, '') : 'invalid regex';
-  }
+  const scan = scanRegex(s);
+  return 'error' in scan ? scan.error : null;
 }
 
 /**
@@ -135,7 +213,7 @@ export function validateIso3166Alpha2(input: string): string | null {
 export function validateHttpHeaderName(s: string): string | null {
   if (s.length === 0) return 'header name must not be empty';
   if (s.trim() !== s) return 'header name has whitespace around it, which an HTTP header name cannot carry';
-  if (s.length > 256) return 'header name must be <= 256 characters';
+  if (s.length > HEADER_NAME_MAX_LEN) return `header name must be <= ${HEADER_NAME_MAX_LEN} characters`;
   // RFC 7230 token: letters, digits, and !#$%&'*+-.^_`|~
   if (!/^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$/.test(s)) {
     return 'header name contains a character that is not a valid HTTP field-name (RFC 7230 token)';
@@ -146,14 +224,14 @@ export function validateHttpHeaderName(s: string): string | null {
 /**
  * Validate an HTTP field-value: refused when one of its UTF-8 bytes is
  * one `http::HeaderValue::from_bytes` refuses, read from the vector set
- * the API's own check is pinned to, plus any value longer than 4096
- * bytes of UTF-8, counted as the API counts them (a JavaScript string's
- * length counts UTF-16 units). Mirrors `validate_http_header_value` in
- * lorica-api.
+ * the API's own check is pinned to, plus any value longer than
+ * `HEADER_VALUE_MAX_BYTES` bytes of UTF-8, counted as the API counts
+ * them (a JavaScript string's length counts UTF-16 units). Mirrors
+ * `validate_http_header_value` in lorica-api.
  */
 export function validateHttpHeaderValue(input: string): string | null {
   const bytes = UTF8.encode(input);
-  if (bytes.length > 4096) return 'header value must be <= 4096 bytes of UTF-8';
+  if (bytes.length > HEADER_VALUE_MAX_BYTES) return `header value must be <= ${HEADER_VALUE_MAX_BYTES} bytes of UTF-8`;
   const refused = bytes.find((byte) => HEADER_VALUE_REFUSED.has(byte));
   if (refused !== undefined) {
     const code = refused.toString(16).toUpperCase().padStart(2, '0');
@@ -164,14 +242,14 @@ export function validateHttpHeaderValue(input: string): string | null {
 
 /**
  * Validate an HTTP method token. Accepts any all-uppercase ASCII
- * letter sequence up to 32 chars (covers `GET`, `POST`, `PATCH`,
- * `MKCOL`, and operator-defined verbs). Mirrors
- * `validate_http_method` in lorica-api.
+ * letter sequence up to `HTTP_METHOD_MAX_LEN` characters (covers `GET`,
+ * `POST`, `PATCH`, `MKCOL`, and operator-defined verbs). Mirrors
+ * `validate_http_method` in lorica-config.
  */
 export function validateHttpMethod(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return 'method must not be empty';
-  if (s.length > 32) return 'method is longer than 32 characters';
+  if (s.length > HTTP_METHOD_MAX_LEN) return `method is longer than ${HTTP_METHOD_MAX_LEN} characters`;
   if (!/^[A-Z]+$/.test(s)) return 'method must be ASCII uppercase letters only (e.g. `GET`, `POST`)';
   return null;
 }
@@ -185,7 +263,7 @@ export function validateCorsOrigin(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return null;
   if (s === '*' || s === 'null') return null;
-  if (s.length > 2048) return 'origin is longer than 2048 characters';
+  if (utf8Length(s) > CORS_ORIGIN_MAX_LEN) return `origin is longer than ${CORS_ORIGIN_MAX_LEN} bytes`;
   if (/\s/.test(s)) return 'origin contains whitespace';
   let rest: string;
   if (s.startsWith('http://')) rest = s.slice('http://'.length);
@@ -213,14 +291,14 @@ export function validateHostnameAliasList(input: string): string | null {
 }
 
 function validateHostnameAlias(value: string): string | null {
-  if (value.length > 253) return 'longer than 253 characters';
+  if (value.length > DNS_NAME_MAX_LEN) return `longer than ${DNS_NAME_MAX_LEN} characters`;
   if (value.includes('://') || value.includes('/')) return 'must be a bare hostname';
   if (/\s/.test(value)) return 'contains whitespace';
   if (value.startsWith('.') || value.endsWith('.')) return 'starts or ends with a dot';
   const body = value.startsWith('*.') ? value.slice(2) : value;
   for (const label of body.split('.')) {
     if (label === '') return 'empty DNS label';
-    if (label.length > 63) return 'DNS label longer than 63 chars';
+    if (label.length > DNS_LABEL_MAX_LEN) return `DNS label longer than ${DNS_LABEL_MAX_LEN} chars`;
     if (label.startsWith('-') || label.endsWith('-')) return 'DNS label starts/ends with `-`';
     if (!/^[A-Za-z0-9-]+$/.test(label)) return 'non-ASCII or invalid character in label';
   }
@@ -233,22 +311,22 @@ function validateHostnameAlias(value: string): string | null {
  * on the client.
  */
 export function validateErrorPageHtml(input: string): string | null {
-  if (input.length > 128 * 1024) return 'HTML must be <= 128 KiB';
+  if (utf8Length(input) > ERROR_PAGE_HTML_MAX_BYTES) return `HTML must be <= ${ERROR_PAGE_HTML_MAX_BYTES / 1024} KiB`;
   return null;
 }
 
 /**
  * Validate a `group_name` for a Route or a Backend. Empty string
- * (after trim) is accepted as "ungrouped". Non-empty must match the
- * RFC-1035-inspired identifier alphabet `^[a-z0-9_-]{1,64}$`:
+ * (after trim) is accepted as "ungrouped". Non-empty must be 1 to
+ * `GROUP_NAME_MAX_LEN` of the RFC-1035-inspired identifier alphabet:
  * lowercase ASCII letters, digits, dash and underscore. Mirrors the
- * server-side `validate_group_name` in lorica-api so the UI can fail
+ * server-side `validate_group_name` in lorica-config so the UI can fail
  * fast with the same contract.
  */
 export function validateGroupName(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
-  if (s.length > 64) return 'group name must be <= 64 characters';
+  if (s.length > GROUP_NAME_MAX_LEN) return `group name must be <= ${GROUP_NAME_MAX_LEN} characters`;
   if (!/^[a-z0-9_-]+$/.test(s)) {
     return 'group name may only contain ASCII lowercase letters, digits, `-` and `_`';
   }
@@ -259,14 +337,15 @@ export function validateGroupName(input: string): string | null {
  * Validate a path-prefix-style field (route `path_prefix`,
  * `strip_path_prefix`, `add_path_prefix`, path-rule paths). Empty
  * => null ("clear the field"). Non-empty value must start with
- * `/`, have no whitespace or control characters, and fit in 1024
- * chars. Mirrors `validate_route_path` in lorica-api.
+ * `/`, have no whitespace or control characters, and fit in
+ * `ROUTE_PATH_MAX_LEN` bytes. Mirrors `validate_route_path` in
+ * lorica-config.
  */
 export function validateRoutePath(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
   if (!s.startsWith('/')) return "must start with '/'";
-  if (s.length > 1024) return 'must be <= 1024 characters';
+  if (utf8Length(s) > ROUTE_PATH_MAX_LEN) return `must be <= ${ROUTE_PATH_MAX_LEN} bytes`;
   if (/\s/.test(s)) return 'must not contain whitespace';
   for (const c of s) {
     const code = c.codePointAt(0) ?? 0;
@@ -276,12 +355,54 @@ export function validateRoutePath(input: string): string | null {
 }
 
 /**
+ * Validate the path of a backend's HTTP health check, as sent (the form
+ * trims it): required, starts with `/`, fits in
+ * `HEALTH_CHECK_PATH_MAX_BYTES` bytes, no whitespace or control
+ * character. Mirrors `validate_health_check_path` in lorica-config.
+ */
+export function validateHealthCheckPath(input: string): string | null {
+  const s = input.trim();
+  if (s === '') return 'an HTTP check needs a path';
+  if (!s.startsWith('/')) return "must start with '/'";
+  if (utf8Length(s) > HEALTH_CHECK_PATH_MAX_BYTES) return `must be <= ${HEALTH_CHECK_PATH_MAX_BYTES} bytes`;
+  if (/\s/.test(s)) return 'must not contain whitespace';
+  if (/\p{Cc}/u.test(s)) return 'contains a control character';
+  return null;
+}
+
+/**
+ * A pattern the API shares as text (`name-bounds.generated.ts`), as a
+ * regular expression a whole value must match. Compiled with the `u`
+ * flag, which every browser the dashboard runs in reads; the generated
+ * vectors are replayed under it and under the `v` flag an input's
+ * `pattern` attribute uses.
+ */
+export function wholeValuePattern(pattern: string): RegExp {
+  return new RegExp(`^(?:${pattern})$`, 'u');
+}
+
+const SECURITY_PRESET_NAME_SHAPE = wholeValuePattern(SECURITY_PRESET_NAME_PATTERN);
+
+/**
+ * Validate a custom security header preset's name as sent (the form
+ * trims it): not empty, at most `SECURITY_PRESET_NAME_MAX_LEN`, and
+ * matching `SECURITY_PRESET_NAME_PATTERN`, both rendered from the API's
+ * rule. A name another preset uses is the form's own check.
+ */
+export function validateSecurityPresetName(name: string): string | null {
+  if (name === '') return 'name must not be empty';
+  if (name.length > SECURITY_PRESET_NAME_MAX_LEN) return `name must be <= ${SECURITY_PRESET_NAME_MAX_LEN} characters`;
+  if (!SECURITY_PRESET_NAME_SHAPE.test(name)) return 'name may only contain ASCII letters, digits, `-` and `_`';
+  return null;
+}
+
+/**
  * Validate a single mTLS "allowed organization" string.
  */
 export function validateMtlsOrganization(input: string): string | null {
   const s = input.trim();
   if (s.length === 0) return 'must not be empty';
-  if (s.length > 256) return 'longer than 256 characters';
+  if (utf8Length(s) > MTLS_ORGANIZATION_MAX_LEN) return `longer than ${MTLS_ORGANIZATION_MAX_LEN} bytes`;
   for (const c of s) {
     const code = c.codePointAt(0) ?? 0;
     if (code < 0x20 || code === 0x7f) return 'contains a control character';
@@ -290,14 +411,17 @@ export function validateMtlsOrganization(input: string): string | null {
 }
 
 /**
- * Validate the comma-or-newline separated textarea `mtls_allowed_organizations`.
- * Caps the entry count at 100, matches `build_mtls_config` in lorica-api.
+ * Validate the one-per-line textarea `mtls_allowed_organizations`. A
+ * comma belongs to the organization (`Example, Inc.`), never separates
+ * two. Caps the entry count as `build_mtls_config` in lorica-api does.
  */
 export function validateMtlsOrganizationList(input: string): string | null {
   const raw = input.trim();
   if (raw === '') return null;
-  const parts = raw.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.length > 0);
-  if (parts.length > 100) return 'at most 100 organizations allowed';
+  const parts = raw.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
+  if (parts.length > MTLS_ALLOWED_ORGANIZATIONS_MAX) {
+    return `at most ${MTLS_ALLOWED_ORGANIZATIONS_MAX} organizations allowed`;
+  }
   const seen = new Set<string>();
   for (let i = 0; i < parts.length; i++) {
     const err = validateMtlsOrganization(parts[i]);
@@ -313,12 +437,14 @@ export function validateMtlsOrganizationList(input: string): string | null {
  * the PEM and each CERTIFICATE block as DER); this shape check
  * catches the common mistakes before the operator clicks Save:
  * missing markers, missing END, empty body, or a bundle larger
- * than the 1 MiB server-side cap.
+ * than the server-side cap.
  */
 export function validateMtlsPemShape(input: string): string | null {
   const pem = input.trim();
   if (pem === '') return null;
-  if (pem.length > 1_048_576) return 'bundle is larger than 1 MiB; trim to issuing CAs only';
+  if (pem.length > MTLS_CA_PEM_MAX_BYTES) {
+    return `bundle is larger than ${formatByteLimit(MTLS_CA_PEM_MAX_BYTES)}; trim to issuing CAs only`;
+  }
   const begin = /-----BEGIN CERTIFICATE-----/.test(pem);
   const end = /-----END CERTIFICATE-----/.test(pem);
   if (!begin) return 'must contain at least one `-----BEGIN CERTIFICATE-----` block';
@@ -406,38 +532,21 @@ export function validateCorsOriginList(input: string): string | null {
  * the replacement is treated as a literal `$` and skipped. Mirrors
  * the server-side `validate_path_rewrite_replacement` +
  * `build_response_rewrite` logic so the UI can fail fast with the
- * same contract.
+ * same contract. `maxBytes` is the field's own length bound: the path
+ * rewrite's by default, a response rewrite rule passes its own.
  */
-export function validateRewriteReplacement(replacement: string, pattern: string): string | null {
-  if (replacement.length > 2048) return 'replacement longer than 2048 characters';
+export function validateRewriteReplacement(
+  replacement: string,
+  pattern: string,
+  maxBytes: number = PATH_REWRITE_REPLACEMENT_MAX_LEN,
+): string | null {
+  if (utf8Length(replacement) > maxBytes) return `replacement longer than ${maxBytes} bytes`;
   const p = pattern.trim();
   if (p === '') return null;
-  let groupCount = 0;
-  try {
-    // Compile check mirrors validateRegex; we swallow failures here
-    // because the pattern-level validator will surface them.
-    new RegExp(p);
-    // Walk the pattern to count capturing groups. JavaScript does not
-    // expose `RegExp.prototype.captureLength`, so we replicate the
-    // rule the regex crate uses: `(` opens a group unless it is
-    // preceded by `\` or introduces a non-capturing construct
-    // (`(?:`, `(?=`, `(?!`) or a lookbehind without a name
-    // (`(?<=`, `(?<!`). Named groups (`(?<name>...)`) count.
-    let i = 0;
-    while (i < p.length) {
-      if (p[i] === '\\') { i += 2; continue; }
-      if (p[i] === '(') {
-        if (p[i + 1] === '?') {
-          if (p[i + 2] === ':' || p[i + 2] === '=' || p[i + 2] === '!') { i++; continue; }
-          if (p[i + 2] === '<' && (p[i + 3] === '=' || p[i + 3] === '!')) { i++; continue; }
-        }
-        groupCount++;
-      }
-      i++;
-    }
-  } catch {
-    return null;
-  }
+  const scanned = scanRegex(p);
+  // A malformed pattern is the pattern validator's to report.
+  if ('error' in scanned) return null;
+  const groupCount = scanned.groups;
   const scan = replacement.replace(/\$\$/g, '');
   const refRe = /\$(\d+)/g;
   let m: RegExpExecArray | null;
@@ -453,15 +562,15 @@ export function validateRewriteReplacement(replacement: string, pattern: string)
 /**
  * Validate an absolute POSIX directory path. Empty => null
  * ("feature off"). Used by `geoip_db_path`, `asn_db_path`, and
- * `cert_export_dir` inputs. Mirrors the checks applied server-side
- * by `lorica-api::settings::update_settings`: must start with `/`,
- * fit in 4096 chars, and not contain `/../` or a trailing `/..`.
+ * `cert_export_dir` inputs. Mirrors `validate_abs_path` in
+ * lorica-config: must start with `/`, fit in `ABSOLUTE_PATH_MAX_LEN`
+ * bytes, and not contain `/../` or a trailing `/..`.
  */
 export function validateAbsolutePath(input: string): string | null {
   const s = input.trim();
   if (s === '') return null;
   if (!s.startsWith('/')) return "must be an absolute path (starting with '/')";
-  if (s.length > 4096) return 'path too long (> 4096 chars)';
+  if (utf8Length(s) > ABSOLUTE_PATH_MAX_LEN) return `path too long (> ${ABSOLUTE_PATH_MAX_LEN} bytes)`;
   if (s.includes('/../') || s.endsWith('/..')) {
     return 'must not contain path traversal (../)';
   }
@@ -534,7 +643,7 @@ export function validatePosixId(input: string): string | null {
 export function validateCertExportPattern(input: string): string | null {
   const s = input.trim();
   if (s === '') return 'pattern must not be empty';
-  if (s.length > 253) return 'pattern must be <= 253 characters';
+  if (s.length > DNS_NAME_MAX_LEN) return `pattern must be <= ${DNS_NAME_MAX_LEN} characters`;
   if (s === '*') return null;
   let body: string;
   if (s.startsWith('*.')) {
@@ -549,7 +658,7 @@ export function validateCertExportPattern(input: string): string | null {
   }
   for (const label of body.split('.')) {
     if (label === '') return 'pattern contains an empty DNS label';
-    if (label.length > 63) return 'pattern has a label longer than 63 characters';
+    if (label.length > DNS_LABEL_MAX_LEN) return `pattern has a label longer than ${DNS_LABEL_MAX_LEN} characters`;
     if (!/^[A-Za-z0-9-]+$/.test(label)) {
       return 'pattern may only contain ASCII letters, digits, `-`, `.`, and a leading `*.`';
     }
@@ -624,29 +733,55 @@ export function validateExtraSd(value: string): string | null {
   return null;
 }
 
-/** An inclusive integer range a settings field accepts. */
+/** An inclusive integer range a settings field accepts; a `null` end is not bounded. */
 export interface SettingsBound {
-  min: number;
-  max: number;
+  min: number | null;
+  max: number | null;
 }
 
 /**
  * The bounds of a global-settings field, read from the server's
- * `GET /settings/schema` answer (Story 8.10 AC #7) and falling back to
- * the supplied UI defaults for whatever the schema does not state:
- * before it loads, or for a field whose validator sets no ceiling.
+ * `GET /settings/schema` answer (Story 8.10 AC #7). An end the schema
+ * does not state is `null`, the field's whole range before the schema
+ * has loaded: the form holds no bound of its own, since a copy of the
+ * server's would drift from it, and the server's answer to a save
+ * still names the range.
  */
 export function settingsBound(
   schema: Record<string, { min?: number; max?: number } | undefined>,
   field: string,
-  fallbackMin: number,
-  fallbackMax: number,
 ): SettingsBound {
   const f = schema[field];
   return {
-    min: typeof f?.min === 'number' ? f.min : fallbackMin,
-    max: typeof f?.max === 'number' ? f.max : fallbackMax,
+    min: typeof f?.min === 'number' ? f.min : null,
+    max: typeof f?.max === 'number' ? f.max : null,
   };
+}
+
+/**
+ * The server's default of a numeric global-settings field, as
+ * `GET /settings/schema` publishes it (`GlobalSettings::default`), for
+ * a hint to state rather than restate; null until the schema lists one.
+ */
+export function settingsNumberDefault(
+  schema: Record<string, { default?: unknown } | undefined>,
+  field: string,
+): number | null {
+  const value = schema[field]?.default;
+  return typeof value === 'number' ? value : null;
+}
+
+/**
+ * Whether `value` is the server's default of an enum or string
+ * global-settings field, as `GET /settings/schema` publishes it; false
+ * until the schema lists one.
+ */
+export function isSettingsDefault(
+  schema: Record<string, { default?: unknown } | undefined>,
+  field: string,
+  value: string,
+): boolean {
+  return schema[field]?.default === value;
 }
 
 /**
@@ -657,8 +792,11 @@ export function integerInRange(raw: number | string, bound: SettingsBound): stri
   const str = String(raw).trim();
   if (str === '') return null;
   const n = Number(str);
-  if (!Number.isInteger(n) || n < bound.min || n > bound.max) {
-    return `value must be an integer in ${bound.min}..${bound.max}`;
-  }
-  return null;
+  const { min, max } = bound;
+  const inRange = Number.isInteger(n) && (min === null || n >= min) && (max === null || n <= max);
+  if (inRange) return null;
+  if (min !== null && max !== null) return `value must be an integer in ${min}..${max}`;
+  if (min !== null) return `value must be an integer of at least ${min}`;
+  if (max !== null) return `value must be an integer of at most ${max}`;
+  return 'value must be an integer';
 }

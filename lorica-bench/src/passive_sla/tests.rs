@@ -157,6 +157,11 @@ fn test_route_bucket_to_sla_bucket() {
     assert_eq!(sla.latency_min_ms, 10);
     assert_eq!(sla.latency_max_ms, 30);
     assert_eq!(sla.source, "passive");
+    let shipped = lorica_config::models::SlaConfig::default_for_route("route-1");
+    assert_eq!(sla.cfg_max_latency_ms, shipped.max_latency_ms);
+    assert_eq!(sla.cfg_status_min, shipped.success_status_min);
+    assert_eq!(sla.cfg_status_max, shipped.success_status_max);
+    assert_eq!(sla.cfg_target_pct, shipped.target_pct);
 }
 
 #[test]

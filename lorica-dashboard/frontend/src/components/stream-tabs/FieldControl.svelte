@@ -1,5 +1,7 @@
 <script lang="ts">
   import { labelOf, type DraftValue, type ScalarSpec } from '../../lib/stream-form';
+  import { validateCidr } from '../../lib/validators';
+  import ChipListInput from '../ChipListInput.svelte';
 
   interface Props {
     /** The control's id, for its label. */
@@ -65,7 +67,18 @@
         {/each}
       </select>
     {:else if spec.kind === 'int' || spec.kind === 'optional'}
-      <input {id} type="number" {disabled} placeholder={spec.empty ?? ''} bind:value />
+      <!-- An emptied required number keeps the stored value on an edit
+           (`buildBody`), so its create-time placeholder would lie there. -->
+      <input {id} type="number" {disabled} placeholder={spec.kind === 'int' && !creating ? 'current value kept' : (spec.empty ?? '')} bind:value />
+    {:else if spec.kind === 'cidrs'}
+      <ChipListInput
+        {id}
+        bind:value={() => String(value ?? ''), (v) => { value = v; }}
+        separator="lines"
+        validator={validateCidr}
+        placeholder={spec.empty ?? ''}
+        ariaLabel={label}
+      />
     {:else if spec.kind === 'lines'}
       <textarea {id} rows="3" {disabled} placeholder={spec.empty ?? ''} bind:value></textarea>
     {:else}

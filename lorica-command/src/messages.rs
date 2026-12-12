@@ -21,10 +21,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Command types exchanged between supervisor and worker.
 ///
-/// Variants 1-5 are legacy supervisor -> worker messages. Variants 6+
-/// belong to the pipelined RPC framework and can flow in either
-/// direction depending on the operation (see `docs/architecture/
-/// worker-shared-state.md` § 4.2).
+/// Each variant says which channel it travels on: the legacy
+/// supervisor -> worker request/reply channel ([`crate::CommandChannel`])
+/// or the pipelined RPC framework ([`crate::RpcEndpoint`]), whose
+/// commands flow in either direction depending on the operation (see
+/// `docs/architecture/worker-shared-state.md` § 4.2). The number is not
+/// a guide to the channel: `UnbanIp` and `BlocklistChunk` came after the
+/// RPC variants and travel on the legacy channel.
+///
+/// A number is the variant's for good: it never moves, and a number no
+/// longer in use is never given to another variant
+/// ([`RETIRED_COMMAND_TYPES`]). A supervisor and a worker of two
+/// releases can meet (a worker respawned after a package upgrade runs
+/// the new binary under the old supervisor), and a reused number would
+/// have one read a command as another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum CommandType {
@@ -62,15 +72,27 @@ pub enum CommandType {
     /// from `DELETE /api/v1/bans/{ip}`, which in supervisor mode has no
     /// map of its own to remove it from.
     UnbanIp = 15,
-    /// Supervisor -> worker, legacy channel: fetch the IP blocklist
-    /// again now, as `POST /api/v1/waf/blocklist/reload` asked, rather
-    /// than at the next periodic refresh.
-    BlocklistRefresh = 16,
-    /// Supervisor -> worker: the supervisor is about to clear stored
-    /// telemetry; hand over or drop what this worker still holds of it
-    /// ([`TelemetryClear`]), then reply.
+    /// Supervisor -> worker, pipelined RPC: the supervisor is about to
+    /// clear stored telemetry; hand over or drop what this worker still
+    /// holds of it ([`TelemetryClear`]), then reply.
     TelemetryClear = 17,
+    /// Supervisor -> worker, legacy channel: one part of the IP
+    /// blocklist the supervisor enforces ([`BlocklistChunk`], in
+    /// `payload`). The supervisor is the only process that fetches the
+    /// list; each worker installs the copy these parts carry.
+    BlocklistChunk = 18,
 }
+
+/// The command type numbers no longer in use, with what each meant and
+/// until when. [`CommandType::from_i32`] reads them as
+/// [`CommandType::Unspecified`], which a worker answers with an error,
+/// and no variant may take one of them again.
+pub const RETIRED_COMMAND_TYPES: &[(i32, &str)] = &[(
+    16,
+    "BlocklistRefresh, 1.11.0 and 1.11.1: supervisor -> worker on the legacy \
+     channel, fetch the IP blocklist now. Workers no longer fetch the list; \
+     the supervisor sends it in BlocklistChunk parts.",
+)];
 
 impl CommandType {
     pub fn from_i32(v: i32) -> Self {
@@ -90,8 +112,8 @@ impl CommandType {
             13 => Self::ConfigReloadCommit,
             14 => Self::ConfigReloadAbort,
             15 => Self::UnbanIp,
-            16 => Self::BlocklistRefresh,
             17 => Self::TelemetryClear,
+            18 => Self::BlocklistChunk,
             _ => Self::Unspecified,
         }
     }
@@ -182,11 +204,12 @@ pub struct Command {
     /// encoders, which the worker maps back to its forward-compat reason.
     #[prost(int32, tag = "6")]
     pub ban_reason: i32,
-    /// Typed payload for RPC framework variants (CommandType 6+).
-    /// None for legacy variants.
+    /// Typed payload: the pipelined RPC variants carry one, and so does
+    /// `BlocklistChunk` on the legacy channel. None for the other legacy
+    /// variants, whose arguments are the fields above.
     #[prost(
         oneof = "command::Payload",
-        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109"
+        tags = "100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110"
     )]
     pub payload: ::core::option::Option<command::Payload>,
 }
@@ -194,8 +217,9 @@ pub struct Command {
 /// Typed payload variants for pipelined RPC commands.
 pub mod command {
     use super::{
-        BreakerQuery, BreakerReport, ConfigReloadAbort, ConfigReloadCommit, ConfigReloadPrepare,
-        RateLimitDelta, RateLimitQuery, TelemetryClear, VerdictLookup, VerdictPush,
+        BlocklistChunk, BreakerQuery, BreakerReport, ConfigReloadAbort, ConfigReloadCommit,
+        ConfigReloadPrepare, RateLimitDelta, RateLimitQuery, TelemetryClear, VerdictLookup,
+        VerdictPush,
     };
 
     #[derive(Clone, PartialEq, ::prost::Oneof)]
@@ -220,6 +244,8 @@ pub mod command {
         ConfigReloadAbort(ConfigReloadAbort),
         #[prost(message, tag = "109")]
         TelemetryClear(TelemetryClear),
+        #[prost(message, tag = "110")]
+        BlocklistChunk(BlocklistChunk),
     }
 }
 
@@ -327,10 +353,12 @@ pub mod response {
         RateLimitResult(RateLimitResult),
         #[prost(message, tag = "103")]
         RateLimitDeltaResult(RateLimitDeltaResult),
-        /// Worker-provided metrics snapshot in reply to a pipelined
-        /// `MetricsRequest`. Used by the /metrics pull-on-scrape path
-        /// (WPAR-7) to dedup and aggregate concurrent Prometheus
-        /// scrapes into a single supervisor fan-out.
+        /// Worker-provided metrics snapshot in reply to a
+        /// `MetricsRequest`, on either channel. The pipelined one serves
+        /// the /metrics pull-on-scrape path (WPAR-7), which dedups and
+        /// aggregates concurrent Prometheus scrapes into a single
+        /// supervisor fan-out; the legacy one the periodic pull after
+        /// each heartbeat.
         #[prost(message, tag = "104")]
         MetricsReport(MetricsReport),
     }
@@ -890,6 +918,33 @@ pub struct TelemetryClear {
     pub sla_stream_id: ::prost::alloc::string::String,
 }
 
+/// Supervisor -> worker: part `index` of the `total` parts of one IP
+/// blocklist, list `list_id`.
+///
+/// A list of a million addresses does not fit one frame of the legacy
+/// channel ([`crate::channel::MAX_MESSAGE_SIZE`]), so the supervisor
+/// sends it in parts, in order, and the worker installs the list when
+/// the last part of one `list_id` arrives. Addresses travel packed:
+/// `ipv4` holds 4 bytes per address and `ipv6` 16, network order.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct BlocklistChunk {
+    /// Which list this part belongs to; a new list restarts the count.
+    #[prost(uint64, tag = "1")]
+    pub list_id: u64,
+    /// This part's place, from 0.
+    #[prost(uint32, tag = "2")]
+    pub index: u32,
+    /// How many parts the list has, at least one.
+    #[prost(uint32, tag = "3")]
+    pub total: u32,
+    /// IPv4 addresses, 4 bytes each.
+    #[prost(bytes = "vec", tag = "4")]
+    pub ipv4: ::prost::alloc::vec::Vec<u8>,
+    /// IPv6 addresses, 16 bytes each.
+    #[prost(bytes = "vec", tag = "5")]
+    pub ipv6: ::prost::alloc::vec::Vec<u8>,
+}
+
 // ---------------------------------------------------------------------------
 // RPC response payload types (used with `response::Payload`).
 // ---------------------------------------------------------------------------
@@ -974,28 +1029,60 @@ mod tests {
         assert!(cmd.timestamp_ms > 0);
     }
 
+    /// Every command type with the number it travels as, typed out on
+    /// purpose: this is the pin. A number that moves, or a retired one
+    /// given to a new variant, fails here rather than between a
+    /// supervisor and a worker of two releases.
+    const WIRE_NUMBERS: &[(CommandType, i32)] = &[
+        (CommandType::Unspecified, 0),
+        (CommandType::ConfigReload, 1),
+        (CommandType::Heartbeat, 2),
+        (CommandType::Shutdown, 3),
+        (CommandType::MetricsRequest, 4),
+        (CommandType::BanIp, 5),
+        (CommandType::RateLimitQuery, 6),
+        (CommandType::RateLimitDelta, 7),
+        (CommandType::VerdictLookup, 8),
+        (CommandType::VerdictPush, 9),
+        (CommandType::BreakerQuery, 10),
+        (CommandType::BreakerReport, 11),
+        (CommandType::ConfigReloadPrepare, 12),
+        (CommandType::ConfigReloadCommit, 13),
+        (CommandType::ConfigReloadAbort, 14),
+        (CommandType::UnbanIp, 15),
+        (CommandType::TelemetryClear, 17),
+        (CommandType::BlocklistChunk, 18),
+    ];
+
     #[test]
-    fn test_command_type_roundtrip() {
-        for ct in [
-            CommandType::Unspecified,
-            CommandType::ConfigReload,
-            CommandType::Heartbeat,
-            CommandType::Shutdown,
-            CommandType::MetricsRequest,
-            CommandType::BanIp,
-            CommandType::RateLimitQuery,
-            CommandType::RateLimitDelta,
-            CommandType::VerdictLookup,
-            CommandType::VerdictPush,
-            CommandType::BreakerQuery,
-            CommandType::BreakerReport,
-            CommandType::ConfigReloadPrepare,
-            CommandType::ConfigReloadCommit,
-            CommandType::ConfigReloadAbort,
-            CommandType::UnbanIp,
-            CommandType::BlocklistRefresh,
-        ] {
-            assert_eq!(CommandType::from_i32(ct as i32), ct);
+    fn every_command_type_keeps_its_wire_number() {
+        for &(command_type, number) in WIRE_NUMBERS {
+            assert_eq!(command_type as i32, number, "{command_type:?} moved");
+            assert_eq!(CommandType::from_i32(number), command_type);
+        }
+        let decoded: std::collections::HashSet<i32> = (1..=i32::from(u8::MAX))
+            .filter(|&number| CommandType::from_i32(number) != CommandType::Unspecified)
+            .collect();
+        let pinned: std::collections::HashSet<i32> = WIRE_NUMBERS
+            .iter()
+            .map(|&(_, number)| number)
+            .filter(|&number| number != 0)
+            .collect();
+        assert_eq!(decoded, pinned, "a number decodes that is not pinned here");
+    }
+
+    #[test]
+    fn a_retired_command_type_number_decodes_to_no_command() {
+        for &(number, meaning) in RETIRED_COMMAND_TYPES {
+            assert_eq!(
+                CommandType::from_i32(number),
+                CommandType::Unspecified,
+                "{number} was retired ({meaning})"
+            );
+            assert!(
+                WIRE_NUMBERS.iter().all(|&(_, pinned)| pinned != number),
+                "{number} was retired ({meaning}) and is given again"
+            );
         }
     }
 

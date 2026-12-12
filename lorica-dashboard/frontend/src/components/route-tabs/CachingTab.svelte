@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { RouteFormState } from '../../lib/route-form';
-  import { ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { CACHE_MAX_MB_MAX, ROUTE_DEFAULTS } from '../../lib/route-form';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import SubsectionHeader from '../SubsectionHeader.svelte';
   import FieldHelpButton from '../FieldHelpButton.svelte';
   import HelpModal from '../HelpModal.svelte';
@@ -50,10 +51,13 @@
   let staleRevalError = $state<string | null>(null);
   let staleErrorError = $state<string | null>(null);
   let varyError = $state<string | null>(null);
-  function checkTtl() { ttlError = numErr(form.cache_ttl_s, 0, 31_536_000, 'value'); }
-  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, 131_072, 'value', false); }
-  function checkStaleReval() { staleRevalError = numErr(form.stale_while_revalidate_s, 0, 86_400, 'value'); }
-  function checkStaleError() { staleErrorError = numErr(form.stale_if_error_s, 0, 86_400, 'value'); }
+  const ttlBound = ROUTE_FIELD_BOUNDS.cache_ttl_s;
+  const staleRevalBound = ROUTE_FIELD_BOUNDS.stale_while_revalidate_s;
+  const staleErrorBound = ROUTE_FIELD_BOUNDS.stale_if_error_s;
+  function checkTtl() { ttlError = numErr(form.cache_ttl_s, ttlBound.min, ttlBound.max, 'value'); }
+  function checkMaxMb() { maxMbError = numErr(form.cache_max_mb, 0, CACHE_MAX_MB_MAX, 'value', false); }
+  function checkStaleReval() { staleRevalError = numErr(form.stale_while_revalidate_s, staleRevalBound.min, staleRevalBound.max, 'value'); }
+  function checkStaleError() { staleErrorError = numErr(form.stale_if_error_s, staleErrorBound.min, staleErrorBound.max, 'value'); }
   function checkVary() { varyError = validateHttpHeaderNameList(form.cache_vary_headers); }
 
   let activeHelp = $state<
@@ -76,11 +80,11 @@
     return importedFields?.has(field) ?? false;
   }
 
-  // Caching and response body rewrite are mutually exclusive at the
-  // proxy layer - the cache wins and rewrites are silently skipped
-  // to avoid serving stale rewritten bytes after a rule edit. Warn
-  // the operator before they save a combination that will no-op.
-  // (Resolves UXUI.md finding #21.)
+  // A response the cache handles is not rewritten, so cached bytes do
+  // not drift from the rules; a request the cache bypasses still is
+  // (`request_cache_filter` in the proxy). The route then behaves two
+  // ways depending on the request, which the operator should see
+  // before saving. (Resolves UXUI.md finding #21.)
   let cacheRewriteClash = $derived(form.cache_enabled && form.response_rewrite_rules.length > 0);
 </script>
 
@@ -90,18 +94,21 @@
   <section class="subsection">
     <SubsectionHeader
       title="Cache config"
-      description="Response caching with TTL + stale serving. Mutually exclusive with response body rewrite - caching silently wins if both are configured."
+      description="Response caching with TTL + stale serving. A response the cache handles skips the response body rewrite; one it bypasses is still rewritten."
       accent="cyan"
       onhelp={() => { activeHelp = 'section:cache_config'; }}
     />
     <div class="subsection-body">
       {#if cacheRewriteClash}
         <div class="warn-banner" role="note">
-          <strong>Caching + response body rewrite are mutually exclusive.</strong>
+          <strong>Caching and response body rewrite apply to different requests.</strong>
           This route has response-rewrite rules configured (Transform &rarr; Response body rewrite).
-          With caching on, rewrites are silently skipped so cached bytes do not drift from the active rules,
+          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules,
           and with compression on, the responses a rewrite would have edited go out uncompressed.
-          Turn caching off or clear the rewrite rules to use either feature.
+          A request the cache bypasses is still rewritten: a method other than GET or HEAD, a request
+          carrying <code>Authorization</code> or <code>Cookie</code>, or one sending
+          <code>Cache-Control: no-cache</code> or <code>no-store</code>.
+          Turn caching off or clear the rewrite rules for one behaviour on every request.
         </div>
       {/if}
       <div class="form-group" class:modified={isModified('cache_enabled')}>
@@ -121,7 +128,7 @@
             <FieldHelpButton fieldLabel="Cache TTL" onhelp={() => { activeHelp = 'cache_ttl_s'; }} />
           </label>
           {#if isImported('cache_ttl_s')}<span class="imported-badge">imported</span>{/if}
-          <input id="cache-ttl" type="number" min="0" max="31536000" bind:value={form.cache_ttl_s} placeholder="300" onblur={checkTtl} oninput={checkTtl} />
+          <input id="cache-ttl" type="number" min={ttlBound.min} max={ttlBound.max} bind:value={form.cache_ttl_s} placeholder={String(ROUTE_DEFAULTS.cache_ttl_s)} onblur={checkTtl} oninput={checkTtl} />
           {#if ttlError}<span class="field-error" role="alert">{ttlError}</span>{/if}
           <span class="hint">How long a response stays fresh before re-fetching.</span>
         </div>
@@ -131,7 +138,7 @@
             <FieldHelpButton fieldLabel="Cache max size" onhelp={() => { activeHelp = 'cache_max_mb'; }} />
           </label>
           {#if isImported('cache_max_mb')}<span class="imported-badge">imported</span>{/if}
-          <input id="cache-max-mb" type="number" min="0" max="131072" step="any" bind:value={form.cache_max_mb} placeholder="50" onblur={checkMaxMb} oninput={checkMaxMb} />
+          <input id="cache-max-mb" type="number" min="0" max={CACHE_MAX_MB_MAX} step="any" bind:value={form.cache_max_mb} placeholder={String(ROUTE_DEFAULTS.cache_max_mb)} onblur={checkMaxMb} oninput={checkMaxMb} />
           {#if maxMbError}<span class="field-error" role="alert">{maxMbError}</span>{/if}
           <span class="hint">Largest single response cached; a bigger one is passed through uncached. 0 = no per-response cap.</span>
         </div>
@@ -143,7 +150,7 @@
             Stale-while-revalidate (s)
             <FieldHelpButton fieldLabel="Stale-while-revalidate" onhelp={() => { activeHelp = 'stale_while_revalidate_s'; }} />
           </label>
-          <input id="stale-revalidate" type="number" min="0" max="86400" bind:value={form.stale_while_revalidate_s} placeholder="10" onblur={checkStaleReval} oninput={checkStaleReval} />
+          <input id="stale-revalidate" type="number" min={staleRevalBound.min} max={staleRevalBound.max} bind:value={form.stale_while_revalidate_s} placeholder={String(ROUTE_DEFAULTS.stale_while_revalidate_s)} onblur={checkStaleReval} oninput={checkStaleReval} />
           {#if staleRevalError}<span class="field-error" role="alert">{staleRevalError}</span>{/if}
           <span class="hint">Serve stale content while refreshing in the background. 0 = off.</span>
         </div>
@@ -152,7 +159,7 @@
             Stale-if-error (s)
             <FieldHelpButton fieldLabel="Stale-if-error" onhelp={() => { activeHelp = 'stale_if_error_s'; }} />
           </label>
-          <input id="stale-error" type="number" min="0" max="86400" bind:value={form.stale_if_error_s} placeholder="60" onblur={checkStaleError} oninput={checkStaleError} />
+          <input id="stale-error" type="number" min={staleErrorBound.min} max={staleErrorBound.max} bind:value={form.stale_if_error_s} placeholder={String(ROUTE_DEFAULTS.stale_if_error_s)} onblur={checkStaleError} oninput={checkStaleError} />
           {#if staleErrorError}<span class="field-error" role="alert">{staleErrorError}</span>{/if}
           <span class="hint">Serve stale content when the upstream returns an error. 0 = off.</span>
         </div>
@@ -388,23 +395,6 @@
 {/if}
 
 <style>
-  .tab-content { display: flex; flex-direction: column; gap: 1.25rem; }
-
-  .subsection {
-    display: flex;
-    flex-direction: column;
-    border-radius: 0.5rem;
-    overflow: hidden;
-  }
-
-  .subsection-body {
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-top: none;
-    border-radius: 0 0 0.5rem 0.5rem;
-    padding: 1rem 1rem 0.5rem;
-  }
-
   .warn-banner {
     margin-bottom: 1rem;
     padding: 0.5rem 0.75rem;
@@ -417,56 +407,5 @@
   }
   .warn-banner strong { color: var(--color-text-heading); }
 
-  .form-group { margin-bottom: 1rem; }
   .form-group:last-child { margin-bottom: 0.5rem; }
-  .form-group.modified { border-left: 3px solid var(--color-primary); padding-left: 0.75rem; }
-
-  .form-group label {
-    display: block;
-    font-size: 0.8125rem;
-    font-weight: 500;
-    color: var(--color-text-muted);
-    margin-bottom: 0.375rem;
-  }
-
-  .form-group input[type="number"],
-  .form-group input[type="text"] {
-    width: 100%;
-    padding: 0.5rem 0.75rem;
-    border: 1px solid var(--color-border);
-    border-radius: 0.375rem;
-    background: var(--color-bg-input);
-    color: var(--color-text);
-    font-size: 0.875rem;
-  }
-
-  .form-group input:focus { outline: none; border-color: var(--color-primary); }
-
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
-
-  .hint { display: block; font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; margin-top: 0.25rem; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

@@ -19,10 +19,13 @@ import {
   WAF_BODY_SCAN_MAX_BYTES,
   WAF_BODY_SCAN_MIN_BYTES,
   WAF_BODY_SCAN_MIN_MB,
+  MAX_BODY_MB_MAX,
   TAB_FIELDS,
   numberInputText,
   protectionRecordsNaming,
   validateNodeSelectorText,
+  riskyRouteChanges,
+  routeSummaryChips,
   type RouteFormState,
 } from './route-form';
 import {
@@ -46,6 +49,33 @@ import {
   validateGroupName,
 } from './validators';
 import { COMPRESSION_ENCODINGS, DEFAULT_COMPRESSION_LEVEL } from './compression.generated';
+import { formatByteLimit } from './format';
+import { HOST_SHAPE_VECTORS } from './ip-literal.generated';
+import {
+  BOT_COOKIE_TTL_MAX,
+  DNS_LABEL_MAX_LEN,
+  ERROR_PAGE_HTML_MAX_BYTES,
+  FORWARD_AUTH_TIMEOUT_MS_DEFAULT,
+  FORWARD_AUTH_TIMEOUT_MS_MAX,
+  FORWARD_AUTH_TIMEOUT_MS_MIN,
+  FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX,
+  GROUP_NAME_MAX_LEN,
+  HEADER_NAME_MAX_LEN,
+  HEADER_VALUE_MAX_BYTES,
+  MIRROR_MAX_BODY_BYTES_MAX,
+  MIRROR_SAMPLE_PERCENT_DEFAULT,
+  MIRROR_TIMEOUT_MS_DEFAULT,
+  MIRROR_TIMEOUT_MS_MAX,
+  MTLS_ALLOWED_ORGANIZATIONS_MAX,
+  MTLS_CA_PEM_MAX_BYTES,
+  MTLS_ORGANIZATION_MAX_LEN,
+  PATH_REWRITE_REPLACEMENT_MAX_LEN,
+  RESPONSE_REWRITE_MAX_BODY_CEILING,
+  RESPONSE_REWRITE_PATTERN_MAX_LEN,
+  RESPONSE_REWRITE_REPLACEMENT_MAX_LEN,
+  ROUTE_FIELD_BOUNDS,
+  ROUTE_PATH_MAX_LEN,
+} from './route-bounds.generated';
 
 // ---------------------------------------------------------------------------
 // validateHostname
@@ -77,6 +107,28 @@ describe('validateHostname', () => {
     expect(validateHostname('-example.com')).toBe('Invalid hostname');
     // Note: example-.com is accepted by the regex (trailing hyphen in label)
     // This is a minor deviation from strict RFC but not a security concern
+  });
+});
+
+describe('validateHostname, bracketed IPv6 literals', () => {
+  // Every bracketed vector the API rendered from `host_shape`: an IPv6
+  // literal is a valid route hostname, anything else in brackets is not.
+  const bracketed = HOST_SHAPE_VECTORS.filter((v) => v.input.startsWith('[') && v.input.endsWith(']'));
+
+  it('has bracketed vectors of both kinds to replay', () => {
+    expect(bracketed.some((v) => v.kind === 'ipv6')).toBe(true);
+    expect(bracketed.some((v) => v.kind !== 'ipv6')).toBe(true);
+  });
+
+  for (const v of bracketed) {
+    it(`${v.kind === 'ipv6' ? 'accepts' : 'refuses'} ${v.input}`, () => {
+      if (v.kind === 'ipv6') expect(validateHostname(v.input)).toBe('');
+      else expect(validateHostname(v.input)).toMatch(/IPv6/);
+    });
+  }
+
+  it('lets a route on an IPv6 literal save', () => {
+    expect(validateRouteForm({ ...ROUTE_DEFAULTS, hostname: '[2001:db8::1]' })).toBe('');
   });
 });
 
@@ -185,6 +237,30 @@ describe('validateRegex (shared validator)', () => {
   it('rejects invalid regex', () => {
     expect(validateRegex('(unclosed')).not.toBeNull();
   });
+
+  // The proxy compiles with the Rust `regex` crate; the browser engine
+  // refuses part of its syntax, so the form must not ask it.
+  it.each([
+    ['inline flags', '(?i)^/api/(.*)'],
+    ['scoped flags', '(?i:foo)bar'],
+    ['Python-style named group', '(?P<id>[0-9]+)'],
+    ['nested class', '[a-z[0-9]]+'],
+    ['POSIX class', '[[:alpha:]]+'],
+    ['literal bracket first in a class', '[]a]'],
+    ['escaped parenthesis', String.raw`\(literal\)`],
+    ['parenthesis inside a class', '[(]'],
+  ])('accepts Rust syntax: %s', (_label, pattern) => {
+    expect(validateRegex(pattern)).toBeNull();
+  });
+
+  it.each([
+    ['unclosed group', '(abc', /unclosed group/],
+    ['unopened group', 'abc)', /unopened group/],
+    ['unclosed class', '[abc', /unclosed character class/],
+    ['trailing backslash', 'abc\\', /trailing backslash/],
+  ])('refuses %s', (_label, pattern, message) => {
+    expect(validateRegex(pattern)).toMatch(message);
+  });
 });
 
 describe('validateRewriteReplacement', () => {
@@ -214,8 +290,19 @@ describe('validateRewriteReplacement', () => {
     expect(validateRewriteReplacement('/v2/$99', '')).toBeNull();
   });
 
-  it('enforces 2048-char replacement cap', () => {
-    expect(validateRewriteReplacement('a'.repeat(3000), '')).toMatch(/2048/);
+  it('enforces the replacement cap', () => {
+    expect(validateRewriteReplacement('a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN), '')).toBeNull();
+    expect(validateRewriteReplacement('a'.repeat(PATH_REWRITE_REPLACEMENT_MAX_LEN + 1), '')).toContain(
+      String(PATH_REWRITE_REPLACEMENT_MAX_LEN),
+    );
+  });
+
+  it('counts Rust capture groups and skips flag groups', () => {
+    expect(validateRewriteReplacement('/$1', '(?i)^/api/(.*)')).toBeNull();
+    expect(validateRewriteReplacement('/$2', '(?i)^/api/(.*)')).toMatch(/\$2/);
+    expect(validateRewriteReplacement('/$1', '(?P<id>[0-9]+)')).toBeNull();
+    expect(validateRewriteReplacement('/$1', '[(](x)')).toBeNull();
+    expect(validateRewriteReplacement('/$2', '[(](x)')).toMatch(/\$2/);
   });
 
   it('handles named groups without double-counting', () => {
@@ -244,8 +331,9 @@ describe('validateHttpHeaderName', () => {
     expect(validateHttpHeaderName('')).not.toBeNull();
   });
 
-  it('rejects names longer than 256 chars', () => {
-    expect(validateHttpHeaderName('a'.repeat(300))).toMatch(/256/);
+  it('rejects names past the length cap', () => {
+    expect(validateHttpHeaderName('a'.repeat(HEADER_NAME_MAX_LEN))).toBeNull();
+    expect(validateHttpHeaderName('a'.repeat(HEADER_NAME_MAX_LEN + 1))).toContain(String(HEADER_NAME_MAX_LEN));
   });
 });
 
@@ -264,8 +352,9 @@ describe('validateHttpHeaderValue', () => {
     expect(validateHttpHeaderValue('foo\0')).not.toBeNull();
   });
 
-  it('rejects values longer than 4096 chars', () => {
-    expect(validateHttpHeaderValue('a'.repeat(5000))).toMatch(/4096/);
+  it('rejects values past the byte cap', () => {
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES))).toBeNull();
+    expect(validateHttpHeaderValue('a'.repeat(HEADER_VALUE_MAX_BYTES + 1))).toContain(String(HEADER_VALUE_MAX_BYTES));
   });
 });
 
@@ -364,8 +453,8 @@ describe('validateMtlsPemShape', () => {
   });
 
   it('rejects oversize bundle', () => {
-    const big = '-----BEGIN CERTIFICATE-----\n' + 'A'.repeat(1_048_600) + '\n-----END CERTIFICATE-----\n';
-    expect(validateMtlsPemShape(big)).toMatch(/1 MiB/);
+    const big = '-----BEGIN CERTIFICATE-----\n' + 'A'.repeat(MTLS_CA_PEM_MAX_BYTES) + '\n-----END CERTIFICATE-----\n';
+    expect(validateMtlsPemShape(big)).toContain(formatByteLimit(MTLS_CA_PEM_MAX_BYTES));
   });
 });
 
@@ -373,20 +462,33 @@ describe('validateMtlsOrganization(List)', () => {
   it('accepts valid orgs and flags empty / oversize / control char', () => {
     expect(validateMtlsOrganization('Acme')).toBeNull();
     expect(validateMtlsOrganization('')).toMatch(/empty/);
-    expect(validateMtlsOrganization('a'.repeat(300))).toMatch(/256/);
+    expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN))).toBeNull();
+    expect(validateMtlsOrganization('a'.repeat(MTLS_ORGANIZATION_MAX_LEN + 1))).toContain(String(MTLS_ORGANIZATION_MAX_LEN));
+    // The API counts bytes of UTF-8: half as many two-byte characters
+    // fill the bound, one more passes it.
+    expect(validateMtlsOrganization('é'.repeat(MTLS_ORGANIZATION_MAX_LEN / 2))).toBeNull();
+    expect(validateMtlsOrganization('é'.repeat(MTLS_ORGANIZATION_MAX_LEN / 2 + 1))).toBe(
+      `longer than ${MTLS_ORGANIZATION_MAX_LEN} bytes`,
+    );
     expect(validateMtlsOrganization('Acme\nInc')).toMatch(/control/);
   });
 
-  it('list validator caps at 100 entries', () => {
-    const many = Array.from({ length: 101 }, (_, i) => `Org${i}`).join(',');
-    expect(validateMtlsOrganizationList(many)).toMatch(/100/);
-    const ok = Array.from({ length: 50 }, (_, i) => `Org${i}`).join(',');
+  it('list validator caps the entry count at the API bound', () => {
+    const many = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX + 1 }, (_, i) => `Org${i}`).join('\n');
+    expect(validateMtlsOrganizationList(many)).toContain(String(MTLS_ALLOWED_ORGANIZATIONS_MAX));
+    const ok = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX }, (_, i) => `Org${i}`).join('\n');
     expect(validateMtlsOrganizationList(ok)).toBeNull();
   });
 
-  it('list validator tolerates trailing commas and blank lines', () => {
-    expect(validateMtlsOrganizationList('Acme, Beta,')).toBeNull();
-    expect(validateMtlsOrganizationList('\nAcme\nBeta\n')).toBeNull();
+  it('list validator tolerates blank lines', () => {
+    expect(validateMtlsOrganizationList('\nAcme\n\nBeta\n')).toBeNull();
+  });
+
+  it('list validator counts a comma as part of the organization', () => {
+    // As many entries as the bound allows, each holding a comma, are
+    // that many, not twice as many.
+    const commas = Array.from({ length: MTLS_ALLOWED_ORGANIZATIONS_MAX }, (_, i) => `Org${i}, Inc.`).join('\n');
+    expect(validateMtlsOrganizationList(commas)).toBeNull();
   });
 });
 
@@ -413,8 +515,9 @@ describe('validateRoutePath', () => {
     expect(validateRoutePath('/foo\x01bar')).toMatch(/control/);
   });
 
-  it('rejects paths longer than 1024', () => {
-    expect(validateRoutePath('/' + 'a'.repeat(1100))).toMatch(/1024/);
+  it('rejects paths past the length cap', () => {
+    expect(validateRoutePath('/' + 'a'.repeat(ROUTE_PATH_MAX_LEN - 1))).toBeNull();
+    expect(validateRoutePath('/' + 'a'.repeat(ROUTE_PATH_MAX_LEN))).toContain(String(ROUTE_PATH_MAX_LEN));
   });
 });
 
@@ -448,7 +551,8 @@ describe('validateHostnameAliasList', () => {
   });
 
   it('rejects too-long label', () => {
-    expect(validateHostnameAliasList('a'.repeat(64) + '.com')).toMatch(/63/);
+    expect(validateHostnameAliasList('a'.repeat(DNS_LABEL_MAX_LEN) + '.com')).toBeNull();
+    expect(validateHostnameAliasList('a'.repeat(DNS_LABEL_MAX_LEN + 1) + '.com')).toContain(String(DNS_LABEL_MAX_LEN));
   });
 });
 
@@ -481,7 +585,8 @@ describe('validateGroupName', () => {
   });
 
   it('rejects oversize', () => {
-    expect(validateGroupName('a'.repeat(100))).toMatch(/64/);
+    expect(validateGroupName('a'.repeat(GROUP_NAME_MAX_LEN))).toBeNull();
+    expect(validateGroupName('a'.repeat(GROUP_NAME_MAX_LEN + 1))).toContain(String(GROUP_NAME_MAX_LEN));
   });
 });
 
@@ -491,8 +596,11 @@ describe('validateErrorPageHtml', () => {
     expect(validateErrorPageHtml('<h1>oops</h1>')).toBeNull();
   });
 
-  it('rejects pages over 128 KiB', () => {
-    expect(validateErrorPageHtml('a'.repeat(128 * 1024 + 1))).toMatch(/128 KiB/);
+  it('rejects pages past the byte cap', () => {
+    expect(validateErrorPageHtml('a'.repeat(ERROR_PAGE_HTML_MAX_BYTES))).toBeNull();
+    expect(validateErrorPageHtml('a'.repeat(ERROR_PAGE_HTML_MAX_BYTES + 1))).toContain(
+      formatByteLimit(ERROR_PAGE_HTML_MAX_BYTES),
+    );
   });
 });
 
@@ -519,7 +627,9 @@ describe('validateRouteForm', () => {
 
   it('returns error for connect timeout out of range', () => {
     expect(validateRouteForm(makeForm({ connect_timeout_s: 0 }))).toContain('Connect timeout');
-    expect(validateRouteForm(makeForm({ connect_timeout_s: 3601 }))).toContain('Connect timeout');
+    expect(validateRouteForm(makeForm({ connect_timeout_s: ROUTE_FIELD_BOUNDS.connect_timeout_s.max + 1 }))).toContain(
+      'Connect timeout',
+    );
   });
 
   it('returns error for read timeout out of range', () => {
@@ -532,6 +642,10 @@ describe('validateRouteForm', () => {
 
   it('returns error for negative max body size', () => {
     expect(validateRouteForm(makeForm({ max_body_mb: '-1' }))).toContain('Max body size');
+  });
+
+  it('accepts a 0 max body size, which the hint and the API read as no limit', () => {
+    expect(validateRouteForm(makeForm({ max_body_mb: '0' }))).toBe('');
   });
 
   it('refuses a Basic auth username with no password, new or stored', () => {
@@ -670,6 +784,20 @@ describe('routeToFormState', () => {
     expect(
       routeToFormState({ ...mockRoute, case_insensitive_paths: true }).case_insensitive_paths,
     ).toBe(true);
+  });
+
+  it('round-trips a stored mTLS organization holding a comma unchanged', () => {
+    // A drawer save of an unrelated field must not split `Example,
+    // Inc.` into `Example` and `Inc.`: that would refuse the real
+    // clients and admit any certificate whose O= is either half.
+    const stored = ['Example, Inc.', 'Acme Corp'];
+    const pem = '-----BEGIN CERTIFICATE-----\nMIIBdummy\n-----END CERTIFICATE-----\n';
+    const form = routeToFormState({
+      ...mockRoute,
+      mtls: { ca_cert_pem: pem, required: true, allowed_organizations: stored },
+    });
+    expect(validateRouteForm(form)).toBe('');
+    expect(formStateToUpdateRequest(form).mtls?.allowed_organizations).toEqual(stored);
   });
 
   it('reads the compression encodings in order and each level, and sends them back', () => {
@@ -883,18 +1011,38 @@ describe('formStateToCreateRequest', () => {
 // ---------------------------------------------------------------------------
 
 describe('header_rules', () => {
-  it('drops empty-header_name rules silently', () => {
+  it('drops a rule left with nothing set', () => {
     const form = {
       ...ROUTE_DEFAULTS,
       hostname: 'test.com',
       header_rules: [
-        { header_name: '  ', match_type: 'exact', value: 'v', backend_ids: [] },
+        { header_name: '  ', match_type: 'exact', value: '', backend_ids: [] },
         { header_name: 'X-Tenant', match_type: 'exact', value: 'acme', backend_ids: ['b1'] },
       ],
     };
     const req = formStateToCreateRequest(form);
     expect(req.header_rules).toHaveLength(1);
     expect(req.header_rules![0].header_name).toBe('X-Tenant');
+  });
+
+  it.each([
+    ['a rule left as added', { header_name: '', match_type: 'exact', value: '', backend_ids: [] }, null],
+    ['a named exact rule', { header_name: 'X-Tenant', match_type: 'exact', value: 'acme', backend_ids: [] }, null],
+    ['a Rust-syntax regex', { header_name: 'X-Tenant', match_type: 'regex', value: '(?i)^acme', backend_ids: [] }, null],
+    ['a value without a name', { header_name: ' ', match_type: 'exact', value: 'beta', backend_ids: [] }, /name is required/],
+    ['backends without a name', { header_name: '', match_type: 'exact', value: '', backend_ids: ['b1'] }, /name is required/],
+    ['a malformed name', { header_name: 'X Tenant', match_type: 'exact', value: 'a', backend_ids: [] }, /header name/],
+    ['an exact match without a value', { header_name: 'X-Tenant', match_type: 'exact', value: '', backend_ids: ['b1'] }, /needs a value/],
+    ['an unbalanced regex', { header_name: 'X-Tenant', match_type: 'regex', value: '(beta', backend_ids: [] }, /regex value/],
+  ])('Save check on %s', (_label, rule, expected) => {
+    const result = validateRouteFormWithTab({ ...ROUTE_DEFAULTS, hostname: 'test.com', header_rules: [rule] });
+    if (expected === null) {
+      expect(result.message).toBe('');
+    } else {
+      expect(result.message).toMatch(/^Header rule #1: /);
+      expect(result.message).toMatch(expected);
+      expect(result.tab).toBe('routing');
+    }
   });
 
   it('trims header_name but keeps value verbatim', () => {
@@ -1265,7 +1413,9 @@ describe('forward_auth', () => {
     const form = fa({ forward_auth_address: 'http://authelia/verify', forward_auth_verdict_cache_ttl_ms: 15000 });
     expect(formStateToUpdateRequest(form).forward_auth?.verdict_cache_ttl_ms).toBe(15000);
     expect(validateRouteForm(form)).toBe('');
-    expect(validateRouteForm({ ...form, forward_auth_verdict_cache_ttl_ms: 60001 })).toContain('verdict cache');
+    expect(
+      validateRouteForm({ ...form, forward_auth_verdict_cache_ttl_ms: FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX + 1 }),
+    ).toContain('verdict cache');
   });
 
   it('validateRouteForm rejects non-absolute URL', () => {
@@ -1285,7 +1435,7 @@ describe('forward_auth', () => {
         forward_auth_timeout_ms: 0,
       }),
     );
-    expect(err).toMatch(/timeout must be 1..60000/);
+    expect(err).toContain(`timeout must be ${FORWARD_AUTH_TIMEOUT_MS_MIN}..${FORWARD_AUTH_TIMEOUT_MS_MAX}`);
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1374,7 +1524,7 @@ describe('forward_auth', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
     expect(form.forward_auth_address).toBe('');
-    expect(form.forward_auth_timeout_ms).toBe(5000);
+    expect(form.forward_auth_timeout_ms).toBe(FORWARD_AUTH_TIMEOUT_MS_DEFAULT);
     expect(form.forward_auth_response_headers).toBe('');
   });
 });
@@ -1406,15 +1556,15 @@ describe('mirror', () => {
     });
   });
 
-  it('validateRouteForm rejects max_body_bytes over 128 MiB', () => {
+  it('validateRouteForm rejects max_body_bytes past the API ceiling', () => {
     expect(
       validateRouteForm(
         mf({
           mirror_backend_ids: ['b'],
-          mirror_max_body_bytes: 200 * 1048576,
+          mirror_max_body_bytes: MIRROR_MAX_BODY_BYTES_MAX + 1,
         }),
       ),
-    ).toMatch(/128 MiB/);
+    ).toContain(formatByteLimit(MIRROR_MAX_BODY_BYTES_MAX));
   });
 
   it('validateRouteForm accepts max_body_bytes = 0 (headers-only)', () => {
@@ -1447,7 +1597,7 @@ describe('mirror', () => {
           mirror_timeout_ms: 0,
         }),
       ),
-    ).toMatch(/timeout must be 1\.\.60000/);
+    ).toContain(`timeout must be 1..${MIRROR_TIMEOUT_MS_MAX}`);
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1545,8 +1695,8 @@ describe('mirror', () => {
       updated_at: '2026-01-01T00:00:00Z',
     });
     expect(form.mirror_backend_ids).toEqual([]);
-    expect(form.mirror_sample_percent).toBe(100);
-    expect(form.mirror_timeout_ms).toBe(5000);
+    expect(form.mirror_sample_percent).toBe(MIRROR_SAMPLE_PERCENT_DEFAULT);
+    expect(form.mirror_timeout_ms).toBe(MIRROR_TIMEOUT_MS_DEFAULT);
   });
 });
 
@@ -1638,10 +1788,10 @@ describe('response_rewrite', () => {
           response_rewrite_rules: [
             { pattern: 'p', replacement: 'r', is_regex: false, max_replacements: '' },
           ],
-          response_rewrite_max_body_bytes: 200 * 1048576,
+          response_rewrite_max_body_bytes: RESPONSE_REWRITE_MAX_BODY_CEILING + 1,
         }),
       ),
-    ).toMatch(/134217728/);
+    ).toContain(String(RESPONSE_REWRITE_MAX_BODY_CEILING));
   });
 
   it('validateRouteForm accepts valid config', () => {
@@ -1676,7 +1826,7 @@ describe('mtls', () => {
       mt({
         mtls_ca_cert_pem: `  ${DUMMY_PEM}  `,
         mtls_required: true,
-        mtls_allowed_organizations: 'Acme,  Beta , ',
+        mtls_allowed_organizations: '  Acme \r\n\n Beta \n',
       }),
     );
     expect(req.mtls?.ca_cert_pem).toBe(DUMMY_PEM.trim());
@@ -1684,28 +1834,14 @@ describe('mtls', () => {
     expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta']);
   });
 
-  it('accepts newline-separated organizations as well as commas', () => {
-    // F-04: the field advertises CSV but users pasting from a docs
-    // table / kubectl output often paste one-per-line. Both must work.
+  it('keeps an organization holding a comma whole, one per line', () => {
     const req = formStateToCreateRequest(
       mt({
         mtls_ca_cert_pem: DUMMY_PEM,
-        mtls_required: false,
-        mtls_allowed_organizations: 'Acme\nBeta\nGamma',
+        mtls_allowed_organizations: 'Example, Inc.\nAcme\nGamma,Delta',
       }),
     );
-    expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta', 'Gamma']);
-  });
-
-  it('accepts mixed comma and newline separators for organizations', () => {
-    const req = formStateToCreateRequest(
-      mt({
-        mtls_ca_cert_pem: DUMMY_PEM,
-        mtls_required: false,
-        mtls_allowed_organizations: 'Acme, Beta\nGamma,Delta',
-      }),
-    );
-    expect(req.mtls?.allowed_organizations).toEqual(['Acme', 'Beta', 'Gamma', 'Delta']);
+    expect(req.mtls?.allowed_organizations).toEqual(['Example, Inc.', 'Acme', 'Gamma,Delta']);
   });
 
   it('validateRouteForm rejects PEM without a CERTIFICATE block', () => {
@@ -1716,36 +1852,18 @@ describe('mtls', () => {
 
   it('validateRouteForm rejects oversize PEM', () => {
     expect(
-      validateRouteForm(mt({ mtls_ca_cert_pem: DUMMY_PEM + 'x'.repeat(1_048_600) })),
-    ).toMatch(/1 MiB/);
+      validateRouteForm(mt({ mtls_ca_cert_pem: DUMMY_PEM + 'x'.repeat(MTLS_CA_PEM_MAX_BYTES) })),
+    ).toContain(formatByteLimit(MTLS_CA_PEM_MAX_BYTES));
   });
 
-  it('validateRouteForm tolerates empty slots in the comma-separated org list', () => {
-    // Trailing, leading, and doubled commas are a common accidental
-    // keystroke. The backend validator already filters empties via
-    // `tokenListToArray` before calling the API, so the server never
-    // sees them - mirror that here instead of failing save on typos.
+  it('validateRouteForm tolerates blank lines in the org list', () => {
+    // Blank lines are an accidental keystroke; the request drops them,
+    // so the server never sees them.
     expect(
       validateRouteForm(
         mt({
           mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: 'Acme,,Beta',
-        }),
-      ),
-    ).toBe('');
-    expect(
-      validateRouteForm(
-        mt({
-          mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: 'Acme,',
-        }),
-      ),
-    ).toBe('');
-    expect(
-      validateRouteForm(
-        mt({
-          mtls_ca_cert_pem: DUMMY_PEM,
-          mtls_allowed_organizations: ',Acme',
+          mtls_allowed_organizations: 'Acme\n\nBeta\n',
         }),
       ),
     ).toBe('');
@@ -1765,7 +1883,7 @@ describe('mtls', () => {
         mt({
           mtls_ca_cert_pem: DUMMY_PEM,
           mtls_required: true,
-          mtls_allowed_organizations: 'Acme, Beta',
+          mtls_allowed_organizations: 'Acme\nBeta',
         }),
       ),
     ).toBe('');
@@ -1930,14 +2048,14 @@ describe('validateRouteFormWithTab', () => {
     expect(r.tab).toBeNull();
   });
 
-  it('still rejects cache_ttl_s past the 1-year cap', () => {
-    const r = validateRouteFormWithTab(base({ cache_ttl_s: 40_000_000 }));
+  it('still rejects cache_ttl_s past its cap', () => {
+    const r = validateRouteFormWithTab(base({ cache_ttl_s: ROUTE_FIELD_BOUNDS.cache_ttl_s.max + 1 }));
     expect(r.message).toMatch(/Cache TTL/);
     expect(r.tab).toBe('cache');
   });
 
   it('attributes timeout errors to the upstream tab', () => {
-    const r = validateRouteFormWithTab(base({ connect_timeout_s: 9999 }));
+    const r = validateRouteFormWithTab(base({ connect_timeout_s: ROUTE_FIELD_BOUNDS.connect_timeout_s.max + 1 }));
     expect(r.message).toMatch(/Connect timeout/);
     // Timeouts tab renamed to Upstream in the v1.4.0 UX refactor.
     expect(r.tab).toBe('upstream');
@@ -1994,6 +2112,61 @@ describe('validateRouteFormWithTab', () => {
 // Plus the "no match" fallback so an unknown message keeps the drawer
 // on its current tab instead of jumping arbitrarily.
 // ---------------------------------------------------------------------------
+
+describe('route form bounds held to the API', () => {
+  function base(overrides: Partial<RouteFormState> = {}): RouteFormState {
+    return { ...ROUTE_DEFAULTS, hostname: 'a.com', ...overrides };
+  }
+
+  // [field overrides, accepted?] per bound the API states
+  // (`validate_route_numeric_bounds` and the sub-resource builders).
+  const cases: [string, Partial<RouteFormState>, boolean][] = [
+    ['max body 0 = no limit', { max_body_mb: '0' }, true],
+    ['max body at the API ceiling', { max_body_mb: String(MAX_BODY_MB_MAX) }, true],
+    ['max body past the API ceiling', { max_body_mb: String(MAX_BODY_MB_MAX + 1) }, false],
+    ['max body fraction, refused inline too', { max_body_mb: '0.5' }, false],
+    ['max body negative', { max_body_mb: '-1' }, false],
+    ['auto-ban 0 = disabled', { auto_ban_threshold: '0' }, true],
+    ['auto-ban at the ceiling', { auto_ban_threshold: String(ROUTE_FIELD_BOUNDS.auto_ban_threshold.max) }, true],
+    ['auto-ban past the ceiling', { auto_ban_threshold: String(ROUTE_FIELD_BOUNDS.auto_ban_threshold.max + 1) }, false],
+    ['CORS max age at the ceiling', { cors_max_age_s: String(ROUTE_FIELD_BOUNDS.cors_max_age_s.max) }, true],
+    ['CORS max age past the ceiling', { cors_max_age_s: String(ROUTE_FIELD_BOUNDS.cors_max_age_s.max + 1) }, false],
+    ['CORS max age 0', { cors_max_age_s: '0' }, true],
+    ['bot cookie TTL cleared', { bot_enabled: true, bot_cookie_ttl_s: null as unknown as number }, false],
+    ['bot cookie TTL at the ceiling', { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX }, true],
+    ['bot cookie TTL past the ceiling', { bot_enabled: true, bot_cookie_ttl_s: BOT_COOKIE_TTL_MAX + 1 }, false],
+    ['bot cookie TTL cleared with bot protection off', { bot_enabled: false, bot_cookie_ttl_s: null as unknown as number }, true],
+    ['bypass ASNs, prefixed and bare', { bot_enabled: true, bot_bypass_asns: 'AS15169, 13335' }, true],
+    ['bypass ASN with a typo', { bot_enabled: true, bot_bypass_asns: 'AS15169, foo' }, false],
+    ['bypass ASN 0', { bot_enabled: true, bot_bypass_asns: '0' }, false],
+    ['bypass ASN fraction', { bot_enabled: true, bot_bypass_asns: '1.5' }, false],
+    ['mirror sample cleared', { mirror_backend_ids: ['b1'], mirror_sample_percent: null as unknown as number }, false],
+    ['mirror max body cleared', { mirror_backend_ids: ['b1'], mirror_max_body_bytes: null as unknown as number }, false],
+    ['mirror timeout cleared', { mirror_backend_ids: ['b1'], mirror_timeout_ms: null as unknown as number }, false],
+    ['mirror fields ignored without a mirror backend', { mirror_sample_percent: null as unknown as number }, true],
+  ];
+
+  for (const [label, overrides, accepted] of cases) {
+    it(`${accepted ? 'accepts' : 'refuses'} ${label}`, () => {
+      const message = validateRouteFormWithTab(base(overrides)).message;
+      if (accepted) expect(message).toBe('');
+      else expect(message).not.toBe('');
+    });
+  }
+
+  it('names the malformed ASN and puts the operator on its field', () => {
+    const r = validateRouteFormWithTab(base({ bot_enabled: true, bot_bypass_asns: 'AS15169, AS1516x' }));
+    expect(r.message).toContain('AS1516x');
+    expect(r.tab).toBe('protection');
+    expect(r.field).toBe('bot-bypass-asns');
+  });
+
+  it('sends a 0 max body and a 0 auto-ban, which the API reads as unset', () => {
+    const req = formStateToCreateRequest(base({ max_body_mb: '0', auto_ban_threshold: '0' }));
+    expect(req.max_request_body_bytes).toBe(0);
+    expect(req.auto_ban_threshold).toBe(0);
+  });
+});
 
 describe('inferTabFromBackendError', () => {
   it('maps max_connections to protection', () => {
@@ -2270,6 +2443,50 @@ describe('route drawer contract fixes (1.11.0 audit)', () => {
     expect(created.cors_max_age_s).toBeUndefined();
   });
 
+  describe('a path rule path', () => {
+    const rule = (path: string) => ({
+      path,
+      match_type: 'prefix',
+      backend_ids: [],
+      cache_enabled: null,
+      cache_ttl_s: null,
+      response_headers: '',
+      response_headers_remove: '',
+      rate_limit_rps: '',
+      rate_limit_burst: '',
+      redirect_to: '',
+      return_status: '',
+    });
+
+    it('is required, as the API requires it', () => {
+      for (const path of ['', '   ']) {
+        const result = validateRouteFormWithTab(form({ path_rules: [rule(path)] }));
+        expect(result.message, JSON.stringify(path)).toBe('Path rule #1 path: required');
+        expect(result.tab).toBe('routing');
+      }
+    });
+
+    it('is sent trimmed, as it was checked', () => {
+      const padded = form({ path_rules: [rule('  /api  ')] });
+      expect(validateRouteFormWithTab(padded).message).toBe('');
+      expect(formStateToCreateRequest(padded).path_rules?.[0].path).toBe('/api');
+      expect(formStateToUpdateRequest(padded).path_rules?.[0].path).toBe('/api');
+    });
+  });
+
+  it('counts a response rewrite pattern and replacement in bytes, as the API does', () => {
+    const withRule = (pattern: string, replacement: string) =>
+      form({ response_rewrite_rules: [{ pattern, replacement, is_regex: false, max_replacements: '' }] });
+    const twoBytes = (bound: number) => 'é'.repeat(bound / 2 + 1);
+    expect(validateRouteFormWithTab(withRule('a', 'b')).message).toBe('');
+    expect(validateRouteFormWithTab(withRule(twoBytes(RESPONSE_REWRITE_PATTERN_MAX_LEN), 'b')).message).toBe(
+      `Response rewrite rule 1: pattern must be <= ${RESPONSE_REWRITE_PATTERN_MAX_LEN} bytes`,
+    );
+    expect(validateRouteFormWithTab(withRule('a', twoBytes(RESPONSE_REWRITE_REPLACEMENT_MAX_LEN))).message).toBe(
+      `Response rewrite rule 1: replacement must be <= ${RESPONSE_REWRITE_REPLACEMENT_MAX_LEN} bytes`,
+    );
+  });
+
   it('points a path-rule error at the Routing tab, which exists', () => {
     const rule = {
       path: '/api',
@@ -2420,3 +2637,54 @@ function baseRoute(): RouteResponse {
     updated_at: '2026-01-01T00:00:00Z',
   };
 }
+
+describe('route drawer header and save note', () => {
+  const labels = (form: RouteFormState) => routeSummaryChips(form).map((chip) => chip.label);
+
+  it('chips nothing on a plain route and each armed feature once', () => {
+    expect(routeSummaryChips(routeToFormState(baseRoute()))).toEqual([]);
+    const armed: RouteFormState = {
+      ...routeToFormState(baseRoute()),
+      certificate_id: 'c1',
+      force_https: true,
+      waf_enabled: true,
+      waf_mode: 'blocking',
+      cache_enabled: true,
+      cache_ttl_s: 60,
+      geoip_mode: 'denylist',
+      geoip_countries: 'RU, CN KP',
+    };
+    expect(labels(armed)).toEqual(['TLS (forced)', 'WAF blocking', 'GeoIP deny RU,CN+1', 'Cache 60s']);
+  });
+
+  it('chips Basic auth only with a password stored or entered', () => {
+    const named = { ...routeToFormState(baseRoute()), basic_auth_username: 'alice' };
+    expect(labels({ ...named, basic_auth_has_password: false, basic_auth_password: '' })).not.toContain('Basic auth');
+    expect(labels({ ...named, basic_auth_password: 'secret' })).toContain('Basic auth');
+  });
+
+  it('notes no risk on a route not yet created nor on an unchanged one', () => {
+    const saved = baseRoute();
+    expect(riskyRouteChanges(null, routeToFormState(saved))).toEqual([]);
+    expect(riskyRouteChanges(saved, routeToFormState(saved))).toEqual([]);
+  });
+
+  it('notes a load balancing change, a certificate change, the WAF turned off and mTLS turned required', () => {
+    const saved: RouteResponse = { ...baseRoute(), waf_enabled: true };
+    const form: RouteFormState = {
+      ...routeToFormState(saved),
+      load_balancing: saved.load_balancing === 'random' ? 'round_robin' : 'random',
+      certificate_id: 'c1',
+      waf_enabled: false,
+      mtls_required: true,
+      mtls_ca_cert_pem: '-----BEGIN CERTIFICATE-----',
+    };
+    const risks = riskyRouteChanges(saved, form);
+    expect(risks.map((risk) => risk.split(':')[0])).toEqual([
+      'Load balancing algorithm',
+      'TLS certificate',
+      'WAF disabled',
+      'mTLS required just turned on',
+    ]);
+  });
+});

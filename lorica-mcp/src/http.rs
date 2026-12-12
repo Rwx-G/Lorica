@@ -174,7 +174,14 @@ impl HttpsPlane {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(
             USER_AGENT,
-            HeaderValue::from_static(concat!("lorica-mcp/", env!("CARGO_PKG_VERSION"))),
+            // Major and minor only, as every outbound request of the
+            // product (`lorica::OUTBOUND_USER_AGENT`).
+            HeaderValue::from_static(concat!(
+                "lorica-mcp/",
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                ".",
+                env!("CARGO_PKG_VERSION_MINOR")
+            )),
         );
         // Asserted once as a default header rather than per request:
         // the transport is a property of this process and not of a

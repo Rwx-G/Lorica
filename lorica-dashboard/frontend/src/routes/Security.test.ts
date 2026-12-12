@@ -4,10 +4,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
 import { toasts } from '../lib/toast';
-import { api, type NodeVerifyResult, type WafEvent } from '../lib/api';
+import { api, type BlocklistStatus, type GlobalSettingsResponse, type NodeVerifyResult, type WafEvent } from '../lib/api';
 import {
   ALL_FOLLOWERS,
   clusterStatus,
+  FLEET_BAN_MAX_MINUTES,
   type ClusterNodeResponse,
   type ClusterStatus,
   type FleetWafRow,
@@ -75,6 +76,24 @@ function fanInWafRow(id: number, nodeId: string, matched: string): FleetWafRow {
   return { ...wafEvent(matched), id, node_id: nodeId };
 }
 
+const DEFAULT_FEED = 'https://feed.example.com/v4.txt';
+
+/** A blocklist status on the built-in feed, with `over` laid on top. */
+function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
+  return {
+    enabled: false,
+    ip_count: 0,
+    excluded_count: 0,
+    source: DEFAULT_FEED,
+    source_plaintext: false,
+    default_source: DEFAULT_FEED,
+    refresh_interval_s: 21600,
+    last_error: null,
+    last_refreshed_at: null,
+    ...over,
+  };
+}
+
 /** Render the page, open the audit tab and verify, with `chain` as the one follower verdict. */
 async function verifyWith(chain: NodeVerifyResult) {
   vi.spyOn(api, 'verifyAudit').mockResolvedValue({
@@ -110,8 +129,9 @@ beforeEach(() => {
   vi.spyOn(api, 'getWafRules').mockResolvedValue({
     data: { rules: [], total: 0, enabled: 0, categories: ['sql_injection', 'SSRF', 'ip_blocklist'] },
   });
-  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({
-    data: { enabled: false, ip_count: 0, source: '' },
+  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
+  vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({
+    data: { ip_blocklist_refresh_interval_s: { type: 'integer', min: 900, max: 604800, default: 21600 } },
   });
   vi.spyOn(api, 'listCustomRules').mockResolvedValue({
     data: { rules: [], total: 0, categories: ['sql_injection', 'SSRF', 'XXE'] },
@@ -440,6 +460,145 @@ describe('Security page, failures are said, never shown as success (G1)', () => 
   });
 });
 
+describe('Security page, blocklist source (issue #74)', () => {
+  /** Render the page on the blocklist tab, once the status naming `source` has landed. */
+  async function openBlocklist(source = DEFAULT_FEED) {
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+    await screen.findByRole('link', { name: source });
+  }
+
+  it('lets a super admin point the blocklist at another source and interval', async () => {
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: {} as GlobalSettingsResponse });
+    await openBlocklist();
+
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    expect(source.value).toBe('');
+    expect(source.placeholder).toBe(DEFAULT_FEED);
+    expect(screen.getByText(/every node must reach this URL/)).toBeInTheDocument();
+    expect(screen.getByText(/An https URL/)).toBeInTheDocument();
+    const interval = screen.getByLabelText('Refresh interval (seconds)') as HTMLInputElement;
+    await waitFor(() => expect(interval.min).toBe('900'));
+    expect(interval.max).toBe('604800');
+    expect(screen.getByText(/6 h by default/)).toBeInTheDocument();
+
+    const save = screen.getByRole('button', { name: 'Save source' }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    await fireEvent.input(source, { target: { value: ' https://mirror.example.com/v4.txt ' } });
+    await fireEvent.input(interval, { target: { value: '3600' } });
+    expect(save.disabled).toBe(false);
+    await fireEvent.click(save);
+
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith({
+        ip_blocklist_source_url: 'https://mirror.example.com/v4.txt',
+        ip_blocklist_refresh_interval_s: 3600,
+      }),
+    );
+    await waitFor(() => expect(lastToast()?.type).toBe('success'));
+  });
+
+  it('resets the source to the default feed and the interval to the published default', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ source: 'https://mirror.example.com/v4.txt', refresh_interval_s: 3600 }),
+    });
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: {} as GlobalSettingsResponse });
+    await openBlocklist('https://mirror.example.com/v4.txt');
+
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    expect(source.value).toBe('https://mirror.example.com/v4.txt');
+    const interval = screen.getByLabelText('Refresh interval (seconds)') as HTMLInputElement;
+    await waitFor(() => expect(interval.min).toBe('900'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith({
+        ip_blocklist_source_url: '',
+        ip_blocklist_refresh_interval_s: 21600,
+      }),
+    );
+  });
+
+  it('says why a source was refused and keeps what was typed', async () => {
+    vi.spyOn(api, 'updateSettings').mockResolvedValue({
+      error: { code: 'bad_request', message: 'ip_blocklist_source_url must be http or https' },
+    });
+    await openBlocklist();
+    const source = (await screen.findByLabelText('Source URL')) as HTMLInputElement;
+    await fireEvent.input(source, { target: { value: 'ftp://mirror.example.com/v4.txt' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+
+    await waitFor(() => expect(lastToast()?.type).toBe('error'));
+    expect(lastToast()?.message).toContain('must be http or https');
+    expect(source.value).toBe('ftp://mirror.example.com/v4.txt');
+  });
+
+  it('shows the source read-only to an operator', async () => {
+    auth.set({ status: 'authenticated', username: 'ops', role: 'operator' });
+    const schema = vi.mocked(api.getSettingsSchema);
+    await openBlocklist();
+    expect(screen.getByText('(default)')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+    expect(schema).not.toHaveBeenCalled();
+  });
+
+  it('shows the class and the sentence of the last failed fetch', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({
+        enabled: true,
+        ip_count: 12,
+        last_error: { class: 'too_large', message: 'the blocklist source is larger than the cap' },
+      }),
+    });
+    await openBlocklist();
+    const alert = await screen.findByText(/Last fetch failed \(too_large\)/);
+    expect(alert.textContent).toContain('the blocklist source is larger than the cap');
+    expect(alert.textContent).toContain('The list in place stays');
+  });
+
+  it('says a stored source is withheld from a Viewer rather than showing a blank link', async () => {
+    auth.set({ status: 'authenticated', username: 'view', role: 'viewer' });
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: blocklistStatus({ source: null }) });
+    render(Security);
+    (screen.getByRole('button', { name: /IP Blocklist/ }) as HTMLElement).click();
+    expect(await screen.findByText(/a configured source, shown to operators/)).toBeInTheDocument();
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+  });
+
+  it('flags a plaintext source, and tells the operator the URL is not a place for a secret', async () => {
+    const mirror = 'http://mirror.example.com/v4.txt';
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ source: mirror, source_plaintext: true }),
+    });
+    await openBlocklist(mirror);
+    expect(screen.getByText(/fetched over plaintext HTTP/)).toBeInTheDocument();
+    expect(screen.getByText(/not a place for a secret/)).toBeInTheDocument();
+  });
+
+  it('counts the listed addresses the node never blocks, and only when there are some', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ enabled: true, ip_count: 1200, excluded_count: 3 }),
+    });
+    await openBlocklist();
+    expect(screen.getByText('Listed but never blocked')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+  });
+
+  it('offers no source form on a follower outside break-glass, where the server answers 409', async () => {
+    clusterStatus.set({ ...controlPlane(), role: 'follower', control_plane: 'cp.example.com:9444' });
+    await openBlocklist();
+    expect(screen.queryByLabelText('Source URL')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Reload Now' })).toBeNull();
+    expect((screen.getByLabelText('IP blocklist enabled') as HTMLInputElement).disabled).toBe(true);
+  });
+});
+
 describe('Security page, categories come from the server (G6)', () => {
   it('offers every category the server publishes, in the filter and in the custom rule form', async () => {
     render(Security);
@@ -453,6 +612,84 @@ describe('Security page, categories come from the server (G6)', () => {
     const category = screen.getByLabelText('Category') as HTMLSelectElement;
     expect(Array.from(category.options).map((o) => o.value)).toEqual(['sql_injection', 'SSRF', 'XXE']);
     expect(Array.from(category.options).map((o) => o.textContent)).toContain('XXE');
+  });
+});
+
+describe('Security page, custom rule form checks (X-6)', () => {
+  async function openForm(storedRuleText?: string): Promise<void> {
+    render(Security);
+    (screen.getByText('Custom Rules') as HTMLElement).click();
+    if (storedRuleText) await screen.findByText(storedRuleText);
+    await fireEvent.click(await screen.findByRole('button', { name: '+ New Rule' }));
+    await fireEvent.input(screen.getByLabelText(/^Description/), { target: { value: 'probe' } });
+    await fireEvent.input(screen.getByLabelText(/^Regex Pattern/), { target: { value: '(?i)probe' } });
+  }
+
+  it('refuses a severity off the built-in scale before any call', async () => {
+    const create = vi.spyOn(api, 'createCustomRule');
+    await openForm();
+    for (const severity of ['0', '6']) {
+      await fireEvent.input(screen.getByLabelText(/^Severity/), { target: { value: severity } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+      expect(await screen.findByText(/Severity must be a whole number from 1 to 5/)).toBeInTheDocument();
+    }
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('refuses the id of a built-in rule before any call', async () => {
+    vi.mocked(api.getWafRules).mockResolvedValue({
+      data: {
+        rules: [{ id: 942100, description: 'SQLi', category: 'sql_injection', severity: 5, enabled: true }],
+        total: 1,
+        enabled: 1,
+        categories: ['sql_injection'],
+      },
+    });
+    const create = vi.spyOn(api, 'createCustomRule');
+    await openForm();
+    await fireEvent.input(screen.getByLabelText('Rule ID'), { target: { value: '942100' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(/942100 is a built-in rule/)).toBeInTheDocument();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('offers an id past the highest custom one, so a deleted gap is not reused', async () => {
+    vi.mocked(api.listCustomRules).mockResolvedValue({
+      data: {
+        rules: [{ id: 10001, description: 'stored probe', category: 'SSRF', severity: 3, pattern: 'x' }],
+        total: 1,
+        categories: ['SSRF'],
+      },
+    });
+    await openForm('stored probe');
+    expect((screen.getByLabelText('Rule ID') as HTMLInputElement).value).toBe('10002');
+  });
+
+  it('shows the API refusal in the form', async () => {
+    vi.spyOn(api, 'createCustomRule').mockResolvedValue({
+      error: { code: 'bad_request', message: 'invalid pattern: repetition operator missing expression' },
+    });
+    await openForm();
+    await fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+    expect(await screen.findByText(/repetition operator missing expression/)).toBeInTheDocument();
+  });
+});
+
+describe('Security page, fleet ban bound (X-7)', () => {
+  it('keeps the fleet ban button disabled past the API ceiling', async () => {
+    render(Security);
+    (screen.getByText('Bans') as HTMLElement).click();
+    await fireEvent.input(await screen.findByLabelText('Ban across the fleet'), {
+      target: { value: '192.0.2.99' },
+    });
+    const minutes = screen.getByLabelText('for (minutes)');
+    const submit = screen.getByRole('button', { name: 'Ban on every node' }) as HTMLButtonElement;
+    await fireEvent.input(minutes, { target: { value: String(FLEET_BAN_MAX_MINUTES) } });
+    expect(submit.disabled).toBe(false);
+    await fireEvent.input(minutes, { target: { value: String(FLEET_BAN_MAX_MINUTES + 1) } });
+    expect(submit.disabled).toBe(true);
+    await fireEvent.input(minutes, { target: { value: '' } });
+    expect(submit.disabled).toBe(true);
   });
 });
 

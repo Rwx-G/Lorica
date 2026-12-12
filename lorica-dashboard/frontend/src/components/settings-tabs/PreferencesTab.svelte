@@ -93,7 +93,7 @@
   </button>
   {#if expanded}
     <div class="settings-section-body">
-      <p class="settings-hint">Stored decisions for prompts and UI preferences.</p>
+      <p class="settings-hint">Stored decisions for prompts and UI preferences. The first two are kept in this browser only; the table lists the ones stored on the server.</p>
       {#if $operatorReadOnlyReason}
         <p class="settings-readonly-note" role="note">The stored preferences below are read-only. {$operatorReadOnlyReason}</p>
       {/if}
@@ -101,7 +101,7 @@
       <div class="pref-row">
         <div class="pref-info">
           <code>getting_started_guide</code>
-          <span class="pref-hint">Show the getting started guide on the Overview page</span>
+          <span class="pref-hint">Show the getting started guide on the Overview page. Stored in this browser only.</span>
         </div>
         <label class="toggle-label">
           <span>{helperGuideVisible ? 'Visible' : 'Hidden'}</span>
@@ -114,7 +114,7 @@
       <div class="pref-row">
         <div class="pref-info">
           <code>self_signed_cert</code>
-          <span class="pref-hint">Self-signed certificate generation prompt preference</span>
+          <span class="pref-hint">Self-signed certificate generation prompt preference. Stored in this browser only.</span>
         </div>
         <div class="toggle-triple" role="group" aria-label="Self-signed certificate prompt">
           <button class:active={selfSignedPrefValue === 'never'} aria-pressed={selfSignedPrefValue === 'never'} onclick={() => setSelfSignedPref('never')}>Never</button>

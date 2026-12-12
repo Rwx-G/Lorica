@@ -146,6 +146,7 @@ pub(crate) fn run_worker(
             std::process::exit(1);
         }
     };
+    lorica::reload::declare_bot_secret_role(lorica::reload::BotSecretRole::ReadsStored);
 
     // The certificate resolver for TLS termination, filled before the
     // stream runtime starts: the HTTPS listener and the terminating
@@ -170,23 +171,6 @@ pub(crate) fn run_worker(
             error!(error = %e, "worker failed to load proxy configuration");
             std::process::exit(1);
         }
-        // Story 8.2 AC #8 / Epic-8.1 mode parity. A freshly forked,
-        // respawned, or hot-upgraded worker lazy-inits the process-wide
-        // merged AI-crawler registry with the BUILT-INS ONLY, and
-        // `reload_proxy_config` above does not touch that registry. Without
-        // this rebuild, operator-defined custom AI-crawler deny rows are
-        // silently unenforced on this worker until the next config
-        // mutation reaches it. Rebuild once here from the store so the
-        // worker enforces existing custom rows from its first request -
-        // single-process boot already gets the same rebuild via
-        // `apply_supervisor_settings_from_store`. Idempotent and lenient:
-        // a malformed custom row is dropped, logged, and counted, never
-        // blanking the live registry. Scoped to the registry (rather than
-        // the full `apply_per_process_reload_state` bundle) because worker
-        // boot applies OTel and GeoIP/ASN below through
-        // mode-specific code; routing the whole bundle here would re-init
-        // OTel and race the not-yet-registered resolver handles.
-        lorica::reload::rebuild_merged_crawlers(&store).await;
     });
 
     // Create shared WAF engine for worker (must be before command channel setup)
@@ -308,12 +292,13 @@ pub(crate) fn run_worker(
     // supervisor has its own init (for API / health spans).
     rt.block_on(try_init_otel_from_settings(&store, "worker"));
 
-    // Story 9.8: install this worker's log-export sinks at boot
-    // (access logs and WAF events are produced in the worker
-    // process). Reloads refresh them via
-    // apply_per_process_reload_state in the two-phase commit handler
-    // and the legacy fallback.
-    rt.block_on(lorica::reload::apply_log_sinks_from_store(&store));
+    // The reload bundle's members this boot installs through the
+    // bundle's own functions ([`boot_install`]): the log level, the bot
+    // HMAC secret, the merged AI-crawler registry and the log-export
+    // sinks. Before the HTTP server starts, so the first request is
+    // judged with the custom crawler rows and a challenge solve finds
+    // the secret, instead of both waiting for the next reload.
+    rt.block_on(install_bundle_members_at_boot(&store));
 
     // Pre-create metric Arcs so the command thread can read them
     let worker_cache_hits = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -358,6 +343,8 @@ pub(crate) fn run_worker(
             channel.set_timeout(std::time::Duration::from_secs(30));
 
             info!(worker_id = id, "command channel listener started");
+            // The IP blocklist the supervisor is sending, part by part.
+            let mut blocklist_parts = lorica_command::blocklist::Assembly::default();
 
             loop {
                 let cmd: Command = match channel.recv().await {
@@ -465,14 +452,18 @@ pub(crate) fn run_worker(
                                 Arc::clone(&cmd_cache_misses),
                                 Arc::clone(&cmd_active_conns),
                             );
-                        let report = metrics_ctx.build_report(id);
-
-                        if let Err(e) = channel.send(&report).await {
-                            warn!(error = %e, "failed to send metrics report");
-                        }
-                        let resp = Response::ok(cmd.sequence);
+                        // One frame, the report inside the answer, so
+                        // that every frame this worker sends is a
+                        // `Response` the supervisor matches to its
+                        // command by sequence.
+                        let resp = Response::ok_with(
+                            cmd.sequence,
+                            lorica_command::response::Payload::MetricsReport(
+                                metrics_ctx.build_report(id),
+                            ),
+                        );
                         if let Err(e) = channel.send(&resp).await {
-                            warn!(error = %e, "failed to send metrics response");
+                            warn!(error = %e, "failed to send metrics report");
                         }
                     }
                     CommandType::BanIp => {
@@ -500,25 +491,46 @@ pub(crate) fn run_worker(
                             warn!(error = %e, "failed to send UnbanIp response");
                         }
                     }
-                    CommandType::BlocklistRefresh => {
-                        // The fetch takes seconds; the channel answers
-                        // now and the list is swapped in when it lands.
-                        if cmd_waf_engine.ip_blocklist().is_enabled() {
-                            let engine = Arc::clone(&cmd_waf_engine);
-                            tokio::spawn(async move {
-                                match lorica_api::waf::fetch_and_load_blocklist(engine.ip_blocklist()).await {
-                                    Ok(count) => info!(worker_id = id, count, "IP blocklist refetched on request"),
-                                    Err(e) => warn!(worker_id = id, error = %e, "IP blocklist refetch failed, keeping the previous list"),
+                    CommandType::BlocklistChunk => {
+                        // One part of the list the supervisor enforces;
+                        // the last one installs it. Handled in order on
+                        // this loop, so an older list never lands after
+                        // a newer one.
+                        let resp = match cmd.payload {
+                            Some(lorica_command::command::Payload::BlocklistChunk(chunk)) => {
+                                match blocklist_parts.accept(chunk) {
+                                    Ok(Some(addresses)) => {
+                                        let count = cmd_waf_engine.ip_blocklist().load_addresses(addresses);
+                                        info!(worker_id = id, count, "IP blocklist received from the supervisor");
+                                        Response::ok(cmd.sequence)
+                                    }
+                                    Ok(None) => Response::ok(cmd.sequence),
+                                    Err(e) => {
+                                        warn!(worker_id = id, error = %e, "IP blocklist part refused");
+                                        Response::error(cmd.sequence, e.to_string())
+                                    }
                                 }
-                            });
-                        }
-                        let resp = Response::ok(cmd.sequence);
+                            }
+                            _ => Response::error(cmd.sequence, "IP blocklist part without its payload"),
+                        };
                         if let Err(e) = channel.send(&resp).await {
-                            warn!(error = %e, "failed to send BlocklistRefresh response");
+                            warn!(error = %e, "failed to send BlocklistChunk response");
                         }
                     }
                     CommandType::Unspecified => {
-                        warn!(worker_id = id, "received unspecified command");
+                        // Answered like any other command: the
+                        // supervisor waits for an answer to each, and
+                        // one left unanswered would be waited for in
+                        // vain.
+                        warn!(
+                            worker_id = id,
+                            command_type = cmd.command_type,
+                            "received a command of a type this worker does not know"
+                        );
+                        let resp = Response::error(cmd.sequence, "unknown command type");
+                        if let Err(e) = channel.send(&resp).await {
+                            warn!(error = %e, "failed to send unknown-command response");
+                        }
                     }
                     // Pipelined RPC command variants (Phase 1 framework,
                     // see docs/architecture/worker-shared-state.md § 4).
@@ -585,27 +597,6 @@ pub(crate) fn run_worker(
                 std::future::pending(),
             );
             sla_flush_collector.start_flush_task(sla_flush_store, None, std::future::pending());
-
-            // IP blocklist: initial load + periodic refresh (every 6h)
-            if waf_fwd_engine.ip_blocklist().is_enabled() {
-                match lorica_api::waf::fetch_and_load_blocklist(waf_fwd_engine.ip_blocklist()).await
-                {
-                    Ok(count) => tracing::info!(count, "worker: IP blocklist loaded at startup"),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "worker: IP blocklist initial load failed")
-                    }
-                }
-            }
-            let blocklist_engine = Arc::clone(&waf_fwd_engine);
-            // Worker mode has no supervisor drain; a local tracker
-            // is fine (worker shutdown is orchestrated by the
-            // supervisor via SIGTERM + drain-timeout anyway).
-            let worker_blocklist_tracker = tokio_util::task::TaskTracker::new();
-            lorica_api::waf::spawn_blocklist_refresh(
-                blocklist_engine,
-                std::time::Duration::from_secs(6 * 3600),
-                &worker_blocklist_tracker,
-            );
 
             // Forward WAF events and rate-limit bans to supervisor. A
             // write error reconnects: forwarding is what alerts and
@@ -1174,6 +1165,61 @@ pub(crate) fn apply_ban_ip(
     true
 }
 
+/// How a worker's boot installs one member of the reload bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootInstall {
+    /// Applied at boot through the bundle's own function, by
+    /// [`install_bundle_members_at_boot`].
+    FromBundle,
+    /// Installed at boot by worker code of its own, named in
+    /// [`boot_install`].
+    WorkerSpecific,
+    /// Nothing to install: no worker holds it.
+    NotInWorkers,
+}
+
+/// How this boot installs `member`. An exhaustive match: a member added
+/// to the reload bundle does not compile until worker boot has decided
+/// how it gets it, which is how the bot HMAC secret went missing on a
+/// respawned worker (only a later reload installed it).
+///
+/// The whole bundle is not run at boot because its OTel member re-inits
+/// the exporter and its GeoIP and ASN members drive updater tasks
+/// through resolver handles registered later in the boot.
+fn boot_install(member: lorica::reload::ReloadMember) -> BootInstall {
+    use lorica::reload::ReloadMember;
+    match member {
+        ReloadMember::LogLevel
+        | ReloadMember::BotSecret
+        | ReloadMember::MergedCrawlers
+        | ReloadMember::LogSinks => BootInstall::FromBundle,
+        // `try_init_otel_from_settings` inside the worker's runtime.
+        ReloadMember::Otel => BootInstall::WorkerSpecific,
+        // `worker_load_geoip`, the ASN load, then
+        // `init_geo_resolver_handles`.
+        ReloadMember::GeoIp | ReloadMember::Asn => BootInstall::WorkerSpecific,
+        // Each collector's `load_configs`, then its registration.
+        ReloadMember::RouteSlaConfigs | ReloadMember::StreamSlaConfigs => {
+            BootInstall::WorkerSpecific
+        }
+        // `worker_restore_waf_state`; the list itself arrives from the
+        // supervisor on the command channel.
+        ReloadMember::WafState => BootInstall::WorkerSpecific,
+        // The automation listener runs in the supervisor only.
+        ReloadMember::AutomationAllowlist => BootInstall::NotInWorkers,
+    }
+}
+
+/// Apply every reload-bundle member [`boot_install`] marks
+/// [`BootInstall::FromBundle`].
+async fn install_bundle_members_at_boot(store: &Arc<Mutex<ConfigStore>>) {
+    for member in lorica::reload::ReloadMember::ALL {
+        if boot_install(*member) == BootInstall::FromBundle {
+            member.apply(store).await;
+        }
+    }
+}
+
 /// Load the GeoIP database `GlobalSettings.geoip_db_path` names into
 /// `resolver`; a failure is logged and leaves every lookup unknown.
 /// Synchronous - called outside a runtime, so it takes the store's
@@ -1197,19 +1243,55 @@ fn worker_load_geoip(store: &Arc<Mutex<ConfigStore>>, resolver: &Arc<lorica_geoi
 }
 
 /// Restore WAF runtime state for a worker from persisted settings: the IP
-/// blocklist enable flag (workers inherit the flag only; single-process /
-/// supervisor owns the Data-Shield fetch), the disabled-rule set, and any
-/// custom rules. Synchronous - called outside a runtime, so it takes the
-/// store's blocking lock.
+/// blocklist enable flag, the disabled-rule set, and any custom rules.
+/// The list itself is the supervisor's: it is the one process that
+/// fetches it, and sends every list it loads, the one in place when this
+/// worker starts included, on the command channel. Synchronous - called
+/// outside a runtime, so it takes the store's blocking lock.
 fn worker_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    // The blocklist itself is fetched by the background thread once the
-    // runtime runs, when the flag restored here says so.
+    lorica::reload::take_blocklist_from_supervisor();
     lorica_api::waf::apply_waf_state(&store.blocking_lock(), waf_engine);
     // From here both reload paths (two-phase commit and the legacy
     // ConfigReload) re-read the WAF state through the per-process
     // bundle; the two-phase path used to skip it entirely.
     lorica::reload::register_waf_engine(Arc::clone(waf_engine));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A respawned worker installs the secret the supervisor stored
+    /// before forking it, without waiting for a reload, instead of
+    /// answering every challenge solve 503 until the next one.
+    #[tokio::test]
+    async fn the_boot_installs_the_bot_secret_without_waiting_for_a_reload() {
+        let store = Arc::new(Mutex::new(
+            ConfigStore::open_in_memory().expect("test setup: config store"),
+        ));
+        let stored = "5a".repeat(lorica_challenge::secret::SECRET_LEN);
+        {
+            let s = store.lock().await;
+            let mut settings = s.get_global_settings().expect("test setup: settings");
+            settings.bot_hmac_secret_hex = stored.clone();
+            s.update_global_settings(&settings)
+                .expect("test setup: the supervisor stored the secret");
+        }
+
+        install_bundle_members_at_boot(&store).await;
+
+        assert!(lorica_challenge::secret::handle().is_some());
+        assert_eq!(
+            store
+                .lock()
+                .await
+                .get_global_settings()
+                .expect("settings")
+                .bot_hmac_secret_hex,
+            stored
+        );
+    }
 }

@@ -1,5 +1,7 @@
 //! Backend CRUD and route-backend link operations on `ConfigStore`.
 
+use std::collections::HashSet;
+
 use rusqlite::{params, OptionalExtension};
 
 use super::row_helpers::row_to_backend;
@@ -15,6 +17,16 @@ const BACKEND_COLUMNS: &str = "id, address, name, group_name, weight, health_sta
      health_check_enabled, health_check_interval_s, health_check_path, \
      lifecycle_state, active_connections, tls_upstream, created_at, updated_at, h2_upstream, \
      tls_sni, tls_skip_verify, managed_by, health_check_json";
+
+/// How [`ConfigStore::delete_backend_unless_named`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendDelete {
+    /// The row is gone, its route and stream links with it.
+    Deleted,
+    /// The row is kept: the routes, by hostname, whose path rules, header
+    /// rules, traffic splits or mirror name it.
+    NamedBy(Vec<String>),
+}
 
 /// The typed health check a write persists, and the legacy path it
 /// projects onto: the reconciled definition (`HealthCheck::reconcile`)
@@ -44,6 +56,11 @@ impl ConfigStore {
     /// Story 12.7 D-6). The unchecked writers run it too, so a replica
     /// apply or an import that skipped its own pre-check still cannot
     /// store an invalid check.
+    ///
+    /// The `http` path rule is not among them: it holds a path a write
+    /// sets ([`ConfigStore::create_backend`], [`ConfigStore::update_backend`]
+    /// and the import's own check), and a replica apply stores the path
+    /// an older control plane kept.
     fn validate_backend_fields(backend: &Backend) -> Result<()> {
         Self::validate_backend_address(&backend.address)?;
         backend
@@ -55,9 +72,13 @@ impl ConfigStore {
     ///
     /// Refused when the backend breaks the stream attachment rule
     /// (`check_backend_attachments`): a portless backend with active
-    /// checks on, for one; and when its health check breaks
-    /// `Backend::validate_health_check`.
+    /// checks on, for one; when its health check breaks
+    /// `Backend::validate_health_check`; and when its `http` path breaks
+    /// the path rule (`Backend::validate_http_check_path`).
     pub fn create_backend(&self, backend: &Backend) -> Result<()> {
+        backend
+            .validate_http_check_path(None)
+            .map_err(ConfigError::Validation)?;
         self.within_savepoint(|| {
             self.create_backend_unchecked(backend)?;
             self.check_attachments_of(&[backend.id.as_str()])
@@ -127,7 +148,15 @@ impl ConfigStore {
     /// exist, and refuses an update that breaks the stream attachment
     /// rule (`check_backend_attachments`), such as turning active checks
     /// on for a backend of a UDP stream; the error names the stream.
+    ///
+    /// The `http` path is held to the path rule only when it changes
+    /// (`Backend::validate_http_check_path`): a row stored before the
+    /// rule keeps taking every other edit, a drain included.
     pub fn update_backend(&self, backend: &Backend) -> Result<()> {
+        let kept_path = self.stored_http_path(&backend.id)?;
+        backend
+            .validate_http_check_path(kept_path.as_deref())
+            .map_err(ConfigError::Validation)?;
         self.within_savepoint(|| {
             self.update_backend_unchecked(backend)?;
             self.check_attachments_of(&[backend.id.as_str()])
@@ -173,6 +202,22 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// The `http` path the row `id` stores, `None` for a check of
+    /// another kind or no such row. The `health_check_path` column is
+    /// that path: every writer projects the reconciled check onto it,
+    /// and a read lets it win over a typed check it disagrees with.
+    fn stored_http_path(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT health_check_path FROM backends WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Store a probed health status, and nothing else, for the backend
     /// `id`. Returns `NotFound` if the ID does not exist.
     ///
@@ -214,8 +259,52 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Every backend id, read without decoding a row.
+    pub fn backend_ids(&self) -> Result<HashSet<String>> {
+        self.ids_in("backends")
+    }
+
+    /// Hostnames of the routes whose path rules, header rules, traffic
+    /// splits or mirror name `backend_id` ([`Route::backend_references`]).
+    ///
+    /// Those ids live in the route row, outside the foreign keys, so a
+    /// delete does not cascade into them: removing the backend would
+    /// silently change what the route does (an emptied header rule falls
+    /// back to the default pool, a path rule serves an empty one).
+    pub fn routes_naming_backend(&self, backend_id: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_routes()?
+            .into_iter()
+            .filter(|route| route.backend_references().contains(&backend_id))
+            .map(|route| route.hostname)
+            .collect())
+    }
+
+    /// Delete backend `id` unless a route names it in a rule, split or
+    /// mirror ([`ConfigStore::routes_naming_backend`]), in which case the
+    /// row is left as it is. The one delete every writer of a single
+    /// backend goes through; [`ConfigStore::delete_backend`] is for a
+    /// writer applying a whole consistent snapshot.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` when no backend has the id, or a database error.
+    pub fn delete_backend_unless_named(&self, id: &str) -> Result<BackendDelete> {
+        let naming_routes = self.routes_naming_backend(id)?;
+        if !naming_routes.is_empty() {
+            return Ok(BackendDelete::NamedBy(naming_routes));
+        }
+        self.delete_backend(id)?;
+        Ok(BackendDelete::Deleted)
+    }
+
     /// Delete a backend by ID. Returns `NotFound` if the ID does not exist.
     /// Its route and stream links go with it (both foreign keys cascade).
+    ///
+    /// Unguarded: a route rule, split or mirror naming the backend keeps
+    /// the dangling id. For a writer applying a whole snapshot whose
+    /// routes are written with it (the replica apply); a writer deleting
+    /// one backend uses [`ConfigStore::delete_backend_unless_named`].
     pub fn delete_backend(&self, id: &str) -> Result<()> {
         let changed = self
             .conn

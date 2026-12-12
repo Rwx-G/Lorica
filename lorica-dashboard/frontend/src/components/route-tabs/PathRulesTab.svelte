@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { RouteFormState, PathRuleFormState } from '../../lib/route-form';
-  import { numberInputText } from '../../lib/route-form';
+  import { numberInputText, pathRuleRateLimitError, PATH_RULE_RATE_LIMIT_MAX } from '../../lib/route-form';
   import type { BackendResponse } from '../../lib/api';
+  import { ROUTE_FIELD_BOUNDS } from '../../lib/route-bounds.generated';
   import BackendCheckboxList from '../BackendCheckboxList.svelte';
   import {
     validateRoutePath,
@@ -10,6 +11,10 @@
     validateHttpHeaderNameList,
   } from '../../lib/validators';
   import Icon from '../Icon.svelte';
+
+  // A path rule's TTL and status take the route-level fields' ranges.
+  const cacheTtlBound = ROUTE_FIELD_BOUNDS.cache_ttl_s;
+  const returnStatusBound = ROUTE_FIELD_BOUNDS.return_status;
 
   /**
    * Compute per-field errors for a given path rule. Returns `null`
@@ -24,27 +29,15 @@
         const raw = rule.return_status.trim();
         if (raw === '') return null;
         const n = Number(raw);
-        if (!Number.isInteger(n) || n < 100 || n > 599) {
-          return 'must be an HTTP code in 100..599';
+        if (!Number.isInteger(n) || n < returnStatusBound.min || n > returnStatusBound.max) {
+          return `must be an HTTP code in ${returnStatusBound.min}..${returnStatusBound.max}`;
         }
         return null;
       })(),
       respHeaders: validateHeadersMapText(rule.response_headers),
       respHeadersRemove: validateHttpHeaderNameList(rule.response_headers_remove),
-      rps: (() => {
-        const raw = rule.rate_limit_rps.trim();
-        if (raw === '') return null;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < 1) return 'must be a positive integer';
-        return null;
-      })(),
-      burst: (() => {
-        const raw = rule.rate_limit_burst.trim();
-        if (raw === '') return null;
-        const n = Number(raw);
-        if (!Number.isInteger(n) || n < 1) return 'must be a positive integer';
-        return null;
-      })(),
+      rps: pathRuleRateLimitError(rule.rate_limit_rps),
+      burst: pathRuleRateLimitError(rule.rate_limit_burst),
     };
   }
 
@@ -184,7 +177,7 @@
             {#if rule.backend_ids.length > 0}<span class="override-pill">backends</span>{/if}
             {#if rule.cache_enabled != null}<span class="override-pill">cache</span>{/if}
             {#if rule.response_headers}<span class="override-pill">headers</span>{/if}
-            {#if rule.rate_limit_rps}<span class="override-pill">rate limit</span>{/if}
+            {#if rule.rate_limit_rps.trim() === '0'}<span class="override-pill">no rate limit</span>{:else if rule.rate_limit_rps}<span class="override-pill">rate limit</span>{/if}
             {#if rule.redirect_to}<span class="override-pill">redirect</span>{/if}
             {#if rule.return_status}<span class="override-pill">return {rule.return_status}</span>{/if}
           </div>
@@ -249,7 +242,8 @@
                   <input
                     id="pr-cache-ttl-{index}"
                     type="number"
-                    min="1"
+                    min={cacheTtlBound.min}
+                    max={cacheTtlBound.max}
                     bind:value={rule.cache_ttl_s}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
@@ -290,24 +284,28 @@
                   <input
                     id="pr-rps-{index}"
                     type="number"
-                    min="1"
+                    min="0"
+                    max={PATH_RULE_RATE_LIMIT_MAX}
                     bind:value={() => rule.rate_limit_rps, (v) => { rule.rate_limit_rps = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
                   {#if errs.rps}<span class="field-error" role="alert">{errs.rps}</span>{/if}
+                  <span class="hint">Empty inherits the route's limit; 0 lifts it on these paths.</span>
                 </div>
                 <div class="inline-field">
                   <label for="pr-burst-{index}">Burst</label>
                   <input
                     id="pr-burst-{index}"
                     type="number"
-                    min="1"
+                    min="0"
+                    max={PATH_RULE_RATE_LIMIT_MAX}
                     bind:value={() => rule.rate_limit_burst, (v) => { rule.rate_limit_burst = numberInputText(v); }}
                     placeholder="Inherit"
                     onchange={() => { form.path_rules = [...form.path_rules]; }}
                   />
                   {#if errs.burst}<span class="field-error" role="alert">{errs.burst}</span>{/if}
+                  <span class="hint">0 sizes the bucket to the RPS, with no burst above the rate.</span>
                 </div>
               </div>
             </div>
@@ -333,8 +331,8 @@
               <span class="override-title">Return status</span>
               <input
                 type="number"
-                min="100"
-                max="599"
+                min={returnStatusBound.min}
+                max={returnStatusBound.max}
                 bind:value={() => rule.return_status, (v) => { rule.return_status = numberInputText(v); }}
                 placeholder="e.g. 403, 404"
                 onchange={() => { form.path_rules = [...form.path_rules]; }}
@@ -464,11 +462,7 @@
     letter-spacing: 0.025em;
   }
 
-  .form-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 0.75rem;
-  }
+  .form-row { gap: 0.75rem; }
 
   .inline-field {
     display: flex;
@@ -511,30 +505,5 @@
 
   .override-section textarea:focus { outline: none; border-color: var(--color-primary); }
 
-  .checkbox-item {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 0.8125rem;
-    cursor: pointer;
-  }
-
-  .checkbox-item input[type="checkbox"] { accent-color: var(--color-primary); }
-
-  .hint { font-weight: 400; color: var(--color-text-muted); font-size: 0.75rem; }
-  .field-error { display: block; color: var(--color-red); font-size: var(--text-xs); margin-top: 0.25rem; }
   .invalid { border-color: var(--color-red) !important; }
-
-  .imported-badge {
-    display: inline-block;
-    padding: 0.0625rem 0.375rem;
-    border-radius: 9999px;
-    font-size: 0.625rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    background: rgba(59, 130, 246, 0.15);
-    color: var(--color-primary-text);
-    margin-left: 0.375rem;
-    vertical-align: middle;
-  }
 </style>

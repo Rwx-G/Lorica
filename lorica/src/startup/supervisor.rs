@@ -82,6 +82,37 @@ fn capture_gauges_from(
 // Supervisor mode (Unix only): forks workers, runs API server, monitors workers
 // ---------------------------------------------------------------------------
 
+/// Reload-bundle members the supervisor applies before it starts any
+/// worker and before every worker reload. A member that stores a value
+/// it generated (the bot HMAC secret on a fresh install, or after a
+/// change cleared it) is generated here only: a worker reads the stored
+/// value and never stores one of its own, so every worker reads this
+/// one.
+const MEMBERS_SETTLED_BEFORE_WORKERS: &[lorica::reload::ReloadMember] =
+    &[lorica::reload::ReloadMember::BotSecret];
+
+/// Apply [`MEMBERS_SETTLED_BEFORE_WORKERS`] to `store`.
+async fn apply_members_before_workers(store: &Arc<Mutex<ConfigStore>>) {
+    for member in MEMBERS_SETTLED_BEFORE_WORKERS {
+        member.apply(store).await;
+    }
+}
+
+/// Run [`apply_members_before_workers`] on the store the migrations just
+/// opened. The workers are forked while this process still has a single
+/// thread, so the members run on a current-thread runtime, which starts
+/// no thread of its own and is gone before the fork.
+fn settle_members_before_workers(store: ConfigStore) {
+    let runtime = match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            error!(error = %e, "failed to build the runtime that settles state before workers");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(apply_members_before_workers(&Arc::new(Mutex::new(store))));
+}
+
 pub(crate) fn run_supervisor(cli: Cli) {
     use lorica_command::CommandChannel;
     use lorica_worker::manager::{WorkerConfig, WorkerEvent, WorkerManager};
@@ -220,6 +251,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                         }
                     }
                 }
+                settle_members_before_workers(store);
             }
             Err(e) => {
                 error!(error = %e, "failed to run database migrations before forking workers");
@@ -466,6 +498,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // No rDNS in the supervisor: it never evaluates
         // bot-protection bypasses.
         startup::init_geo_resolver_handles(&supervisor_geoip, &supervisor_asn, None);
+        // The workers count the proxy-wide rate in the shared region,
+        // which this process maps too.
+        lorica_api::security_summary::register_flood_probe(Box::new(move || {
+            lorica::proxy_wiring::filters::shared_proxy_rps(shmem_region, lorica_shmem::now_ns())
+        }));
         // `apply_supervisor_settings_from_store` boot call happens
         // below, AFTER `register_supervisor_reload_trigger`, so the
         // "is_supervisor" guard in `apply_auto_update_flip` sees the
@@ -655,6 +692,17 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // shutdown).
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+        // Create WAF engine in supervisor for API access (rules listing,
+        // blocklist toggle, events). Workers have their own engines for
+        // real-time evaluation in the proxy pipeline. The IP blocklist is
+        // the exception: this process is the only one that fetches it,
+        // and every list it loads reaches each worker through its
+        // command task (`blocklist_share`), so the node enforces one list.
+        let waf_engine = Arc::new(lorica_waf::WafEngine::new());
+        let waf_event_buffer = waf_engine.event_buffer();
+        let waf_rule_count = waf_engine.rule_count();
+        let blocklist_share = lorica::blocklist_share::share_with_workers(waf_engine.ip_blocklist());
+
         // Spawn a per-worker task that handles both config reload and heartbeat
         // No shared Mutex - each worker has its own channel and task
         for (worker_id, worker_pid, raw_fd, rpc_raw_fd) in worker_fds {
@@ -701,6 +749,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 ban_rx,
                 directive_rx,
                 reload_rx,
+                blocklist_share.clone(),
                 hb_seq,
                 hb_shutting_down,
                 hb_metrics,
@@ -720,13 +769,6 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
         // Create non-blocking alert sender (broadcast channel for proxy/health/acme -> dispatcher)
         let alert_sender = lorica_notify::AlertSender::new(256);
-
-        // Create WAF engine in supervisor for API access (rules listing,
-        // blocklist toggle, events). Workers have their own engines for
-        // real-time evaluation in the proxy pipeline.
-        let waf_engine = Arc::new(lorica_waf::WafEngine::new());
-        let waf_event_buffer = waf_engine.event_buffer();
-        let waf_rule_count = waf_engine.rule_count();
 
         // UDS WAF event stream: workers forward WAF events to the supervisor
         let waf_sock_path = data_dir.join("waf.sock");
@@ -791,8 +833,16 @@ pub(crate) fn run_supervisor(cli: Cli) {
             }
         });
 
-        // Restore WAF state (IP blocklist + initial fetch, disabled + custom rules)
+        // Restore WAF state (IP blocklist flag and source, disabled + custom rules)
         supervisor_restore_waf_state(&store, &waf_engine).await;
+        // The list this node last installed, until the first fetch
+        // lands, and every list fetched from here on saved for the next
+        // start.
+        lorica::blocklist_share::keep_across_restarts(
+            waf_engine.ip_blocklist(),
+            &lorica_api::waf::BlocklistSource::stored(&*store.lock().await),
+            &data_dir,
+        );
 
         // Tracker shared by every background task that must drain on
         // shutdown (blocklist refresh, ACME polling, session GC,
@@ -800,10 +850,13 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // calls `close(); wait().await` on its clone.
         let task_tracker = tokio_util::task::TaskTracker::new();
 
-        // Spawn IP blocklist auto-refresh in supervisor
+        // IP blocklist: the first fetch at once, then the refresh, from
+        // the stored source at the stored interval, both followed across
+        // reloads. Spawned, so an unreachable source delays nothing else
+        // of the start.
         let _blocklist_refresh = lorica_api::waf::spawn_blocklist_refresh(
             Arc::clone(&waf_engine),
-            std::time::Duration::from_secs(6 * 3600),
+            lorica::reload::follow_blocklist_source(&store).await,
             &task_tracker,
         );
 
@@ -818,7 +871,13 @@ pub(crate) fn run_supervisor(cli: Cli) {
             probe_scheduler,
             sla_collector,
             stream_sla_collector,
-        } = startup::start_alerting_stack(&store, &alert_sender, log_store.clone()).await;
+        } = startup::start_alerting_stack(
+            &store,
+            &alert_sender,
+            log_store.clone(),
+            &task_tracker,
+        )
+        .await;
         let _log_store_retry = startup::log_store_health::spawn_log_store_retry(
             log_store.clone(),
             data_dir.clone(),
@@ -1237,7 +1296,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 mcp_invocations: Arc::new(lorica_api::automation::InvocationLimiter::new()),
                 renewals: Arc::new(lorica_api::acme::RenewalLedger::new()),
                 automation_writes: lorica_api::middleware::rate_limit::RateLimiter::new(),
-                adcs: lorica_api::adcs::AdcsRuntime::new(Some(api_alert_sender.clone())),
+                alerts: Some(api_alert_sender.clone()),
+                adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
             };
             // The automation API rides the same `AppState` as the
@@ -1272,7 +1332,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             // H-9, see `startup::run_api_server`). The management listener
             // is pre-bound (or adopted from the outgoing supervisor) so it
             // can be handed over on the next hot upgrade without a gap.
-            startup::run_api_server(management_port, state, api_alert_sender, Some(mgmt_listener))
+            startup::run_api_server(management_port, state, Some(mgmt_listener))
                 .await;
         });
 
@@ -1296,6 +1356,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let monitor_reload_tx = reload_bc_tx.clone();
         let monitor_ban_tx = ban_bc_tx.clone();
         let monitor_directive_tx = directive_bc_tx.clone();
+        let monitor_blocklist_share = blocklist_share.clone();
         let monitor_seq = Arc::clone(&sequence);
         let monitor_hb_metrics = Arc::clone(&worker_metrics);
         let monitor_agg_metrics = Arc::clone(&aggregated_metrics);
@@ -1503,6 +1564,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                         ban_rx,
                                         directive_rx,
                                         rx,
+                                        monitor_blocklist_share.clone(),
                                         seq,
                                         Arc::clone(&monitor_shutting_down),
                                         hb_metrics,
@@ -1989,20 +2051,15 @@ async fn record_received_drain_report(
 }
 
 /// Restore WAF runtime state for the supervisor from persisted settings:
-/// the IP blocklist (enable flag plus an initial Data-Shield fetch when
-/// on), the disabled-rule set, and custom rules. The supervisor owns the
-/// blocklist fetch; workers inherit the enable flag only.
+/// the IP blocklist's enable flag and source, the disabled-rule set, and
+/// custom rules. The list itself is fetched by the refresh task
+/// (`spawn_blocklist_refresh`), which loads it at once, and handed to
+/// the workers from there.
 async fn supervisor_restore_waf_state(
     store: &Arc<Mutex<ConfigStore>>,
     waf_engine: &Arc<lorica_waf::WafEngine>,
 ) {
-    let applied = lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
-    if applied.blocklist_turned_on {
-        match lorica_api::waf::fetch_and_load_blocklist(waf_engine.ip_blocklist()).await {
-            Ok(count) => info!(count, "supervisor: IP blocklist loaded at startup"),
-            Err(e) => warn!(error = %e, "supervisor: IP blocklist initial load failed"),
-        }
-    }
+    lorica_api::waf::apply_waf_state(&*store.lock().await, waf_engine);
     // From here every reload re-reads the WAF state, so the engine the
     // WAF API answers from follows what replication writes.
     lorica::reload::register_waf_engine(Arc::clone(waf_engine));
@@ -2021,6 +2078,7 @@ fn spawn_worker_channel_task(
     mut ban_rx: tokio::sync::broadcast::Receiver<(String, u64, i32)>,
     mut directive_rx: tokio::sync::broadcast::Receiver<lorica_api::workers::WorkerDirective>,
     mut reload_rx: tokio::sync::broadcast::Receiver<u64>,
+    mut blocklist_rx: tokio::sync::watch::Receiver<Arc<lorica::blocklist_share::SharedBlocklist>>,
     hb_seq: Arc<std::sync::atomic::AtomicU64>,
     hb_shutting_down: Arc<std::sync::atomic::AtomicBool>,
     hb_metrics: Arc<lorica_api::workers::WorkerMetrics>,
@@ -2032,6 +2090,18 @@ fn spawn_worker_channel_task(
         let heartbeat_interval = Duration::from_secs(5);
         let mut heartbeat_timer = tokio::time::interval(heartbeat_interval);
         heartbeat_timer.tick().await; // skip first immediate tick
+
+        // A worker started after the list was loaded, a respawned one
+        // included, is sent the list in place first.
+        blocklist_rx.mark_changed();
+        let mut blocklist_open = true;
+        // A list whose parts did not all get through, or one the worker
+        // refused a part of, is sent again from its first part once a
+        // heartbeat shows the channel answers, rather than leaving the
+        // worker on its previous list until the next refresh. The
+        // worker starts a list over on a first part, so the resend
+        // installs.
+        let mut blocklist_resend = false;
 
         loop {
             tokio::select! {
@@ -2046,7 +2116,7 @@ fn spawn_worker_channel_task(
                                 warn!(worker_id, error = %e, "BanIp send failed");
                                 continue;
                             }
-                            match channel.recv::<Response>().await {
+                            match channel.recv_response(seq).await {
                                 Ok(resp) => match resp.typed_status() {
                                     lorica_command::ResponseStatus::Ok => {
                                         info!(worker_id, ip = %ip, "worker applied BanIp");
@@ -2094,20 +2164,53 @@ fn spawn_worker_channel_task(
                         lorica_api::workers::WorkerDirective::Unban(ip) => {
                             Command::unban_ip(seq, ip.as_str())
                         }
-                        lorica_api::workers::WorkerDirective::RefreshBlocklist => {
-                            Command::new(CommandType::BlocklistRefresh, seq)
-                        }
                     };
                     if let Err(e) = channel.send(&cmd).await {
                         warn!(worker_id, ?directive, error = %e, "worker directive send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
                             error!(worker_id, ?directive, message = %resp.message, "worker refused a directive");
                         }
                         Ok(_) => info!(worker_id, ?directive, "worker applied a directive"),
                         Err(e) => warn!(worker_id, ?directive, error = %e, "worker directive response failed"),
+                    }
+                }
+                // The IP blocklist this process loaded. Only the latest
+                // list matters, so one loaded while an older one is
+                // being sent is sent whole after it.
+                changed = blocklist_rx.changed(), if blocklist_open => {
+                    if changed.is_err() {
+                        blocklist_open = false;
+                        continue;
+                    }
+                    let shared = Arc::clone(&blocklist_rx.borrow_and_update());
+                    for chunk in &shared.chunks {
+                        let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
+                        let cmd = Command::rpc(
+                            seq,
+                            CommandType::BlocklistChunk,
+                            lorica_command::command::Payload::BlocklistChunk(chunk.clone()),
+                        );
+                        if let Err(e) = channel.send(&cmd).await {
+                            warn!(worker_id, error = %e, "IP blocklist part send failed");
+                            blocklist_resend = true;
+                            break;
+                        }
+                        match channel.recv_response(seq).await {
+                            Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
+                                error!(worker_id, message = %resp.message, "worker refused an IP blocklist part");
+                                blocklist_resend = true;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(worker_id, error = %e, "IP blocklist part response failed");
+                                blocklist_resend = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 // Config reload triggered by API.
@@ -2122,8 +2225,8 @@ fn spawn_worker_channel_task(
                 // zero notification (audit C-2 ; mirrors the BanIp
                 // arm above).
                 reload_result = reload_rx.recv() => {
-                    let seq = match reload_result {
-                        Ok(s) => s,
+                    let reload_seq = match reload_result {
+                        Ok(s) => Some(s),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             warn!(
                                 worker_id,
@@ -2134,25 +2237,28 @@ fn spawn_worker_channel_task(
                                 &worker_id.to_string(),
                                 n,
                             );
-                            // Synthesize a single catch-up reload with
-                            // a fresh sequence number from the per-
-                            // worker counter so the seq stays unique
-                            // on this command channel.
-                            hb_seq.fetch_add(1, Ordering::Relaxed)
+                            // A single catch-up reload brings the
+                            // worker to the latest state.
+                            None
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
                         }
                     };
+                    // The command travels under this channel's own
+                    // sequence, like every other one, so its answer
+                    // cannot be confused with another command's; the
+                    // reload's number is for the log.
+                    let seq = hb_seq.fetch_add(1, Ordering::Relaxed);
                     let cmd = Command::new(CommandType::ConfigReload, seq);
                     if let Err(e) = channel.send(&cmd).await {
                         warn!(worker_id, error = %e, "config reload send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(resp) => match resp.typed_status() {
                             lorica_command::ResponseStatus::Ok => {
-                                info!(worker_id, seq, "worker applied config reload");
+                                info!(worker_id, reload_seq = ?reload_seq, "worker applied config reload");
                             }
                             lorica_command::ResponseStatus::Error => {
                                 error!(worker_id, message = %resp.message, "worker config reload failed");
@@ -2181,19 +2287,24 @@ fn spawn_worker_channel_task(
                         warn!(worker_id, error = %e, "heartbeat send failed");
                         continue;
                     }
-                    match channel.recv::<Response>().await {
+                    match channel.recv_response(seq).await {
                         Ok(_) => {
                             let latency_ms = start.elapsed().as_millis() as u64;
                             hb_metrics.record_heartbeat(worker_id, worker_pid, latency_ms).await;
+                            if std::mem::take(&mut blocklist_resend) {
+                                blocklist_rx.mark_changed();
+                            }
 
                             // Request metrics from this worker
                             let m_seq = hb_seq.fetch_add(1, Ordering::Relaxed);
                             let m_cmd = Command::new(CommandType::MetricsRequest, m_seq);
                             if let Err(e) = channel.send(&m_cmd).await {
                                 warn!(worker_id, error = %e, "metrics request send failed");
-                            } else if let Ok(report) = channel.recv::<lorica_command::MetricsReport>().await {
-                                // Consume the Response::ok that follows the report
-                                let _ = channel.recv::<Response>().await;
+                            } else if let Ok(Response {
+                                payload: Some(lorica_command::response::Payload::MetricsReport(report)),
+                                ..
+                            }) = channel.recv_response(m_seq).await
+                            {
                                 let ewma: std::collections::HashMap<String, f64> = report
                                     .ewma_entries
                                     .iter()
@@ -2908,7 +3019,12 @@ impl ConfigReloadBridge {
     /// accept never meets a stream the committed config no longer has;
     /// new ones are bound and attached after it, then every worker
     /// refreshes its stream table.
+    ///
+    /// The members a worker only reads are settled first: a change that
+    /// cleared the bot secret (an import does) is given its new secret
+    /// here, once, and every worker reloads onto that one.
     async fn apply_config_change(&self) {
+        apply_members_before_workers(&self.supervisor_state.store).await;
         if let Some(plane) = &self.stream_plane {
             plane.before_commit().await;
         }
@@ -3365,6 +3481,37 @@ async fn pull_all_metrics_via_rpc(
 #[cfg(test)]
 mod supervisor_tests {
     use super::*;
+
+    fn stored_bot_secret(db: &std::path::Path) -> String {
+        ConfigStore::open(db, None)
+            .expect("reopen")
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex
+    }
+
+    /// P-4: on a fresh install the supervisor stores the bot secret
+    /// before the first worker starts, and a worker's boot then applies
+    /// the bundle member against that stored value instead of storing
+    /// one of its own.
+    #[test]
+    fn the_bot_secret_is_stored_before_the_workers_start() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let db = dir.path().join("lorica.db");
+        assert!(stored_bot_secret(&db).is_empty(), "a fresh install");
+
+        settle_members_before_workers(ConfigStore::open(&db, None).expect("open"));
+        let settled = stored_bot_secret(&db);
+        assert_eq!(settled.len(), 2 * lorica_challenge::secret::SECRET_LEN);
+
+        let worker_store = Arc::new(Mutex::new(ConfigStore::open(&db, None).expect("open")));
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(lorica::reload::ReloadMember::BotSecret.apply(&worker_store));
+        drop(worker_store);
+        assert_eq!(stored_bot_secret(&db), settled, "the worker read it");
+    }
 
     #[test]
     fn decode_ban_report_entry_round_trips_reason_and_falls_back() {
@@ -4437,6 +4584,36 @@ mod supervisor_tests {
         supervisor_ep
     }
 
+    /// A worker that records the bot secret the store holds when it
+    /// receives the Prepare, the moment a real worker reads it, then
+    /// accepts the reload.
+    fn secret_reading_worker(
+        store: Arc<Mutex<ConfigStore>>,
+        read: Arc<parking_lot::Mutex<Vec<String>>>,
+    ) -> lorica_command::RpcEndpoint {
+        let (supervisor_end, worker_end) =
+            tokio::net::UnixStream::pair().expect("test setup: UnixStream::pair");
+        let (supervisor_ep, _supervisor_incoming) =
+            lorica_command::RpcEndpoint::new(supervisor_end);
+        let (worker_ep, mut worker_incoming) = lorica_command::RpcEndpoint::new(worker_end);
+        tokio::spawn(async move {
+            let _keep_open = worker_ep;
+            while let Some(inc) = worker_incoming.recv().await {
+                if inc.command_type() == lorica_command::CommandType::ConfigReloadPrepare {
+                    let hex = store
+                        .lock()
+                        .await
+                        .get_global_settings()
+                        .expect("settings")
+                        .bot_hmac_secret_hex;
+                    read.lock().push(hex);
+                }
+                let _ = inc.reply(lorica_command::Response::ok(0)).await;
+            }
+        });
+        supervisor_ep
+    }
+
     struct BridgeFixture {
         bridge: ConfigReloadBridge,
         store: Arc<Mutex<ConfigStore>>,
@@ -4540,6 +4717,41 @@ mod supervisor_tests {
             f.legacy_rx.try_recv().is_ok(),
             "a refused Prepare falls back to the legacy per-worker broadcast"
         );
+    }
+
+    /// A change that cleared the bot secret (an import tells the operator
+    /// to) reaches the workers with a secret already stored, so they all
+    /// read the same one instead of each generating its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cleared_bot_secret_is_settled_before_the_workers_reload() {
+        let f = bridge_fixture(&[]);
+        let read = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for id in 0..2 {
+            f.bridge.worker_endpoints.insert(
+                id,
+                secret_reading_worker(Arc::clone(&f.store), Arc::clone(&read)),
+            );
+        }
+        {
+            let store = f.store.lock().await;
+            let mut settings = store.get_global_settings().expect("test setup: settings");
+            settings.bot_hmac_secret_hex = String::new();
+            store
+                .update_global_settings(&settings)
+                .expect("test setup: clear the secret");
+        }
+
+        f.bridge.apply_config_change().await;
+
+        let stored = f
+            .store
+            .lock()
+            .await
+            .get_global_settings()
+            .expect("settings")
+            .bot_hmac_secret_hex;
+        assert_eq!(stored.len(), 2 * lorica_challenge::secret::SECRET_LEN);
+        assert_eq!(*read.lock(), [stored.clone(), stored]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -139,6 +139,23 @@ describe('toCaptureRuleRequest', () => {
     expect(body.output).toEqual(stored.output);
     expect(body.redact).toEqual(stored.redact);
   });
+
+  it('keeps header predicates the form cannot edit', () => {
+    // A PUT is a full replace: an edit that dropped these would widen
+    // what the rule records without the operator touching them.
+    const headers = [
+      { name: 'X-Tenant', match_type: 'exact' as const, value: 'acme' },
+      { name: 'User-Agent', match_type: 'regex' as const, value: '^curl/' },
+    ];
+    const stored = rule({ match: { ...rule().match, headers } });
+    const form = captureFormFromRule(stored);
+    form.ttlSeconds = 7200;
+    expect(toCaptureRuleRequest(form).match?.headers).toEqual(headers);
+  });
+
+  it('sends no header predicate for a new rule', () => {
+    expect(toCaptureRuleRequest(emptyCaptureForm('route-1')).match?.headers).toEqual([]);
+  });
 });
 
 describe('row figures', () => {

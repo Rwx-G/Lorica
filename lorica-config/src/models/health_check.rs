@@ -392,6 +392,9 @@ impl HealthCheck {
     }
 
     /// The check's own limits (Story 12.7, D-2), run on every write.
+    /// An `http` check's path answers to its own rule where a write sets
+    /// it ([`Backend::validate_http_check_path`]), not here: the replica
+    /// apply runs this on what an older control plane stored.
     ///
     /// The error names the field path (`health_check.expect[2].bytes`)
     /// and the limit, never the payload. A template exists by
@@ -569,6 +572,40 @@ impl Backend {
             ));
         }
         Ok(())
+    }
+
+    /// The `http` path a write of this backend stores: its check's, as
+    /// the store reconciles it with the deprecated `health_check_path`
+    /// ([`HealthCheck::reconcile`]), or `None` for a check of another
+    /// kind.
+    pub fn stored_http_path(&self) -> Option<String> {
+        HealthCheck::reconcile(
+            Some(self.health_check.clone()),
+            self.health_check_path.as_deref(),
+        )
+        .legacy_path()
+        .map(str::to_string)
+    }
+
+    /// Hold the `http` path a write of this backend stores to the path
+    /// rule ([`crate::validation::backend::validate_health_check_path`]),
+    /// unless it is `kept_path`, the path the row already stores.
+    ///
+    /// A path stored before the rule (1.11.2) is not refused for itself:
+    /// an update that leaves it as it is, a drain, a weight change, goes
+    /// through, and the backend keeps being probed with it. A create has
+    /// no stored row and passes `None`.
+    ///
+    /// # Errors
+    ///
+    /// The rule the path breaks, naming `health_check.path`.
+    pub fn validate_http_check_path(&self, kept_path: Option<&str>) -> Result<(), String> {
+        match self.stored_http_path() {
+            Some(path) if Some(path.as_str()) != kept_path => {
+                crate::validation::backend::validate_health_check_path(&path)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -921,6 +958,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The path rule holds a path a write sets, and never the one the
+    /// row already stores; the check's limits, which the replica apply
+    /// runs, leave a path to that rule.
+    #[test]
+    fn an_http_path_answers_to_the_path_rule_unless_the_row_keeps_it() {
+        let accepted = backend_with(http("/healthz"), false);
+        assert_eq!(accepted.validate_http_check_path(None), Ok(()));
+        for refused in ["healthz", "/a b", "/a\u{1}b"] {
+            let backend = backend_with(http(refused), false);
+            let reason = backend.validate_http_check_path(None).expect_err(refused);
+            assert!(reason.starts_with("health_check.path"), "{reason}");
+            assert!(backend.validate_http_check_path(Some("/healthz")).is_err());
+            assert_eq!(backend.validate_http_check_path(Some(refused)), Ok(()));
+            assert_eq!(backend.validate_health_check(), Ok(()));
+        }
+        assert_eq!(
+            backend_with(HealthCheck::TcpConnect, false).validate_http_check_path(None),
+            Ok(())
+        );
+    }
+
+    /// The path a write stores is the reconciled one: a deprecated
+    /// `health_check_path` disagreeing with the typed check wins, so it
+    /// is the one held to the rule.
+    #[test]
+    fn the_rule_holds_the_path_the_store_writes() {
+        let mut backend = backend_with(http("/healthz"), false);
+        backend.health_check_path = Some("/a b".to_string());
+        assert_eq!(backend.stored_http_path().as_deref(), Some("/a b"));
+        assert!(backend.validate_http_check_path(None).is_err());
     }
 
     fn backend_with(check: HealthCheck, tls_upstream: bool) -> Backend {

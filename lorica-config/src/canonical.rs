@@ -144,6 +144,10 @@ fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
 
+fn default_ip_blocklist_refresh_interval_s() -> u32 {
+    GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+}
+
 /// One WAF custom rule in canonical form. The store keeps these as
 /// bare tuples; the blob needs a named, strict shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +302,26 @@ pub struct CanonicalGlobalSettings {
     pub loadtest_max_rps: i32,
     /// Whether the global IP blocklist is enforced.
     pub ip_blocklist_enabled: bool,
+    /// Where the IP blocklist is fetched from, `None` for the built-in
+    /// feed (issue #74, 1.11.2).
+    ///
+    /// Replicated with the enable flag rather than kept per node: the
+    /// flag already decides fleet-wide that the list is enforced, and
+    /// nodes behind one load balancer must refuse the same addresses, or
+    /// a client blocked on one is served by the next. It adds no reach
+    /// to the blob: a control plane already makes every follower connect
+    /// where it says through the backends, health checks and forward-auth
+    /// URLs it replicates, and a follower checks the URL with the API's
+    /// rule before applying it ([`Self::validate_ip_blocklist_source`]).
+    /// A site whose egress differs serves the list from a mirror every
+    /// node reaches. The serde default keeps a 1.11.1 control plane's
+    /// blob, which lacks the field, decodable to the built-in feed.
+    #[serde(default)]
+    pub ip_blocklist_source_url: Option<String>,
+    /// Seconds between two blocklist fetches by one process (issue #74,
+    /// 1.11.2). Replicated and defaulted on the source's reasoning.
+    #[serde(default = "default_ip_blocklist_refresh_interval_s")]
+    pub ip_blocklist_refresh_interval_s: u32,
     /// Global concurrent-connection cap (0 = unlimited).
     pub max_global_connections: i32,
     /// Adaptive flood-defence trigger (proxy-wide rps, 0 = off).
@@ -398,6 +422,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             loadtest_max_duration_s: s.loadtest_max_duration_s,
             loadtest_max_rps: s.loadtest_max_rps,
             ip_blocklist_enabled: s.ip_blocklist_enabled,
+            ip_blocklist_source_url: s.ip_blocklist_source_url.clone(),
+            ip_blocklist_refresh_interval_s: s.ip_blocklist_refresh_interval_s,
             max_global_connections: s.max_global_connections,
             flood_threshold_rps: s.flood_threshold_rps,
             flood_strict_rps: s.flood_strict_rps,
@@ -453,6 +479,8 @@ impl CanonicalGlobalSettings {
         settings.loadtest_max_duration_s = self.loadtest_max_duration_s;
         settings.loadtest_max_rps = self.loadtest_max_rps;
         settings.ip_blocklist_enabled = self.ip_blocklist_enabled;
+        settings.ip_blocklist_source_url = self.ip_blocklist_source_url.clone();
+        settings.ip_blocklist_refresh_interval_s = self.ip_blocklist_refresh_interval_s;
         settings.max_global_connections = self.max_global_connections;
         settings.flood_threshold_rps = self.flood_threshold_rps;
         settings.flood_strict_rps = self.flood_strict_rps;
@@ -512,6 +540,37 @@ impl CanonicalGlobalSettings {
     pub fn validate_cidr_lists(&self) -> std::result::Result<(), String> {
         for (field, entries) in self.cidr_lists() {
             crate::connection_filter::validate_cidr_list(entries, field)?;
+        }
+        Ok(())
+    }
+
+    /// Refuse an IP blocklist source or refresh interval the management
+    /// API would refuse: every follower fetches the source, so a blob is
+    /// held to the rule a dashboard write is, not trusted to have been
+    /// written through one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operator-facing reason, naming the setting.
+    pub fn validate_ip_blocklist_source(&self) -> std::result::Result<(), String> {
+        use crate::validation::settings::bounds::{
+            IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX, IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN,
+        };
+        if let Some(source) = self
+            .ip_blocklist_source_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+        {
+            crate::validation::settings::validate_ip_blocklist_source_url(source)?;
+        }
+        let interval = IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN..=IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX;
+        if !interval.contains(&self.ip_blocklist_refresh_interval_s) {
+            return Err(format!(
+                "ip_blocklist_refresh_interval_s must be in {}..={}",
+                interval.start(),
+                interval.end()
+            ));
         }
         Ok(())
     }
@@ -933,9 +992,12 @@ impl SelectorResolution {
 /// predicate, enabled or not (Story 12.1, D-8: only the bind reads
 /// `enabled`), their links and their SLA targets (Story 12.9) travel
 /// with them, and the backends are the
-/// union of what the kept routes and the kept streams reference. A
-/// node serving only a stream would otherwise receive the stream and
-/// none of its backends, and the apply would delete them. The
+/// union of what the kept routes and the kept streams reference: a
+/// route's links and every backend its rules, splits and mirror name
+/// (`Route::backend_references`). A node serving only a stream would
+/// otherwise receive the stream and none of its backends, and a node
+/// serving a canary route none of its canary pool; the apply would
+/// delete them. The
 /// certificates are likewise the union of the kept routes' and the
 /// certificates the kept streams name (`Stream::certificate_references`,
 /// the same list that entitles a node to their keys, Story 12.4
@@ -984,6 +1046,7 @@ pub fn restrict_for_recipient(
     let backend_ids: std::collections::HashSet<&str> = route_backends
         .iter()
         .map(|rb| rb.backend_id.as_str())
+        .chain(routes.iter().flat_map(Route::backend_references))
         .chain(stream_backends.iter().map(|sb| sb.backend_id.as_str()))
         .collect();
     let backends: Vec<Backend> = cfg
@@ -1455,6 +1518,204 @@ mod tests {
         }
     }
 
+    /// Point every sub-resource of `route` that selects backends at a
+    /// backend of its own, and nothing else at any backend.
+    fn select_through_every_sub_resource(route: &mut Route) {
+        route.path_rules = vec![PathRule {
+            path: "/api".to_string(),
+            backend_ids: Some(vec!["b-path-rule".to_string()]),
+            ..PathRule::default()
+        }];
+        route.header_rules = vec![crate::models::HeaderRule {
+            header_name: "X-Tenant".to_string(),
+            backend_ids: vec!["b-header-rule".to_string()],
+            ..crate::models::HeaderRule::default()
+        }];
+        route.traffic_splits = vec![crate::models::TrafficSplit {
+            weight_percent: 10,
+            backend_ids: vec!["b-traffic-split".to_string()],
+            ..crate::models::TrafficSplit::default()
+        }];
+        route.mirror = Some(
+            serde_json::from_value(serde_json::json!({ "backend_ids": ["b-mirror"] }))
+                .expect("test setup: a mirror block"),
+        );
+    }
+
+    /// Every id the serialised value carries under a `backend_ids` key,
+    /// at any depth.
+    fn backend_ids_in(value: &serde_json::Value, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, inner) in map {
+                    if key == "backend_ids" {
+                        found.extend(
+                            inner
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|id| id.as_str().map(str::to_string)),
+                        );
+                    }
+                    backend_ids_in(inner, found);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    backend_ids_in(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The list is read off the route's serialised form, so a
+    /// sub-resource that gains backend ids and is left out of
+    /// `backend_references` fails here once the fixture fills it.
+    #[test]
+    fn a_route_references_every_backend_id_it_carries() {
+        let mut route = make_route("r-b", "b.example");
+        select_through_every_sub_resource(&mut route);
+        let mut carried = Vec::new();
+        backend_ids_in(
+            &serde_json::to_value(&route).expect("serialises"),
+            &mut carried,
+        );
+        carried.sort();
+        let mut referenced: Vec<String> = route
+            .backend_references()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        referenced.sort();
+        assert!(!carried.is_empty());
+        assert_eq!(referenced, carried);
+    }
+
+    /// Where a route carries backend ids, as `(route field, field of the
+    /// sub-resource it holds)`: what `Route::backend_references` reads
+    /// and [`select_through_every_sub_resource`] fills.
+    const ROUTE_BACKEND_FIELDS: &[(&str, &str)] = &[
+        ("header_rules", "backend_ids"),
+        ("mirror", "backend_ids"),
+        ("path_rules", "backend_ids"),
+        ("traffic_splits", "backend_ids"),
+    ];
+
+    /// The fields of the struct a field of `Route` holds, alone, in a
+    /// list or as an option, read the way [`field_names`] reads a type:
+    /// sent an unknown key, a struct carrying `deny_unknown_fields`
+    /// answers with the ones it expects. Empty for a field that holds no
+    /// such struct.
+    fn sub_resource_field_names(route_field: &str) -> Vec<String> {
+        let probe = serde_json::json!({ SHAPE_PROBE: null });
+        for value in [probe.clone(), serde_json::json!([probe])] {
+            let Err(error) =
+                serde_json::from_value::<Route>(serde_json::json!({ route_field: value }))
+            else {
+                continue;
+            };
+            let message = error.to_string();
+            let mut quoted = message.split('`').skip(1).step_by(2);
+            if message.starts_with("unknown field") && quoted.next() == Some(SHAPE_PROBE) {
+                return quoted.map(str::to_string).collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// A backend id the route row carries outside the list above would
+    /// be missed by the backend delete guard, the fleet cut and the
+    /// import's reference check, all of which read
+    /// `Route::backend_references`. Every field naming a backend, on the
+    /// route or on any struct a field of it holds, is read from the
+    /// types, so a new one turns this red.
+    #[test]
+    fn every_backend_field_a_route_carries_is_read_by_backend_references() {
+        let mut found: Vec<(String, String)> = Vec::new();
+        for route_field in field_names::<Route>("Route") {
+            if route_field.contains("backend") {
+                found.push((route_field.clone(), String::new()));
+            }
+            for sub_field in sub_resource_field_names(&route_field) {
+                if sub_field.contains("backend") {
+                    found.push((route_field.clone(), sub_field));
+                }
+            }
+        }
+        found.sort();
+        let listed: Vec<(String, String)> = ROUTE_BACKEND_FIELDS
+            .iter()
+            .map(|(route_field, sub_field)| (route_field.to_string(), sub_field.to_string()))
+            .collect();
+        assert_eq!(
+            found, listed,
+            "a field of Route, or of a sub-resource it holds, names backends: update \
+             Route::backend_references to read it, then ROUTE_BACKEND_FIELDS and \
+             select_through_every_sub_resource"
+        );
+
+        // The list is the one the fixture fills, and the fixture is what
+        // `a_route_references_every_backend_id_it_carries` holds
+        // `backend_references` to.
+        let mut route = make_route("r-b", "b.example");
+        select_through_every_sub_resource(&mut route);
+        let serialised = serde_json::to_value(&route).expect("serialises");
+        let mut filled: Vec<&str> = Vec::new();
+        for (route_field, _) in ROUTE_BACKEND_FIELDS {
+            let mut carried = Vec::new();
+            backend_ids_in(&serialised[*route_field], &mut carried);
+            if !carried.is_empty() {
+                filled.push(route_field);
+            }
+        }
+        assert_eq!(
+            filled.len(),
+            ROUTE_BACKEND_FIELDS.len(),
+            "the fixture fills {filled:?}"
+        );
+    }
+
+    /// A follower deleted the backends a route selects through its
+    /// rules, splits or mirror: the cut sent only those linked as the
+    /// default pool. Each backend here is named by one sub-resource and
+    /// linked nowhere else.
+    #[test]
+    fn a_backend_a_route_names_only_in_a_sub_resource_reaches_its_node() {
+        let mut cfg = fleet_config();
+        let route = cfg
+            .routes
+            .iter_mut()
+            .find(|r| r.id == "r-b")
+            .expect("test setup: r-b");
+        select_through_every_sub_resource(route);
+        let named: Vec<String> = route
+            .backend_references()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        for id in &named {
+            assert!(cfg.route_backends.iter().all(|rb| &rb.backend_id != id));
+            cfg.backends.push(make_backend(id, "10.0.0.20:8080"));
+        }
+
+        let cut = restrict_for_recipient(&cfg, "id-b", &resolution());
+        let sent: Vec<&str> = cut.backends.iter().map(|b| b.id.as_str()).collect();
+        for id in &named {
+            assert!(
+                sent.contains(&id.as_str()),
+                "{id} reaches r-b's node: {sent:?}"
+            );
+        }
+        let other = restrict_for_recipient(&cfg, "id-a", &resolution());
+        for id in &named {
+            assert!(
+                other.backends.iter().all(|b| &b.id != id),
+                "{id} stays off a node r-b does not target"
+            );
+        }
+    }
+
     /// The SLA target of [`edge_b_stream`], off the shipped defaults so
     /// a test can tell it travelled.
     fn edge_b_stream_sla(stream: &Stream) -> StreamSlaConfig {
@@ -1768,6 +2029,76 @@ mod tests {
             assert!(cert.adcs_template_oid.is_none());
             assert!(cert.adcs_request_id.is_none());
         }
+    }
+
+    /// The contact rides the blob, and a blob a 1.11.1 control plane
+    /// sends, which has no such field, decodes to no contact.
+    #[test]
+    fn a_1_11_1_blob_without_the_acme_contact_decodes_to_no_contact() {
+        let mut cfg = fleet_config();
+        cfg.certificates[0].acme_contact_email = Some("admin@example.com".to_string());
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        assert_eq!(
+            carried.certificates[0].acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for cert in root["certificates"]
+            .as_array_mut()
+            .expect("test setup: certificates is an array")
+        {
+            let object = cert
+                .as_object_mut()
+                .expect("test setup: a certificate is an object");
+            assert!(
+                object.remove("acme_contact_email").is_some(),
+                "the contact is on the wire"
+            );
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.11.1-shaped blob still decodes");
+        assert!(decoded
+            .certificates
+            .iter()
+            .all(|cert| cert.acme_contact_email.is_none()));
+    }
+
+    /// The source and its interval ride the blob, and a blob a 1.11.1
+    /// control plane sends, which has neither, decodes to the built-in
+    /// feed every six hours, what 1.11.1 fetched.
+    #[test]
+    fn a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed() {
+        let mut cfg = fleet_config();
+        cfg.global.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
+        cfg.global.ip_blocklist_refresh_interval_s = 3600;
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        assert_eq!(
+            carried.global.ip_blocklist_source_url.as_deref(),
+            Some("https://mirror.example.com/v4.txt")
+        );
+        assert_eq!(carried.global.ip_blocklist_refresh_interval_s, 3600);
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        let global = root["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object");
+        for field in ["ip_blocklist_source_url", "ip_blocklist_refresh_interval_s"] {
+            assert!(global.remove(field).is_some(), "{field} is on the wire");
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.11.1-shaped blob still decodes");
+        let mut applied = GlobalSettings::default();
+        decoded.global.apply_to(&mut applied);
+        assert_eq!(applied.ip_blocklist_source_url, None);
+        assert_eq!(
+            applied.ip_blocklist_refresh_interval_s,
+            GlobalSettings::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S
+        );
     }
 
     #[test]
@@ -2289,8 +2620,26 @@ mod tests {
     /// 81) at the handshake. A blob without them decodes to routes
     /// compressing as before. Pinned by
     /// `route_compression_settings_ride_the_blob_and_decode_to_their_defaults_when_absent`.
+    ///
+    /// 1.11.2 moved it, on the 1.10.3 argument: `Certificate` gained
+    /// `acme_contact_email`, an `Option` with a serde default. Version 3
+    /// has shipped (1.11.0, 1.11.1) and stays: a 1.11.2 follower decodes
+    /// the 1.11.1 blob its control plane sends until that control plane
+    /// is upgraded last, and reads every certificate as having no
+    /// contact, which is what 1.11.1 renewed with; a 1.11.1 follower
+    /// never receives the new shape, because migration 82 puts it behind
+    /// on schema and the handshake refuses it first. Pinned by
+    /// `a_1_11_1_blob_without_the_acme_contact_decodes_to_no_contact`.
+    ///
+    /// 1.11.2 moved it again, on the same argument: `CanonicalGlobalSettings`
+    /// gained `ip_blocklist_source_url` and `ip_blocklist_refresh_interval_s`
+    /// (issue #74), each with a serde default equal to what 1.11.1 did (the
+    /// built-in feed, six hours). A 1.11.2 follower decodes its 1.11.1
+    /// control plane's blob to those defaults; a 1.11.1 follower is behind
+    /// on schema and refused at the handshake before it meets the fields.
+    /// Pinned by `a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "b6b0b57c6fda14d09f27860a2bbc08d21115d6f1fa151245c195fa342f93666d";
+        "aeae24132575eabf283d15b2d0ec1ccc456ed88c7005ec4c8ec084cb83fc4425";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3054,6 +3403,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             adcs_template: None,
             adcs_template_oid: None,
             adcs_request_id: None,
+            acme_contact_email: None,
         }
     }
 
@@ -3261,6 +3611,8 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             loadtest_max_rps: _,
             max_global_connections: _,
             ip_blocklist_enabled: _,
+            ip_blocklist_source_url: _,
+            ip_blocklist_refresh_interval_s: _,
             flood_threshold_rps: _,
             flood_strict_rps: _,
             header_timeout_s: _,

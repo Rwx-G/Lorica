@@ -32,11 +32,14 @@
   let editDnsProviderId = $state(untrack(() => editingCert.acme_dns_provider_id ?? ''));
   let editAcmeMethod = $state(untrack(() => editingCert.acme_method ?? ''));
   let editAutoRenew = $state(untrack(() => editingCert.acme_auto_renew));
+  let editContactEmail = $state(untrack(() => editingCert.acme_contact_email ?? ''));
 
   const managedNotice = $derived(adcsManagedCertificateNotice(editingCert));
   // Auto-renew drives both renewal loops, ACME and AD CS (Epic 13 D14);
-  // only a manual certificate has nothing to renew from.
-  const renewable = $derived(editingCert.source !== 'manual');
+  // a manual certificate has nothing to renew from, and the loop never
+  // renews a manual DNS-01 one, whose TXT records a person publishes.
+  const manualDns = $derived(editAcmeMethod === 'dns01-manual');
+  const renewable = $derived(editingCert.source !== 'manual' && !manualDns);
 
   function validateEditForm(): string {
     if (!editDomain.trim()) return 'Domain is required';
@@ -69,6 +72,8 @@
       const origMethod = editingCert.acme_method ?? '';
       if (editAcmeMethod !== origMethod) body.acme_method = editAcmeMethod || undefined;
       if (editDnsProviderId !== (editingCert.acme_dns_provider_id ?? '')) body.acme_dns_provider_id = editDnsProviderId || '';
+      // The API checks the address; an empty one removes the contact.
+      if (editContactEmail.trim() !== (editingCert.acme_contact_email ?? '')) body.acme_contact_email = editContactEmail.trim();
     }
     if (renewable && editAutoRenew !== editingCert.acme_auto_renew) body.acme_auto_renew = editAutoRenew;
 
@@ -143,6 +148,15 @@
         </select>
         <span class="hint">Select the DNS provider for auto-renewal. Configure providers in Settings.</span>
       </div>
+    {/if}
+    <div class="form-group">
+      <label for="edit-acme-contact">ACME Contact Email</label>
+      <input id="edit-acme-contact" type="email" bind:value={editContactEmail} placeholder="admin@example.com" aria-describedby="edit-acme-contact-hint" />
+      <span class="hint" id="edit-acme-contact-hint">The address the CA writes to about this certificate; every renewal orders with it. Leave empty for none.</span>
+    </div>
+
+    {#if manualDns}
+      <p class="hint" data-testid="manual-dns-renewal-hint">A manual DNS-01 certificate does not renew automatically: renew it by running the manual DNS-01 flow again.</p>
     {/if}
   {/if}
 

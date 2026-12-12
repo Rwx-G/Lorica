@@ -125,8 +125,11 @@ fn storage_key(session_id: &str) -> String {
 /// revocation. A lookup that missed the cache and read a row before the
 /// delete sees the count move and looks again, so a revoked session
 /// cannot be put back into the cache by a read that raced its
-/// revocation. A failed SQLite delete leaves the row until its expiry,
-/// after which the GC ([`SessionStore::spawn_gc`]) removes it.
+/// revocation. A failed SQLite delete in `remove()` (a sign-out) leaves
+/// the row until its expiry, after which the GC
+/// ([`SessionStore::spawn_gc`]) removes it; `remove_all_for_user()`
+/// returns the failure instead, since a revocation that did not happen
+/// must not be reported as done.
 ///
 /// **Worker mode:** The supervisor owns the only `SessionStore`. Workers
 /// never read/write sessions; authentication happens in the supervisor
@@ -404,18 +407,27 @@ impl SessionStore {
     /// stays logged in.
     ///
     /// The database delete is awaited before the cache is touched (see
-    /// the consistency model above), so once this returns no lookup,
-    /// one already in flight included, can bring a removed session back
-    /// with the role it had.
-    pub async fn remove_all_for_user(&self, user_id: &str) {
+    /// the consistency model above), so once this returns `Ok` no
+    /// lookup, one already in flight included, can bring a removed
+    /// session back with the role it had.
+    ///
+    /// # Errors
+    ///
+    /// The database delete failed. The cache entries are dropped all
+    /// the same, but the rows remain, and a lookup that misses the cache
+    /// reads one back with the role it had: the caller must fail the
+    /// operation that required the revocation rather than report it
+    /// done.
+    pub async fn remove_all_for_user(&self, user_id: &str) -> Result<(), ApiError> {
         let uid = user_id.to_string();
-        let _ = crate::db::db_blocking(&self.db, move |store| {
+        let deleted = crate::db::db_blocking(&self.db, move |store| {
             store.delete_all_sessions_for_user(&uid)
         })
         .await;
         let mut sessions = self.sessions.lock().await;
         self.revocations.fetch_add(1, Ordering::Relaxed);
         sessions.retain(|_key, session| session.user_id != user_id);
+        deleted
     }
 
     /// Remove all expired sessions from memory and database, and return
@@ -610,7 +622,7 @@ mod tests {
         }
         let revocation = tokio::spawn({
             let store = store.clone();
-            async move { store.remove_all_for_user("user-1").await }
+            async move { store.remove_all_for_user("user-1").await.expect("revokes") }
         });
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -624,6 +636,28 @@ mod tests {
             "the revoked session is back in the cache"
         );
         assert!(store.get(&sid).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_revocation_the_database_refused_is_reported_not_claimed() {
+        let dir = tempfile::tempdir().expect("test setup: dir");
+        let path = dir.path().join("lorica.db");
+        let db = Arc::new(Mutex::new(
+            ConfigStore::open(&path, None).expect("test setup: store"),
+        ));
+        let store = SessionStore::new(db).await;
+        store
+            .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+            .await;
+        rusqlite::Connection::open(&path)
+            .and_then(|conn| conn.execute_batch("DROP TABLE sessions"))
+            .expect("test setup: the delete has nowhere to land");
+
+        assert!(store.remove_all_for_user("user-1").await.is_err());
+        assert!(
+            store.sessions.lock().await.is_empty(),
+            "the cache is dropped all the same"
+        );
     }
 
     #[tokio::test]

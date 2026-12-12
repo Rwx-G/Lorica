@@ -1,6 +1,6 @@
 [package]
 name = "lorica-acme"
-version = "1.11.1"
+version = "1.11.2"
 authors = ["Rwx-G"]
 license = "Apache-2.0"
 edition = "2021"
@@ -26,6 +26,10 @@ instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 hyper-rustls = { version = "0.27", default-features = false }
 bytes = "1"
+# The request type instant-acme hands that client, whose `User-Agent`
+# the driver replaces with the product's (`driver::ProductNamed`).
+# instant-acme already pulls it.
+http = "1"
 rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 # The TLS policy of the ACME client and of the DNS provider clients

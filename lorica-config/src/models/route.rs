@@ -181,7 +181,8 @@ pub struct ResponseRewriteRule {
 ///
 /// Content-type filtering: rewrite only applies when the response
 /// `Content-Type` starts with one of `content_type_prefixes` (e.g.
-/// `text/`, `application/json`). Empty list defaults to `["text/"]`.
+/// `text/`, `application/json`). An empty list matches
+/// [`RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT`] alone.
 ///
 /// # Stream-by-design content-types are unconditionally bypassed
 ///
@@ -199,24 +200,24 @@ pub struct ResponseRewriteRule {
 /// Responses whose body exceeds `max_body_bytes` stream through
 /// verbatim (no partial rewrite) - a half-rewritten body would be
 /// worse than none. Matches the mirror-body-overflow stance.
-/// # Mutual exclusion with caching
 ///
-/// Response rewriting and cache (`cache_enabled = true`) are mutually
-/// exclusive on the same route in v1. When both are configured, the
-/// rewrite step is skipped and a warn log is emitted at response-
-/// filter time (origin body passes through verbatim). The constraint
-/// is a scope decision for v1, not a bug:
+/// # Caching wins over rewriting
+///
+/// On a route with both a rewrite and the cache (`cache_enabled =
+/// true`), a response the cache handles is not rewritten: the origin
+/// body passes through verbatim, with a debug log. A request the cache
+/// does not take (a method other than GET or HEAD, a `Cookie` or
+/// `Authorization` header, a client `no-cache` or `no-store`) is still
+/// rewritten. The cache does not hold rewritten bytes because:
 /// - Caching rewritten bytes risks serving stale rewrites after a
 ///   rule edit without an explicit purge.
 /// - Stripping `Content-Length` on rewrite breaks the cache writer's
 ///   framing expectations.
 ///
-/// Pick one per route; rewriting wins over caching with a warning
-/// because rewriting is typically the stricter correctness / security
-/// requirement (e.g. stripping internal hostnames from the origin
-/// body). To serve cached rewritten content, put Lorica behind a
-/// cache (or in front of a cache) - don't try to do both on the same
-/// route.
+/// A route whose every response must be rewritten (e.g. stripping
+/// internal hostnames from the origin body) leaves the cache off. To
+/// serve cached rewritten content, put Lorica behind a cache (or in
+/// front of a cache).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseRewriteConfig {
@@ -225,17 +226,27 @@ pub struct ResponseRewriteConfig {
     /// renames an internal host, rule B strips a trailing marker).
     pub rules: Vec<ResponseRewriteRule>,
     /// Maximum buffered body size, in bytes. Responses larger than
-    /// this stream through unchanged. Default 1 MiB.
+    /// this stream through unchanged. Default
+    /// [`RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT`].
     #[serde(default = "default_rewrite_max_body_bytes")]
     pub max_body_bytes: u32,
     /// Response Content-Type prefixes that enable rewriting. Empty
-    /// list falls back to `["text/"]`. Matches are prefix-insensitive.
+    /// list falls back to
+    /// [`RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT`]. Matches are
+    /// prefix-insensitive.
     #[serde(default)]
     pub content_type_prefixes: Vec<String>,
 }
 
+/// `response_rewrite.max_body_bytes` when a write leaves it out: 1 MiB.
+pub const RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT: u32 = 1024 * 1024;
+
+/// The `Content-Type` prefix a response rewrite applies to when its
+/// `content_type_prefixes` list is empty.
+pub const RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT: &str = "text/";
+
 fn default_rewrite_max_body_bytes() -> u32 {
-    1_048_576 // 1 MiB
+    RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT
 }
 
 /// Request mirroring: duplicate incoming requests to one or more
@@ -289,28 +300,38 @@ pub struct MirrorConfig {
     #[serde(default = "default_mirror_sample_percent")]
     pub sample_percent: u8,
     /// Per-mirror-request timeout in milliseconds. Mirrors slower than
-    /// this are dropped silently. Default 5000.
+    /// this are dropped silently. Default [`MIRROR_TIMEOUT_MS_DEFAULT`].
     #[serde(default = "default_mirror_timeout_ms")]
     pub timeout_ms: u32,
     /// Maximum request body size to buffer for mirroring, in bytes.
     /// Requests with bodies larger than this are sent to the primary
     /// normally but NOT mirrored (a truncated body would produce
-    /// misleading shadow behaviour). Default 1 MiB. Set to 0 to
+    /// misleading shadow behaviour). Default
+    /// [`MIRROR_MAX_BODY_BYTES_DEFAULT`]. Set to 0 to
     /// explicitly skip body mirroring (headers-only mode).
     #[serde(default = "default_mirror_max_body_bytes")]
     pub max_body_bytes: u32,
 }
 
+/// `mirror.sample_percent` when a write leaves it out: every request.
+pub const MIRROR_SAMPLE_PERCENT_DEFAULT: u8 = 100;
+
+/// `mirror.timeout_ms` when a write leaves it out.
+pub const MIRROR_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+
+/// `mirror.max_body_bytes` when a write leaves it out: 1 MiB.
+pub const MIRROR_MAX_BODY_BYTES_DEFAULT: u32 = 1024 * 1024;
+
 fn default_mirror_sample_percent() -> u8 {
-    100
+    MIRROR_SAMPLE_PERCENT_DEFAULT
 }
 
 fn default_mirror_timeout_ms() -> u32 {
-    5_000
+    MIRROR_TIMEOUT_MS_DEFAULT
 }
 
 fn default_mirror_max_body_bytes() -> u32 {
-    1_048_576 // 1 MiB
+    MIRROR_MAX_BODY_BYTES_DEFAULT
 }
 
 /// Forward-authentication config: before proxying to upstream, issue a
@@ -330,9 +351,10 @@ fn default_mirror_max_body_bytes() -> u32 {
 ///   header named in [`response_headers`] is copied from the auth
 ///   response into the upstream request (common: `Remote-User`,
 ///   `Remote-Groups`, `Remote-Email`).
-/// - 401 / 403: denial is surfaced verbatim to the client, body and
-///   headers included. Critical for Authelia's login-redirect flow.
-/// - Timeout / connection error / unexpected status: fail closed with
+/// - 3xx, 401 and 403: the verdict is forwarded verbatim to the client,
+///   status, body and headers (hop-by-hop ones aside). Critical for
+///   Authelia's login redirect, a 302 with a `Location`.
+/// - Timeout, connection error or any other status: fail closed with
 ///   503.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,7 +363,8 @@ pub struct ForwardAuthConfig {
     /// optional port + path). Example: `http://authelia.internal:9091/api/verify`.
     pub address: String,
     /// Per-sub-request timeout in milliseconds. Applies to the total
-    /// round-trip (connect + response). Default 5000.
+    /// round-trip (connect + response). Default
+    /// [`FORWARD_AUTH_TIMEOUT_MS_DEFAULT`].
     #[serde(default = "default_forward_auth_timeout_ms")]
     pub timeout_ms: u32,
     /// Header names to copy from the auth service's 2xx response into
@@ -368,12 +391,30 @@ pub struct ForwardAuthConfig {
     /// range; caching for up to 60 s is a good balance between
     /// removing the auth-service round-trip on hot paths and
     /// keeping revocation latency bounded.
-    #[serde(default)]
+    #[serde(default = "default_forward_auth_verdict_cache_ttl_ms")]
     pub verdict_cache_ttl_ms: u32,
 }
 
+/// `forward_auth.timeout_ms` when a write leaves it out.
+pub const FORWARD_AUTH_TIMEOUT_MS_DEFAULT: u32 = 5_000;
+
+/// `forward_auth.verdict_cache_ttl_ms` when a write leaves it out: no
+/// verdict is reused.
+pub const FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT: u32 = 0;
+
 fn default_forward_auth_timeout_ms() -> u32 {
-    5_000
+    FORWARD_AUTH_TIMEOUT_MS_DEFAULT
+}
+
+fn default_forward_auth_verdict_cache_ttl_ms() -> u32 {
+    FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT
+}
+
+/// `mtls.required` when a write leaves it out.
+pub const MTLS_REQUIRED_DEFAULT: bool = false;
+
+fn default_mtls_required() -> bool {
+    MTLS_REQUIRED_DEFAULT
 }
 
 /// Per-route token-bucket rate limit. Cross-worker under `--workers N`
@@ -522,7 +563,7 @@ pub struct MtlsConfig {
     /// for another host). When false, both pass through as
     /// anonymous, and a certificate that does chain must still match
     /// the allowlist.
-    #[serde(default)]
+    #[serde(default = "default_mtls_required")]
     pub required: bool,
     /// Optional subject-organization allowlist. Empty = accept any
     /// cert that chains to `ca_cert_pem`. Each `O=` value of the
@@ -630,7 +671,7 @@ pub struct Route {
     /// `/ADMIN` is served by a route on `/admin` and its controls rather
     /// than by a broader route without them. Off, case is significant,
     /// as it always was. The path the backend receives never changes.
-    #[serde(default)]
+    #[serde(default = "default_case_insensitive_paths")]
     pub case_insensitive_paths: bool,
     /// ID of the [`Certificate`] used to terminate TLS for this
     /// route. `None` means plaintext-only (HTTP listener).
@@ -648,7 +689,7 @@ pub struct Route {
     /// skipped by the router (404 for traffic hitting the host).
     pub enabled: bool,
     /// Force redirect to HTTPS on the plaintext port.
-    #[serde(default)]
+    #[serde(default = "default_force_https")]
     pub force_https: bool,
     /// Redirect host for route-level redirects (schema-less DNS
     /// name, validated via `validate_redirect_hostname`).
@@ -666,12 +707,18 @@ pub struct Route {
     /// Request headers added on the way to the upstream.
     #[serde(default)]
     pub proxy_headers: HashMap<String, String>,
-    /// Response headers appended on the way back to the client.
+    /// Response headers set on the way back to the client, replacing
+    /// the upstream's header of the same name. A name the
+    /// `security_headers` preset or the route's CORS answer also sets
+    /// is sent with this value: the operator's own header wins. Only
+    /// the `X-RateLimit-*` headers the rate limiter computes for the
+    /// request override it.
     #[serde(default)]
     pub response_headers: HashMap<String, String>,
     /// Named security-header preset (`"strict"`, `"moderate"`,
-    /// `"relaxed"`, `"none"`). Hardening layer on top of
-    /// `response_headers`.
+    /// `"relaxed"`, `"none"`, or a custom preset's name). Its headers
+    /// apply to every response except those `response_headers` names,
+    /// which keep the route's own value.
     #[serde(default = "default_security_headers")]
     pub security_headers: String,
     /// Upstream connect timeout in seconds.
@@ -784,7 +831,7 @@ pub struct Route {
     #[serde(default)]
     pub retry_attempts: Option<u32>,
     /// Enables the in-proxy response cache on this route.
-    #[serde(default)]
+    #[serde(default = "default_cache_enabled")]
     pub cache_enabled: bool,
     /// Default cache entry TTL in seconds when the origin does not
     /// set one.
@@ -823,7 +870,7 @@ pub struct Route {
     pub return_status: Option<u16>,
     /// Enable cookie-based sticky sessions (session affinity).
     /// When enabled, a `LORICA_SRV` cookie is set with the backend ID.
-    #[serde(default)]
+    #[serde(default = "default_sticky_session")]
     pub sticky_session: bool,
     /// Username for the optional HTTP Basic auth gate. `None` =
     /// disabled.
@@ -942,7 +989,7 @@ pub struct Route {
     /// served from the merged crawler registry (built-in + custom
     /// enabled-on-this-route, filtered to entries with
     /// `ai_bot_policy != Off`).
-    #[serde(default)]
+    #[serde(default = "default_serve_robots_txt")]
     pub serve_robots_txt: bool,
     /// Free-form classification label so an operator can filter /
     /// group routes in the dashboard (e.g. `prod`, `staging`,
@@ -1218,21 +1265,24 @@ pub struct BotProtectionConfig {
     /// Which challenge mode the proxy issues when the bypass matrix
     /// does not match.
     pub mode: BotProtectionMode,
-    /// Verdict cookie lifetime in seconds. Default 86400 (24 h);
-    /// the API validator caps at 604800 (7 days) so a compromised
-    /// cookie cannot live longer than one week regardless of
-    /// operator misconfiguration.
+    /// Verdict cookie lifetime in seconds. Default
+    /// [`BOT_COOKIE_TTL_S_DEFAULT`]; the API validator caps it
+    /// (`validation::route::BOT_COOKIE_TTL_MAX`) so a compromised
+    /// cookie cannot outlive the cap regardless of operator
+    /// misconfiguration.
     #[serde(default = "default_cookie_ttl_s")]
     pub cookie_ttl_s: u32,
     /// PoW difficulty (leading-zero bits of the SHA-256 result).
-    /// Must be in 14..=22. Default 18 ≈ 800 ms median solve on
-    /// desktop, 2 s on mobile. Ignored for non-Javascript modes
+    /// Held to `validation::route::BOT_POW_DIFFICULTY_MIN..=MAX`.
+    /// Default [`BOT_POW_DIFFICULTY_DEFAULT`], about an 800 ms median
+    /// solve on desktop and 2 s on mobile. Ignored for non-Javascript modes
     /// but persisted so flipping modes does not lose the tuning.
     #[serde(default = "default_pow_difficulty")]
     pub pow_difficulty: u8,
     /// Captcha code alphabet. Default excludes confusables and the
     /// two glyphs the default `captcha` crate font cannot render.
-    /// API validator rejects strings shorter than 10 chars, non-
+    /// API validator rejects a length outside
+    /// `validation::route::BOT_CAPTCHA_ALPHABET_MIN..=MAX`, non-
     /// ASCII-printable chars, and duplicates. Ignored for non-
     /// Captcha modes but persisted.
     #[serde(default = "default_captcha_alphabet")]
@@ -1251,16 +1301,28 @@ pub struct BotProtectionConfig {
     pub only_country: Option<Vec<String>>,
 }
 
+/// `bot_protection.cookie_ttl_s` when a write leaves it out: a day.
+pub const BOT_COOKIE_TTL_S_DEFAULT: u32 = 86_400;
+
+/// `bot_protection.pow_difficulty` when a write leaves it out.
+pub const BOT_POW_DIFFICULTY_DEFAULT: u8 = 18;
+
+/// `bot_protection.captcha_alphabet` when a write leaves it out: no
+/// confusables (`0/O/1/l/I`), and none of the glyphs the bundled font
+/// cannot render (`L/o`).
+pub const BOT_CAPTCHA_ALPHABET_DEFAULT: &str =
+    "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ";
+
 fn default_cookie_ttl_s() -> u32 {
-    86_400
+    BOT_COOKIE_TTL_S_DEFAULT
 }
 
 fn default_pow_difficulty() -> u8 {
-    18
+    BOT_POW_DIFFICULTY_DEFAULT
 }
 
 fn default_captcha_alphabet() -> String {
-    "23456789abcdefghijkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ".to_string()
+    BOT_CAPTCHA_ALPHABET_DEFAULT.to_string()
 }
 
 /// Hard cap on [`Route::node_selector`] length. A selector names the
@@ -1407,6 +1469,45 @@ impl Route {
         validate_node_selector_names(&self.node_selector)
     }
 
+    /// Every backend the route's own fields name, each once: the
+    /// `backend_ids` of its path rules, header rules, traffic splits and
+    /// mirror. The route's default pool is not among them: it is linked
+    /// through `route_backends`, outside the row.
+    ///
+    /// The fleet cut that decides which backends a node receives and the
+    /// backend delete guard both read this list, so a backend a route
+    /// selects through a rule is neither withheld from a node serving
+    /// the route nor deleted from under it.
+    pub fn backend_references(&self) -> Vec<&str> {
+        let path_rules = self
+            .path_rules
+            .iter()
+            .flat_map(|rule| rule.backend_ids.iter().flatten());
+        let header_rules = self
+            .header_rules
+            .iter()
+            .flat_map(|rule| rule.backend_ids.iter());
+        let traffic_splits = self
+            .traffic_splits
+            .iter()
+            .flat_map(|split| split.backend_ids.iter());
+        let mirror = self
+            .mirror
+            .iter()
+            .flat_map(|mirror| mirror.backend_ids.iter());
+        let mut references: Vec<&str> = Vec::new();
+        for id in path_rules
+            .chain(header_rules)
+            .chain(traffic_splits)
+            .chain(mirror)
+        {
+            if !references.contains(&id.as_str()) {
+                references.push(id.as_str());
+            }
+        }
+        references
+    }
+
     /// Return a clone of this route with any `Some(_)` field of `rule`
     /// merged on top (cache, rate-limit, headers, redirect, return
     /// status). `None` fields on the rule leave the route unchanged.
@@ -1521,57 +1622,225 @@ fn resolve_rate_limit(
     })
 }
 
+/// `path_prefix` when a create leaves it out: the whole host.
+pub const PATH_PREFIX_DEFAULT: &str = "/";
+
+/// `security_headers` when a write leaves it out.
+pub const SECURITY_HEADERS_DEFAULT: &str = "moderate";
+
+/// `waf_enabled` when a create leaves it out.
+pub const WAF_ENABLED_DEFAULT: bool = false;
+
+/// `force_https` when a write leaves it out.
+pub const FORCE_HTTPS_DEFAULT: bool = false;
+
+/// `access_log_enabled` when a write leaves it out.
+pub const ACCESS_LOG_ENABLED_DEFAULT: bool = true;
+
+/// `websocket_enabled` when a write leaves it out.
+pub const WEBSOCKET_ENABLED_DEFAULT: bool = true;
+
+/// `compression_enabled` when a write leaves it out.
+pub const COMPRESSION_ENABLED_DEFAULT: bool = false;
+
+/// `cache_enabled` when a write leaves it out.
+pub const CACHE_ENABLED_DEFAULT: bool = false;
+
+/// `sticky_session` when a write leaves it out.
+pub const STICKY_SESSION_DEFAULT: bool = false;
+
+/// `serve_robots_txt` when a write leaves it out.
+pub const SERVE_ROBOTS_TXT_DEFAULT: bool = false;
+
+/// `case_insensitive_paths` when a write leaves it out.
+pub const CASE_INSENSITIVE_PATHS_DEFAULT: bool = false;
+
 fn default_security_headers() -> String {
-    "moderate".to_string()
+    SECURITY_HEADERS_DEFAULT.to_string()
 }
 
+fn default_force_https() -> bool {
+    FORCE_HTTPS_DEFAULT
+}
+
+fn default_cache_enabled() -> bool {
+    CACHE_ENABLED_DEFAULT
+}
+
+fn default_sticky_session() -> bool {
+    STICKY_SESSION_DEFAULT
+}
+
+fn default_serve_robots_txt() -> bool {
+    SERVE_ROBOTS_TXT_DEFAULT
+}
+
+fn default_case_insensitive_paths() -> bool {
+    CASE_INSENSITIVE_PATHS_DEFAULT
+}
+
+/// `stale_while_revalidate_s` when a write leaves it out.
+pub const STALE_WHILE_REVALIDATE_S_DEFAULT: i32 = 10;
+
+/// `stale_if_error_s` when a write leaves it out.
+pub const STALE_IF_ERROR_S_DEFAULT: i32 = 60;
+
+/// `connect_timeout_s` when a write leaves it out.
+pub const CONNECT_TIMEOUT_S_DEFAULT: i32 = 5;
+
+/// `read_timeout_s` when a write leaves it out.
+pub const READ_TIMEOUT_S_DEFAULT: i32 = 60;
+
+/// `send_timeout_s` when a write leaves it out.
+pub const SEND_TIMEOUT_S_DEFAULT: i32 = 60;
+
+/// `cache_ttl_s` when a write leaves it out.
+pub const CACHE_TTL_S_DEFAULT: i32 = 300;
+
+/// `cache_max_bytes` when a write leaves it out: 50 MiB.
+pub const CACHE_MAX_BYTES_DEFAULT: i64 = 50 * 1024 * 1024;
+
+/// `slowloris_threshold_ms` when a write leaves it out.
+pub const SLOWLORIS_THRESHOLD_MS_DEFAULT: i32 = 5_000;
+
+/// `auto_ban_duration_s` when a write leaves it out: an hour.
+pub const AUTO_BAN_DURATION_S_DEFAULT: i32 = 3_600;
+
+/// How much of an inspectable request body the WAF scans on a route
+/// whose `waf_body_scan_max_bytes` is unset: 1 MiB. Applied by the
+/// proxy at request time, not stored on the route.
+pub const WAF_BODY_SCAN_MAX_BYTES_DEFAULT: u64 = 1024 * 1024;
+
 fn default_stale_while_revalidate_s() -> i32 {
-    10
+    STALE_WHILE_REVALIDATE_S_DEFAULT
 }
 
 fn default_stale_if_error_s() -> i32 {
-    60
+    STALE_IF_ERROR_S_DEFAULT
 }
 
 fn default_connect_timeout_s() -> i32 {
-    5
+    CONNECT_TIMEOUT_S_DEFAULT
 }
 
 fn default_read_timeout_s() -> i32 {
-    60
+    READ_TIMEOUT_S_DEFAULT
 }
 
 fn default_send_timeout_s() -> i32 {
-    60
+    SEND_TIMEOUT_S_DEFAULT
 }
 
 fn default_access_log_enabled() -> bool {
-    true
+    ACCESS_LOG_ENABLED_DEFAULT
 }
 
 fn default_websocket_enabled() -> bool {
-    true
+    WEBSOCKET_ENABLED_DEFAULT
 }
 
 fn default_compression_enabled() -> bool {
-    false
+    COMPRESSION_ENABLED_DEFAULT
 }
 
 fn default_cache_ttl_s() -> i32 {
-    300
+    CACHE_TTL_S_DEFAULT
 }
 
 fn default_cache_max_bytes() -> i64 {
-    52428800
+    CACHE_MAX_BYTES_DEFAULT
 }
 
 fn default_slowloris_threshold_ms() -> i32 {
-    5000
+    SLOWLORIS_THRESHOLD_MS_DEFAULT
 }
 
 fn default_auto_ban_duration_s() -> i32 {
-    3600
+    AUTO_BAN_DURATION_S_DEFAULT
 }
+
+/// A default of this module under its constant's name: an integer
+/// (the type's default), a flag or a text.
+#[derive(Debug, Clone, Copy)]
+pub struct NamedDefault<T = i64> {
+    /// The constant's name in this module.
+    pub name: &'static str,
+    /// Its value.
+    pub value: T,
+}
+
+/// `$constant` under its own name, so the name a surface exports cannot
+/// drift from the value it reads; an integer is widened to `i64`.
+macro_rules! named_default {
+    ($constant:ident) => {
+        NamedDefault {
+            name: stringify!($constant),
+            value: $constant as i64,
+        }
+    };
+    ($constant:ident as is) => {
+        NamedDefault {
+            name: stringify!($constant),
+            value: $constant,
+        }
+    };
+}
+
+/// The value each numeric field of a route, and of its nested
+/// configurations, takes when a write leaves it out: every public
+/// integer constant of this module named `*_DEFAULT`. The dashboard's
+/// route form starts a new route from them and marks a field that
+/// differs (`route-bounds.generated.ts`, rendered from this table by
+/// `lorica-api/tests/route_bounds_fixture.rs`, which also refuses such
+/// a constant left out of it).
+pub const ROUTE_NUMERIC_DEFAULTS: &[NamedDefault] = &[
+    named_default!(CONNECT_TIMEOUT_S_DEFAULT),
+    named_default!(READ_TIMEOUT_S_DEFAULT),
+    named_default!(SEND_TIMEOUT_S_DEFAULT),
+    named_default!(CACHE_TTL_S_DEFAULT),
+    named_default!(CACHE_MAX_BYTES_DEFAULT),
+    named_default!(SLOWLORIS_THRESHOLD_MS_DEFAULT),
+    named_default!(AUTO_BAN_DURATION_S_DEFAULT),
+    named_default!(WAF_BODY_SCAN_MAX_BYTES_DEFAULT),
+    named_default!(STALE_WHILE_REVALIDATE_S_DEFAULT),
+    named_default!(STALE_IF_ERROR_S_DEFAULT),
+    named_default!(FORWARD_AUTH_TIMEOUT_MS_DEFAULT),
+    named_default!(FORWARD_AUTH_VERDICT_CACHE_TTL_MS_DEFAULT),
+    named_default!(MIRROR_SAMPLE_PERCENT_DEFAULT),
+    named_default!(MIRROR_TIMEOUT_MS_DEFAULT),
+    named_default!(MIRROR_MAX_BODY_BYTES_DEFAULT),
+    named_default!(RESPONSE_REWRITE_MAX_BODY_BYTES_DEFAULT),
+    named_default!(BOT_COOKIE_TTL_S_DEFAULT),
+    named_default!(BOT_POW_DIFFICULTY_DEFAULT),
+];
+
+/// The value each on/off field of a route, and of its nested
+/// configurations, takes when a write leaves it out: every public
+/// `bool` constant of this module named `*_DEFAULT`, rendered for the
+/// dashboard's route form as [`ROUTE_NUMERIC_DEFAULTS`] is.
+pub const ROUTE_FLAG_DEFAULTS: &[NamedDefault<bool>] = &[
+    named_default!(WAF_ENABLED_DEFAULT as is),
+    named_default!(FORCE_HTTPS_DEFAULT as is),
+    named_default!(ACCESS_LOG_ENABLED_DEFAULT as is),
+    named_default!(WEBSOCKET_ENABLED_DEFAULT as is),
+    named_default!(COMPRESSION_ENABLED_DEFAULT as is),
+    named_default!(CACHE_ENABLED_DEFAULT as is),
+    named_default!(STICKY_SESSION_DEFAULT as is),
+    named_default!(SERVE_ROBOTS_TXT_DEFAULT as is),
+    named_default!(CASE_INSENSITIVE_PATHS_DEFAULT as is),
+    named_default!(MTLS_REQUIRED_DEFAULT as is),
+];
+
+/// The value each text field of a route, and of its nested
+/// configurations, takes when a write leaves it out: every public
+/// `&str` constant of this module named `*_DEFAULT`, rendered for the
+/// dashboard's route form as [`ROUTE_NUMERIC_DEFAULTS`] is.
+pub const ROUTE_TEXT_DEFAULTS: &[NamedDefault<&str>] = &[
+    named_default!(PATH_PREFIX_DEFAULT as is),
+    named_default!(SECURITY_HEADERS_DEFAULT as is),
+    named_default!(RESPONSE_REWRITE_CONTENT_TYPE_PREFIX_DEFAULT as is),
+    named_default!(BOT_CAPTCHA_ALPHABET_DEFAULT as is),
+];
 
 #[cfg(test)]
 mod geoip_config_tests {

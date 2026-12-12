@@ -19,6 +19,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use super::{EmailConfig, NotifyError, SmtpEncryption};
+use crate::deliveries::{FailureClass, Undelivered};
 use crate::events::AlertEvent;
 
 /// Default port when `smtp_port` is unset, per encryption mode.
@@ -48,33 +49,43 @@ fn default_port_for(enc: SmtpEncryption) -> u16 {
 /// errors, or SMTP send failures.
 ///
 /// Records exactly one `lorica_notification_dispatch_total{channel="email"}`
-/// sample per call via [`email_outcome`].
+/// sample per call.
 pub async fn send(config: &EmailConfig, event: &AlertEvent) -> Result<(), NotifyError> {
-    let result = send_message(config, event).await;
-    crate::metrics::record_notification_dispatch("email", email_outcome(&result));
-    result
+    deliver(config, event)
+        .await
+        .map_err(|undelivered| undelivered.error)
 }
 
-/// Map an SMTP send result to a `lorica_notification_dispatch_total`
-/// outcome label.
-///
-/// SMTP carries no HTTP status, so the `http_4xx` / `http_5xx` buckets
-/// never apply here. `Ok` -> `ok`. For an error the message is the only
-/// signal: lettre renders connection / IO timeouts with "timed out", so
-/// a case-insensitive `timed out` / `timeout` match buckets the failure
-/// as `timeout`; every other failure (address parse, TLS / relay setup,
-/// auth rejection, connection refused) -> `connect_failed`.
-fn email_outcome(result: &Result<(), NotifyError>) -> &'static str {
-    match result {
-        Ok(()) => "ok",
-        Err(e) => {
-            let message = e.to_string().to_ascii_lowercase();
-            if message.contains("timed out") || message.contains("timeout") {
-                "timeout"
-            } else {
-                "connect_failed"
-            }
+/// [`send`], with the class of a failure, for the dispatcher's
+/// [`crate::deliveries`] ledger.
+pub(crate) async fn deliver(config: &EmailConfig, event: &AlertEvent) -> Result<(), Undelivered> {
+    match send_message(config, event).await {
+        Ok(()) => {
+            crate::metrics::record_notification_dispatch("email", "ok");
+            Ok(())
         }
+        Err(error) => Err(Undelivered::counted(
+            "email",
+            email_failure_class(&error),
+            error,
+        )),
+    }
+}
+
+/// The class of a failed SMTP send.
+///
+/// SMTP carries no HTTP status, so the `http_4xx` / `http_5xx` classes
+/// never apply here. The message is the only signal: lettre renders
+/// connection / IO timeouts with "timed out", so a case-insensitive
+/// `timed out` / `timeout` match is a timeout; every other failure
+/// (address parse, TLS / relay setup, auth rejection, connection
+/// refused) is `connect_failed`.
+fn email_failure_class(error: &NotifyError) -> FailureClass {
+    let message = error.to_string().to_ascii_lowercase();
+    if message.contains("timed out") || message.contains("timeout") {
+        FailureClass::Timeout
+    } else {
+        FailureClass::ConnectFailed
     }
 }
 
@@ -291,17 +302,16 @@ mod tests {
     }
 
     #[test]
-    fn test_email_outcome_mapping() {
-        assert_eq!(email_outcome(&Ok(())), "ok");
+    fn test_email_failure_class_mapping() {
         assert_eq!(
-            email_outcome(&Err(NotifyError::Email(
+            email_failure_class(&NotifyError::Email(
                 "SMTP send failed: connection timed out".into()
-            ))),
-            "timeout"
+            )),
+            FailureClass::Timeout
         );
         assert_eq!(
-            email_outcome(&Err(NotifyError::Email("invalid from_address: bad".into()))),
-            "connect_failed"
+            email_failure_class(&NotifyError::Email("invalid from_address: bad".into())),
+            FailureClass::ConnectFailed
         );
     }
 
