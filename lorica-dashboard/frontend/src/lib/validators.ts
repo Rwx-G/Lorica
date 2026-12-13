@@ -772,6 +772,18 @@ export function settingsNumberDefault(
 }
 
 /**
+ * The server's default of a boolean global-settings field, as
+ * `GET /settings/schema` publishes it; null until the schema lists one.
+ */
+export function settingsBooleanDefault(
+  schema: Record<string, { default?: unknown } | undefined>,
+  field: string,
+): boolean | null {
+  const value = schema[field]?.default;
+  return typeof value === 'boolean' ? value : null;
+}
+
+/**
  * Whether `value` is the server's default of an enum or string
  * global-settings field, as `GET /settings/schema` publishes it; false
  * until the schema lists one.

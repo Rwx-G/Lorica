@@ -37,6 +37,8 @@ export interface SettingsForm {
   downstream_idle_timeout_s: number;
   worker_drain_timeout_s: number;
   stream_listen_socket_cap: number;
+  stream_transfer_on_upgrade: boolean;
+  stream_transfer_timeout_ms: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   waf_body_scan_max_inflight_bytes: number;
@@ -140,6 +142,8 @@ export const SETTINGS_FORM_SECTIONS = {
     'downstream_idle_timeout_s',
     'worker_drain_timeout_s',
     'stream_listen_socket_cap',
+    'stream_transfer_on_upgrade',
+    'stream_transfer_timeout_ms',
     'waf_ban_threshold',
     'waf_ban_duration_s',
     'waf_body_scan_max_inflight_bytes',
@@ -250,6 +254,8 @@ export function settingsToForm(s: GlobalSettingsResponse): SettingsForm {
     downstream_idle_timeout_s: s.downstream_idle_timeout_s,
     worker_drain_timeout_s: s.worker_drain_timeout_s,
     stream_listen_socket_cap: s.stream_listen_socket_cap,
+    stream_transfer_on_upgrade: s.stream_transfer_on_upgrade,
+    stream_transfer_timeout_ms: s.stream_transfer_timeout_ms,
     waf_ban_threshold: s.waf_ban_threshold,
     waf_ban_duration_s: s.waf_ban_duration_s,
     waf_body_scan_max_inflight_bytes: s.waf_body_scan_max_inflight_bytes,

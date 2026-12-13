@@ -14,6 +14,8 @@ import {
   buildBody,
   buildCreateBody,
   draftChips,
+  draftDrainsOnUpgrade,
+  draftFields,
   draftOf,
   draftPreview,
   editDraftError,
@@ -99,8 +101,15 @@ const REFUSED: Record<string, StreamField[]> = {
 
 describe('fieldsFor and the body an edit sends', () => {
   it.each(PAIRS)('sends exactly the fields it shows for %s/%s', (protocol, tlsMode) => {
-    const body = buildBody(draftOf(storedFor(protocol, tlsMode)), 'edit');
-    expect(new Set(Object.keys(body))).toEqual(new Set(fieldsFor(protocol, tlsMode)));
+    const draft = draftOf(storedFor(protocol, tlsMode));
+    const body = buildBody(draft, 'edit');
+    expect(new Set(Object.keys(body))).toEqual(new Set(draftFields(draft)));
+  });
+
+  it.each(PAIRS)('shows for %s/%s no field its shape does not take', (protocol, tlsMode) => {
+    const shown = draftFields(draftOf(storedFor(protocol, tlsMode)));
+    const taken = fieldsFor(protocol, tlsMode);
+    for (const field of shown) expect(taken.has(field), field).toBe(true);
   });
 
   it.each(PAIRS)('never shows a field the server refuses for %s/%s', (protocol, tlsMode) => {
@@ -145,6 +154,61 @@ describe('fieldsFor and the body an edit sends', () => {
   it('shows on a UDP stream every setting the Rust rule gives a UDP meaning', () => {
     const shown = fieldsFor('udp', 'none');
     for (const field of STREAM_FIELDS_APPLYING_ON_UDP) expect(shown.has(field), field).toBe(true);
+  });
+});
+
+describe('the transfer toggle (Story 12.16)', () => {
+  // `drains_on_upgrade` as the server answers it for each stored shape:
+  // the TLS-terminating stream, and the plain one `storedFor` gives an
+  // upstream TLS, drain; the others are eligible.
+  const DRAINS: Record<string, boolean> = {
+    'tcp/none': true,
+    'tcp/passthrough': false,
+    'tcp/terminate': true,
+    'tcp/detect': false,
+    'udp/none': false,
+  };
+
+  it.each(PAIRS)('is shown and sent on %s/%s exactly when the stream does not drain on upgrade', (protocol, tlsMode) => {
+    const draining = DRAINS[`${protocol}/${tlsMode}`];
+    expect(draining, `${protocol}/${tlsMode} is listed`).toBeDefined();
+    const draft = draftOf(storedFor(protocol, tlsMode));
+    expect(draftDrainsOnUpgrade(draft)).toBe(draining);
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(!draining);
+    expect('transfer_on_upgrade' in buildBody(draft, 'edit')).toBe(!draining);
+  });
+
+  it('follows the TLS fields the draft holds, not the stored stream', () => {
+    const draft = draftOf(stream());
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(true);
+    draft.upstreamTls = true;
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(false);
+    // A UDP stream takes no upstream TLS, so a leftover tick decides nothing.
+    draft.scalars.protocol = 'udp';
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(true);
+    draft.scalars.protocol = 'tcp';
+    draft.upstreamTls = false;
+    draft.scalars.tls_mode = 'terminate';
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(false);
+  });
+
+  it('reads the stored setting, sends it on an edit, and only once set on a create', () => {
+    const edit = draftOf(stream({ transfer_on_upgrade: false }));
+    expect(edit.scalars.transfer_on_upgrade).toBe(false);
+    expect(buildBody(edit, 'edit').transfer_on_upgrade).toBe(false);
+    const create = newDraft();
+    create.scalars.name = 'ssh';
+    create.scalars.port_first = 2222;
+    expect('transfer_on_upgrade' in buildCreateBody(create)).toBe(false);
+    create.scalars.transfer_on_upgrade = false;
+    expect(buildCreateBody(create).transfer_on_upgrade).toBe(false);
+  });
+
+  it('sits in the Hot upgrade section of the Connection tab, on TCP and UDP alike', () => {
+    for (const protocol of ['tcp', 'udp'] as const) {
+      const draft = draftOf(stream({ protocol, udp: protocol === 'udp' ? udpSettings() : null }));
+      expect(scalarRows('connection', 'upgrade', draftFields(draft), false)).toEqual([['transfer_on_upgrade']]);
+    }
   });
 });
 

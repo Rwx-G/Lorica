@@ -65,6 +65,7 @@ export function stream(overrides: Partial<StreamReadResponse> = {}): StreamReadR
     clienthello_timeout_ms: null,
     tls_terminate: null,
     upstream_tls: null,
+    transfer_on_upgrade: true,
     drains_on_upgrade: false,
     backend_ids: ['b1'],
     backup_backend_ids: [],

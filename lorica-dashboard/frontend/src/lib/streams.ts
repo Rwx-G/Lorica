@@ -160,7 +160,7 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
   drains_on_upgrade: {
     label: 'drains on upgrade',
     tone: 'blue',
-    help: 'Lorica holds TLS keys for these connections, so a hot upgrade drains them. In 1.11.0 a hot upgrade drains every stream; this names the ones that keep draining once a later release transfers the others.',
+    help: 'Lorica holds TLS keys for these connections, which no other process can take over, so a hot upgrade drains them rather than handing them to the new process.',
   },
   unverified_upstream: {
     label: 'unverified upstream',
@@ -168,6 +168,15 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
     help: 'Upstream TLS accepts any backend certificate.',
   },
 };
+
+/**
+ * How the drains-on-upgrade badge names a stream that could transfer
+ * across a hot upgrade but has its own `transfer_on_upgrade` off.
+ */
+export const STREAM_OPTED_OUT_OF_TRANSFER = {
+  suffix: 'opted out',
+  help: 'Transfer on hot upgrade is off for this stream: an upgrade drains its connections rather than handing them to the new process, even where the node transfers the others.',
+} as const;
 
 /** One badge as the list row and the drawer header render it. */
 export interface StreamBadge {
@@ -268,7 +277,11 @@ function deriveBadge(kind: StreamBadgeKind, stream: StreamResponse, status: Stre
     case 'transparent':
       return stream.transparent ? badge(kind, null) : null;
     case 'drains_on_upgrade':
-      return stream.drains_on_upgrade ? badge(kind, null) : null;
+      // TLS decides first: a stream that drains for it drains whatever
+      // its transfer setting says, so that setting is no reason to name.
+      if (stream.drains_on_upgrade) return badge(kind, null);
+      if (stream.transfer_on_upgrade) return null;
+      return badge(kind, STREAM_OPTED_OUT_OF_TRANSFER.suffix, STREAM_OPTED_OUT_OF_TRANSFER.help);
     case 'unverified_upstream':
       return stream.upstream_tls?.skip_verify ? badge(kind, null) : null;
     default: {

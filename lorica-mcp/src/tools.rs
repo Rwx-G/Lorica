@@ -1198,7 +1198,10 @@ pub const READS: &[ToolSpec] = &[
                   loopback, its HTTPS listener included, always sent a PROXY `v2` header), \
                   `transparent` connects a TCP stream to its backends \
                   from the client's own address, and `drains_on_upgrade` says a hot upgrade \
-                  drains its connections. A `tls_mode` of `detect` routes each client by the \
+                  drains its connections whatever the transfer settings say (TLS the stream \
+                  terminates or originates), while `transfer_on_upgrade` false keeps one that \
+                  could be handed to the new process draining too. A `tls_mode` of `detect` \
+                  routes each client by the \
                   protocol its first bytes open, and refuses the bytes no rule recognises. \
                   Streams are created and changed on the management API only; no tool \
                   changes one.",
@@ -1231,9 +1234,13 @@ pub const READS: &[ToolSpec] = &[
         name: "lorica_stream_logs",
         title: "Stream log",
         summary: "Read rows of the stream log, newest first: one row per TCP connection or \
-                  UDP session that ended, with its stream, client, backend, byte counts, \
-                  duration, TLS details, the protocol a detecting stream recognised and end \
-                  reason, and one per refused connection. The \
+                  UDP session that ended (`entry` `ended`), with its stream, client, backend, \
+                  byte counts, duration, TLS details, the protocol a detecting stream \
+                  recognised and end reason, one per refused connection, one per count of \
+                  refusals held back (`refusals_suppressed`), and one per connection or \
+                  session a hot upgrade handed to the new process (`transferred`), which is \
+                  not an end: its end reason is empty and its `ended` row comes later with \
+                  the whole counts. The \
                   token needs `logs:read` beside `streams:read`. To walk back in time, send \
                   the answer's `page.next_cursor` as `before_id` with the same filters.",
         scope: AutomationScope::StreamsRead,
@@ -2465,6 +2472,21 @@ mod tests {
             "{}",
             streams.summary
         );
+    }
+
+    #[test]
+    fn the_streams_tool_names_both_reasons_a_stream_drains_on_upgrade() {
+        // Story 12.16: a stream drains on a hot upgrade for the TLS it
+        // holds keys for, or because its own transfer setting is off; a
+        // model reading why one drained must find both fields.
+        let streams = spec("lorica_streams");
+        for field in ["`drains_on_upgrade`", "`transfer_on_upgrade`"] {
+            assert!(
+                streams.summary.contains(field),
+                "{field}: {}",
+                streams.summary
+            );
+        }
     }
 
     #[test]

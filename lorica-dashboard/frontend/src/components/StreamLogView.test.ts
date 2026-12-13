@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { api, streamLogsQuery, type StreamLogEntry, type StreamStatus } from '../lib/api';
 import { auth, type Role } from '../lib/auth';
 import { clusterStatus, type ClusterNodeResponse, type ClusterStatus } from '../lib/cluster';
+import { formatBytes } from '../lib/format';
 import StreamLogView from './StreamLogView.svelte';
 
 function row(overrides: Partial<StreamLogEntry> = {}): StreamLogEntry {
@@ -99,6 +100,29 @@ describe('StreamLogView', () => {
     const refused = screen.getByText('source_denied').closest('tr') as HTMLElement;
     expect(within(refused).getByText('refused')).toHaveClass('badge-red');
     expect(screen.getByText('41 refusals suppressed')).toHaveClass('badge-orange');
+  });
+
+  it('reads a hot upgrade handover as a transfer, not an end (Story 12.16)', async () => {
+    vi.mocked(api.getStreamLogs).mockResolvedValue({
+      data: {
+        entries: [
+          row({ id: 4, client_ip: '192.0.2.44', entry: 'transferred', end_reason: '', bytes_upload: 1024 }),
+          row({ id: 5, client_ip: '192.0.2.44', client_port: 40001 }),
+        ],
+        total: 2,
+      },
+    });
+    render(StreamLogView, { props: { autoRefresh: false } });
+    const handed = (await screen.findByText('192.0.2.44:40000')).closest('tr') as HTMLElement;
+    const badge = within(handed).getByText('transferred');
+    expect(badge).toHaveClass('badge', 'badge-blue');
+    expect(badge.getAttribute('title')).toContain('hot upgrade');
+    expect(within(handed).getByText(formatBytes(1024))).toBeInTheDocument();
+    // Its empty end reason is no word to offer in the end reason filter.
+    const offered = Array.from(document.querySelectorAll('#stream-end-reasons option')).map(
+      (o) => (o as HTMLOptionElement).value,
+    );
+    expect(offered).toEqual(['client_close']);
   });
 
   it('opens filtered on the stream a link named', async () => {

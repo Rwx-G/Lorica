@@ -88,6 +88,7 @@ export const FIELD_TAB: Record<StreamField, StreamTab> = {
   source_addresses: 'connection',
   transparent: 'connection',
   allow_local_backend: 'connection',
+  transfer_on_upgrade: 'connection',
   udp: 'udp',
   source_allow_cidrs: 'protection',
   source_deny_cidrs: 'protection',
@@ -112,6 +113,7 @@ const ALWAYS: readonly StreamField[] = [
   'geoip',
   'source_open_rate',
   'open_rate',
+  'transfer_on_upgrade',
 ];
 
 /**
@@ -139,11 +141,12 @@ export function matcherKindsOf(tlsMode: StreamTlsMode): readonly StreamMatcherKi
 }
 
 /**
- * The fields a stream of `protocol` and `tlsMode` takes: the ones the
- * form shows, and the only ones it sends. The server refuses a field
- * that does not apply rather than ignoring it, so a field not shown is
- * never sent. A mode taking rules takes the acknowledgement of each
- * kind that needs one among the kinds it takes.
+ * The fields a stream of `protocol` and `tlsMode` takes. The server
+ * refuses a field that does not apply rather than ignoring it, so a
+ * field not taken is never shown nor sent. A mode taking rules takes the
+ * acknowledgement of each kind that needs one among the kinds it takes.
+ * What a draft shows and sends is `draftFields`, which narrows this by
+ * what the draft's other fields make moot.
  */
 export function fieldsFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): ReadonlySet<StreamField> {
   const fields = new Set<StreamField>(ALWAYS);
@@ -285,7 +288,8 @@ export type StreamSection =
   | 'tls_mode'
   | 'rules'
   | 'access'
-  | 'admission';
+  | 'admission'
+  | 'upgrade';
 
 /** The fields edited as one control, every one of them, keyed so a missing one is a type error. */
 export type ScalarField = Exclude<
@@ -380,6 +384,12 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
     label: 'Allow a local backend',
     kind: 'bool',
     help: "Lets the stream reach a local address of the node (loopback, link-local, localhost or its own), never a reserved port but one: a TCP backend on a loopback address and the node's HTTPS port is the HTTPS hairpin, which always receives a PROXY v2 header (Send PROXY protocol decides for the other backends) and needs no source address and no transparent mode, since it leaves from the node's own loopback.",
+  },
+  transfer_on_upgrade: {
+    section: 'upgrade',
+    label: 'Transfer connections on a hot upgrade',
+    kind: 'bool',
+    help: "Hands the stream's established connections or UDP sessions to the new worker generation, which carries on forwarding them, while the node-wide setting (Settings, Global configuration) is on too; workers mode only. Off, they drain: for clients that must reconnect to pick up new backends or weights, or to keep a sensitive stream draining.",
   },
   upload_rate_bps: { section: 'limits', label: 'Upload rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
   download_rate_bps: { section: 'limits', pairsWithPrevious: true, label: 'Download rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
@@ -680,6 +690,29 @@ export function shapeOf(draft: StreamDraft): { protocol: StreamProtocol; tlsMode
   return { protocol, tlsMode };
 }
 
+/**
+ * Whether the stream the save would leave drains on a hot upgrade
+ * whatever its transfer setting says: `Stream::drains_on_upgrade`, TLS
+ * it terminates or originates, read from the draft's own fields.
+ */
+export function draftDrainsOnUpgrade(draft: StreamDraft): boolean {
+  const { protocol, tlsMode } = shapeOf(draft);
+  return tlsMode === 'terminate' || (fieldsFor(protocol, tlsMode).has('upstream_tls') && draft.upstreamTls);
+}
+
+/**
+ * The fields the form shows for `draft`, and the only ones a save
+ * sends: `fieldsFor` its shape, less `transfer_on_upgrade` on a stream
+ * that drains on upgrade, where the server accepts it but it decides
+ * nothing (Story 12.16).
+ */
+export function draftFields(draft: StreamDraft): ReadonlySet<StreamField> {
+  const { protocol, tlsMode } = shapeOf(draft);
+  const fields = new Set(fieldsFor(protocol, tlsMode));
+  if (draftDrainsOnUpgrade(draft)) fields.delete('transfer_on_upgrade');
+  return fields;
+}
+
 function splitLines(value: DraftValue | string): string[] {
   return String(value ?? '')
     .split('\n')
@@ -777,14 +810,14 @@ export function editDraftError(draft: StreamDraft): { tab: StreamTab; message: s
 }
 
 /**
- * The body a save sends: only the fields `fieldsFor` the draft's shape
- * takes. On an edit, every one of them with its value, except a
- * required number left empty, which keeps its stored value. On a
- * create, only those the operator set, so the server fills the rest.
+ * The body a save sends: only the fields `draftFields` shows. On an
+ * edit, every one of them with its value, except a required number left
+ * empty, which keeps its stored value. On a create, only those the
+ * operator set, so the server fills the rest.
  */
 export function buildBody(draft: StreamDraft, mode: 'create' | 'edit'): UpdateStreamRequest {
-  const { protocol, tlsMode } = shapeOf(draft);
-  const fields = fieldsFor(protocol, tlsMode);
+  const { protocol } = shapeOf(draft);
+  const fields = draftFields(draft);
   const body: Record<string, unknown> = {};
   for (const field of fields) {
     if (field in SCALAR_SPECS) {

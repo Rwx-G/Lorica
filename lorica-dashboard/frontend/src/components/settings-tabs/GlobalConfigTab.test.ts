@@ -37,6 +37,8 @@ function form(overrides: Partial<FormShape> = {}): FormShape {
     downstream_idle_timeout_s: 75,
     worker_drain_timeout_s: 30,
     stream_listen_socket_cap: 2048,
+    stream_transfer_on_upgrade: true,
+    stream_transfer_timeout_ms: 1000,
     waf_ban_threshold: 3,
     waf_ban_duration_s: 3600,
     waf_body_scan_max_inflight_bytes: 268435456,
@@ -278,6 +280,66 @@ describe('GlobalConfigTab, the stream access log retention (Story 12.9)', () => 
   });
 });
 
+describe('GlobalConfigTab, the live transfer settings (Story 12.16)', () => {
+  const SWITCH = 'Transfer stream connections on a hot upgrade';
+  const TIMEOUT = 'Transfer timeout (milliseconds)';
+
+  function hint(label: string): string {
+    const row = screen.getByLabelText(label).closest('.settings-form-row') as HTMLElement;
+    return (row.textContent ?? '').replace(/\s+/g, ' ');
+  }
+
+  it('edits the switch and the timeout beside the drain timeout', async () => {
+    const settingsForm = form({ stream_transfer_on_upgrade: true, stream_transfer_timeout_ms: 800 });
+    render(GlobalConfigTab, { props: props({ settingsForm }) });
+    const toggle = screen.getByLabelText(SWITCH) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    await fireEvent.click(toggle);
+    expect(settingsForm.stream_transfer_on_upgrade).toBe(false);
+    const timeout = screen.getByLabelText(TIMEOUT) as HTMLInputElement;
+    expect(timeout.value).toBe('800');
+    await fireEvent.input(timeout, { target: { value: '2500' } });
+    expect(settingsForm.stream_transfer_timeout_ms).toBe(2500);
+  });
+
+  it('takes the timeout bounds and default from the server schema, and refuses a value past them', async () => {
+    // Bounds no release ships, so a pass reads the schema and not a copy.
+    const schema = {
+      stream_transfer_timeout_ms: { type: 'integer' as const, min: 7, max: 70, default: 21 },
+    };
+    render(GlobalConfigTab, { props: props({ schema }) });
+    const timeout = screen.getByLabelText(TIMEOUT) as HTMLInputElement;
+    expect(timeout.min).toBe('7');
+    expect(timeout.max).toBe('70');
+    expect(hint(TIMEOUT)).toContain('default 21, 7 to 70');
+    await fireEvent.input(timeout, { target: { value: '71' } });
+    expect(timeout.parentElement?.querySelector('[role="alert"]')?.textContent).toContain('7..70');
+    await fireEvent.input(timeout, { target: { value: '70' } });
+    expect(timeout.parentElement?.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('states no bound and no default before the schema loads', () => {
+    render(GlobalConfigTab, { props: props() });
+    const timeout = screen.getByLabelText(TIMEOUT) as HTMLInputElement;
+    expect(timeout.max).toBe('');
+    expect(hint(TIMEOUT)).not.toMatch(/default \d/);
+    expect(hint(SWITCH)).not.toMatch(/by default/);
+  });
+
+  it.each([true, false])('states the switch default the schema publishes (%s)', (value) => {
+    const schema = { stream_transfer_on_upgrade: { type: 'boolean' as const, default: value } };
+    render(GlobalConfigTab, { props: props({ schema }) });
+    expect(hint(SWITCH)).toContain(`(${value ? 'on' : 'off'} by default)`);
+  });
+
+  it('says what the switch leaves draining', () => {
+    render(GlobalConfigTab, { props: props() });
+    const text = hint(SWITCH);
+    expect(text).toContain('terminates or originates TLS always drains');
+    expect(text).toContain('Workers mode only');
+  });
+});
+
 describe('GlobalConfigTab, the management TLS paths', () => {
   it('edits both paths and refuses a relative one', async () => {
     const settingsForm = form();
@@ -306,6 +368,7 @@ describe('GlobalConfigTab, the defaults its hints state', () => {
     ['WAF body scan budget (bytes)', 'waf_body_scan_max_inflight_bytes', 3 * 1_048_576, 'default 3145728 = 3 MiB'],
     ['Drain timeout (seconds)', 'worker_drain_timeout_s', 17, 'default 17'],
     ['Stream listening socket cap', 'stream_listen_socket_cap', 999, 'default 999'],
+    ['Transfer timeout (milliseconds)', 'stream_transfer_timeout_ms', 1234, 'default 1234'],
   ];
 
   function hint(label: string): string {

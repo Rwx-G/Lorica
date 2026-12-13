@@ -3,6 +3,7 @@ import {
   integerInRange,
   isSettingsDefault,
   parseOctalMode,
+  settingsBooleanDefault,
   settingsBound,
   settingsNumberDefault,
   validateAbsolutePath,
@@ -478,5 +479,12 @@ describe('settings defaults from the schema', () => {
     expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'udp')).toBe(true);
     expect(isSettingsDefault({ f: { default: 'udp' } }, 'f', 'tcp')).toBe(false);
     expect(isSettingsDefault({}, 'f', 'udp')).toBe(false);
+  });
+
+  it('reads a boolean default, and null when the schema has none', () => {
+    expect(settingsBooleanDefault({ f: { default: true } }, 'f')).toBe(true);
+    expect(settingsBooleanDefault({ f: { default: false } }, 'f')).toBe(false);
+    expect(settingsBooleanDefault({ f: { default: 1 } }, 'f')).toBeNull();
+    expect(settingsBooleanDefault({}, 'f')).toBeNull();
   });
 });

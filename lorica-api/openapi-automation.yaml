@@ -1458,6 +1458,13 @@ paths:
         open and refuses bytes no rule recognises.
 
 
+        `drains_on_upgrade` says a hot upgrade drains the stream's
+        connections whatever the transfer settings say, for the TLS it
+        terminates or originates; `transfer_on_upgrade` false keeps a
+        stream that could be handed to the new worker generation
+        draining too (Story 12.16).
+
+
         Read only. No verb but `GET` is declared on this path or under
         it, for any token: a stream is a listener, and there is no
         stream write scope.
@@ -1564,6 +1571,16 @@ paths:
         whichever it lacks. For a credential carrying a scope a grant
         bounds, an empty page: a stream row has no hostname to weigh
         against `allowed_hostnames`.
+
+
+        A row's `entry` says what it records: `ended`, one connection
+        or session at its end; `refusals_suppressed`, a count of
+        refusals held back; `transferred`, a connection or session a
+        hot upgrade handed to the new worker generation (Story 12.16),
+        with the counts it had then. A `transferred` row is not an end:
+        its `end_reason` is empty, so no `end_reason` filter selects it,
+        and the generation that ends the connection writes its one
+        `ended` row with the whole counts.
 
 
         The rows carry text Lorica collected from whoever connected:

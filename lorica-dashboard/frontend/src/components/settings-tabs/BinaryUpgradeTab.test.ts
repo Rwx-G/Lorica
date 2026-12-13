@@ -87,6 +87,7 @@ describe('BinaryUpgradeTab confirm dialog', () => {
           stream({ stream_id: 's-1', name: 'postgres', established: 3, on_upgrade: 'drain' }),
           stream({ stream_id: 's-2', name: 'dns', protocol: 'udp', established: 2, on_upgrade: 'relay_in_flight' }),
           stream({ stream_id: 's-3', name: 'syslog', protocol: 'udp', established: 1, on_upgrade: 'close' }),
+          stream({ stream_id: 's-5', name: 'ssh', established: 4, on_upgrade: 'transfer' }),
           stream({ stream_id: 's-4', name: 'idle-smtp', established: 0 }),
         ],
       }),
@@ -102,6 +103,7 @@ describe('BinaryUpgradeTab confirm dialog', () => {
       ['postgres TCP', '3', 'Served for up to 300 s, then closed'],
       ['dns UDP', '2', 'Owed responses relayed, then closed'],
       ['syslog UDP', '1', 'Closed at once'],
+      ['ssh TCP', '4', 'Handed to the new process; any it cannot take drain'],
     ]);
   });
 

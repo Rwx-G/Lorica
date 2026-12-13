@@ -20,6 +20,8 @@ export function settingsDocument(overrides: Partial<GlobalSettingsResponse> = {}
     downstream_idle_timeout_s: 75,
     worker_drain_timeout_s: 30,
     stream_listen_socket_cap: 2048,
+    stream_transfer_on_upgrade: true,
+    stream_transfer_timeout_ms: 1500,
     waf_ban_threshold: 3,
     waf_ban_duration_s: 3600,
     waf_body_scan_max_inflight_bytes: 268435456,

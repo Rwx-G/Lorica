@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { StreamProtocol } from '../../lib/api';
-  import { scalarRows, type StreamDraft, type StreamField } from '../../lib/stream-form';
+  import { draftDrainsOnUpgrade, scalarRows, type StreamDraft, type StreamField } from '../../lib/stream-form';
   import ScalarSection from './ScalarSection.svelte';
 
   interface Props {
@@ -11,6 +11,8 @@
   }
 
   let { draft = $bindable(), fields, protocol, creating }: Props = $props();
+
+  const drainsOnUpgrade = $derived(draftDrainsOnUpgrade(draft));
 </script>
 
 <div class="tab-content">
@@ -71,4 +73,20 @@
     {protocol}
     {creating}
   />
+  <ScalarSection
+    title="Hot upgrade"
+    description="Whether an upgrade hands the stream's connections to the new process or drains them."
+    accent="green"
+    bind:draft
+    rows={scalarRows('connection', 'upgrade', fields, creating)}
+    {protocol}
+    {creating}
+  >
+    {#if drainsOnUpgrade}
+      <p class="hint" data-testid="stream-drains-on-upgrade">
+        This stream terminates or originates TLS, whose session state no other process can take over, so a hot upgrade
+        drains its connections whatever the transfer settings say.
+      </p>
+    {/if}
+  </ScalarSection>
 </div>

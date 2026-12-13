@@ -1436,6 +1436,92 @@ fn operation_description(spec: &str, path: &str, method: &str) -> String {
     description.join(" ")
 }
 
+/// The description of `property` on `components.schemas.<schema>`,
+/// its folded lines joined.
+fn schema_property_description(yaml: &str, schema: &str, property: &str) -> String {
+    let block = schema_block(yaml, schema);
+    let opening = format!("        {property}:");
+    let at = block
+        .iter()
+        .position(|line| *line == opening)
+        .unwrap_or_else(|| panic!("{schema}.{property} is not in the document"));
+    block[at + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || line.len() - line.trim_start().len() > 8)
+        .map(|line| line.trim())
+        .skip_while(|line| !line.starts_with("description:"))
+        .map(|line| line.trim_start_matches("description:").trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn every_stream_log_entry_kind_is_named_wherever_a_reader_meets_the_word() {
+    // Story 12.16 added `transferred`, a row that is not an end. A word
+    // the API writes into `entry` and no document names reads as an end
+    // to whoever counts rows, so each surface that explains the rows
+    // names every kind, iterated from the enum rather than listed here.
+    let management = schema_property_description(MANAGEMENT_DOCUMENT, "StreamLogEntry", "entry");
+    let automation =
+        operation_description(AUTOMATION_DOCUMENT, "/automation/v1/stream-logs", "get");
+    assert!(
+        automation.contains("Required scope"),
+        "the description of GET /automation/v1/stream-logs was not found: {automation:?}"
+    );
+    let tool = lorica_mcp::tools::find("lorica_stream_logs")
+        .expect("lorica_stream_logs is in the catalogue")
+        .summary;
+    for kind in lorica_api::stream_logs::StreamLogEntryKind::ALL {
+        let word = format!("`{}`", kind.as_str());
+        for (surface, text) in [
+            ("openapi.yaml StreamLogEntry.entry", management.as_str()),
+            (
+                "openapi-automation.yaml GET /automation/v1/stream-logs",
+                automation.as_str(),
+            ),
+            ("the lorica_stream_logs tool", tool),
+        ] {
+            assert!(
+                text.contains(&word),
+                "{surface} does not name {word}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_upgrade_field_of_a_stream_is_named_by_the_automation_reads_of_it() {
+    // A stream drains on a hot upgrade for the TLS it holds keys for or
+    // because its own transfer setting is off (Story 12.16); a reader of
+    // the automation plane must find every field that decides it. The
+    // fields are read from `StreamResponse`, not typed here.
+    let streams_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/streams.rs"));
+    let fields: Vec<String> = serde_field_names(streams_src, "StreamResponse")
+        .into_iter()
+        .filter(|field| field.ends_with("_on_upgrade"))
+        .collect();
+    assert!(
+        fields.len() > 1,
+        "StreamResponse lost its upgrade fields: {fields:?}"
+    );
+    let automation = operation_description(AUTOMATION_DOCUMENT, "/automation/v1/streams", "get");
+    assert!(
+        automation.contains("Required scope"),
+        "the description of GET /automation/v1/streams was not found: {automation:?}"
+    );
+    let tool = lorica_mcp::tools::find("lorica_streams")
+        .expect("lorica_streams is in the catalogue")
+        .summary;
+    for field in &fields {
+        let word = format!("`{field}`");
+        assert!(
+            automation.contains(&word),
+            "GET /automation/v1/streams does not name {word}"
+        );
+        assert!(tool.contains(&word), "lorica_streams does not name {word}");
+    }
+}
+
 #[test]
 fn the_automation_document_names_every_protection_on_the_update_that_reaches_it() {
     // `openapi-automation.yaml` tells a REST caller which controls move

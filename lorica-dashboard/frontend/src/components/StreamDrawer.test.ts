@@ -286,6 +286,34 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(screen.getByRole('heading', { name: 'Timeouts' })).toBeInTheDocument();
   });
 
+  it('offers the transfer toggle on a stream that can transfer, and saves it (Story 12.16)', async () => {
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream({ transfer_on_upgrade: false }) });
+    render(StreamDrawer, { props: props({ editing: stream({ transfer_on_upgrade: true }) }) });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByRole('heading', { name: 'Hot upgrade' })).toBeInTheDocument();
+    const toggle = screen.getByLabelText('Transfer connections on a hot upgrade') as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect((toggle.closest('.form-group') as HTMLElement).textContent).toContain('node-wide setting');
+    expect(screen.queryByTestId('stream-drains-on-upgrade')).toBeNull();
+    await fireEvent.click(toggle);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledWith('pg-id', expect.objectContaining({ transfer_on_upgrade: false }));
+  });
+
+  it('hides the toggle on a stream that drains for TLS, says why, and sends nothing for it', async () => {
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream() });
+    render(StreamDrawer, {
+      props: props({ editing: stream({ upstream_tls: { skip_verify: false, alpn: [] }, drains_on_upgrade: true }) }),
+    });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByRole('heading', { name: 'Hot upgrade' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Transfer connections on a hot upgrade')).toBeNull();
+    expect(screen.getByTestId('stream-drains-on-upgrade')).toHaveTextContent('terminates or originates TLS');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect('transfer_on_upgrade' in update.mock.calls[0][1]).toBe(false);
+  });
+
   it('previews a new stream from its draft and chips what it arms', async () => {
     render(StreamDrawer, { props: props() });
     await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'db' } });

@@ -5,6 +5,7 @@ import {
   BIND_FAILURE_REMEDY,
   BIND_STATE_BADGE,
   STREAM_BADGES,
+  STREAM_OPTED_OUT_OF_TRANSFER,
   bindSummary,
   nodeStreamRows,
   ratesBetween,
@@ -135,6 +136,22 @@ describe('streamBadges', () => {
     expect(
       streamBadges({ ...base, silent_client_acknowledged: true, source_allow_cidrs: ['192.0.2.0/24'] }, null)[0].label,
     ).toBe('silent client (allowlisted)');
+  });
+
+  it('names a stream opted out of transfer as draining on upgrade, with its reason (Story 12.16)', () => {
+    const [b] = streamBadges(stream({ transfer_on_upgrade: false }), null);
+    expect(b.kind).toBe('drains_on_upgrade');
+    expect(b.label).toBe(`${STREAM_BADGES.drains_on_upgrade.label} (${STREAM_OPTED_OUT_OF_TRANSFER.suffix})`);
+    expect(b.help).toBe(STREAM_OPTED_OUT_OF_TRANSFER.help);
+    expect(b.className).toBe(`badge-${STREAM_BADGES.drains_on_upgrade.tone}`);
+  });
+
+  it('names TLS, not the transfer setting, for a stream that drains for TLS', () => {
+    for (const transfer_on_upgrade of [true, false]) {
+      const [b] = streamBadges(stream({ drains_on_upgrade: true, transfer_on_upgrade }), null);
+      expect(b.label, String(transfer_on_upgrade)).toBe(STREAM_BADGES.drains_on_upgrade.label);
+      expect(b.help, String(transfer_on_upgrade)).toBe(STREAM_BADGES.drains_on_upgrade.help);
+    }
   });
 
   it('names a mode that reads before choosing as the list shows it', () => {

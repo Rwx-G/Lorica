@@ -104,6 +104,8 @@
 
   function onUpgradeLabel(policy: UpgradePolicy, drainS: number): string {
     switch (policy) {
+      case 'transfer':
+        return 'Handed to the new process; any it cannot take drain';
       case 'drain':
         return `Served for up to ${drainS} s, then closed`;
       case 'relay_in_flight':

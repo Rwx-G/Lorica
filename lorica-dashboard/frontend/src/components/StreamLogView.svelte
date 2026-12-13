@@ -203,9 +203,13 @@
     return datagrams === null ? size : `${size} (${datagrams} dgram)`;
   }
 
-  /** A refusal reads red, a suppressed count orange, any other end neutral. */
+  /**
+   * A refusal reads red, a suppressed count orange, a hot upgrade's
+   * handover blue (it is not an end), any other end neutral.
+   */
   function endBadge(e: StreamLogEntry): string {
     if (e.entry === 'refusals_suppressed') return 'badge-orange';
+    if (e.entry === 'transferred') return 'badge-blue';
     if (e.refusal_reason) return 'badge-red';
     return 'badge-gray';
   }
@@ -294,7 +298,7 @@
   <p class="loading">Loading stream logs...</p>
 {:else if entries.length === 0 && !error}
   <div class="empty-state">
-    <p>No stream log entries. A row is written when a stream connection or UDP session ends, or is refused.</p>
+    <p>No stream log entries. A row is written when a stream connection or UDP session ends, is refused, or is handed to the new process by a hot upgrade.</p>
   </div>
 {:else}
   <div class="table-wrapper">
@@ -357,6 +361,11 @@
             <td>
               {#if entry.entry === 'refusals_suppressed'}
                 <span class="badge {endBadge(entry)}">{entry.suppressed} refusals suppressed</span>
+              {:else if entry.entry === 'transferred'}
+                <span
+                  class="badge {endBadge(entry)}"
+                  title="A hot upgrade handed this connection to the new process with the counts shown; the row of its end, later, carries its whole counts."
+                >transferred</span>
               {:else}
                 <span class="badge {endBadge(entry)}">{entry.end_reason}</span>
                 {#if entry.refusal_reason}<span class="refusal">{entry.refusal_reason}</span>{/if}

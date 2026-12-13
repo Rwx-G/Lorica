@@ -1105,7 +1105,12 @@ export interface LogsQuery {
 export interface StreamLogEntry {
   id: number;
   timestamp: string;
-  /** `ended`, or `refusals_suppressed` for a count of held-back refusals. */
+  /**
+   * `ended`, `refusals_suppressed` for a count of held-back refusals, or
+   * `transferred` for a connection a hot upgrade handed to the new
+   * generation (Story 12.16), which is not an end: its `end_reason` is
+   * empty and a later `ended` row carries the cumulative counters.
+   */
   entry: string;
   stream_id: string;
   stream_name: string;
@@ -1352,11 +1357,13 @@ export interface UpgradeStageResult {
 }
 
 /// What a hot upgrade does to a stream's open connections or sessions
-/// (Story 12.11 D-c, D-e): `drain` serves them until they end or the
+/// (Story 12.11 D-c, D-e, Story 12.16): `transfer` hands them to the new
+/// generation, which carries on forwarding them, what it cannot take
+/// draining by the rule below; `drain` serves them until they end or the
 /// drain delay runs out, `relay_in_flight` relays the UDP responses
 /// already owed then ends each session, `close` ends every session at
 /// once.
-export type UpgradePolicy = 'drain' | 'relay_in_flight' | 'close';
+export type UpgradePolicy = 'transfer' | 'drain' | 'relay_in_flight' | 'close';
 
 /// One stream this node binds, in an upgrade preview.
 export interface UpgradePreviewStream {
@@ -1421,6 +1428,13 @@ export interface GlobalSettingsResponse {
   worker_drain_timeout_s: number;
   // Listening sockets the streams of one node may hold (Story 12.2).
   stream_listen_socket_cap: number;
+  // Whether a hot upgrade hands established stream connections and
+  // sessions to the new worker generation: the node-wide switch beside
+  // each stream's own `transfer_on_upgrade` (Story 12.16).
+  stream_transfer_on_upgrade: boolean;
+  // How long (ms) an outgoing worker waits for its successor to accept
+  // a live transfer before it drains what it parked (Story 12.16).
+  stream_transfer_timeout_ms: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   // Process-wide ceiling on the bytes the WAF holds in body-scan
@@ -1539,6 +1553,8 @@ export interface UpdateSettingsRequest {
   downstream_idle_timeout_s?: number;
   worker_drain_timeout_s?: number;
   stream_listen_socket_cap?: number;
+  stream_transfer_on_upgrade?: boolean;
+  stream_transfer_timeout_ms?: number;
   waf_ban_threshold?: number;
   waf_ban_duration_s?: number;
   waf_body_scan_max_inflight_bytes?: number;
@@ -3780,7 +3796,13 @@ export interface StreamResponse {
   clienthello_timeout_ms: number | null;
   tls_terminate: StreamTlsTerminate | null;
   upstream_tls: StreamUpstreamTls | null;
-  /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it for good. */
+  /**
+   * Whether a hot upgrade hands the stream's connections or sessions to
+   * the new generation (Story 12.16), beside the node-wide
+   * `stream_transfer_on_upgrade`; no effect on a stream that `drains_on_upgrade`.
+   */
+  transfer_on_upgrade: boolean;
+  /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it whatever the transfer settings say. */
   drains_on_upgrade: boolean;
   /** Empty on a stream whose `tls_mode` is not `none`, whose backends are listed per rule. */
   backend_ids: string[];
