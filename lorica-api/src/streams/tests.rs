@@ -5156,3 +5156,32 @@ async fn close_on_backend_down_rides_a_udp_stream_and_a_range_only_over_checked_
     let (_, read) = node.call("GET", &backend_uri, None).await;
     assert_eq!(read["data"]["health_check_enabled"], true);
 }
+
+// ---- Live transfer on upgrade (Story 12.16 Lot 1) ----
+
+#[tokio::test]
+async fn transfer_on_upgrade_defaults_on_and_is_written_on_every_stream_the_api_takes() {
+    let node = Node::standalone().await;
+    let plain = node.created(tcp("ssh", 2222)).await;
+    assert_eq!(plain["transfer_on_upgrade"], true, "absent is on");
+    let id = plain["id"].as_str().expect("an id").to_string();
+
+    let (status, answer) = node
+        .update(&id, json!({ "transfer_on_upgrade": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transfer_on_upgrade"], false);
+    assert!(!stored_stream(&node, &id).await.transfer_on_upgrade);
+    let (status, answer) = node.update(&id, json!({ "enabled": false })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["data"]["transfer_on_upgrade"], false,
+        "absent keeps it"
+    );
+
+    let mut opted_out = udp("dns", 5353);
+    opted_out["transfer_on_upgrade"] = json!(false);
+    let created = node.created(opted_out).await;
+    assert_eq!(created["transfer_on_upgrade"], false, "accepted on UDP");
+    assert_eq!(created["drains_on_upgrade"], false);
+}

@@ -220,6 +220,7 @@ const MIGRATIONS: &[Migration] = &[
     (86, migrate_stream_transparent),
     (87, migrate_backend_health_check_port),
     (88, migrate_stream_detect),
+    (89, migrate_stream_transfer_on_upgrade),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -2084,6 +2085,20 @@ fn migrate_stream_detect(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// `streams.transfer_on_upgrade` (Story 12.16): whether a hot upgrade
+/// hands the stream's connections to the new generation. On for every
+/// existing row, the shipped default. A 1.11.x binary rolled back onto
+/// this database never names the column, so its own inserts take the
+/// default, and it has no live transfer to apply it to.
+fn migrate_stream_transfer_on_upgrade(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(
+        conn,
+        "streams",
+        "transfer_on_upgrade",
+        "INTEGER NOT NULL DEFAULT 1",
+    )
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3368,6 +3383,48 @@ mod migration_tests {
         }
     }
 
+    /// A stream written as 1.11.2 writes it, which never names
+    /// `transfer_on_upgrade`, reads back transferring: one stored before
+    /// migration 89 once it has run (twice), and one a rolled-back 1.11.2
+    /// inserts after it, which takes the column's default.
+    #[test]
+    fn streams_written_as_1_11_2_writes_them_transfer_on_upgrade() {
+        const AS_1_11_2_INSERTS: &str = "INSERT INTO streams (id, name, group_name, protocol, \
+             enabled, listen_address, port_first, port_last, node_selector, created_at, \
+             updated_at) VALUES (?1, ?2, '', 'tcp', 1, '0.0.0.0', ?3, ?3, '[]', \
+             '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00')";
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute("ALTER TABLE streams DROP COLUMN transfer_on_upgrade", [])
+            .expect("test setup: back to the 1.11.2 shape");
+        let before = crate::models::sample_stream_id("s-before");
+        store
+            .conn
+            .execute(AS_1_11_2_INSERTS, params![before, "before", 5432])
+            .expect("test setup: a 1.11.2 row");
+        for _ in 0..2 {
+            migrate_stream_transfer_on_upgrade(&store.conn).expect("migration 89 runs");
+        }
+        let after = crate::models::sample_stream_id("s-after");
+        store
+            .conn
+            .execute(AS_1_11_2_INSERTS, params![after, "after", 5433])
+            .expect("test setup: a row a rolled-back 1.11.2 inserts");
+        for (label, name, port) in [("s-before", "before", 5432), ("s-after", "after", 5433)] {
+            let expected =
+                crate::models::sample_stream(label, name, crate::models::StreamProtocol::Tcp, port);
+            assert!(expected.transfer_on_upgrade);
+            assert_eq!(
+                store
+                    .get_stream(&expected.id)
+                    .expect("reads")
+                    .expect("kept"),
+                expected
+            );
+        }
+    }
+
     /// The two stored columns of `id`: `health_check_enabled` as a
     /// 1.11.x binary reads it, and `health_check_enabled_ext`.
     fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<i64>) {
@@ -3902,6 +3959,7 @@ mod migration_tests {
             ("streams", "transparent"),
             ("backends", "health_check_port"),
             ("backends", "health_check_enabled_ext"),
+            ("streams", "transfer_on_upgrade"),
         ]
         .into_iter()
         .chain(STREAM_DETECT_COLUMNS.map(|(column, _)| ("streams", column)))

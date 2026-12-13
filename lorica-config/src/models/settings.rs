@@ -650,6 +650,21 @@ pub struct GlobalSettings {
     /// fleet policy.
     #[serde(default = "default_stream_listen_socket_cap")]
     pub stream_listen_socket_cap: u32,
+    /// Whether a hot upgrade hands established stream connections and
+    /// sessions to the new worker generation instead of draining them
+    /// (Story 12.16): the node-wide kill switch. A stream transfers only
+    /// when this is on, its own `transfer_on_upgrade` is on and it does
+    /// not drain on upgrade anyway (TLS it terminates or originates).
+    /// Off, every upgrade drains as 1.11 did. Replicated fleet policy.
+    #[serde(default = "default_true")]
+    pub stream_transfer_on_upgrade: bool,
+    /// How long (milliseconds) an outgoing worker waits for its
+    /// successor to answer a transfer before it takes everything back
+    /// and drains it. Default [`Self::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`],
+    /// bounded [`Self::STREAM_TRANSFER_TIMEOUT_MS_MIN`] to
+    /// [`Self::STREAM_TRANSFER_TIMEOUT_MS_MAX`]. Replicated fleet policy.
+    #[serde(default = "default_stream_transfer_timeout_ms")]
+    pub stream_transfer_timeout_ms: u32,
 }
 
 // The stream settings' bounds are associated constants rather than
@@ -685,6 +700,22 @@ impl GlobalSettings {
     /// whatever the cap says. The ceiling keeps a mistyped value from
     /// turning the per-node limit into one nobody chose.
     pub const STREAM_LISTEN_SOCKET_CAP_MAX: u32 = 16_384;
+
+    /// The shipped [`GlobalSettings::stream_transfer_timeout_ms`]: one
+    /// second, well above the time a successor takes to adopt what a
+    /// worker hands it, and short enough that an upgrade whose successor
+    /// never answers starts draining almost at once.
+    pub const DEFAULT_STREAM_TRANSFER_TIMEOUT_MS: u32 = 1000;
+
+    /// The smallest [`GlobalSettings::stream_transfer_timeout_ms`] the API
+    /// accepts. Below it a loaded successor would miss the bound and
+    /// every upgrade would drain.
+    pub const STREAM_TRANSFER_TIMEOUT_MS_MIN: u32 = 100;
+
+    /// The largest [`GlobalSettings::stream_transfer_timeout_ms`] the API
+    /// accepts. The connections a worker parks forward nothing while it
+    /// waits, so the bound is a pause every client of the stream sees.
+    pub const STREAM_TRANSFER_TIMEOUT_MS_MAX: u32 = 10_000;
 
     /// The shipped [`GlobalSettings::stream_access_log_retention`], in
     /// rows: the HTTP access log's default.
@@ -766,6 +797,10 @@ fn default_worker_drain_timeout_s() -> u32 {
 
 fn default_stream_listen_socket_cap() -> u32 {
     GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+}
+
+fn default_stream_transfer_timeout_ms() -> u32 {
+    GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
 }
 
 fn default_stream_access_log_retention() -> i64 {
@@ -1101,6 +1136,8 @@ impl Default for GlobalSettings {
             waf_body_scan_max_inflight_bytes: default_waf_body_scan_max_inflight_bytes(),
             worker_drain_timeout_s: default_worker_drain_timeout_s(),
             stream_listen_socket_cap: default_stream_listen_socket_cap(),
+            stream_transfer_on_upgrade: true,
+            stream_transfer_timeout_ms: default_stream_transfer_timeout_ms(),
         }
     }
 }

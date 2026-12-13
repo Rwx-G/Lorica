@@ -37,7 +37,7 @@ const STREAM_COLUMNS: &str = "id, name, group_name, protocol, enabled, listen_ad
      upstream_tls, source_max_connections, max_pending_connections, source_allow_cidrs, \
      source_deny_cidrs, geoip, source_open_rate, open_rate, load_balancing_ext, transparent, \
      tls_mode_ext, match_rules_ext, no_sni_acknowledged_ext, clienthello_timeout_ms_ext, \
-     silent_client_acknowledged_ext";
+     silent_client_acknowledged_ext, transfer_on_upgrade";
 
 /// The `udp_*` columns of one row (Story 12.5 D-l), in `STREAM_COLUMNS`
 /// order, every one NULL on a TCP row.
@@ -452,6 +452,7 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
         geoip: json_object(row.get(46)?, "geoip")?,
         source_open_rate: row.get(47)?,
         open_rate: row.get(48)?,
+        transfer_on_upgrade: row.get(56)?,
         created_at: parse_datetime(&row.get::<_, String>(9)?)?,
         updated_at: parse_datetime(&row.get::<_, String>(10)?)?,
     })
@@ -509,7 +510,8 @@ impl ConfigStore {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
                      ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, \
                      ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, \
-                     ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56)"
+                     ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, \
+                     ?57)"
                 ),
                 params![
                     stream.id,
@@ -568,6 +570,7 @@ impl ConfigStore {
                     tls.detect.no_sni_acknowledged_ext,
                     tls.detect.clienthello_timeout_ms_ext,
                     tls.detect.silent_client_acknowledged_ext,
+                    stream.transfer_on_upgrade,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;
@@ -650,8 +653,8 @@ impl ConfigStore {
                  source_deny_cidrs = ?45, geoip = ?46, source_open_rate = ?47, \
                  open_rate = ?48, load_balancing_ext = ?49, transparent = ?50, \
                  tls_mode_ext = ?51, match_rules_ext = ?52, no_sni_acknowledged_ext = ?53, \
-                 clienthello_timeout_ms_ext = ?54, silent_client_acknowledged_ext = ?55 \
-                 WHERE id = ?1",
+                 clienthello_timeout_ms_ext = ?54, silent_client_acknowledged_ext = ?55, \
+                 transfer_on_upgrade = ?56 WHERE id = ?1",
                 params![
                     stream.id,
                     stream.name,
@@ -708,6 +711,7 @@ impl ConfigStore {
                     tls.detect.no_sni_acknowledged_ext,
                     tls.detect.clienthello_timeout_ms_ext,
                     tls.detect.silent_client_acknowledged_ext,
+                    stream.transfer_on_upgrade,
                 ],
             )
             .map_err(|e| name_taken(e, &stream.name))?;
@@ -917,13 +921,20 @@ mod tests {
         s.enabled = false;
         s.listen_address = "2001:db8::53".parse().expect("test setup: address");
         s.node_selector = vec!["edge-1".to_string()];
+        s.transfer_on_upgrade = false;
         store.create_stream(&s).expect("create");
         assert_eq!(store.get_stream(&sid("s-1")).expect("get"), Some(s.clone()));
 
         s.enabled = true;
         s.port_last = 54;
         s.name = "dns-pair".to_string();
+        s.transfer_on_upgrade = true;
         store.update_stream(&s).expect("update");
+        assert_eq!(store.get_stream(&sid("s-1")).expect("get"), Some(s.clone()));
+        assert_eq!(store.list_streams().expect("list"), vec![s.clone()]);
+
+        s.transfer_on_upgrade = false;
+        store.update_stream(&s).expect("update back");
         assert_eq!(store.get_stream(&sid("s-1")).expect("get"), Some(s.clone()));
         assert_eq!(store.list_streams().expect("list"), vec![s]);
 

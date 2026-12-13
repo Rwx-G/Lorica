@@ -206,8 +206,10 @@ pub struct StreamResponse {
     /// Mirror of `Stream.upstream_tls`; `null` when the stream opens no
     /// TLS towards its backends.
     pub upstream_tls: Option<StreamUpstreamTlsResponse>,
+    /// Mirror of `Stream.transfer_on_upgrade` (Story 12.16).
+    pub transfer_on_upgrade: bool,
     /// `Stream::drains_on_upgrade`: a hot upgrade drains this stream's
-    /// connections even once live transfer exists (D8). Read-only.
+    /// connections whatever the transfer settings say (D8). Read-only.
     pub drains_on_upgrade: bool,
     /// IDs of the primary backends linked through `stream_backends`,
     /// sorted; empty on a stream that routes by rules, whose links are
@@ -603,6 +605,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
             .upstream_tls
             .as_ref()
             .map(StreamUpstreamTlsResponse::of),
+        transfer_on_upgrade: stream.transfer_on_upgrade,
         drains_on_upgrade: stream.drains_on_upgrade(),
         backend_ids: primaries,
         backup_backend_ids: backups,
@@ -724,6 +727,9 @@ pub struct CreateStreamRequest {
     /// `Stream.upstream_tls`; absent or `null` for none.
     #[serde(default, deserialize_with = "nullable")]
     pub upstream_tls: Option<Option<StreamUpstreamTls>>,
+    /// `Stream.transfer_on_upgrade`; absent is on. Accepted on every
+    /// stream, without effect on one that drains on upgrade.
+    pub transfer_on_upgrade: Option<bool>,
     /// Primary backends the stream forwards to; absent is none. Empty
     /// on a TLS stream, whose backends are listed per rule.
     pub backend_ids: Option<Vec<String>>,
@@ -873,6 +879,8 @@ pub struct UpdateStreamRequest {
     /// it.
     #[serde(default, deserialize_with = "nullable")]
     pub upstream_tls: Option<Option<StreamUpstreamTls>>,
+    /// New `Stream.transfer_on_upgrade`.
+    pub transfer_on_upgrade: Option<bool>,
     /// New primaries, replacing the stored ones; empty on a TLS stream.
     pub backend_ids: Option<Vec<String>>,
     /// New backups, replacing the stored ones; empty on a TLS stream.
@@ -970,6 +978,7 @@ struct EngineSettings {
     download_rate_bps: Option<Option<u64>>,
     max_connections: Option<u32>,
     udp: Option<UdpSettingsRequest>,
+    transfer_on_upgrade: Option<bool>,
 }
 
 impl EngineSettings {
@@ -1029,6 +1038,9 @@ impl EngineSettings {
         }
         if let Some(udp) = self.udp {
             udp.apply(stream);
+        }
+        if let Some(v) = self.transfer_on_upgrade {
+            stream.transfer_on_upgrade = v;
         }
     }
 }
@@ -1674,6 +1686,7 @@ pub(crate) async fn create_stream_as(
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
+        transfer_on_upgrade,
         backend_ids,
         backup_backend_ids,
         backend_max_active,
@@ -1717,6 +1730,7 @@ pub(crate) async fn create_stream_as(
         download_rate_bps,
         max_connections,
         udp,
+        transfer_on_upgrade,
     }
     .apply(&mut stream);
     SourceControls {
@@ -1865,6 +1879,7 @@ pub(crate) async fn update_stream_as(
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
+        transfer_on_upgrade,
         backend_ids,
         backup_backend_ids,
         backend_max_active,
@@ -1896,6 +1911,7 @@ pub(crate) async fn update_stream_as(
         download_rate_bps,
         max_connections,
         udp,
+        transfer_on_upgrade,
     };
     let controls = SourceControls {
         source_max_connections,

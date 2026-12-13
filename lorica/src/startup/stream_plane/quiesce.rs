@@ -444,14 +444,16 @@ mod tests {
                         "db".to_string(),
                         StreamDrainCounts {
                             closed: 7,
-                            finished: 4
+                            finished: 4,
+                            transferred: 0
                         }
                     ),
                     (
                         "dns".to_string(),
                         StreamDrainCounts {
                             closed: 1,
-                            finished: 0
+                            finished: 0,
+                            transferred: 0
                         }
                     ),
                 ]),

@@ -11601,6 +11601,7 @@ components:
         - clienthello_timeout_ms
         - tls_terminate
         - upstream_tls
+        - transfer_on_upgrade
         - drains_on_upgrade
         - backend_ids
         - backup_backend_ids
@@ -11981,6 +11982,18 @@ components:
             Lorica neither terminates nor originates. The backend's own `tls_upstream`,
             `tls_sni` and `tls_skip_verify` are HTTP routes only and never
             apply to a stream.
+        transfer_on_upgrade:
+          type: boolean
+          default: true
+          description: >-
+            Whether a hot upgrade hands this stream's established
+            connections or sessions to the new worker generation
+            rather than draining them (Story 12.16). It applies only
+            beside the node-wide `stream_transfer_on_upgrade` setting,
+            in workers mode, and has no effect on a stream that drains
+            on upgrade (`drains_on_upgrade`), which drains whatever it
+            says; it is accepted on every stream, TCP or UDP. False
+            keeps one stream draining while the others transfer.
         drains_on_upgrade:
           type: boolean
           readOnly: true
@@ -11988,10 +12001,9 @@ components:
             Read-only, never accepted in a request. True when the stream
             terminates TLS or opens TLS towards its backends: a TLS
             session Lorica holds keys for cannot be handed to another
-            process, so a hot upgrade drains these connections even once
-            live transfer exists (D8). In 1.11.0 a hot upgrade drains
-            every stream; the flag names the streams that will keep
-            draining once a later release transfers the others.
+            process, so a hot upgrade drains these connections whatever
+            `transfer_on_upgrade` and `stream_transfer_on_upgrade` say
+            (D8).
         backend_ids:
           type: array
           items:
@@ -12986,20 +12998,28 @@ components:
             `lorica_stream_active` aggregate.
         on_upgrade:
           type: string
-          enum: [drain, relay_in_flight, close]
+          enum: [drain, relay_in_flight, close, transfer]
           description: >-
-            `drain`: the old generation serves each connection until it
-            ends or the drain deadline closes it. `relay_in_flight`: the
-            old generation reads no more requests, relays the responses
-            its sessions are owed, and each session ends on its bound or
-            at the earlier of its idle timeout and the deadline. `close`:
-            every session ends at once, none being owed a response.
+            `transfer`: the old generation hands each connection or open
+            session to the new one, which carries on forwarding it; given
+            when the node's `stream_transfer_on_upgrade` and the stream's
+            `transfer_on_upgrade` are both on, the node runs workers and
+            the stream does not drain on upgrade. What does not transfer
+            then drains as below. `drain`: the old generation serves each
+            connection until it ends or the drain deadline closes it.
+            `relay_in_flight`: the old generation reads no more requests,
+            relays the responses its sessions are owed, and each session
+            ends on its bound or at the earlier of its idle timeout and the
+            deadline. `close`: every session ends at once, none being owed
+            a response. A new binary that takes no transfer (1.11.x, or a
+            different worker count) gets every connection drained,
+            whatever this says.
         drains_on_upgrade:
           type: boolean
           description: >-
             The stream's `drains_on_upgrade`: true when it terminates or
-            originates TLS, so it will keep draining once a later release
-            transfers connections instead.
+            originates TLS, so it drains whatever the transfer settings
+            say.
 
     StreamNodeState:
       type: object
@@ -13199,6 +13219,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/tls_terminate"
         upstream_tls:
           $ref: "#/components/schemas/StreamResponse/properties/upstream_tls"
+        transfer_on_upgrade:
+          $ref: "#/components/schemas/StreamResponse/properties/transfer_on_upgrade"
         backend_ids:
           type: array
           items:
@@ -13336,6 +13358,11 @@ components:
           allOf:
             - $ref: "#/components/schemas/StreamUpstreamTls"
           description: Replaces the object; `null` removes it.
+        transfer_on_upgrade:
+          type: boolean
+          description: >-
+            Absent keeps it. No effect on a stream that drains on
+            upgrade (`drains_on_upgrade`), which still accepts it.
         backend_ids:
           type: array
           items:
@@ -14040,10 +14067,16 @@ components:
           type: integer
         timestamp:
           type: string
-          description: RFC 3339 UTC with milliseconds; the end, the refusal, or the report of a suppressed count.
+          description: RFC 3339 UTC with milliseconds; the end, the refusal, the report of a suppressed count, or the handover of a transferred connection.
         entry:
           type: string
-          description: "`ended`, or `refusals_suppressed` for a count of held-back refusals."
+          description: >-
+            `ended`, `refusals_suppressed` for a count of held-back
+            refusals, or `transferred` for a connection or session a hot
+            upgrade handed to the new worker generation (Story 12.16),
+            written by the generation it left with the counters it had
+            then. A `transferred` row is not an end: the generation that
+            ends the connection writes its one `ended` row.
         stream_id:
           type: string
         stream_name:
@@ -14109,6 +14142,7 @@ components:
             connection nothing was detected for.
         end_reason:
           type: string
+          description: The end word (`StreamEndKind`); empty on a `transferred` row, which no `end_reason` filter selects.
         refusal_reason:
           type: string
           description: The refusal word when `end_reason` is `refused`, else empty.
@@ -14716,6 +14750,29 @@ components:
             would take a node past it is refused `422`
             (`stream_fd_budget`); see `GET /api/v1/streams/budget`.
             Replicated to every node.
+        stream_transfer_on_upgrade:
+          type: boolean
+          default: true
+          description: >-
+            Whether a hot upgrade hands established stream
+            connections and sessions to the new worker generation
+            rather than draining them (Story 12.16): the node-wide
+            switch. A stream transfers only when this is on, its own
+            `transfer_on_upgrade` is on, and it does not drain on
+            upgrade anyway (`drains_on_upgrade`, TLS it terminates or
+            originates); workers mode only. Off, every upgrade drains
+            as 1.11 did. Replicated to every node.
+        stream_transfer_timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 1000
+          description: >-
+            Milliseconds an outgoing worker waits for its successor
+            to accept a live transfer before it takes every parked
+            connection back and drains it (Story 12.16). Parked
+            connections forward nothing while it waits. Replicated to
+            every node.
         max_active_probes:
           type: integer
           description: >-

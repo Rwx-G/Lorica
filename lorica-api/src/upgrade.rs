@@ -176,9 +176,10 @@ pub struct UpgradePreviewStream {
     /// Connections (TCP) or sessions (UDP) open on this node now: the
     /// `lorica_stream_active` aggregate.
     pub established: u64,
-    /// What the upgrade does to them, [`lorica_config::models::Stream::upgrade_policy`].
+    /// What the upgrade does to them, [`lorica_config::models::Stream::upgrade_policy`]
+    /// with the node's transfer switch and whether a handoff exists.
     pub on_upgrade: UpgradePolicy,
-    /// Whether the stream would still drain once live transfer exists
+    /// Whether the stream drains whatever the transfer settings say
     /// (TLS terminated or originated, [`lorica_config::models::Stream::drains_on_upgrade`]).
     pub drains_on_upgrade: bool,
 }
@@ -206,6 +207,9 @@ pub(crate) async fn upgrade_preview(
     })
     .await?;
     let counters = collector.live_counters();
+    let handoff_available = state.upgrade_trigger().is_some();
+    // Single-process mode has no new generation to hand anything to.
+    let node_transfers = settings.stream_transfer_on_upgrade && handoff_available;
     let streams: Vec<UpgradePreviewStream> = streams
         .into_iter()
         .filter(|stream| {
@@ -216,7 +220,7 @@ pub(crate) async fn upgrade_preview(
         })
         .map(|stream| UpgradePreviewStream {
             established: counters.get(&stream.id).map_or(0, |live| live.active),
-            on_upgrade: stream.upgrade_policy(),
+            on_upgrade: stream.upgrade_policy(node_transfers),
             drains_on_upgrade: stream.drains_on_upgrade(),
             stream_id: stream.id,
             name: stream.name,
@@ -228,7 +232,7 @@ pub(crate) async fn upgrade_preview(
         drain_timeout_s: settings
             .worker_drain_timeout_s
             .min(GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S),
-        handoff_available: state.upgrade_trigger().is_some(),
+        handoff_available,
         previous_generation: previous_generation().map(|pid| PreviousGeneration { pid }),
         streams,
         as_of: Utc::now(),

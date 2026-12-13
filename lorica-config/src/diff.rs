@@ -526,6 +526,8 @@ mod tests {
 
         incoming.global_settings.worker_drain_timeout_s = 120;
         incoming.global_settings.stream_listen_socket_cap = 64;
+        incoming.global_settings.stream_transfer_on_upgrade = false;
+        incoming.global_settings.stream_transfer_timeout_ms = 2500;
         let diff = compute_diff(&store, &incoming).expect("diff");
         let changed: Vec<(&str, &str, &str)> = diff
             .global_settings
@@ -535,11 +537,18 @@ mod tests {
             .collect();
         let drain_default = GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S.to_string();
         let cap_default = GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP.to_string();
+        let transfer_default = GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS.to_string();
         // In the serialised document's order.
         assert_eq!(
             changed,
             vec![
                 ("stream_listen_socket_cap", cap_default.as_str(), "64"),
+                ("stream_transfer_on_upgrade", "true", "false"),
+                (
+                    "stream_transfer_timeout_ms",
+                    transfer_default.as_str(),
+                    "2500"
+                ),
                 ("worker_drain_timeout_s", drain_default.as_str(), "120"),
             ]
         );

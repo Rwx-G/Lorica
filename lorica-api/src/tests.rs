@@ -8652,6 +8652,67 @@ async fn each_bound_stream_previews_what_the_upgrade_does_to_it_and_its_open_cou
         "every bound stream, its policy and its open count; the unbound one is absent"
     );
     assert!(preview.streams.iter().all(|s| !s.drains_on_upgrade));
+    assert!(
+        !preview.handoff_available,
+        "no handoff, so no transfer, whatever the switch says"
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_hands_off_previews_transfer_where_the_switch_and_the_stream_allow_it() {
+    use lorica_config::models::{StreamProtocol, UpgradePolicy};
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, _, _) = test_state_with_workers().await;
+    state.stream_plane = crate::stream_budget::StreamPlaneState::new(states.clone(), 65_536, 2);
+    let tcp = preview_stream(&state, Some(&states), "a-tcp", StreamProtocol::Tcp, 5432).await;
+    let mut opted_out = preview_model("b-pinned", StreamProtocol::Tcp, 5433);
+    opted_out.transfer_on_upgrade = false;
+    store_preview_stream(&state, Some(&states), &opted_out).await;
+    let udp = preview_stream(&state, Some(&states), "c-dns", StreamProtocol::Udp, 53).await;
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+
+    let policies = |preview: crate::upgrade::UpgradePreview| -> Vec<(String, UpgradePolicy)> {
+        assert!(preview.handoff_available);
+        preview
+            .streams
+            .into_iter()
+            .map(|s| (s.stream_id, s.on_upgrade))
+            .collect()
+    };
+    let on = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        policies(on),
+        vec![
+            (tcp.id.clone(), UpgradePolicy::Transfer),
+            (opted_out.id.clone(), UpgradePolicy::Drain),
+            (udp.id.clone(), UpgradePolicy::Transfer),
+        ],
+        "the switch on by default; the opted-out stream drains"
+    );
+
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.stream_transfer_on_upgrade = false;
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+    }
+    let off = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        policies(off),
+        vec![
+            (tcp.id.clone(), UpgradePolicy::Drain),
+            (opted_out.id.clone(), UpgradePolicy::Drain),
+            (udp.id.clone(), UpgradePolicy::RelayInFlight),
+        ],
+        "the switch off: every stream as 1.11 drained it"
+    );
 }
 
 #[tokio::test]

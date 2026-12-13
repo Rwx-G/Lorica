@@ -276,6 +276,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "total_requests",
     "total_timeout_s",
     "traffic_splits",
+    "transfer_on_upgrade",
     "transparent",
     "udp",
     "unbounded_responses",

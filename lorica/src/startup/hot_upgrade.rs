@@ -976,6 +976,11 @@ pub struct StreamDrainCounts {
     pub closed: u64,
     /// Those the upgrade marked draining that ended on their own.
     pub finished: u64,
+    /// Those handed to the new generation (Story 12.16). Defaulted so
+    /// this release reads a report a 1.11.x generation wrote, which
+    /// never transfers; a 1.11.x reader ignores the field.
+    #[serde(default)]
+    pub transferred: u64,
 }
 
 /// What an outgoing generation's drain did, as its supervisor writes it
@@ -1715,6 +1720,7 @@ mod tests {
                     StreamDrainCounts {
                         closed: 2,
                         finished: 5,
+                        transferred: 9,
                     },
                 ),
                 (
@@ -1722,10 +1728,90 @@ mod tests {
                     StreamDrainCounts {
                         closed: 1,
                         finished: 0,
+                        transferred: 0,
                     },
                 ),
             ]),
         }
+    }
+
+    /// A drain report as a 1.11.2 generation writes it: no `transferred`
+    /// in any stream's counts.
+    const DRAIN_REPORT_AS_1_11_2_WRITES_IT: &str = r#"{
+        "old_pid": 100,
+        "new_pid": 4242,
+        "drain_timeout_s": 30,
+        "drain_secs": 12.5,
+        "end": "idle",
+        "workers_unreported": 0,
+        "http_cut": 0,
+        "streams": {
+            "s1211c-db": {"closed": 2, "finished": 5},
+            "s1211c-dns": {"closed": 0, "finished": 1}
+        }
+    }"#;
+
+    #[test]
+    fn a_report_a_1_11_2_generation_wrote_reads_with_nothing_transferred() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        std::fs::write(
+            drain_report_path(data_dir.path(), 4242),
+            DRAIN_REPORT_AS_1_11_2_WRITES_IT,
+        )
+        .expect("test setup: the old generation's report");
+        let read = read_drain_report(data_dir.path(), 4242)
+            .expect("reads")
+            .expect("addressed to this process");
+        assert_eq!(read.end, GenerationDrainEnd::Idle);
+        assert_eq!(
+            read.streams,
+            BTreeMap::from([
+                (
+                    "s1211c-db".to_string(),
+                    StreamDrainCounts {
+                        closed: 2,
+                        finished: 5,
+                        transferred: 0,
+                    },
+                ),
+                (
+                    "s1211c-dns".to_string(),
+                    StreamDrainCounts {
+                        closed: 0,
+                        finished: 1,
+                        transferred: 0,
+                    },
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_report_this_release_writes_carries_transferred_and_reads_back_whole() {
+        let sent = report(4242, GenerationDrainEnd::Idle);
+        let body = serde_json::to_value(&sent).expect("serialises");
+        assert_eq!(body["streams"]["s1211c-db"]["transferred"], 9);
+        let read: DrainReport = serde_json::from_value(body.clone()).expect("reads back");
+        assert_eq!(read, sent);
+
+        // 1.11.2's `StreamDrainCounts`, derive and fields as it shipped:
+        // a hot rollback's new generation reads its two counts and skips
+        // the third.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct StreamDrainCountsOf1_11_2 {
+            closed: u64,
+            finished: u64,
+        }
+        let older: BTreeMap<String, StreamDrainCountsOf1_11_2> =
+            serde_json::from_value(body["streams"].clone()).expect("1.11.2 reads it");
+        assert_eq!(
+            older["s1211c-db"],
+            StreamDrainCountsOf1_11_2 {
+                closed: 2,
+                finished: 5
+            }
+        );
     }
 
     #[test]

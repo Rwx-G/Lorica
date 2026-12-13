@@ -70,6 +70,10 @@ pub fn settings_schema() -> serde_json::Value {
             "type": "boolean",
             "default": d.password_require_complexity,
         },
+        "stream_transfer_on_upgrade": {
+            "type": "boolean",
+            "default": d.stream_transfer_on_upgrade,
+        },
         "otlp_protocol": {
             "type": "enum",
             "choices": OTLP_PROTOCOL_CHOICES,
@@ -290,6 +294,11 @@ pub struct UpdateSettingsRequest {
     pub worker_drain_timeout_s: Option<u32>,
     /// Stream listening sockets allowed per node (Story 12.2).
     pub stream_listen_socket_cap: Option<u32>,
+    /// Whether a hot upgrade transfers established stream connections
+    /// and sessions to the new generation (Story 12.16).
+    pub stream_transfer_on_upgrade: Option<bool>,
+    /// Bound (ms) on a live transfer's READY (Story 12.16).
+    pub stream_transfer_timeout_ms: Option<u32>,
     /// Cap on concurrent synthetic probes (backlog #89).
     pub max_active_probes: Option<i32>,
     /// Load-test concurrency above which a run asks for confirmation
@@ -733,6 +742,16 @@ pub(crate) async fn update_settings_as(
             &mut settings.stream_listen_socket_cap,
             STREAM_LISTEN_SOCKET_CAP_MIN..=STREAM_LISTEN_SOCKET_CAP_MAX,
             "stream_listen_socket_cap",
+        )?;
+        apply_plain(
+            body.stream_transfer_on_upgrade,
+            &mut settings.stream_transfer_on_upgrade,
+        );
+        apply_ranged(
+            body.stream_transfer_timeout_ms,
+            &mut settings.stream_transfer_timeout_ms,
+            STREAM_TRANSFER_TIMEOUT_MS_MIN..=STREAM_TRANSFER_TIMEOUT_MS_MAX,
+            "stream_transfer_timeout_ms",
         )?;
         apply_ranged(
             body.max_active_probes,
@@ -2503,11 +2522,15 @@ mod tests {
     const STREAM_SETTINGS_SINCE_1_11: [&str; 2] =
         ["worker_drain_timeout_s", "stream_listen_socket_cap"];
 
+    /// The Story 12.16 live transfer bound, new in 1.12.0.
+    const STREAM_SETTINGS_SINCE_1_12: [&str; 1] = ["stream_transfer_timeout_ms"];
+
     /// Every setting the bound and write-back tests below sweep.
     fn ranged_settings() -> impl Iterator<Item = &'static str> {
         FORM_WRITTEN_SINCE_1_9
             .into_iter()
             .chain(STREAM_SETTINGS_SINCE_1_11)
+            .chain(STREAM_SETTINGS_SINCE_1_12)
     }
 
     #[tokio::test]
@@ -2898,6 +2921,45 @@ mod tests {
         )
         .expect("utf-8");
         assert!(message.contains("stream_access_log_retention"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_live_transfer_switch_is_published_with_its_default_and_written_both_ways() {
+        // Story 12.16: the node-wide kill switch beside its bound.
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let schema = super::settings_schema();
+        assert_eq!(schema["stream_transfer_on_upgrade"]["type"], "boolean");
+        assert_eq!(
+            schema["stream_transfer_on_upgrade"]["default"],
+            defaults.stream_transfer_on_upgrade
+        );
+        assert_eq!(
+            schema["stream_transfer_timeout_ms"]["default"],
+            defaults.stream_transfer_timeout_ms
+        );
+        for value in [
+            !defaults.stream_transfer_on_upgrade,
+            defaults.stream_transfer_on_upgrade,
+        ] {
+            let answer = send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(serde_json::json!({ "stream_transfer_on_upgrade": value })),
+            )
+            .await;
+            assert_eq!(answer.status(), StatusCode::OK, "{value}");
+            assert_eq!(
+                parse_data(answer).await["stream_transfer_on_upgrade"],
+                value,
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -838,7 +838,7 @@ impl StreamRuntime {
         if reason == QuiesceReason::Upgrade {
             self.upgrade_seq = seq;
             self.tracker.drain_where(
-                |e| e.snapshot.upgrade_policy() == UpgradePolicy::Close,
+                |e| e.snapshot.drain_policy() == UpgradePolicy::Close,
                 now,
                 end,
             );

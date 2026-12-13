@@ -324,6 +324,16 @@ pub struct Stream {
     #[serde(default)]
     pub upstream_tls: Option<StreamUpstreamTls>,
 
+    /// Whether a hot upgrade hands this stream's open TCP connections
+    /// to the new generation rather than draining them (Story 12.16).
+    /// It takes effect only beside the node-wide
+    /// `stream_transfer_on_upgrade` and on a stream the upgrade does not
+    /// drain anyway ([`Stream::drains_on_upgrade`]); accepted, and
+    /// without effect, on every other stream, so a shape change never
+    /// refuses or rewrites it.
+    #[serde(default = "enabled_by_default")]
+    pub transfer_on_upgrade: bool,
+
     /// First-insert timestamp.
     pub created_at: DateTime<Utc>,
     /// Last-write timestamp.
@@ -499,6 +509,11 @@ pub enum UpgradePolicy {
     /// a response, and its client's next datagram reaches the new
     /// generation.
     Close,
+    /// The old generation hands each eligible TCP connection or open UDP
+    /// session to the new one, which carries on forwarding it (Story
+    /// 12.16); what does not transfer drains as the stream's legacy
+    /// policy says.
+    Transfer,
 }
 
 impl UpgradePolicy {
@@ -1546,6 +1561,7 @@ impl Stream {
             clienthello_timeout_ms: None,
             tls_terminate: None,
             upstream_tls: None,
+            transfer_on_upgrade: true,
             created_at: at,
             updated_at: at,
         }
@@ -1568,15 +1584,40 @@ impl Stream {
     }
 
     /// What a hot upgrade does to the stream's connections or sessions
-    /// (Story 12.11 D-c, D-e): the one rule the worker's upgrade drain,
-    /// the upgrade preview and the docs read.
+    /// (Story 12.11 D-c, D-e, Story 12.16): the one rule the upgrade
+    /// preview and the docs read. `node_transfers` is whether this
+    /// upgrade can transfer at all: the node's `stream_transfer_on_upgrade`
+    /// and a handoff to a new generation (none in single-process mode).
     ///
-    /// Every TCP stream drains, TLS or not: no connection is transferred
-    /// before Story 12.16, so [`Stream::drains_on_upgrade`] does not
-    /// change it here. A UDP stream whose sessions are owed responses
-    /// ([`UdpSettings::expects_responses`]) relays them; one whose
-    /// sessions are owed none (unbounded or one-way) closes.
-    pub fn upgrade_policy(&self) -> UpgradePolicy {
+    /// [`UpgradePolicy::Transfer`] when the node transfers, the stream's
+    /// own `transfer_on_upgrade` is on and the stream does not drain on
+    /// upgrade ([`Stream::drains_on_upgrade`]); otherwise
+    /// [`Stream::drain_policy`].
+    pub fn upgrade_policy(&self, node_transfers: bool) -> UpgradePolicy {
+        if self.transfers_on_upgrade(node_transfers) {
+            UpgradePolicy::Transfer
+        } else {
+            self.drain_policy()
+        }
+    }
+
+    /// Whether a hot upgrade hands the stream's connections or sessions
+    /// to the new generation, `node_transfers` as
+    /// [`Stream::upgrade_policy`] takes it.
+    pub fn transfers_on_upgrade(&self, node_transfers: bool) -> bool {
+        node_transfers && self.transfer_on_upgrade && !self.drains_on_upgrade()
+    }
+
+    /// What a hot upgrade does to the connections or sessions the old
+    /// generation keeps: all of them on a stream that does not transfer,
+    /// those that did not transfer on one that does. The rule the
+    /// worker's upgrade drain reads.
+    ///
+    /// Every TCP connection drains, TLS or not. A UDP stream whose
+    /// sessions are owed responses ([`UdpSettings::expects_responses`])
+    /// relays them; one whose sessions are owed none (unbounded or
+    /// one-way) closes. Never [`UpgradePolicy::Transfer`].
+    pub fn drain_policy(&self) -> UpgradePolicy {
         match self.protocol {
             StreamProtocol::Tcp => UpgradePolicy::Drain,
             StreamProtocol::Udp => match &self.udp {
@@ -5035,23 +5076,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_upgrade_policy_follows_the_protocol_and_the_responses_owed() {
+    fn the_drain_policy_follows_the_protocol_and_the_responses_owed() {
         let tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
-        assert_eq!(tcp.upgrade_policy(), UpgradePolicy::Drain);
+        assert_eq!(tcp.drain_policy(), UpgradePolicy::Drain);
+        assert_eq!(tcp.upgrade_policy(false), UpgradePolicy::Drain);
         let mut terminating = tcp.clone();
         terminating.tls_mode = StreamTlsMode::Terminate;
         assert!(terminating.drains_on_upgrade());
-        assert_eq!(terminating.upgrade_policy(), UpgradePolicy::Drain);
+        assert_eq!(terminating.drain_policy(), UpgradePolicy::Drain);
 
         let bounded = stream("u", "dns", StreamProtocol::Udp, 53);
         assert!(bounded.udp.as_ref().unwrap().expects_responses());
-        assert_eq!(bounded.upgrade_policy(), UpgradePolicy::RelayInFlight);
+        assert_eq!(bounded.drain_policy(), UpgradePolicy::RelayInFlight);
+        assert_eq!(bounded.upgrade_policy(false), UpgradePolicy::RelayInFlight);
         let mut unbounded = bounded.clone();
         unbounded.udp.as_mut().unwrap().unbounded_responses = true;
-        assert_eq!(unbounded.upgrade_policy(), UpgradePolicy::Close);
+        assert_eq!(unbounded.drain_policy(), UpgradePolicy::Close);
         let mut one_way = bounded.clone();
         one_way.udp.as_mut().unwrap().responses_per_request = 0;
-        assert_eq!(one_way.upgrade_policy(), UpgradePolicy::Close);
+        assert_eq!(one_way.drain_policy(), UpgradePolicy::Close);
+
+        for s in [&tcp, &terminating, &bounded, &unbounded, &one_way] {
+            assert_ne!(s.drain_policy(), UpgradePolicy::Transfer);
+        }
 
         for policy in UpgradePolicy::VARIANTS {
             assert_eq!(
@@ -5061,6 +5108,66 @@ pub(crate) mod tests {
             assert_eq!(policy.as_str().parse::<UpgradePolicy>(), Ok(*policy));
         }
         assert_eq!(UpgradePolicy::RelayInFlight.as_str(), "relay_in_flight");
+    }
+
+    #[test]
+    fn a_stream_transfers_only_when_the_node_the_stream_and_its_tls_all_allow_it() {
+        let tcp = stream("t", "ssh", StreamProtocol::Tcp, 22);
+        let udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        for eligible in [&tcp, &udp] {
+            assert!(eligible.transfer_on_upgrade, "on by default");
+            assert!(eligible.transfers_on_upgrade(true));
+            assert_eq!(eligible.upgrade_policy(true), UpgradePolicy::Transfer);
+            assert!(!eligible.transfers_on_upgrade(false), "the node switch");
+            assert_eq!(eligible.upgrade_policy(false), eligible.drain_policy());
+
+            let mut opted_out = eligible.clone();
+            opted_out.transfer_on_upgrade = false;
+            assert!(!opted_out.transfers_on_upgrade(true), "the stream setting");
+            assert_eq!(opted_out.upgrade_policy(true), eligible.drain_policy());
+        }
+
+        let mut plain = tcp.clone();
+        plain.upstream_tls = Some(StreamUpstreamTls::default());
+        for draining in [plain, terminating()] {
+            assert!(draining.drains_on_upgrade());
+            assert!(draining.transfer_on_upgrade);
+            assert!(
+                !draining.transfers_on_upgrade(true),
+                "TLS state never moves"
+            );
+            assert_eq!(draining.upgrade_policy(true), UpgradePolicy::Drain);
+        }
+        assert!(passthrough().transfers_on_upgrade(true));
+    }
+
+    #[test]
+    fn a_stream_without_transfer_on_upgrade_reads_it_on_and_a_shape_change_keeps_it() {
+        let mut json =
+            serde_json::to_value(stream("s", "smtp", StreamProtocol::Tcp, 25)).expect("serialize");
+        assert!(json
+            .as_object_mut()
+            .expect("an object")
+            .remove("transfer_on_upgrade")
+            .is_some());
+        let read: Stream = serde_json::from_value(json).expect("a 1.11.2 stream parses");
+        assert!(read.transfer_on_upgrade);
+
+        let mut s = stream("s", "edge", StreamProtocol::Tcp, 5000);
+        s.transfer_on_upgrade = false;
+        s.protocol = StreamProtocol::Udp;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert!(!s.transfer_on_upgrade);
+        let mut s = stream("u", "dns", StreamProtocol::Udp, 53);
+        s.transfer_on_upgrade = false;
+        s.validate().expect("a UDP stream accepts the setting");
+        let mut s = terminating();
+        s.transfer_on_upgrade = false;
+        s.validate()
+            .expect("accepted, without effect, on a stream that drains");
+        s.tls_mode = StreamTlsMode::Passthrough;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        assert!(!s.transfer_on_upgrade);
     }
 
     #[test]

@@ -72,6 +72,10 @@ pub mod bounds {
     pub const STREAM_LISTEN_SOCKET_CAP_MIN: u32 = 1;
     /// Highest `stream_listen_socket_cap`.
     pub const STREAM_LISTEN_SOCKET_CAP_MAX: u32 = GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
+    /// Lowest `stream_transfer_timeout_ms`.
+    pub const STREAM_TRANSFER_TIMEOUT_MS_MIN: u32 = GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MIN;
+    /// Highest `stream_transfer_timeout_ms`.
+    pub const STREAM_TRANSFER_TIMEOUT_MS_MAX: u32 = GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX;
     /// Lowest `waf_ban_threshold`; 0 disables the auto-ban.
     pub const WAF_BAN_THRESHOLD_MIN: i32 = 0;
     /// Highest `waf_ban_threshold`: the route-level
@@ -280,6 +284,11 @@ pub const SETTING_BOUNDS: &[SettingBound] = &[
         "stream_listen_socket_cap",
         STREAM_LISTEN_SOCKET_CAP_MIN as i64,
         STREAM_LISTEN_SOCKET_CAP_MAX as i64,
+    ),
+    bound(
+        "stream_transfer_timeout_ms",
+        STREAM_TRANSFER_TIMEOUT_MS_MIN as i64,
+        STREAM_TRANSFER_TIMEOUT_MS_MAX as i64,
     ),
     bound(
         "max_active_probes",

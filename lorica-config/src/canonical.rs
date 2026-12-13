@@ -151,6 +151,14 @@ fn default_stream_listen_socket_cap() -> u32 {
     GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
 }
 
+fn default_stream_transfer_on_upgrade() -> bool {
+    GlobalSettings::default().stream_transfer_on_upgrade
+}
+
+fn default_stream_transfer_timeout_ms() -> u32 {
+    GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
+}
+
 fn default_stream_access_log_retention() -> i64 {
     GlobalSettings::DEFAULT_STREAM_ACCESS_LOG_RETENTION
 }
@@ -419,6 +427,16 @@ pub struct CanonicalGlobalSettings {
     /// and defaulted on the same reasoning as `worker_drain_timeout_s`.
     #[serde(default = "default_stream_listen_socket_cap")]
     pub stream_listen_socket_cap: u32,
+    /// The node-wide live transfer switch, Story 12.16. Replicated
+    /// because whether an upgrade cuts or keeps a stream's connections
+    /// must not depend on which node serves them; defaulted on the same
+    /// reasoning as `worker_drain_timeout_s`, to the shipped value.
+    #[serde(default = "default_stream_transfer_on_upgrade")]
+    pub stream_transfer_on_upgrade: bool,
+    /// The bound on a transfer's READY (ms), Story 12.16, beside the
+    /// switch it qualifies.
+    #[serde(default = "default_stream_transfer_timeout_ms")]
+    pub stream_transfer_timeout_ms: u32,
 }
 
 impl From<&GlobalSettings> for CanonicalGlobalSettings {
@@ -465,6 +483,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             mirror_max_concurrent_global: s.mirror_max_concurrent_global,
             worker_drain_timeout_s: s.worker_drain_timeout_s,
             stream_listen_socket_cap: s.stream_listen_socket_cap,
+            stream_transfer_on_upgrade: s.stream_transfer_on_upgrade,
+            stream_transfer_timeout_ms: s.stream_transfer_timeout_ms,
         }
     }
 }
@@ -522,6 +542,8 @@ impl CanonicalGlobalSettings {
         settings.mirror_max_concurrent_global = self.mirror_max_concurrent_global;
         settings.worker_drain_timeout_s = self.worker_drain_timeout_s;
         settings.stream_listen_socket_cap = self.stream_listen_socket_cap;
+        settings.stream_transfer_on_upgrade = self.stream_transfer_on_upgrade;
+        settings.stream_transfer_timeout_ms = self.stream_transfer_timeout_ms;
         before != *self
     }
 
@@ -2190,11 +2212,17 @@ mod tests {
 
     #[test]
     fn a_blob_without_the_stream_plane_settings_decodes_to_their_defaults() {
-        const STREAM_PLANE_SETTINGS: [&str; 2] =
-            ["worker_drain_timeout_s", "stream_listen_socket_cap"];
+        const STREAM_PLANE_SETTINGS: [&str; 4] = [
+            "worker_drain_timeout_s",
+            "stream_listen_socket_cap",
+            "stream_transfer_on_upgrade",
+            "stream_transfer_timeout_ms",
+        ];
         let mut cfg = fleet_config();
         cfg.global.worker_drain_timeout_s = 120;
         cfg.global.stream_listen_socket_cap = 64;
+        cfg.global.stream_transfer_on_upgrade = false;
+        cfg.global.stream_transfer_timeout_ms = 5000;
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let mut root: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
@@ -2213,6 +2241,11 @@ mod tests {
         assert_eq!(
             decoded.global.stream_listen_socket_cap,
             GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+        );
+        assert!(decoded.global.stream_transfer_on_upgrade);
+        assert_eq!(
+            decoded.global.stream_transfer_timeout_ms,
+            GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
         );
     }
 
@@ -2438,13 +2471,17 @@ mod tests {
         let source = GlobalSettings {
             worker_drain_timeout_s: 600,
             stream_listen_socket_cap: 256,
+            stream_transfer_on_upgrade: false,
+            stream_transfer_timeout_ms: 2500,
             ..GlobalSettings::default()
         };
         let canonical = CanonicalGlobalSettings::from(&source);
         let mut target = GlobalSettings::default();
-        assert!(canonical.apply_to(&mut target), "both fields changed");
+        assert!(canonical.apply_to(&mut target), "the fields changed");
         assert_eq!(target.worker_drain_timeout_s, 600);
         assert_eq!(target.stream_listen_socket_cap, 256);
+        assert!(!target.stream_transfer_on_upgrade);
+        assert_eq!(target.stream_transfer_timeout_ms, 2500);
         assert!(
             !canonical.apply_to(&mut target),
             "a second apply is no change"
@@ -2665,14 +2702,19 @@ mod tests {
     /// pair a 1.11.x rollback reads. Story 12.15 added the `detect` read
     /// mode, the protocol matcher kinds and `Stream.silent_client_acknowledged`,
     /// inside 4 as well: the blob carries the logical mode and rules, never
-    /// the stored columns a 1.11.x rollback reads. Every 1.11.x blob is stamped 3 and refused by
+    /// the stored columns a 1.11.x rollback reads. Story 12.16 added
+    /// `Stream.transfer_on_upgrade` and the global
+    /// `stream_transfer_on_upgrade` and `stream_transfer_timeout_ms`,
+    /// inside 4 with serde defaults equal to the shipped values (on, on,
+    /// one second), so a blob shaped before them decodes to a fleet that
+    /// transfers. Every 1.11.x blob is stamped 3 and refused by
     /// version before any field is read, so the serde-default tests
     /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
     /// now pin only those defaults. Pinned by
     /// `a_blob_stamped_version_three_is_refused_by_version` and
     /// `every_1_12_0_shape_rides_format_version_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "3a162b29bc71576c7b4e64a6b748ffe4c7047bc7f524b8481eb19804ba8daed5";
+        "1e56fa5989472d8e487a9d6012a2c70418f04287070ee5f28eba69ad833cf232";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3094,7 +3136,7 @@ mod tests {
 
     /// A GUARD, not an accident: Story 12.13 takes the one version step
     /// of 1.12.0, and every 1.12.0 shape rides it. Stories 12.13 to
-    /// 12.15 add their fields inside version 4 and update
+    /// 12.16 add their fields inside version 4 and update
     /// `CANONICAL_SHAPE_DIGEST`; a second bump inside one release would
     /// tell a mixed-version fleet that two incompatible things happened
     /// when only one did. A change that moves this number must be
@@ -3142,6 +3184,11 @@ mod tests {
             crate::models::sample_detect_stream("s-detect-1", "detect-1", 4431, false),
             crate::models::sample_detect_stream("s-detect-2", "detect-2", 4432, true),
         ]);
+        // Story 12.16: one stream opted out of live transfer, and the
+        // node switch off with a bound off its default.
+        cfg.streams[0].transfer_on_upgrade = false;
+        cfg.global.stream_transfer_on_upgrade = false;
+        cfg.global.stream_transfer_timeout_ms = 2500;
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
@@ -3200,8 +3247,13 @@ mod tests {
                 .map(|kind| kind.as_str())
                 .collect();
         assert_eq!(kinds_on_the_wire, every_kind, "every matcher kind rides 4");
+        assert_eq!(peek["streams"][0]["transfer_on_upgrade"], false);
+        assert_eq!(peek["global"]["stream_transfer_on_upgrade"], false);
+        assert_eq!(peek["global"]["stream_transfer_timeout_ms"], 2500);
         let decoded = decode_canonical(&bytes).expect("a version-4 decoder accepts it");
         assert_eq!(decoded.streams, cfg.streams);
+        assert!(!decoded.global.stream_transfer_on_upgrade);
+        assert_eq!(decoded.global.stream_transfer_timeout_ms, 2500);
         assert!(decoded
             .routes
             .iter()
@@ -3809,6 +3861,8 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             mirror_max_concurrent_global: _,
             worker_drain_timeout_s: _,
             stream_listen_socket_cap: _,
+            stream_transfer_on_upgrade: _,
+            stream_transfer_timeout_ms: _,
             // Node-local by decision (module doc lists the rationale).
             management_port: _,
             log_level: _,
