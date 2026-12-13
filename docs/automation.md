@@ -845,7 +845,8 @@ gives up is creating streams from CI. What to know about the reads:
   allowlist or its acknowledgement (`no_sni_acknowledged`,
   `silent_client_acknowledged`); `allow_local_backend` lets a stream
   reach the node's own addresses, its HTTPS listener included on a TCP
-  stream sending PROXY `v2` (the [HTTPS hairpin](streams.md#the-https-hairpin));
+  stream leaving from the node's own loopback, that backend always
+  receiving a PROXY `v2` header (the [HTTPS hairpin](streams.md#the-https-hairpin));
   `transparent` and `udp.unbounded_responses` are among the others. A
   `tls_mode` of `detect` routes each client by the protocol its first
   bytes open and refuses the bytes no rule recognises. A stream log

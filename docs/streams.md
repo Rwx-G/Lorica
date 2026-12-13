@@ -620,7 +620,7 @@ One task per accepted connection, in five phases
    before a byte is read.
 2. **Pre-forwarding reads**, each bounded in bytes and time and counted
    from accept: a trusted peer's PROXY header, then on a TLS stream the
-   ClientHello. Bytes read past what a step needs are kept and replayed
+   ClientHello, or on a `detect` stream the client's first bytes. Bytes read past what a step needs are kept and replayed
    to the backend first, unchanged. On a terminating stream this phase
    ends with the TLS handshake, and the bytes it read go to the TLS
    layer, not to the backend.
@@ -869,6 +869,9 @@ It carries the client address (the one a trusted PROXY header carried,
 when one was accepted) and the address the client connected to. When
 the two are not of the same family, `v1` sends `PROXY UNKNOWN` and `v2`
 an `AF_UNSPEC` header. The header is not counted in the byte counters.
+One backend ignores the setting: the
+[HTTPS hairpin](#the-https-hairpin) always receives a `v2` header,
+while the stream's other backends follow `proxy_protocol_send`.
 
 ### PROXY protocol from a load balancer
 
@@ -1042,22 +1045,39 @@ routes see the client's real address in it (their access log, WAF, rate
 limits and bans). It is the one carve-out of rule B, and it holds only
 in this shape (`is_https_hairpin` in `lorica-config/src/listen_ports.rs`):
 
-- the stream is TCP and sends `proxy_protocol_send: v2`;
+- the stream is TCP and leaves from the node's own loopback: no
+  `source_addresses`, not `transparent`. The connection must arrive from
+  the loopback address the HTTPS listener is asked to trust, and a
+  connection to `127.0.0.1` cannot leave from a client's or another
+  interface's address;
 - the backend's host is a loopback IP literal (`127.0.0.0/8`, `::1`,
   or the IPv4-mapped form). `localhost` is not the hairpin: what a name
   resolves to is the node's business, so it stays under rule B;
 - the backend's port is the node's HTTPS listener port, and no other
   reserved port.
 
+**The hairpin backend always receives a PROXY v2 header, whatever the
+stream's `proxy_protocol_send`.** That setting keeps deciding for the
+stream's other backends: with it `off`, a stock `sshd` beside the
+hairpin on 443 receives no header, while the HTTPS listener still learns
+the client's address. No connection reaches the HTTPS port without a
+PROXY v2 header.
+
 Rule A still applies: the stream needs `allow_local_backend`, as for any
-loopback backend (`422` otherwise). Without PROXY v2 the HTTPS port is
-reserved as before (`409`, `stream_local_backend`). A `health_check_port`
-on the HTTPS port stays refused even when the backend is the hairpin,
-since probes carry no PROXY header, and a stream listening on the HTTPS
-port is still a port conflict. The hairpin works on any TCP stream, but
-it is what [protocol detection](#protocol-detection-on-a-shared-port)
-is for: a `detect` stream with a `tls` rule to the hairpin and rules for
-the other protocols that share the port.
+loopback backend (`422` otherwise). A loopback backend on the HTTPS port
+of a stream with `source_addresses` or `transparent` is no hairpin and
+stays refused (`409`, `stream_local_backend`). **Health checks** carry
+no PROXY header, so they never reach the HTTPS port: a hairpin backend
+whose checks are on is probed on its `health_check_port` or, without
+one, on its own port, and when that is the HTTPS port the backend is no
+hairpin (`409`, `stream_local_backend`). Turn the backend's checks off
+(the target is Lorica's own listener, whose health is the node's), or
+point `health_check_port` at another port rule B permits. A stream
+listening on the HTTPS port is still a port conflict. The hairpin works
+on any TCP stream, but it is what
+[protocol detection](#protocol-detection-on-a-shared-port) is for: a
+`detect` stream with a `tls` rule to the hairpin and rules for the other
+protocols that share the port.
 
 **Step by step**, on every node that binds the stream:
 
@@ -1081,10 +1101,12 @@ the other protocols that share the port.
    listener, so `optional` keeps local tools that send no header working
    as the loopback client they are.
 3. **Create the stream** on the shared port, `tls_mode: detect`,
-   `proxy_protocol_send: v2`, `allow_local_backend: true`, with a backend
-   `127.0.0.1:<HTTPS port>` serving a `tls` rule that names the HTTPS
-   hostnames (or a `no_sni` rule), and the other protocols' rules beside
-   it.
+   `allow_local_backend: true`, no `source_addresses` and `transparent`
+   off, with a backend `127.0.0.1:<HTTPS port>`, its health checks off,
+   serving a `tls` rule that names the HTTPS hostnames (or a `no_sni`
+   rule), and the other protocols' rules beside it. Leave
+   `proxy_protocol_send` `off` unless those other backends read PROXY
+   headers: the hairpin backend gets its v2 header either way.
 
 **Each node checks the trust itself**, since the PROXY settings are its
 own. At every bind pass, a stream linking a hairpin backend that this
@@ -1386,21 +1408,25 @@ of a stream (`422` for a second), and no signature is configurable.
 | Kind | What the client's first bytes must be |
 |---|---|
 | `tls`, `no_sni` | A TLS ClientHello, read by the passthrough reader (`tls::client_hello::parse`) and matched by its server name and ALPN as on a passthrough stream (`tls::matcher::select`). A ClientHello no TLS rule matches is refused. PostgreSQL 17's direct TLS (`sslnegotiation=direct`) is a ClientHello with ALPN `postgresql`, so a `tls` rule naming the server and that ALPN serves it; a client connecting by IP address sends no SNI and reaches only a `no_sni` rule. |
-| `http1` | A request line: one of the methods of `HTTP1_METHODS`, upper case as sent, followed by one space. |
+| `http1` | A request line: one of the methods of `HTTP1_METHODS`, upper case as sent, followed by one space, as the very first bytes. A method outside that set (WebDAV's `PROPFIND` or `MKCOL`, any extension method) and a request preceded by an empty line, which RFC 9112 lets a server skip, are refused `no_match`. |
 | `http2` | The whole HTTP/2 client connection preface, `HTTP2_PREFACE` (RFC 9113 section 3.4): cleartext HTTP/2 with prior knowledge. HTTP/2 over TLS is a ClientHello with ALPN `h2`, for a `tls` rule. |
 | `ssh` | `SSH_PREFIX`, the opening of the identification string a client sends (RFC 4253 section 4.2). |
-| `postgresql` | An 8-byte header, a big-endian length then a code: an SSLRequest (`POSTGRESQL_SSL_REQUEST`) or a GSSENCRequest (`POSTGRESQL_GSSENC_REQUEST`) of length `POSTGRESQL_REQUEST_LEN`, a CancelRequest (`POSTGRESQL_CANCEL_REQUEST`) of length `POSTGRESQL_CANCEL_LEN`, or a StartupMessage whose protocol major version is `POSTGRESQL_PROTOCOL_MAJOR` (any minor) and whose length is above `POSTGRESQL_REQUEST_LEN` and at most `POSTGRESQL_MAX_STARTUP_LEN`, the server's own limit. The header decides; the rest of the message is forwarded, not read. |
-| `rdp` | A TPKT header (version `TPKT_VERSION`, a zero reserved byte, a length of at least `RDP_MIN_TPKT_LEN`) whose X.224 TPDU code is a Connection Request (`X224_CONNECTION_REQUEST`). |
-| `openvpn` | A 2-byte length of at least `OPENVPN_MIN_RESET_LEN`, then the opcode byte of a client hard reset (`OPENVPN_HARD_RESET_CLIENT_V2` or `OPENVPN_HARD_RESET_CLIENT_V3`) on key id 0, which is how an OpenVPN-over-TCP client opens its session. A server's reset does not match. |
+| `postgresql` | An 8-byte header, a big-endian length then a code: an SSLRequest (`POSTGRESQL_SSL_REQUEST`) or a GSSENCRequest (`POSTGRESQL_GSSENC_REQUEST`) of length `POSTGRESQL_REQUEST_LEN`, a CancelRequest (`POSTGRESQL_CANCEL_REQUEST`) of length `POSTGRESQL_CANCEL_MIN_LEN` (protocol 3.0) to `POSTGRESQL_CANCEL_MAX_LEN` (protocol 3.2 of PostgreSQL 18, whose secret key is longer), or a StartupMessage whose protocol major version is `POSTGRESQL_PROTOCOL_MAJOR` (any minor) and whose length is above `POSTGRESQL_REQUEST_LEN` and at most `POSTGRESQL_MAX_STARTUP_LEN`, the server's own limit. The header decides; the rest of the message is forwarded, not read. |
+| `rdp` | A TPKT header (version `TPKT_VERSION`, a zero reserved byte, a length from `RDP_MIN_TPKT_LEN` to `RDP_MAX_TPKT_LEN`, the most a one-byte X.224 length indicator allows) whose X.224 length indicator is at least a Connection Request's fixed part and fits within the TPKT length, and whose TPDU code is a Connection Request (`X224_CONNECTION_REQUEST`). |
+| `openvpn` | A 2-byte length from `OPENVPN_MIN_RESET_LEN` to `OPENVPN_MAX_RESET_LEN`, below any length two printable ASCII bytes spell, so no text line reads as one, then the opcode byte of a client hard reset (`OPENVPN_HARD_RESET_CLIENT_V2` or `OPENVPN_HARD_RESET_CLIENT_V3`) on key id 0, which is how an OpenVPN-over-TCP client opens its session. A server's reset does not match. |
 | `silent_client` | No byte at all: see [The silent client](#the-silent-client). |
 
 **The signatures are disjoint, so the order of the rules never decides
 anything.** TLS opens with a handshake record, RDP with its TPKT version,
 PostgreSQL with a length whose two high bytes are zero, OpenVPN with a
-non-zero length and an opcode no other signature has third, SSH with
+length below any printable pair and an opcode no other signature has
+third (RDP's third byte, the high byte of a length at most
+`RDP_MAX_TPKT_LEN`, is never one), SSH with
 `SSH_PREFIX`, HTTP/2 with `HTTP2_PREFACE`, whose first word is no method
-of `HTTP1_METHODS`, and HTTP/1.x with one of those methods. A unit test holds every matcher's positive
-vectors against every other matcher
+of `HTTP1_METHODS`, and HTTP/1.x with one of those methods. The bounds
+that keep RDP, OpenVPN and text apart are compile-time assertions in
+`lorica-stream/src/detect.rs`, and a unit test holds every matcher's
+positive vectors against every other matcher
 (`no_vector_of_one_kind_matches_another_kind`).
 
 ### How detection reads, and how it ends
@@ -1425,10 +1451,14 @@ byte is forwarded:
      header the stream sends, if any), the access-log row's
      `detected_protocol` holds the matcher's kind word, and the rule's
      match is counted (`lorica_stream_rule_matched_total{stream_id,
-     rule}`). A TLS client also gets its SNI, ALPN and ECH in the row,
-     counts as a parsed ClientHello
+     rule}`, which on a detect stream counts TLS, detected and silent
+     matches alike). A TLS client also gets its SNI, ALPN and ECH in the
+     row, counts as a parsed ClientHello
      (`lorica_stream_clienthello_total{outcome="parsed"}`), and, without
-     SNI, on `lorica_stream_no_sni_matched_total`;
+     SNI, on `lorica_stream_no_sni_matched_total`. `parsed` is the only
+     ClientHello outcome a detect stream counts: bytes that are not a
+     valid ClientHello are judged by the other signatures and end
+     `no_match`, not `invalid_client_hello`;
    - **no rule of the stream can match any more**: `refused` with
      `no_match`, counted on `lorica_stream_refused_total`, as soon as the
      bytes read rule out every rule, with no default backend (D7). Only
@@ -1453,11 +1483,14 @@ client sends nothing until it reads the banner. A `silent_client {
 after_ms }` rule is the D7 way to serve one of them on a shared port,
 as `no_sni` is for TLS clients without SNI:
 
-- it routes a client that has sent **no byte at all** `after_ms` after
-  accept (a trusted PROXY header's time included) to its rule's backend,
-  which then speaks first; a client that sent any byte is judged by the
-  other rules. A stream without such a rule ends a silent client
-  `detection_timeout`;
+- it routes a client that has sent **no byte at all** for `after_ms` to
+  its rule's backend, which then speaks first; a client that sent any
+  byte is judged by the other rules. The wait starts when detection
+  begins reading the client's bytes, past any trusted peer's PROXY
+  header, so a balancer slow to send its header never makes a client
+  look silent; the read deadline still runs from accept and bounds the
+  wait, ending the connection `detection_timeout` if it comes first. A stream without such a rule
+  ends a silent client `detection_timeout`;
 - `after_ms` is at least `Stream::SILENT_CLIENT_AFTER_MS_MIN` and below
   the stream's read deadline (`422` otherwise), default
   `Stream::DEFAULT_SILENT_CLIENT_AFTER_MS`, so a slow TLS or PostgreSQL
@@ -1465,9 +1498,10 @@ as `no_sni` is for TLS clients without SNI:
 - its rule is served by **exactly one primary backend and no backup**
   (`422` for a second backend or a backup link). A rule with no link is
   accepted, as any rule is, and its clients end `no_healthy_backend`;
-- it is refused beside a protocol whose clients may wait before sending
-  (`StreamMatcherKind::clients_may_wait`: `ssh` and `openvpn`), whose
-  clients it would take for silent ones (`422`);
+- it is refused beside a kind whose clients may wait before sending
+  (the kinds for which `StreamMatcherKind::clients_may_wait` holds, in
+  `lorica-config/src/models/stream.rs`), whose clients it would take for
+  silent ones (`422`);
 - it needs a source allowlist (`source_allow_cidrs`) or
   `silent_client_acknowledged: true`, and the acknowledgement is refused
   without the rule;
@@ -2119,7 +2153,9 @@ one "acknowledged" otherwise when `no_sni_acknowledged` is set). A
 `transparent_capability` failure's tooltip also says what to do: grant
 the capability with the hardening guide's drop-in and restart, and a
 `hairpin_untrusted` one to trust loopback for PROXY on the HTTPS
-listener in Settings or stop sending PROXY v2 to it. The silent-client
+listener in Settings (`proxy_protocol_https` and
+`proxy_protocol_trusted_cidrs`) or unlink the hairpin backend, which
+always sends PROXY v2. The silent-client
 badge (since 1.12.0) says "allowlisted" or "acknowledged" as the
 `no_sni` one does, and a `detect` stream's mode shows as "Detect" beside
 its protocol.

@@ -298,8 +298,8 @@ backends, settings and this node's bind state, the flags an operator
 must notice named as such: unbounded UDP responses, a rule serving
 clients without SNI, a `silent_client` rule serving clients that send
 nothing and its `silent_client_acknowledged`, `allow_local_backend`
-(the node's own HTTPS listener included, for a TCP stream sending PROXY
-`v2`), `transparent`, `drains_on_upgrade`; and what a `detect` mode
+(the node's own HTTPS listener included, the HTTPS hairpin, which
+always receives a PROXY `v2` header), `transparent`, `drains_on_upgrade`; and what a `detect` mode
 means: each client routed by the protocol its first bytes open, the
 bytes no rule recognises refused) and
 `lorica_stream_status` (on a control plane the bind state on every

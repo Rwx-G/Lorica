@@ -414,7 +414,12 @@ means before enrollment, or inside a break-glass window (see
 (`proxy_protocol_trusted_cidrs` on the stream) is the exception and
 replicates with the stream: a stream is already a replicated perimeter
 object, and a control plane that can write its trust list can as well
-open its port.
+open its port. Since 1.12.0 a replicated stream may hairpin to each
+node's own HTTPS listener with a PROXY v2 header, which that backend
+always receives whatever the stream's `proxy_protocol_send`; whether the
+listener reads it is still the node's own trust list, which each node
+checks at bind and at every connect
+([streams.md](streams.md#the-https-hairpin)).
 
 Secret material is never in the blob. Certificate private keys,
 notification-channel payloads and DNS-provider credentials are carried
