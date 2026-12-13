@@ -762,10 +762,22 @@ services:
     # lorica container) and READ the published binary the entrypoint
     # copied there. Same rationale as cert-export-smoke.
     user: "0:0"
+    # Story 12.16 IV4 shapes the path between the stream clients and
+    # Lorica with `tc netem` (loss, reordering). It is applied here, on
+    # this container's own egress and only to the stream listeners'
+    # ports (test-runner/l4/transfer_lib.sh, `xfer_netem_apply`), so
+    # Lorica's container keeps its capabilities and its network
+    # untouched, and the management API calls of the smoke stay off the
+    # shaped band. Test environment only, as the L4 profile's own
+    # NET_ADMIN (docker-compose.l4.yml).
+    cap_add:
+      - NET_ADMIN
     depends_on:
       - lorica-hot-upgrade
       - ssh-backend
       - hot-upgrade-l4-backends
+      - hot-upgrade-xfer-backend
+      - hot-upgrade-dns
       - hot-upgrade-baseline
     volumes:
       # Read-write: the runner writes the test public key into the same
@@ -779,6 +791,11 @@ services:
       - LORICA_STREAM_HOST=lorica-hot-upgrade
       - SSH_BACKEND_HOST=ssh-backend
       - L4_BACKENDS_HOST=hot-upgrade-l4-backends
+      - XFER_BACKEND_HOST=hot-upgrade-xfer-backend
+      - XFER_TCP_BACKEND_PORT=7500
+      - XFER_UDP_BACKEND_PORT=5400
+      - DNS_BACKEND_HOST=hot-upgrade-dns
+      - DNS_BACKEND_LOG=/shared/dnsmasq-hot-upgrade.log
     networks:
       - e2e
 
@@ -805,6 +822,37 @@ services:
       - sh
       - -c
       - python3 /tests/l4/udp_hold.py serve --port 5300 & exec python3 /tests/l4/tcp_backend.py --name hu-range --ports 7400-7463
+    networks:
+      - e2e
+
+  # Story 12.16: the backends of the checked traffic that crosses live
+  # transfers (test-runner/l4/transfer_check.py). TCP 7500 checks every
+  # byte both ways and answers with a trailer of what it received and
+  # sent; UDP 5400 answers every request and records, per client, the
+  # source ports it arrived from, which the smoke queries directly at the
+  # end of a run (`udp-query`). One process, as PID 1 (SIGTERM ends it).
+  hot-upgrade-xfer-backend:
+    build:
+      context: ./test-runner
+    profiles: ["hot-upgrade"]
+    entrypoint: ["python3", "/tests/l4/transfer_check.py", "backends", "--tcp-listen", "0.0.0.0:7500", "--udp-listen", "0.0.0.0:5400"]
+    networks:
+      - e2e
+
+  # Story 12.16 IV2: the DNS backend a UDP stream forwards a DNS client
+  # to. It logs every query with the address and port it came from, which
+  # through the stream is Lorica's upstream socket of the client's
+  # session, to the shared volume (fixtures/dnsmasq-hot-upgrade.conf):
+  # one port per client across an upgrade means the session moved and
+  # was not re-created. Same pinned image as the rdns profile's dnsmasq;
+  # the config keeps it root instead of adding NET_ADMIN.
+  hot-upgrade-dns:
+    image: strm/dnsmasq:latest@sha256:dcf4c0aeb69ea6b9bca81314449d732ecd2ea021588d8a34d4be7c2304f89a39
+    profiles: ["hot-upgrade"]
+    volumes:
+      - ./fixtures/dnsmasq-hot-upgrade.conf:/etc/dnsmasq.conf:ro
+      - shared-hot-upgrade:/shared
+    command: ["-k", "--conf-file=/etc/dnsmasq.conf"]
     networks:
       - e2e
 
