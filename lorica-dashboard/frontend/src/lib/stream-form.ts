@@ -379,7 +379,7 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
     section: 'source',
     label: 'Allow a local backend',
     kind: 'bool',
-    help: 'Lets the stream reach a local address of the node (loopback, link-local, localhost or its own), never a reserved port.',
+    help: "Lets the stream reach a local address of the node (loopback, link-local, localhost or its own), never a reserved port but one: a TCP backend on a loopback address and the node's HTTPS port is the HTTPS hairpin, which always receives a PROXY v2 header (Send PROXY protocol decides for the other backends) and needs no source address and no transparent mode, since it leaves from the node's own loopback.",
   },
   upload_rate_bps: { section: 'limits', label: 'Upload rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
   download_rate_bps: { section: 'limits', pairsWithPrevious: true, label: 'Download rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },

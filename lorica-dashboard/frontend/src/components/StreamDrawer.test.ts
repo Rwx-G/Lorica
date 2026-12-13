@@ -212,6 +212,9 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(accept.textContent).toContain('pose as any client');
     const local = screen.getByLabelText('Allow a local backend').closest('.form-group') as HTMLElement;
     expect(local.textContent).toContain('local address');
+    // The HTTPS hairpin (Story 12.15): v2 whatever the stream sends, from the node's own loopback.
+    expect(local.textContent).toContain('always receives a PROXY v2 header');
+    expect(local.textContent).toContain('needs no source address and no transparent mode');
   });
 
   it('shows the stream badges in its header', () => {

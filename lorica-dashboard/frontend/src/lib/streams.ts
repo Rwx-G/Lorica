@@ -221,7 +221,7 @@ export const BIND_FAILURE_REMEDY: Readonly<Record<StreamBindFailureKind, string 
   transparent_capability:
     "the node's workers lack CAP_NET_RAW, which a transparent stream needs: grant it with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
   hairpin_untrusted:
-    "this node's HTTPS listener does not read PROXY headers from loopback: turn PROXY protocol on for HTTPS and trust the loopback address in Settings, Network, or stop sending PROXY v2 to it",
+    "the stream forwards to this node's HTTPS listener over loopback (the HTTPS hairpin), which always sends a PROXY v2 header, and that listener does not trust it: on this node, in Settings, Network, PROXY protocol, set HTTPS listener to required or optional and add the loopback address (127.0.0.1 or ::1) to PROXY protocol trusted peers (CIDR)",
   other: null,
 };
 

@@ -19,6 +19,14 @@ import {
 } from './streams';
 import { STREAM_BIND_FAILURE_KINDS } from './stream-vocabulary.generated';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
+import networkTabSource from '../components/settings-tabs/NetworkTab.svelte?raw';
+
+/** The text of the label a Settings control carries, read from the component the operator sees. */
+function settingsLabel(id: string): string {
+  const label = new RegExp(`<label for="${id}">([^<]+)</label>`).exec(networkTabSource);
+  if (label === null) throw new Error(`no label for ${id} in NetworkTab.svelte`);
+  return label[1];
+}
 
 /**
  * A stream that carries `kind` and nothing else, built from the field
@@ -156,6 +164,13 @@ describe('streamBadges', () => {
     const [b] = streamBadges(stream({ transparent: true }), st).filter((badge) => badge.kind === 'failed_bind');
     expect(b.help).toBe(`this node, transparent_capability, port 5432, ${BIND_FAILURE_REMEDY.transparent_capability}`);
     expect(b.help).toContain('CAP_NET_RAW');
+  });
+
+  it('names the two Settings controls an untrusted hairpin needs, as the Settings page labels them', () => {
+    const remedy = BIND_FAILURE_REMEDY.hairpin_untrusted ?? '';
+    expect(remedy).toContain(settingsLabel('proxy-protocol-https'));
+    expect(remedy).toContain(settingsLabel('proxy-protocol-cidrs'));
+    expect(remedy).toContain('always sends a PROXY v2 header');
   });
 
   it('says what every bind failure kind the API reports means, a remedy or a deliberate null', () => {
