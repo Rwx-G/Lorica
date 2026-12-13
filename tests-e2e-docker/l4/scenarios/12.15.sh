@@ -32,10 +32,6 @@ L4V_RF_HAIRPIN_PORT=7158
 L4V_HAIRPIN_PORT=443
 L4V_HTTPS_PORT=8443
 L4V_HAIRPIN_HOST=l4v-hairpin.test
-# The PROXY-reading relay in the client, in front of the SSH backend on
-# the hairpin stream (test-runner/l4/proxy_relay.py).
-L4V_RELAY_PORT=9022
-L4V_RELAY_LOG=/tmp/l4v-relay.log
 L4V_SILENT_AFTER_MS=1000
 L4V_TIMEOUT_MS=2000
 # The default read deadline, clienthello_timeout_ms unset.
@@ -332,23 +328,23 @@ l4v_hairpin_cleanup() {
 }
 
 # IV2 and AC #2: Lorica's HTTPS listener on 8443 with PROXY `optional`
-# and loopback trusted; a detect stream on 443 sends TLS naming
-# l4v-hairpin.test to 127.0.0.1:8443 over PROXY v2 (allow_local_backend
-# set, the reserved-port carve-out) and SSH to the SSH backend. The
-# stream's PROXY header reaches every backend it connects, so the SSH
-# backend sits behind proxy_relay.py, which reads the header and logs the
-# address it carried: OpenSSH reads no PROXY header. An HTTPS request
+# and loopback trusted; a detect stream on 443, its proxy_protocol_send
+# left off, sends TLS naming l4v-hairpin.test to 127.0.0.1:8443
+# (allow_local_backend set, the reserved-port carve-out; checks off on
+# the hairpin backend, whose own port is the HTTPS port) and SSH to the
+# stock OpenSSH backend. The hairpin backend receives a PROXY v2 header
+# whatever the stream's setting, the SSH backend none: an HTTPS request
 # through 443 is served by the route and logged with the client's own
-# address, none with loopback's; an SSH login through 443 succeeds and the
-# relay saw the client's address.
+# address, none with loopback's, and an SSH login through 443 succeeds,
+# which OpenSSH would refuse after a PROXY header.
 # AC #3: loopback leaves the trust list. A second hairpin stream fails
 # its bind with `hairpin_untrusted`; on the bound 443 stream the hairpin
 # backend is excluded at connect, so HTTPS requests through it end
 # `no_healthy_backend` and add no access-log row, while SSH on the same
 # port still logs in.
 scenario_12_15_iv2_https_hairpin_and_ssh_on_443() {
-    local client node_ip ssh_ip made bid cert route hairpin relay id code served trusted_rows access relayed login \
-        failed refused_code access_after nhb login_after relayed_after second
+    local client node_ip ssh_ip made bid cert route hairpin ssh id code served trusted_rows access login \
+        failed refused_code access_after nhb login_after second rows
     client=$(l4s_client_ip)
     node_ip=$(l4s_ip l4-node)
     ssh_ip=$(l4s_ip ssh-backend)
@@ -356,19 +352,17 @@ scenario_12_15_iv2_https_hairpin_and_ssh_on_443() {
     l4v_hairpin_cleanup
     l4v_ssh_key || fail "the SSH backend's client key could not be read"
     l4s_client_daemon tcp "$L4S_HTTP_PORT" python3 /tests/l4/http_loop.py serve --port "$L4S_HTTP_PORT"
-    l4s_client_daemon tcp "$L4V_RELAY_PORT" python3 /tests/l4/proxy_relay.py --port "$L4V_RELAY_PORT" \
-        --target "${ssh_ip}:22" --log "$L4V_RELAY_LOG"
     l4v_settings "{\"proxy_protocol_https\":\"optional\",\"proxy_protocol_trusted_cidrs\":[\"127.0.0.1/32\"]}" \
         || fail "the HTTPS PROXY settings (optional, 127.0.0.1/32) were refused"
     made=$(l4s_client_script "$L4V_HAIRPIN_ROUTE_SCRIPT" "$L4V_HAIRPIN_HOST" "${client}:${L4S_HTTP_PORT}" 2>&1 | tr -d '\r') \
         || fail "the HTTPS route could not be made: ${made}"
     read -r bid cert route <<< "$made"
     hairpin=$(l4s_backend "127.0.0.1:${L4V_HTTPS_PORT}" nocheck) || fail "backend: ${hairpin}"
-    relay=$(l4s_backend "${client}:${L4V_RELAY_PORT}" nocheck) || fail "backend: ${relay}"
-    trap 'l4v_hairpin_cleanup '"$cert $bid $hairpin $relay" EXIT
-    local rules="\"tls_mode\":\"detect\",\"proxy_protocol_send\":\"v2\",\"allow_local_backend\":true,\"match_rules\":[
+    ssh=$(l4s_backend "${ssh_ip}:22" nocheck) || fail "backend: ${ssh}"
+    trap 'l4v_hairpin_cleanup '"$cert $bid $hairpin $ssh" EXIT
+    local rules="\"tls_mode\":\"detect\",\"allow_local_backend\":true,\"match_rules\":[
         {\"name\":\"https\",\"matcher\":{\"kind\":\"tls\",\"server_names\":[\"${L4V_HAIRPIN_HOST}\"]},\"backend_ids\":[\"${hairpin}\"]},
-        {\"name\":\"ssh\",\"matcher\":{\"kind\":\"ssh\"},\"backend_ids\":[\"${relay}\"]}]"
+        {\"name\":\"ssh\",\"matcher\":{\"kind\":\"ssh\"},\"backend_ids\":[\"${ssh}\"]}]"
     id=$(l4s_create_stream "{\"name\":\"l4v-iv2-hairpin\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4V_HAIRPIN_PORT},${rules}}") \
         || fail "the hairpin stream on ${L4V_HAIRPIN_PORT} was refused: ${id}"
     l4s_wait_bind "$id" bound 5 >/dev/null || fail "the hairpin stream did not bind with loopback trusted: $(l4s_wait_bind "$id" bound 1 || true)"
@@ -385,9 +379,11 @@ scenario_12_15_iv2_https_hairpin_and_ssh_on_443() {
     [ "${trusted_rows%% *}" -ge 1 ] || fail "no access-log row of ${L4V_HAIRPIN_HOST} carries the client's address ${client} (client, loopback: ${trusted_rows})"
     [ "${trusted_rows##* }" = 0 ] || fail "access-log rows of ${L4V_HAIRPIN_HOST} carry loopback: the PROXY header was not read (client, loopback: ${trusted_rows})"
     login=$(l4v_ssh "$node_ip" "$L4V_HAIRPIN_PORT" || true)
-    [ "$login" = l4v-ssh-ok ] || fail "the SSH login through ${L4V_HAIRPIN_PORT} failed: ${login}"
-    relayed=$(l4_client sh -c "grep -c '^src=${client} ' ${L4V_RELAY_LOG} || true" | tr -d '\r')
-    [ "${relayed:-0}" -ge 1 ] || fail "the SSH backend's relay never saw a PROXY header carrying ${client}"
+    [ "$login" = l4v-ssh-ok ] || fail "the SSH login through ${L4V_HAIRPIN_PORT} failed (did OpenSSH get a PROXY header?): ${login}"
+    rows=$(l4v_rows "$id" 2)
+    [ "$(l4v_count_rows "$rows" '.p == "tls" and .b == "127.0.0.1:'"${L4V_HTTPS_PORT}"'"')" -ge 1 ] \
+        && [ "$(l4v_count_rows "$rows" '.p == "ssh" and .b == $b' --arg b "${ssh_ip}:22")" -ge 1 ] \
+        || fail "the 443 stream's rows do not show tls to the hairpin and ssh to ${ssh_ip}:22: ${rows}"
 
     # AC #3: the same node without loopback in its trust list.
     l4v_settings '{"proxy_protocol_https":"optional","proxy_protocol_trusted_cidrs":["192.0.2.10/32"]}' \
@@ -413,8 +409,7 @@ scenario_12_15_iv2_https_hairpin_and_ssh_on_443() {
     [ "$nhb" -ge 4 ] || fail "${nhb} connection(s) of the 443 stream ended no_healthy_backend, not the 4 refused"
     login_after=$(l4v_ssh "$node_ip" "$L4V_HAIRPIN_PORT" || true)
     [ "$login_after" = l4v-ssh-ok ] || fail "SSH through ${L4V_HAIRPIN_PORT} failed once the hairpin was untrusted: ${login_after}"
-    relayed_after=$(l4_client sh -c "grep -c '^src=${client} ' ${L4V_RELAY_LOG} || true" | tr -d '\r')
-    pass "loopback trusted: HTTPS via ${L4V_HAIRPIN_PORT} answered ${served} through 127.0.0.1:${L4V_HTTPS_PORT} over PROXY v2, access-log rows (client ${client}, loopback) ${trusted_rows}; SSH via ${L4V_HAIRPIN_PORT} ${login}, the relay saw src=${client}; loopback untrusted: second hairpin stream failed hairpin_untrusted, HTTPS via ${L4V_HAIRPIN_PORT} answered 000 and added no row (${access} then ${access_after}), ${nhb} no_healthy_backend, SSH still ${login_after} (${relayed_after} relayed logins)"
+    pass "loopback trusted: HTTPS via ${L4V_HAIRPIN_PORT} answered ${served} through 127.0.0.1:${L4V_HTTPS_PORT} with the stream's proxy_protocol_send off, access-log rows (client ${client}, loopback) ${trusted_rows}; SSH via ${L4V_HAIRPIN_PORT} to stock OpenSSH ${login}, rows tls to the hairpin and ssh to ${ssh_ip}:22; loopback untrusted: second hairpin stream failed hairpin_untrusted, HTTPS via ${L4V_HAIRPIN_PORT} answered 000 and added no row (${access} then ${access_after}), ${nhb} no_healthy_backend, SSH still ${login_after}"
 }
 
 # ---- IV3 -------------------------------------------------------------
@@ -607,20 +602,26 @@ scenario_12_15_x_http_rdp_openvpn_as_bytes() {
 # `ssh` rule, a silent_client rule with neither allowlist nor
 # acknowledgement, an acknowledgement without the rule, an `ssh` rule on
 # a passthrough stream, two `ssh` rules, an after_ms at the read
-# deadline; refused 409 `stream_local_backend`: the HTTPS hairpin
-# without PROXY v2. Accepted: the acknowledged silent client, and the
-# hairpin with PROXY v2, which this node's HTTPS listener (PROXY off) does
-# not trust, so it fails its bind `hairpin_untrusted`.
+# deadline; refused 409 `stream_local_backend`: loopback on the HTTPS
+# port from a stream with `source_addresses` or `transparent` (a hairpin
+# leaves from the node's own loopback), and from a stream whose backend
+# has checks on with no check port (probes carry no PROXY header, so a
+# backend probed on the HTTPS port is no hairpin). Accepted: the
+# acknowledged silent client, and the hairpin with its checks off, which
+# this node's HTTPS listener (PROXY off) does not trust, so it fails its
+# bind `hairpin_untrusted`.
 scenario_12_15_x_validation_refusals() {
-    local client b1 b2 loop silent_ssh unack ack_only on_passthrough twice at_deadline no_v2 \
-        ok_silent ok_hairpin failed left
+    local client node_ip b1 b2 loop probed silent_ssh unack ack_only on_passthrough twice at_deadline \
+        from_source from_transparent probed_https ok_silent ok_hairpin failed left
     client=$(l4s_client_ip)
+    node_ip=$(l4s_ip l4-node)
     trap 'l4s_cleanup_streams l4v-rf-' EXIT
     l4s_cleanup_streams l4v-rf-
     b1=$(l4s_backend "${client}:${L4S_TCP_ECHO_PORT}" nocheck) || fail "backend: ${b1}"
     b2=$(l4s_backend "${client}:${L4S_HTTP_PORT}" nocheck) || fail "backend: ${b2}"
     loop=$(l4s_backend "127.0.0.1:${L4V_HTTPS_PORT}" nocheck) || fail "backend: ${loop}"
-    trap 'l4s_cleanup_streams l4v-rf-; for b in '"$b1 $b2 $loop"'; do l4s_delete_backend "$b"; done' EXIT
+    probed=$(l4s_backend "127.0.0.1:${L4V_HTTPS_PORT}") || fail "backend: ${probed}"
+    trap 'l4s_cleanup_streams l4v-rf-; for b in '"$b1 $b2 $loop $probed"'; do l4s_delete_backend "$b"; done' EXIT
     local head="\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4V_RF_PORT},\"tls_mode\":\"detect\""
     local silent="{\"name\":\"quiet\",\"matcher\":{\"kind\":\"silent_client\"},\"backend_ids\":[\"${b1}\"]}"
     local ssh="{\"name\":\"ssh\",\"matcher\":{\"kind\":\"ssh\"},\"backend_ids\":[\"${b2}\"]}"
@@ -631,9 +632,12 @@ scenario_12_15_x_validation_refusals() {
     twice=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-twice\",${head},\"match_rules\":[${ssh},{\"name\":\"ssh-2\",\"matcher\":{\"kind\":\"ssh\"},\"backend_ids\":[\"${b1}\"]}]}")
     at_deadline=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-deadline\",${head},\"silent_client_acknowledged\":true,\"match_rules\":[{\"name\":\"quiet\",\"matcher\":{\"kind\":\"silent_client\",\"after_ms\":${L4V_DEFAULT_DEADLINE_MS}},\"backend_ids\":[\"${b1}\"]}]}")
     local hairpin_rule="{\"name\":\"https\",\"matcher\":{\"kind\":\"tls\",\"server_names\":[\"l4v-rf.test\"]},\"backend_ids\":[\"${loop}\"]}"
-    no_v2=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-no-v2\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4V_RF_HAIRPIN_PORT},\"tls_mode\":\"detect\",\"allow_local_backend\":true,\"match_rules\":[${hairpin_rule}]}")
+    local hairpin_head="\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4V_RF_HAIRPIN_PORT},\"tls_mode\":\"detect\",\"allow_local_backend\":true"
+    from_source=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-from-source\",${hairpin_head},\"source_addresses\":[\"${node_ip}\"],\"match_rules\":[${hairpin_rule}]}")
+    from_transparent=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-transparent\",${hairpin_head},\"transparent\":true,\"match_rules\":[${hairpin_rule}]}")
+    probed_https=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-probed\",${hairpin_head},\"match_rules\":[{\"name\":\"https\",\"matcher\":{\"kind\":\"tls\",\"server_names\":[\"l4v-rf.test\"]},\"backend_ids\":[\"${probed}\"]}]}")
     ok_silent=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-acknowledged\",${head},\"silent_client_acknowledged\":true,\"match_rules\":[${silent}]}")
-    ok_hairpin=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-hairpin\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${L4V_RF_HAIRPIN_PORT},\"tls_mode\":\"detect\",\"allow_local_backend\":true,\"proxy_protocol_send\":\"v2\",\"match_rules\":[${hairpin_rule}]}")
+    ok_hairpin=$(l4v_try POST /api/v1/streams "{\"name\":\"l4v-rf-hairpin\",${hairpin_head},\"match_rules\":[${hairpin_rule}]}")
     left=$(l4s_client_script 'api GET /api/v1/streams | jq -r "[.data.streams[] | select(.name | startswith(\"l4v-rf-\")) | .name] | sort | join(\",\")"' | tr -d '\r')
 
     case "$silent_ssh" in 422\ *l4v-rf-silent-ssh*"silent_client rule"*"beside the ssh rule"*) ;; *) fail "silent_client beside ssh was not refused 422 naming the stream: ${silent_ssh}" ;; esac
@@ -642,12 +646,14 @@ scenario_12_15_x_validation_refusals() {
     case "$on_passthrough" in 422\ *l4v-rf-passthrough*"ssh matcher"*"tls_mode detect"*) ;; *) fail "an ssh rule on a passthrough stream was not refused 422: ${on_passthrough}" ;; esac
     case "$twice" in 422\ *l4v-rf-twice*"both ssh rules"*) ;; *) fail "two ssh rules were not refused 422: ${twice}" ;; esac
     case "$at_deadline" in 422\ *l4v-rf-deadline*after_ms*) ;; *) fail "after_ms at the read deadline was not refused 422: ${at_deadline}" ;; esac
-    case "$no_v2" in 409\ *stream_local_backend*) ;; *) fail "the hairpin without PROXY v2 was not refused 409 stream_local_backend: ${no_v2}" ;; esac
+    case "$from_source" in 409\ *stream_local_backend*) ;; *) fail "the hairpin with source_addresses was not refused 409 stream_local_backend: ${from_source}" ;; esac
+    case "$from_transparent" in 409\ *stream_local_backend*) ;; *) fail "the transparent hairpin was not refused 409 stream_local_backend: ${from_transparent}" ;; esac
+    case "$probed_https" in 409\ *stream_local_backend*) ;; *) fail "the hairpin backend probed on the HTTPS port was not refused 409 stream_local_backend: ${probed_https}" ;; esac
     case "$ok_silent" in 2xx\ *) ;; *) fail "the acknowledged silent client was refused: ${ok_silent}" ;; esac
-    case "$ok_hairpin" in 2xx\ *) ;; *) fail "the hairpin with PROXY v2 was refused: ${ok_hairpin}" ;; esac
+    case "$ok_hairpin" in 2xx\ *) ;; *) fail "the hairpin with its checks off was refused: ${ok_hairpin}" ;; esac
     [ "$left" = "l4v-rf-acknowledged,l4v-rf-hairpin" ] || fail "the streams left after the refusals are '${left}'"
     failed=$(l4s_wait_bind "$(l4s_jq "${ok_hairpin#2xx }" -r .data.id)" failed 10) \
         || fail "the hairpin stream bound on a node whose HTTPS listener trusts no loopback: ${failed}"
     case "$failed" in *'"kind":"hairpin_untrusted"'*) ;; *) fail "the hairpin stream failed with another kind: ${failed}" ;; esac
-    pass "refused 422: silent_client beside ssh (${silent_ssh:4:160}), unacknowledged silent_client, acknowledgement without the rule, ssh on passthrough, two ssh rules, after_ms at the deadline; refused 409: hairpin without PROXY v2 (${no_v2:4:120}); accepted: acknowledged silent client, hairpin with v2, failed hairpin_untrusted on a node with HTTPS PROXY off; streams left ${left}"
+    pass "refused 422: silent_client beside ssh (${silent_ssh:4:160}), unacknowledged silent_client, acknowledgement without the rule, ssh on passthrough, two ssh rules, after_ms at the deadline; refused 409: hairpin with source_addresses (${from_source:4:120}), transparent hairpin, hairpin backend probed on the HTTPS port; accepted: acknowledged silent client, hairpin with checks off, failed hairpin_untrusted on a node with HTTPS PROXY off; streams left ${left}"
 }
