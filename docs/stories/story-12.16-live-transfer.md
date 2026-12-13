@@ -1,25 +1,138 @@
+---
+title: 'Story 12.16: Live transfer across hot upgrades'
+type: 'feature'
+created: '2026-12-13'
+status: 'in-progress'
+baseline_commit: 'fb8c3a988b26ea06c267d27828c6ef8495600279'
+route: 'dispatch'
+review_loop_iteration: 0
+context:
+  - '{project-root}/docs/stories/epic-12-context.md'
+  - '{project-root}/docs/prd/epic-12-v1.11.0.md'
+  - '{project-root}/docs/stories/story-12.15-protocol-detection.md'
+---
+
 # Story 12.16: Live Transfer Across Hot Upgrades
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Spike done
-**Priority:** P1 (Phase 2, v1.12.0)
 **Author:** Romain G.
-**Depends on:** Story 12.11 (the drain a connection falls back to, the
-UDP slot handover of its D-e), Story 12.3 (the forwarding loop and its
-quiesce point), Story 12.5 (UDP sessions).
+**Depends on:** Story 12.11 (the drain a connection falls back to, the UDP slot handover of its D-e), Story 12.3 (the forwarding loop), Story 12.5 (UDP sessions), Story 12.15 (the detection result that crosses).
+**Blocks:** Story 12.18 (throughput during a live-transfer upgrade).
 
----
+As an operator, I want an upgrade to hand my SSH connections and UDP sessions to the new binary, so that an upgrade stops being a maintenance window for them. The PRD's ACs #1 to #11 and IV1 to IV5 (`docs/prd/epic-12-v1.11.0.md`, "Story 12.16", as amended 2026-12-12) are the contract; the spike outcome kept at the end of this file is their evidence.
 
-As an operator,
-I want an upgrade to hand my SSH connections and UDP sessions to the new binary,
-so that an upgrade stops being a maintenance window for them.
+<frozen-after-approval reason="human-owned intent - do not modify unless human renegotiates">
 
-The Acceptance Criteria and Integration Verifications are the PRD's
-(`docs/prd/epic-12-v1.11.0.md`, "Story 12.16"). The 1.12.0 cycle drafts
-the rest of this story from the outcome below; nothing here is a
-decision of that cycle until it adopts it.
+## Intent
 
-## Spike outcome
+**Problem:** A hot upgrade today drains every stream connection: the old generation stops reading, closes its UDP sessions' reads, and cuts whatever outlives `worker_drain_timeout_s` with `drained_by_upgrade`. An SSH session, a database connection or a DNS/VPN session therefore breaks or reconnects at every upgrade, which no competitor avoids either.
+
+**Approach:** In workers mode, old worker slot `k` hands its eligible established TCP connections (both sockets, parked at once with the bytes its two forwarding buffers hold) and its UDP sessions (upstream socket, datagrams in hand) to new worker slot `k` over a dedicated transfer channel with `SCM_RIGHTS`, under the spike's READY / COMMIT / COMMITTED protocol, per item all-or-fallback: what does not transfer stays with the old generation and drains exactly as in 1.11.x. A switch turns the whole mechanism off.
+
+## Boundaries & Constraints
+
+**Always:**
+- Eligible: a stream for which `Stream::drains_on_upgrade()` is false (no TLS termination, no upstream TLS), workers mode, transfer switched on. Eligible TCP connection: in the forwarding phase (backend connected, `Forwarder` running). Not eligible, drain as today: PROXY-header, ClientHello or detection read, backend connect in flight, accept in flight. Eligible UDP session: open (upstream socket connected); a session still opening drains.
+- Park at once (AC #2 as amended): a connection parks by a per-connection compare-and-swap (`PARK_REQ -> PARKED` against `PARK_REQ -> DRAIN` at the deadline, one winner), deregisters its sockets from the old runtime before they leave, and carries the unwritten part of each direction's buffer (at most `FORWARD_BUFFER_SIZE` per direction). The new generation writes held bytes first, per direction, before reading anything new. No quiesce wait.
+- State that crosses (AC #3): stream id, bind generation, backend id and address, the full `ConnectionRecord` (client from an accepted PROXY header, peer, `detected_protocol`, attempts, cumulative byte and datagram counters, accepted and connected times), each direction's state (reading, closed, held bytes), the idle and total-duration deadlines and last activity as absolute `CLOCK_MONOTONIC` values, the bandwidth buckets' state, the hop count. `duration_ms` keeps meaning accepted to end.
+- Caps (AC #3, audit reading adopted): the new worker admits a transferred connection in its own caps region (stream, source and backend slot) without charging a new open to the per-source rate, before it answers READY for it; the old permit is released only after COMMITTED. An item the new side cannot admit or adopt is refused in READY and stays with the old generation, which resumes and drains it. Drained remainders keep the up-to-twice-the-caps window; threat-model residual risk #19 names the fresh per-source rate burst each upgrade grants.
+- Protocol, per old/new worker pair: the new side sends HELLO; the old side parks, sends one message per item then END with the counts; the new side adopts without forwarding and answers READY listing refused items; the old side sends COMMIT; the new side answers COMMITTED and only then forwards. No READY within `transfer_timeout`, or EOF before COMMITTED: the old side sends ABORT, resumes every parked item and drains it (the new side provably never forwarded). On ABORT the new side closes the descriptors it received, never `shutdown`s them. A bare EOF after READY is a commit on the new side (the old side sends ABORT before it ever resumes). The old side keeps its descriptors until it reads COMMITTED.
+- Channel: one `SOCK_SEQPACKET` socketpair per slot, brokered by the supervisors: the old supervisor creates them, hands one end to each old worker over `stream_ctl` (supervisor to worker, the direction that exists), and serves the other ends on a separate `upgrade/xfer.sock` (0600, in the 0700 directory), never in the `lorica-fds/2` table (a 1.11.x receiver files unknown keys as HTTP listeners). The new supervisor pulls them and hands end `k` to new worker `k`. A new generation that never pulls (1.11.x, or worker counts that differ) means no transfer: everything drains as today, with no wait. Frames are typed and length-checked against a named maximum (state plus two forwarding buffers for a connection, state plus the datagrams in hand for a session), at most two fds per frame, stop-and-wait per frame.
+- UDP (AC #5, #9, #10): the old worker stops reading a slot socket before it snapshots the sessions on it; datagrams it read but did not forward travel in the session's message (bounded by a named count and byte cap), and the new worker forwards them before it reads the slot. New worker `k` holds its slot sockets of a transferring stream unread until its transfer ends (commit, abort or timeout): this replaces Story 12.11 D-e's overlap for transferring streams. Slot sockets get an explicit `SO_RCVBUF` (named constant, the kernel clamps it to `net.core.rmem_max`; the effective size is read back and reported) and `SO_RXQ_OVFL`; overflow is counted per stream. A session refused in READY stays with the old worker; the new worker forwards that client's datagrams to it over the same channel through a bounded queue whose drops are counted, until the session ends or the old drain ends; it never opens a second backend session for that client. The upstream socket moves, so the backend sees one 4-tuple.
+- Events and accounting (AC #6): the old generation writes a `Transferred` stream log row (`StreamLogEntryKind::Transferred`) per transferred item; only the generation that ends it writes the one `Ended` row, with cumulative counters. Metrics count only what each generation forwarded. `Transferred` rows never count as ends in SLA, metrics or end-reason filters.
+- Preview and report (AC #7, #11): the preview splits each stream's `established` into eligible for transfer and draining (TLS, pending reads), says whether transfer applies, and `UpgradePolicy` gains `transfer` for an eligible stream when the switch is on. The report gains `transferred` in `StreamDrainCounts` (`#[serde(default)]`, so 1.12 reads a 1.11.2 report and 1.11.2 ignores the field) and as an `outcome` of `lorica_hot_upgrade_stream_connections_total`, plus whether transfer applied, and is served by the management API beside the preview, the CLI and the dashboard upgrade tab.
+- Rollback and mixed versions: an upgrade from 1.11.x to 1.12.0 and a hot rollback from 1.12.0 to 1.11.2 drain as today (the 1.11.x side has no transfer channel); new settings keys are ignored by 1.11.2's settings reader; no migration, no canonical format bump (format 4 gains the settings fields).
+- Never change file status flags or socket options on a socket being transferred; UDP sends on adopted sockets stay `sendmsg`/`send` syscalls.
+- The switch (AC #11, owner decision 2026-12-13: both levels). Two replicated global settings beside `worker_drain_timeout_s`: `stream_transfer_on_upgrade` (default true, the node-wide kill switch) and `stream_transfer_timeout_ms` (default 1000, 100 to 10000, the bound on READY). A per-stream `transfer_on_upgrade` (default true) lets one stream keep draining (a sensitive stream during the first upgrades with transfer, or long-lived connections that must reconnect to pick up new backends or weights). Transfer applies to a stream only when both are on and the stream is eligible; the preview and the report name which of the three decided. The per-stream field is stored in an additive column (migration 89, `NOT NULL DEFAULT 1`, which a 1.11.2 binary ignores and whose inserts keep the default), rides canonical format 4 with a serde default of true, and is accepted on any stream; on a stream that drains on upgrade it has no effect, which the API description says and the dashboard shows by hiding the toggle.
+
+**Never:**
+- No transfer of TLS-terminated or TLS-originating streams (D8), of pending reads, or in single-process mode (no handoff exists there; the docs say so).
+- No connection served by both generations or by neither; no second backend session for a client the old generation still holds.
+- No quiesce wait, no `shutdown(2)` on a received or about-to-be-resumed socket, no fds through the `lorica-fds/2` table, no new dependency.
+- No handover of a worker the supervisor restarts after it exited (AC #5 as amended: nothing remains to hand over).
+
+## I/O & Edge-Case Matrix
+
+| Scenario | Input / State | Expected Output / Behavior | Error Handling |
+|----------|--------------|---------------------------|----------------|
+| SSH across upgrade | interactive SSH through a TCP stream, upgrade 1.12 to 1.12 | session stays interactive; one `Transferred` row, one `Ended` row with cumulative bytes | N/A |
+| Held bytes | backend slow, 16 KiB unwritten per direction at park | new worker writes them first; checksums equal at both ends | N/A |
+| Half-closed | client sent FIN, backend still sending | direction states cross; connection ends normally on the new side | N/A |
+| TLS stream | terminate or upstream TLS | drains, `drained_by_upgrade`; preview counts it draining | N/A |
+| Pending read | connection in ClientHello or detection read | drains | N/A |
+| New side slow | no READY within `transfer_timeout` | ABORT; old resumes, drains; new closes without shutdown | counted as drained |
+| Item refused | new region cannot admit one connection | that item stays old and drains; others transfer | per-item |
+| New side dies after READY | EOF before COMMITTED, old saw no COMMITTED | old kills the decision: ABORT path, resume and drain | N/A |
+| Old dies after READY | new sees bare EOF | new forwards (presumed commit) | N/A |
+| DNS session | live UDP session, upgrade | same backend source port after; datagrams in hand forwarded first | overflow counted |
+| UDP refused | session refused in READY | new worker forwards its datagrams to the old worker; replies reach the client; no second backend session | queue drops counted |
+| Switch off | `stream_transfer_on_upgrade` false | every connection drains `drained_by_upgrade`, as 1.11.0; preview and report say transfer off | N/A |
+| Stream opt-out | global on, one stream `transfer_on_upgrade` false | that stream drains, the others transfer; preview names the stream setting | N/A |
+| 1.11.2 to 1.12 or back | mixed generations | drains as today, no wait | N/A |
+| Worker count differs | new generation started with another count | no transfer, drains | N/A |
+
+</frozen-after-approval>
+
+## Code Map
+
+- `lorica-config/src/models/stream.rs` -- `UpgradePolicy` (:489, gains `Transfer`), `drains_on_upgrade` (:1566, eligibility, "reserved for excluding streams from transfer"), `upgrade_policy` (:1579, gets the switch as input), the `Stream` struct (the per-stream `transfer_on_upgrade`). `lorica-config/src/store/{mod.rs (MIGRATIONS ends at 88: migration 89), streams.rs (`row_to_stream`, insert and update columns)}`.
+- `lorica-config/src/models/settings.rs`, `lorica-config/src/store/settings.rs` (key arms :132; unknown keys ignored :500, so 1.11.2 tolerates new keys), `lorica-config/src/canonical.rs` (`CanonicalGlobalSettings` :416 pattern with serde default, shape digest) -- the switch and the timeout.
+- `lorica-stream/src/tcp/forward.rs` -- `Direction` states `Reading/Classifying/Writing{filled,written}/Closed` (:61), one buffer each (:133), `poll_step` (:221), `at_quiesce_point` (:528, doc :32-38 names the park point), `run` (:556, cancel-safe, selects the close watch :581), `close()` = `shutdown(Both)` (:620): never on a parked or received socket. `FORWARD_BUFFER_SIZE` 16 KiB (`tcp/mod.rs:39`); bandwidth buckets `tcp/bandwidth.rs`.
+- `lorica-stream/src/tcp/engine.rs` -- `serve` (:383), `Live{client,conn}` (:246), `connect_and_forward` (:1077), `Connected{.., socket: Upstream, backend_slot}` (`connect.rs:232`, `Upstream::Plain` only is eligible), the copy of bytes into the record (:1200), the close sequence (:464-475). Adoption builds a `Forwarder` from received sockets and state, bypassing accept, PROXY, detection and connect.
+- `lorica-stream/src/tracker.rs` -- `ConnectionTracker` (:150, the registry of live connections, holds no sockets), `closed()` watch of `Option<StreamEndReason>` (:431): park needs its own signal beside it; `drain_all`/`close_expired` (:266) for the fallback.
+- `lorica-stream/src/handler.rs` -- `ConnectionRecord` (:162, doc says this story carries it), `StreamLogKey::of` (:382, exhaustive).
+- `lorica-stream/src/admission.rs` -- `admit_connection` (:275: `charge_open`, `admit_stream`, `admit_source`), `ended` (:493); `lorica-shmem/src/stream_caps.rs` (regions per generation :81, `StreamPermit` doc :1350 allows re-admitting before the old permit drops, `end_pending` :1436, `Drop` :1457); `caps.rs` `CapsRegistry` (:102).
+- `lorica-stream/src/udp/engine.rs` -- session table (:144, key `{bind_gen, local, client}` `session.rs:56`), session task (:407/:410), upstream socket in an `Arc` (:837-863, `SO_RCVBUF` 32 KiB :844), idle end and `DrainedByUpgrade` (:692/:801), end (:488-509); `udp/session.rs` `sendmsg` (:511); receive loop `listener.rs:266`.
+- `lorica-stream/src/runtime.rs` -- `quiesce` (:810) and `stop_binding`, upgrade quiesce semantics (:57-66), `quiesce_end_reason` (:149), `reap` (:910): the old side's resume-then-drain path.
+- `lorica-stream/src/counters.rs` and `lorica-command/src/messages.rs` (`MetricsReport`, last prost tag 27) -- new per-stream gauges/counters (eligible connections, slot overflow, forward drops), through `lorica/src/stream_report.rs` and `lorica-api/src/stream_metrics.rs`.
+- `lorica-worker/src/stream_ctl.rs` (`StreamCtlMsg`, `QuiesceReason` :171, `MAX_FDS`, `send_with`/`recv_msg` carry fds both ways), `fd_passing.rs` (`PAYLOAD_BUF_SIZE` 8192, `recv_with_rights`), `stream_sockets.rs:224` (slot socket options) -- a new `stream_ctl` message hands a worker its transfer channel end; the transfer channel itself is a new module (e.g. `lorica-worker/src/transfer.rs`).
+- `lorica/src/startup/hot_upgrade.rs` -- `run_old_side_handoff` (:831), `serve_listener_fds_blocking` (:471), key classification (:547-620, unknown keys filed as HTTP listeners by 1.11.x: why `xfer.sock` is separate), `StreamDrainCounts` (:974), `DrainReport` (:984), `write_drain_report` (:1006), `record_drain_report` (:1099). `lorica/src/startup/supervisor.rs` -- new side `pull_inherited_listeners` (:140), `adopt_inherited_udp` (:1155), `after_commit` attaches (:1593), `handshake_ready_with_old` (:1609), old side `HandoffDecision::Drain` (:1792), `receive_drain_report` (:1963). `lorica/src/startup/stream_plane/{handoff.rs (take_inherited_udp :113), handle.rs (drain_for_upgrade :336), quiesce.rs (quiesce_for_upgrade :254, UpgradeDrainReports :148)}`, `lorica/src/startup/drain.rs` (`arm_worker_drain` :264). `lorica/src/metrics.rs` (:2492-2538 outcome labels).
+- `lorica/src/stream_log.rs` (`StreamLogObserver` :167/:182) and `lorica-api/src/stream_logs.rs` (`StreamLogEntryKind` :58, `ALL` :68, filters :955-963) -- the `Transferred` kind on API, automation (`automation/read.rs:965`), MCP (`lorica-mcp/src/tools.rs:1231`).
+- `lorica-api/src/upgrade.rs` -- `UpgradePreview` (:141), `UpgradePreviewStream` (:169), `upgrade_preview` (:200, `established` :218), handler (:247), route `server.rs:1277` (SuperAdmin): add the split and a report endpoint beside it. `lorica/src/cli.rs` `--preview` (:266, render :1357). `lorica-api/src/settings.rs` (:290, :726) for the settings.
+- Dashboard -- `components/settings-tabs/BinaryUpgradeTab.svelte` (preview table, report), `GlobalConfigTab.svelte` and `lib/settings-form.ts` (the settings), `lib/api.ts`, stream log kind filter, tests beside each.
+- Tests to extend: `lorica-stream/tests/runtime.rs:1039`, `tcp_engine.rs:1330`, `udp_engine.rs:1531`, `lorica-worker/tests/stream_ctl.rs`, `hot_upgrade.rs` unit tests (:1127 on).
+- E2E -- `tests-e2e-docker/test-runner/run-hot-upgrade-smoke.sh` (stream section :406-879, `k_ok/k_fail/k_line` :456-474, rollback :881-1108 runs last), `docker-compose.yml` `lorica-hot-upgrade` (:729, `--workers 2`), `hot-upgrade-smoke` (:755), `ssh-backend` (:788), `hot-upgrade-l4-backends` (:800, `udp_hold.py`, `tcp_backend.py`), no DNS backend and no `NET_ADMIN` in this profile today; runner image has iproute2. Spike traffic code to port: `spikes/12.16-live-transfer/src/util.rs` (`ByteStream`, `Fnv`, `Verifier`), `harness.rs` clients and backends.
+- Docs -- `docs/hot-upgrade.md` (:11-13, :98-124, preview :171, report :196, rollback :281), `docs/streams.md` (:1373, :1517, :1743, :2183, :2238), `docs/security/threat-model.md:358` (#19), `docs/architecture/data-models-and-schema-changes.md`, `docs/mcp.md`, `docs/automation.md`, `COMPARISON.md`, `CHANGELOG.md`.
+
+## Tasks & Acceptance
+
+**Execution:**
+- [ ] Lot 1 (cargo, first): the two global settings (store, model, canonical with serde defaults, API, OpenAPI, validation), the per-stream `transfer_on_upgrade` (model, migration 89, store tests including a row written as 1.11.2 writes it, canonical shape digest, stream API requests and response, OpenAPI, `AUTOMATION_READ_FIELD_NAMES`), `UpgradePolicy::Transfer` and `upgrade_policy` taking the switch, `StreamLogEntryKind::Transferred` with its `ALL` lists and filters, `StreamDrainCounts.transferred` with `#[serde(default)]` and a round-trip test against a 1.11.2-shaped report, every compile fix the variants force.
+- [ ] Lot 2 (cargo, after 1): the engine in `lorica-stream`: the transfer wire format module (frames, named bounds, encode/decode unit tests including truncated and oversized frames), TCP park (CAS, deregister, held bytes, state snapshot) and adopt (admission without rate charge, `Forwarder` resumed with held bytes first), resume-and-drain on abort, close-without-shutdown for received sockets; UDP park (stop slot reads, snapshot, datagrams in hand) and adopt, held slot reads, refused-session forwarding queue, slot `SO_RCVBUF` and `SO_RXQ_OVFL`; counters. In-process tests: two runtimes in one test process over a socketpair, with byte checksums, per matrix row.
+- [ ] Lot 3 (cargo, after 2): the channel and orchestration: socketpair brokering through `stream_ctl` and `upgrade/xfer.sock`, the per-pair protocol driven from the old side's drain path before `quiesce_for_upgrade`, `transfer_timeout`, the new side's held slot sockets, drain report and metric outcome, preview split, report endpoint, CLI, fault-injection test hook (`cfg(test)` or a debug-only env read by the e2e image, never in release builds' defaults) for IV3.
+- [ ] Lot 4 (frontend + MCP + OpenAPI, after 3, parallel with 5): settings fields, the per-stream toggle in the stream form (shown for eligible streams only) and the drains-on-upgrade badge for an opted-out stream, MCP `lorica_streams` showing it, preview split and report in `BinaryUpgradeTab`, `Transferred` in the stream log filters, MCP and automation kinds, contract tests.
+- [ ] Lot 5 (docs, after 3).
+- [ ] Lot 6 (e2e, after 3): in the `hot-upgrade` profile: IV1 (interactive SSH across an upgrade), IV2 (a DNS backend and client, one backend source port), IV3 (forced transfer failure and forced UDP adoption failure through the test hook), IV4 (`NET_ADMIN` and `tc netem` loss and reordering, 50 consecutive upgrades, checksummed TCP both ways, UDP one source port per client, losses equal to counted overflow), IV5 (switch off drains `drained_by_upgrade`; a stream opted out drains while another transfers in the same upgrade); the existing hot rollback to 1.11.2 still drains; registry rows.
+
+**Acceptance Criteria:**
+- Given a TCP stream with an SSH session and a UDP stream with a DNS session, when the node hot-upgrades 1.12 to 1.12, then both continue with no reconnect, the backend sees one source port per client, and each has one `Transferred` row and, at its end, one `Ended` row with cumulative counters.
+- Given 50 consecutive upgrades under netem loss and reordering, then no TCP byte is lost, duplicated or reordered in either direction, no UDP datagram is duplicated, and every UDP datagram lost is counted as overflow.
+- Given a forced transfer failure, then the connection drains on the old generation and completes; given a forced UDP adoption failure, then the session keeps answering through the old generation with no second backend session.
+- Given one stream with `transfer_on_upgrade` false beside a transferring one, when the node upgrades, then that stream's connections drain and the other's transfer.
+- Given the switch off, or a hot rollback to 1.11.2, then every connection drains `drained_by_upgrade` and the preview and report say transfer did not apply.
+- Given every gate (`cargo test --workspace`, clippy with `CARGO_BUILD_WARNINGS=deny` and `--features lorica/otel`, frontend gates, L4 and `hot-upgrade` e2e), then all are green at the story's end.
+
+## Implementation Notes
+
+## Spec Change Log
+
+## Review Triage Log
+
+## Design Notes
+
+- Why brokered socketpairs and not two hops: no channel carries fds out of a worker today, and two hops copy every held buffer twice and add a supervisor round trip per item. The supervisors only create and hand out channel ends, in the directions that already exist; old worker `k` and new worker `k` then talk directly.
+- First upgrade to 1.12.0 drains: the old generation is 1.11.x and has no channel. Transfer applies from 1.12.0 to any later release, and the docs and the preview say so.
+- Slot `SO_RCVBUF`: Lorica runs without `CAP_NET_ADMIN`, so `SO_RCVBUFFORCE` is out; the request is a named constant, the kernel clamps it to `net.core.rmem_max`, the effective value is reported, and `docs/hot-upgrade.md` tells the operator when to raise `rmem_max` (the bound is pause times datagram rate).
+- Timers cross as absolute `CLOCK_MONOTONIC` values: both generations run in one unit, so one time namespace.
+
+## Verification
+
+**Commands:**
+- Full CI cargo gates in Docker (`scratchpad/full/gates.sh`: fmt, clippy with otel, every test line of `ci.yml`, `CARGO_BUILD_WARNINGS=deny`) -- expected: ALL GATES PASSED.
+- Frontend gates (`pnpm check`, lint, vitest) -- expected: green.
+- `tests-e2e-docker/run.sh` with the `hot-upgrade` phase (IV1 to IV5, rollback) and `--only-l4 --build` -- expected: no FAIL.
+
+## Spike outcome (evidence for the ACs as amended)
 
 **Status:** Spike done (2026-11-18), on `feat/v1.11.0` at `77212d46`.
 **Prototype:** `spikes/12.16-live-transfer/` (standalone Cargo project,
@@ -272,7 +385,7 @@ Reading the table:
   synthetic, checksummed streams, which are stricter on bytes but say
   nothing about a real client's timers.
 
-## Constraints from the Phase 1 audit (2026-11-21)
+### Constraints from the Phase 1 audit (2026-11-21)
 
 Recorded in the PRD under "Story 12.16", "Constraints recorded by the
 Phase 1 audit"; the 1.12.0 cycle starts from them with the outcome
@@ -290,7 +403,7 @@ above.
   worker, with `stream_ctl`'s stop-and-wait flow control and its bound
   on fds in flight.
 
-## Change Log
+## Story history
 
 - 2026-11-18: Spike outcome recorded (Romain G.). Status: Spike done.
 - 2026-11-21: Constraints from the Phase 1 audit recorded (A-M4 on AC
