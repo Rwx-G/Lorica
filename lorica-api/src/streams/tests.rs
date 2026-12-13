@@ -2306,6 +2306,10 @@ async fn iv4_a_stream_pointed_at_the_management_port_is_refused_at_creation() {
         }
     }
     // The same address as a backup, and in its other local spellings.
+    // The HTTPS port on a loopback literal is the hairpin, accepted from
+    // a stream leaving from the node's own loopback
+    // (`the_https_hairpin_needs_the_node_s_own_loopback_and_lifts_the_https_port_only`);
+    // `localhost` is no hairpin.
     let mut body = tcp("admin", 5000);
     body["allow_local_backend"] = json!(true);
     let primary = node.backend("192.0.2.60:5000").await;
@@ -2316,7 +2320,7 @@ async fn iv4_a_stream_pointed_at_the_management_port_is_refused_at_creation() {
     for address in [
         format!("localhost:{}", THIS_NODE.management),
         format!("[::1]:{}", THIS_NODE.management),
-        format!("127.0.0.1:{}", THIS_NODE.https),
+        format!("localhost:{}", THIS_NODE.https),
     ] {
         let backend = node.backend(&address).await;
         let mut body = tcp("admin", 5000);
@@ -3887,20 +3891,22 @@ async fn every_detection_refusal_answers_422_naming_the_stream_and_stores_nothin
 }
 
 /// The 443 hairpin (Story 12.15 AC #5 as amended): a loopback backend on
-/// the node's HTTPS port is accepted only on a TCP stream sending PROXY
-/// v2, still under `allow_local_backend`, and lifts no other reserved
-/// port.
+/// the node's HTTPS port is accepted on a TCP stream leaving from the
+/// node's own loopback whatever its PROXY setting (the engine sends that
+/// backend v2 regardless), refused `stream_local_backend` with
+/// `source_addresses` or `transparent`, still under `allow_local_backend`,
+/// and lifts no other reserved port.
 #[tokio::test]
-async fn the_https_hairpin_needs_proxy_v2_and_lifts_the_https_port_only() {
+async fn the_https_hairpin_needs_the_node_s_own_loopback_and_lifts_the_https_port_only() {
     let node = Node::standalone().await;
     let https = node
         .backend(&format!("127.0.0.1:{}", THIS_NODE.https))
         .await;
     let ssh = node.backend("192.0.2.87:22").await;
-    let hairpin = |proxy: &str| {
+    let hairpin = |name: &str, port: u16, proxy: &str| {
         let mut body = tls_stream(
-            "edge",
-            4700,
+            name,
+            port,
             "detect",
             json!([
                 tls_rule("web", &["app.example.com"], &[&https]),
@@ -3911,20 +3917,29 @@ async fn the_https_hairpin_needs_proxy_v2_and_lifts_the_https_port_only() {
         body["proxy_protocol_send"] = json!(proxy);
         body
     };
-    for proxy in ["off", "v1"] {
-        let (status, answer) = node.create(hairpin(proxy)).await;
+    for (what, source) in [
+        (
+            "source addresses",
+            json!({ "source_addresses": ["192.0.2.50"] }),
+        ),
+        ("transparent", json!({ "transparent": true })),
+    ] {
+        let (status, answer) = node
+            .create(merged(hairpin("edge", 4700, "off"), &source))
+            .await;
         let message = local_backend_conflict(status, &answer);
         for part in [
             "`edge`",
             "this node",
             &format!("127.0.0.1:{}", THIS_NODE.https),
             "https",
+            "hairpin",
         ] {
-            assert!(message.contains(part), "PROXY {proxy}, {part}: {message}");
+            assert!(message.contains(part), "{what}, {part}: {message}");
         }
     }
     // Rule A still holds: the hairpin is a local backend.
-    let mut without_flag = hairpin("v2");
+    let mut without_flag = hairpin("edge", 4700, "off");
     without_flag["allow_local_backend"] = json!(false);
     let (status, answer) = node.create(without_flag).await;
     assert!(
@@ -3942,37 +3957,41 @@ async fn the_https_hairpin_needs_proxy_v2_and_lifts_the_https_port_only() {
         "no refused create left a row"
     );
 
-    let created = node.created(hairpin("v2")).await;
-    let id = created["id"].as_str().expect("an id");
-    assert_eq!(created["proxy_protocol_send"], "v2");
+    let mut ids = Vec::new();
+    for (port, proxy) in [(4700, "off"), (4701, "v1"), (4702, "v2")] {
+        let created = node
+            .created(hairpin(&format!("edge-{proxy}"), port, proxy))
+            .await;
+        assert_eq!(created["proxy_protocol_send"], proxy);
+        ids.push(created["id"].as_str().expect("an id").to_string());
+    }
+    let id = &ids[0];
 
-    // Turning PROXY off afterwards is refused, and moves nothing.
+    // Leaving from another source afterwards is refused, and moves nothing.
     let (status, answer) = node
-        .update(id, json!({ "proxy_protocol_send": "off" }))
+        .update(id, json!({ "source_addresses": ["192.0.2.50"] }))
         .await;
     local_backend_conflict(status, &answer);
     let (_, read) = node
         .call("GET", &format!("/api/v1/streams/{id}"), None)
         .await;
-    assert_eq!(read["data"]["proxy_protocol_send"], "v2", "nothing moved");
+    assert_eq!(read["data"]["source_addresses"], json!([]), "nothing moved");
 
     // The carve-out is the HTTPS port's alone, and any TCP stream's, not
     // only a detecting one's.
     let management = node
         .backend(&format!("127.0.0.1:{}", THIS_NODE.management))
         .await;
-    let mut admin = tcp("admin", 4701);
+    let mut admin = tcp("admin", 4711);
     admin["allow_local_backend"] = json!(true);
-    admin["proxy_protocol_send"] = json!("v2");
     admin["backend_ids"] = json!([management]);
     let (status, answer) = node.create(admin).await;
     assert!(
         local_backend_conflict(status, &answer).contains("management"),
         "{answer}"
     );
-    let mut plain = tcp("plain", 4702);
+    let mut plain = tcp("plain", 4712);
     plain["allow_local_backend"] = json!(true);
-    plain["proxy_protocol_send"] = json!("v2");
     plain["backend_ids"] = json!([https]);
     node.created(plain).await;
 }

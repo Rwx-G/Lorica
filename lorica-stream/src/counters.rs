@@ -50,9 +50,12 @@
 //! `source_bind_failed`, as any other source bind.
 //!
 //! A detect stream (Story 12.15) counts each rule it routes by in the
-//! per-rule `matched`, the ClientHellos it reads as a TLS stream does,
-//! and `silent_client_matched`: clients a `silent_client` rule routed
-//! for having sent nothing.
+//! per-rule `matched`; of the ClientHello counters, a complete ClientHello
+//! it parsed (`clienthello` `parsed`), `ech_offered` and `no_sni_matched`,
+//! while bytes that are no valid ClientHello are another protocol's or a
+//! `no_match` refusal, never a `clienthello` outcome; and
+//! `silent_client_matched`: clients a `silent_client` rule routed for
+//! having sent nothing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;

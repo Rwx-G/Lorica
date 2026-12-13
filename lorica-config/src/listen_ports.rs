@@ -15,7 +15,7 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::local_address::is_local_host;
 use crate::models::{
     backend_address_host, backend_address_port, binds_here_when_enabled, Backend, NodeRole, Stream,
-    StreamProtocol, StreamProxyProtocol,
+    StreamProtocol,
 };
 
 /// The ports a node's own listeners hold. The `Option`s are listeners
@@ -338,7 +338,10 @@ impl std::fmt::Display for LocalBackendConflict {
             LocalBackendObject::Reserved { listener } => write!(
                 f,
                 "backend {backend} reaches {node} itself, and port {port} there is {} ({} \
-                 listener); a stream never forwards to a node's own listeners",
+                 listener); a stream never forwards to a node's own listeners, but for the \
+                 HTTPS hairpin: a loopback address on the HTTPS port, from a TCP stream \
+                 leaving from the node's own loopback (no source addresses, not transparent) \
+                 with allow_local_backend",
                 listener.phrase(),
                 listener.as_str()
             ),
@@ -355,16 +358,20 @@ impl std::error::Error for LocalBackendConflict {}
 
 /// Whether `backend_address` on `stream` is the HTTPS hairpin of a node
 /// whose HTTPS proxy listener holds `https_port` (Story 12.15): a TCP
-/// stream sending a PROXY v2 header, to a loopback IP literal on that
-/// port, so the HTTPS routes behind it see the client's address. The one
-/// reserved port a stream may forward to; the node's listener must also
-/// trust the loopback source, which each node checks for itself. A host
-/// name is no hairpin, `localhost` included: what it resolves to is the
-/// node's business, not the configuration's.
+/// stream leaving from the node's own loopback (no `source_addresses`,
+/// not `transparent`), to a loopback IP literal on that port. The engine
+/// sends that backend a PROXY v2 header whatever the stream's
+/// `proxy_protocol_send`, so the HTTPS routes behind it see the client's
+/// address. The one reserved port a stream may forward to; the node's
+/// listener must also trust the loopback source, which each node checks
+/// for itself, and that trust is judged for the loopback the connection
+/// leaves from, hence the source rule. A host name is no hairpin,
+/// `localhost` included: what it resolves to is the node's business, not
+/// the configuration's.
 ///
 /// ```
 /// use lorica_config::listen_ports::is_https_hairpin;
-/// use lorica_config::models::{Stream, StreamProtocol, StreamProxyProtocol};
+/// use lorica_config::models::{Stream, StreamProtocol};
 ///
 /// let mut stream = Stream::new(
 ///     "s".to_string(),
@@ -375,16 +382,20 @@ impl std::error::Error for LocalBackendConflict {}
 ///     443,
 ///     chrono::Utc::now(),
 /// );
-/// assert!(!is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
-/// stream.proxy_protocol_send = StreamProxyProtocol::V2;
 /// assert!(is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
 /// assert!(is_https_hairpin(&stream, "[::1]:8443", 8443));
 /// assert!(!is_https_hairpin(&stream, "127.0.0.1:9443", 8443));
 /// assert!(!is_https_hairpin(&stream, "localhost:8443", 8443));
+/// stream.source_addresses = vec!["192.0.2.10".parse().unwrap()];
+/// assert!(!is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
+/// stream.source_addresses.clear();
+/// stream.transparent = true;
+/// assert!(!is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
 /// ```
 pub fn is_https_hairpin(stream: &Stream, backend_address: &str, https_port: u16) -> bool {
     stream.protocol == StreamProtocol::Tcp
-        && stream.proxy_protocol_send == StreamProxyProtocol::V2
+        && stream.source_addresses.is_empty()
+        && !stream.transparent
         && backend_address_host(backend_address)
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
@@ -400,8 +411,9 @@ pub fn is_https_hairpin(stream: &Stream, backend_address: &str, https_port: u16)
 /// included. `allow_local_backend` does not lift this rule. The one
 /// exception is the HTTPS hairpin ([`is_https_hairpin`], Story 12.15):
 /// the backend's own port may be the node's HTTPS listener, and only
-/// that listener; a stream binding that port, or a check port reaching
-/// it, is still a conflict.
+/// that listener; a stream binding that port, or a probe reaching it
+/// (its check port, or its own port when checks are on with no check
+/// port), is still a conflict, since probes carry no PROXY header.
 ///
 /// The ports reached are the backend's own, or every port of the
 /// candidate's range for a portless backend, which therefore always
@@ -451,16 +463,19 @@ pub fn local_backend_conflicts(
                     ports.sort_unstable();
                 }
             }
-            // Probes carry no PROXY header, so a check port on the HTTPS
-            // listener is no hairpin even when the backend's port is.
-            let check_port = backend
-                .health_check_port
-                .filter(|_| backend.health_check_enabled);
+            // Probes carry no PROXY header, so a backend probed on the
+            // HTTPS listener is no hairpin even when its port is: probes
+            // go to the check port, else to the backend's own port.
+            let probed = backend.health_check_enabled.then(|| {
+                backend
+                    .health_check_port
+                    .or_else(|| backend_address_port(&backend.address).ok().flatten())
+            });
             let hairpin = node
                 .reserved
                 .map(|reserved| reserved.https)
                 .filter(|&https| {
-                    check_port != Some(https)
+                    probed.flatten() != Some(https)
                         && is_https_hairpin(candidate, &backend.address, https)
                 });
             for port in ports {
@@ -813,6 +828,10 @@ mod tests {
             for host in ["127.0.0.1", "[::1]", "localhost", "0.0.0.0"] {
                 let backend = sample_stream_backend("b", &format!("{host}:{port}"));
                 let mut candidate = on("c", "c", StreamProtocol::Tcp, "0.0.0.0", (5000, 5000));
+                if is_https_hairpin(&candidate, &backend.address, reserved.https) {
+                    // The one exception, held by its own test below.
+                    continue;
+                }
                 for flag in [false, true] {
                     candidate.allow_local_backend = flag;
                     let found = local_backend_conflicts(
@@ -839,9 +858,11 @@ mod tests {
     }
 
     /// Story 12.15: the HTTPS hairpin lifts the HTTPS listener only, on
-    /// a TCP stream sending PROXY v2, to a loopback literal; any other
-    /// listener, protocol, header version, host or a check port on the
-    /// listener stays refused, and a stream binding the port still loops.
+    /// a TCP stream leaving from the node's own loopback, to a loopback
+    /// literal, whatever the stream's PROXY setting (the engine sends that
+    /// backend v2 regardless); any other listener, protocol, source,
+    /// host or a probe reaching the listener stays refused, and a stream
+    /// binding the port still loops.
     #[test]
     fn the_https_hairpin_is_the_one_reserved_port_a_stream_may_reach() {
         use crate::models::StreamProxyProtocol;
@@ -850,7 +871,6 @@ mod tests {
         let reserved = distinct();
         let mut candidate = on("c", "edge", StreamProtocol::Tcp, "0.0.0.0", (443, 443));
         candidate.allow_local_backend = true;
-        candidate.proxy_protocol_send = StreamProxyProtocol::V2;
         let found = |candidate: &Stream, backend: &Backend, others: &[Stream]| {
             local_backend_conflicts(candidate, std::slice::from_ref(backend), &nodes, others)
         };
@@ -889,11 +909,32 @@ mod tests {
                 "{why}"
             );
         };
-        for version in [StreamProxyProtocol::Off, StreamProxyProtocol::V1] {
-            let mut without = candidate.clone();
-            without.proxy_protocol_send = version;
-            refused(&without, &sample_stream_backend("b", &https), "no PROXY v2");
+        for version in [
+            StreamProxyProtocol::Off,
+            StreamProxyProtocol::V1,
+            StreamProxyProtocol::V2,
+        ] {
+            let mut sending = candidate.clone();
+            sending.proxy_protocol_send = version;
+            assert!(
+                found(&sending, &sample_stream_backend("b", &https), &[]).is_empty(),
+                "{version:?}"
+            );
         }
+        let mut sourced = candidate.clone();
+        sourced.source_addresses = vec!["192.0.2.10".parse().unwrap()];
+        refused(
+            &sourced,
+            &sample_stream_backend("b", &https),
+            "source addresses",
+        );
+        let mut transparent = candidate.clone();
+        transparent.transparent = true;
+        refused(
+            &transparent,
+            &sample_stream_backend("b", &https),
+            "transparent",
+        );
         let mut udp = candidate.clone();
         udp.protocol = StreamProtocol::Udp;
         refused(&udp, &sample_stream_backend("b", &https), "UDP");
@@ -905,7 +946,15 @@ mod tests {
         probed.health_check_enabled = true;
         probed.health_check_port = Some(reserved.https);
         refused(&candidate, &probed, "a check port on the listener");
+        probed.health_check_port = None;
+        refused(&candidate, &probed, "probed on its own port, the listener");
+        probed.health_check_port = Some(9000);
+        assert!(
+            found(&candidate, &probed, &[]).is_empty(),
+            "probed on another port"
+        );
         probed.health_check_enabled = false;
+        probed.health_check_port = None;
         assert!(found(&candidate, &probed, &[]).is_empty(), "checks off");
 
         let backend = sample_stream_backend("b", &https);

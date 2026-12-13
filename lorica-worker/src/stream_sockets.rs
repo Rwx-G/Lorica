@@ -73,8 +73,8 @@ pub enum BindFailureKind {
     /// `IP_TRANSPARENT` ([`probe_transparent_capability`]): its workers
     /// could not connect from the client's address.
     TransparentCapability,
-    /// The stream forwards to this node's HTTPS listener over loopback
-    /// with PROXY v2 (the HTTPS hairpin, Story 12.15), and that listener
+    /// The stream forwards to this node's HTTPS listener over loopback,
+    /// always with PROXY v2 (the HTTPS hairpin, Story 12.15), and that listener
     /// does not trust PROXY headers from loopback on this node: its
     /// header would not be read.
     HairpinUntrusted,

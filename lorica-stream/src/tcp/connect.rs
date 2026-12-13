@@ -47,6 +47,11 @@
 //! race for the last place passes over the backend, which is neither an
 //! attempt nor reported to the breaker. No candidate left, with a cap
 //! among the reasons and no attempt made: `refused(backend_cap)`.
+//!
+//! The PROXY header is the stream's `proxy_protocol_send`, but for the
+//! HTTPS hairpin (Story 12.15), which always receives v2 so the node's
+//! HTTPS listener reads the client's address; [`Connected::hairpin`]
+//! says which one the connection's backend takes.
 
 use std::collections::HashSet;
 use std::io;
@@ -56,9 +61,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use lorica_config::listen_ports::ReservedPorts;
+use lorica_config::listen_ports::{is_https_hairpin, ReservedPorts};
 use lorica_config::models::{
-    backend_address_host, Backend, Stream, StreamEndReason, StreamRefusal, StreamUpstreamTls,
+    backend_address_host, Backend, Stream, StreamEndReason, StreamProxyProtocol, StreamRefusal,
+    StreamUpstreamTls,
 };
 use lorica_shmem::{BackendSlot, WorkerCaps};
 use lorica_tls::{ClientConfig, ClientTlsStream};
@@ -77,6 +83,8 @@ pub(crate) use crate::selection::Rotation;
 use crate::selection::{choose, is_candidate, primaries_or_backups, Eligible, LocalCheck};
 use crate::table::StreamTable;
 use crate::tls::upstream;
+
+use super::proxy_header::send_header;
 
 /// Interval between TCP keepalive probes on a backend socket, the
 /// constant HTTP's upstream keepalive uses beside its idle time (D-d).
@@ -120,6 +128,8 @@ pub(crate) struct Request<'a> {
     pub(crate) rule: Option<&'a str>,
     /// The stream's upstream TLS, when it originates TLS.
     pub(crate) upstream_tls: Option<UpstreamAttempt<'a>>,
+    /// The PROXY header the connection sends its backend.
+    pub(crate) proxy_header: ProxyHeaderTo,
     /// The region the connection is counted in, under this worker's
     /// slot: where its link caps are counted.
     pub(crate) backend_caps: Option<&'a WorkerCaps>,
@@ -133,8 +143,28 @@ pub(crate) struct UpstreamAttempt<'a> {
     pub(crate) config: Result<Arc<ClientConfig>, &'a str>,
     /// The client's SNI as matched, for `server_name = client`.
     pub(crate) client_sni: Option<&'a str>,
-    /// The PROXY header, written in plaintext before the handshake.
-    pub(crate) proxy_header: Option<&'a [u8]>,
+}
+
+/// The PROXY header of a connection from `client` to `destination`:
+/// the stream's `mode`, but always v2 to an HTTPS hairpin (Story 12.15),
+/// whatever `mode` says; encoded once the backend is known.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProxyHeaderTo {
+    pub(crate) mode: StreamProxyProtocol,
+    pub(crate) client: SocketAddr,
+    pub(crate) destination: SocketAddr,
+}
+
+impl ProxyHeaderTo {
+    /// The header the backend receives, `None` when it receives none.
+    pub(crate) fn encode(&self, hairpin: bool) -> Option<Vec<u8>> {
+        let mode = if hairpin {
+            StreamProxyProtocol::V2
+        } else {
+            self.mode
+        };
+        send_header(mode, self.client, self.destination)
+    }
 }
 
 /// The backend side of a connection: a socket, or TLS Lorica originates
@@ -207,6 +237,9 @@ pub(crate) struct Connected {
     /// The connection's place on its link's `max_active`, if the link
     /// has one; held to the end of the connection.
     pub(crate) backend_slot: Option<BackendSlot>,
+    /// Whether the backend is the HTTPS hairpin, which takes a PROXY v2
+    /// header whatever the stream sends ([`ProxyHeaderTo::encode`]).
+    pub(crate) hairpin: bool,
 }
 
 enum AttemptError {
@@ -330,6 +363,11 @@ impl Shared {
             else {
                 continue;
             };
+            // A hairpin the local check let through is a trusted one.
+            let hairpin = self
+                .reserved
+                .as_ref()
+                .is_some_and(|reserved| is_https_hairpin(stream, &backend.address, reserved.https));
             let (address, source) = match self.pick_source(request, &destinations) {
                 Some(pair) => pair,
                 None => {
@@ -354,7 +392,6 @@ impl Shared {
                     ),
                 ) {
                     (Ok(config), Ok(name)) => Some((
-                        attempt,
                         Arc::clone(config),
                         name,
                         upstream::named_by_client(
@@ -395,11 +432,16 @@ impl Shared {
                 Ok(socket) => {
                     let socket = match tls {
                         None => Upstream::Plain(socket),
-                        Some((attempt, config, name, named_by_client)) => {
+                        Some((config, name, named_by_client)) => {
                             let left = connect_timeout.saturating_sub(started.elapsed());
                             let established = tokio::time::timeout(
                                 left,
-                                originate(socket, attempt.proxy_header, config, name),
+                                originate(
+                                    socket,
+                                    request.proxy_header.encode(hairpin).as_deref(),
+                                    config,
+                                    name,
+                                ),
                             )
                             .await
                             .unwrap_or(Err(UpstreamTlsFailure::Timeout));
@@ -432,6 +474,7 @@ impl Shared {
                         socket,
                         latency: started.elapsed(),
                         backend_slot,
+                        hairpin,
                     });
                 }
                 Err(AttemptError::Local(e, bind)) => {

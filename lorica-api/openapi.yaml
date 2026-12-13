@@ -1488,11 +1488,16 @@ paths:
         `stream_local_backend`. The same holds for another stream's
         local backend that would reach a port this one takes. The one
         exception is the HTTPS hairpin (Story 12.15): a TCP stream
-        with `proxy_protocol_send` `v2` may reach a node's HTTPS listener
-        on a loopback IP address (not `localhost`), still under
-        `allow_local_backend`, so the HTTPS routes behind it see the
-        client's address; without `v2` it is refused like any other
-        reserved port. Whether that listener trusts PROXY headers from
+        leaving from the node's own loopback (no `source_addresses`, not
+        `transparent`) may reach a node's HTTPS listener on a loopback
+        IP address (not `localhost`), still under `allow_local_backend`;
+        that backend always receives a PROXY `v2` header, whatever
+        `proxy_protocol_send` says (which keeps deciding for the
+        stream's other backends), so the HTTPS routes behind it see the
+        client's address. A backend probed on that port (its
+        `health_check_port`, or its own port while checks are on with no
+        check port) is refused like any other reserved port, since
+        probes carry no PROXY header. Whether that listener trusts PROXY headers from
         loopback is node-local, so each node checks it itself, at bind
         and at connect. A TLS
         stream's PEM bundles are parsed as a route's `mtls` bundle is,
@@ -12599,7 +12604,7 @@ components:
         `CAP_NET_RAW` or `CAP_NET_ADMIN`; checked before the bind and
         again when a bound stream is edited to `transparent`, Story
         12.13), `hairpin_untrusted` (a stream forwarding to the node's
-        HTTPS listener over loopback with PROXY `v2`, on a node whose
+        HTTPS listener over loopback, always with PROXY `v2`, on a node whose
         HTTPS listener does not trust PROXY headers from loopback, so
         the header would not be read; checked before the bind, Story
         12.15), `other`.
@@ -14929,7 +14934,8 @@ components:
         (loopback, unspecified, link-local, `localhost`) would reach a
         reserved port or a stream listen port of such a node, whatever
         `allow_local_backend` says, the HTTPS hairpin of a TCP stream
-        sending PROXY `v2` to a loopback address excepted: the message
+        leaving from the node's own loopback to a loopback address
+        excepted: the message
         names the stream whose
         backend it is, the node, the backend, the port and what holds
         it. On a follower outside a break-glass window every write

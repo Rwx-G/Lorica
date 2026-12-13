@@ -124,7 +124,8 @@ pub enum StreamFamily {
     EchOffered,
     /// Handshakes whose server name differed from the routed one.
     SniMismatch,
-    /// ClientHellos a rule matched, per rule position.
+    /// Connections a rule matched, per rule position: a ClientHello, a
+    /// detected protocol or a silent client.
     RuleMatched,
     /// Open connections per backend of a stream.
     BackendActive,
@@ -272,7 +273,10 @@ impl StreamFamily {
             }
             Self::EchOffered => "ClientHellos carrying an encrypted_client_hello extension",
             Self::SniMismatch => "Handshakes whose server name differed from the one routed by",
-            Self::RuleMatched => "ClientHellos a stream rule matched, per rule position",
+            Self::RuleMatched => {
+                "Connections a stream rule matched (a ClientHello, a detected protocol or a \
+                 silent client), per rule position"
+            }
             Self::BackendActive => "Open connections per backend of a stream",
             Self::BackendConnects => "Connections established per backend of a stream",
             Self::BackendBytes => "Bytes forwarded per backend of a stream, per direction",

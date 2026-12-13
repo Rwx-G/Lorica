@@ -25,12 +25,14 @@
 //!   read by [`crate::tls::client_hello::parse`] exactly as a
 //!   passthrough stream reads it; the rule is then the one
 //!   [`crate::tls::matcher::select`] picks by server name and ALPN.
-//! - RDP opens with a TPKT header, `0x03 0x00`.
+//! - RDP opens with a TPKT header, `0x03 0x00`, whose length is at most
+//!   [`RDP_MAX_TPKT_LEN`], so its third byte is `0x00` or `0x01`.
 //! - PostgreSQL opens with a big-endian int32 length whose two high bytes
 //!   are zero ([`POSTGRESQL_MAX_STARTUP_LEN`] is below 2^16).
-//! - OpenVPN opens with a 2-byte length of at least
-//!   [`OPENVPN_MIN_RESET_LEN`], so never two zero bytes, then an opcode
-//!   byte that no other signature has third.
+//! - OpenVPN opens with a 2-byte length from [`OPENVPN_MIN_RESET_LEN`] to
+//!   [`OPENVPN_MAX_RESET_LEN`], so never two zero bytes nor two printable
+//!   ASCII bytes, then an opcode byte that no other signature has third
+//!   (RDP's third byte is its length's high byte, too small to be one).
 //! - SSH opens with `S`, HTTP/2 with `PRI *` (no RFC 9110 method is
 //!   `PRI`), HTTP/1.x with a method of [`HTTP1_METHODS`].
 //!
@@ -75,9 +77,15 @@ pub const POSTGRESQL_CANCEL_REQUEST: u32 = 80_877_102;
 /// and its code.
 pub const POSTGRESQL_REQUEST_LEN: u32 = 8;
 
-/// The length of a PostgreSQL CancelRequest: length, code, process id
-/// and secret key.
-pub const POSTGRESQL_CANCEL_LEN: u32 = 16;
+/// The shortest PostgreSQL CancelRequest: length, code, process id and
+/// the 4-byte secret key of protocol 3.0.
+pub const POSTGRESQL_CANCEL_MIN_LEN: u32 = 16;
+
+/// The longest PostgreSQL CancelRequest: protocol 3.2 (PostgreSQL 18)
+/// carries a secret key of up to 256 bytes (PostgreSQL protocol,
+/// "Message Formats", BackendKeyData and CancelRequest) after the 12
+/// bytes of length, code and process id.
+pub const POSTGRESQL_CANCEL_MAX_LEN: u32 = 12 + 256;
 
 /// The major protocol version of a StartupMessage the `postgresql`
 /// matcher recognises, the high 16 bits of its version code.
@@ -90,10 +98,28 @@ pub const POSTGRESQL_MAX_STARTUP_LEN: u32 = 10_000;
 /// The TPKT version byte (ITU-T T.123 section 8).
 pub const TPKT_VERSION: u8 = 3;
 
+/// The 4-byte TPKT header (ITU-T T.123 section 8): version, reserved,
+/// and the big-endian length of the whole packet.
+const TPKT_HEADER_LEN: u16 = 4;
+
+/// The shortest X.224 Connection Request TPDU length indicator: the
+/// fixed part past the indicator byte itself, code, DST-REF, SRC-REF
+/// and class (ITU-T X.224 section 13.3.1).
+const X224_CR_MIN_LI: u8 = 6;
+
+/// The largest X.224 length indicator, which is one byte and keeps 255
+/// for an extension no RDP client sends (ITU-T X.224 section 13.2.1).
+const X224_MAX_LI: u8 = 254;
+
 /// The shortest TPKT packet carrying an X.224 Connection Request: the
-/// 4-byte TPKT header and the 7-byte fixed part of the CR TPDU (ITU-T
-/// X.224 section 13.3).
-pub const RDP_MIN_TPKT_LEN: u16 = 11;
+/// TPKT header, the length indicator byte and the CR's fixed part.
+pub const RDP_MIN_TPKT_LEN: u16 = TPKT_HEADER_LEN + 1 + X224_CR_MIN_LI as u16;
+
+/// The longest TPKT packet carrying an X.224 Connection Request: RDP
+/// sends the whole request (cookie or routing token, negotiation request,
+/// correlation info) inside the TPDU's header (MS-RDPBCGR 2.2.1.1), whose
+/// length indicator is one byte.
+pub const RDP_MAX_TPKT_LEN: u16 = TPKT_HEADER_LEN + 1 + X224_MAX_LI as u16;
 
 /// The X.224 Connection Request TPDU code with a credit of 0, as RDP
 /// sends it (ITU-T X.224 section 13.3.1, MS-RDPBCGR 2.2.1.1).
@@ -115,8 +141,31 @@ const OPENVPN_OPCODE_SHIFT: u8 = 3;
 /// array's length byte and the 4-byte packet id.
 pub const OPENVPN_MIN_RESET_LEN: u16 = 14;
 
+/// The longest hard reset accepted. A client's reset carries no TLS
+/// record: past the fields of [`OPENVPN_MIN_RESET_LEN`] it holds at most
+/// a `tls-auth` or `tls-crypt` wrap (an HMAC of up to 64 bytes, a packet
+/// id and a timestamp), early-negotiation TLVs and, for
+/// `P_CONTROL_HARD_RESET_CLIENT_V3`, the wrapped client key of
+/// `tls-crypt-v2`, at most `TLS_CRYPT_V2_MAX_WKC_LEN` (1024 bytes,
+/// OpenVPN's `tls_crypt.h`). Twice that bounds them all, and stays below
+/// the smallest length two printable ASCII bytes spell, so no text line
+/// reads as a reset.
+pub const OPENVPN_MAX_RESET_LEN: u16 = 2048;
+
+/// The smallest big-endian `u16` two printable ASCII bytes (from `0x20`)
+/// spell.
+const PRINTABLE_PAIR_MIN: u16 = 0x2020;
+
 // The PostgreSQL signature reads a length whose two high bytes are zero.
 const _: () = assert!(POSTGRESQL_MAX_STARTUP_LEN < 1 << 16);
+// No text opens an OpenVPN reset.
+const _: () = assert!(OPENVPN_MAX_RESET_LEN < PRINTABLE_PAIR_MIN);
+// RDP's third byte, its length's high byte, is never an OpenVPN opcode
+// byte (the lowest is V2's, key id 0), and OpenVPN's first byte, its
+// length's high byte, never RDP's TPKT version: the two are disjoint.
+const _: () =
+    assert!(RDP_MAX_TPKT_LEN >> 8 < (OPENVPN_HARD_RESET_CLIENT_V2 << OPENVPN_OPCODE_SHIFT) as u16);
+const _: () = assert!(OPENVPN_HARD_RESET_CLIENT_V2 < OPENVPN_HARD_RESET_CLIENT_V3);
 
 /// A signature's answer on the bytes read so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,12 +293,15 @@ fn prefix(opening: &[u8], bytes: &[u8]) -> Signature {
 
 fn http1(bytes: &[u8]) -> Signature {
     let mut need_more = false;
-    for method in HTTP1_METHODS {
-        let opening = [method.as_bytes(), b" "].concat();
-        match prefix(&opening, bytes) {
-            Signature::Match => return Signature::Match,
-            Signature::NeedMore => need_more = true,
-            Signature::NoMatch => {}
+    for method in HTTP1_METHODS.iter().map(|method| method.as_bytes()) {
+        let (head, rest) = bytes.split_at(bytes.len().min(method.len()));
+        if !method.starts_with(head) {
+            continue;
+        }
+        match rest.first() {
+            Some(b' ') => return Signature::Match,
+            Some(_) => {}
+            None => need_more = true,
         }
     }
     if need_more {
@@ -276,7 +328,9 @@ fn postgresql(bytes: &[u8]) -> Signature {
     let code = be32(&bytes[4..8]);
     let fits = match code {
         POSTGRESQL_SSL_REQUEST | POSTGRESQL_GSSENC_REQUEST => length == POSTGRESQL_REQUEST_LEN,
-        POSTGRESQL_CANCEL_REQUEST => length == POSTGRESQL_CANCEL_LEN,
+        POSTGRESQL_CANCEL_REQUEST => {
+            (POSTGRESQL_CANCEL_MIN_LEN..=POSTGRESQL_CANCEL_MAX_LEN).contains(&length)
+        }
         version => {
             version >> 16 == POSTGRESQL_PROTOCOL_MAJOR
                 && length > POSTGRESQL_REQUEST_LEN
@@ -294,10 +348,29 @@ fn rdp(bytes: &[u8]) -> Signature {
     if bytes.first().is_some_and(|&b| b != TPKT_VERSION) || bytes.get(1).is_some_and(|&b| b != 0) {
         return Signature::NoMatch;
     }
-    if bytes.len() >= 4 && u16::from_be_bytes([bytes[2], bytes[3]]) < RDP_MIN_TPKT_LEN {
+    // Refused as soon as the length's high byte says it is too long.
+    if bytes
+        .get(2)
+        .is_some_and(|&high| u16::from(high) > RDP_MAX_TPKT_LEN >> 8)
+    {
         return Signature::NoMatch;
     }
-    // Byte 4 is the X.224 length indicator, byte 5 the TPDU code.
+    if bytes.len() < 4 {
+        return Signature::NeedMore;
+    }
+    let length = u16::from_be_bytes([bytes[2], bytes[3]]);
+    if !(RDP_MIN_TPKT_LEN..=RDP_MAX_TPKT_LEN).contains(&length) {
+        return Signature::NoMatch;
+    }
+    // Byte 4 is the X.224 length indicator, which must fit the packet,
+    // byte 5 the TPDU code.
+    match bytes.get(4) {
+        None => return Signature::NeedMore,
+        Some(&li) if li < X224_CR_MIN_LI || TPKT_HEADER_LEN + 1 + u16::from(li) > length => {
+            return Signature::NoMatch
+        }
+        Some(_) => {}
+    }
     match bytes.get(5) {
         None => Signature::NeedMore,
         Some(&X224_CONNECTION_REQUEST) => Signature::Match,
@@ -306,7 +379,17 @@ fn rdp(bytes: &[u8]) -> Signature {
 }
 
 fn openvpn(bytes: &[u8]) -> Signature {
-    if bytes.len() >= 2 && u16::from_be_bytes([bytes[0], bytes[1]]) < OPENVPN_MIN_RESET_LEN {
+    // Refused as soon as the length's high byte says it is too long.
+    if bytes
+        .first()
+        .is_some_and(|&high| u16::from(high) > OPENVPN_MAX_RESET_LEN >> 8)
+    {
+        return Signature::NoMatch;
+    }
+    if bytes.len() >= 2
+        && !(OPENVPN_MIN_RESET_LEN..=OPENVPN_MAX_RESET_LEN)
+            .contains(&u16::from_be_bytes([bytes[0], bytes[1]]))
+    {
         return Signature::NoMatch;
     }
     // A client's hard reset opens its session, on key id 0.
@@ -327,25 +410,9 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// Every matcher kind, read from the model rather than retyped: this
-    /// crate has no `strum` to reach `StreamMatcherKind::VARIANTS`, so the
-    /// words come from serde's refusal of an unknown one, which lists
-    /// every variant the enum declares, and each parses back to its kind.
+    /// Every matcher kind, from the model's own list.
     fn kinds() -> impl Iterator<Item = StreamMatcherKind> {
-        let refusal = serde_json::from_str::<StreamMatcherKind>("\"\"")
-            .expect_err("no kind is spelled empty")
-            .to_string();
-        let (_, listed) = refusal
-            .split_once("expected one of")
-            .expect("serde lists the variants");
-        let kinds: Vec<StreamMatcherKind> = listed
-            .split('`')
-            .skip(1)
-            .step_by(2)
-            .map(|word| word.parse().expect("a listed word is a kind"))
-            .collect();
-        assert!(kinds.len() > 1, "{refusal}");
-        kinds.into_iter()
+        StreamMatcherKind::all().iter().copied()
     }
 
     /// The first flight of a rustls client naming `server` (an IP literal
@@ -421,8 +488,11 @@ mod tests {
                 hex("00000008 04d2162f"),
                 // GSSENCRequest: Int32(8) Int32(80877104).
                 hex("00000008 04d21630"),
-                // CancelRequest: Int32(16) Int32(80877102) pid key.
+                // CancelRequest: Int32(16) Int32(80877102) pid key, the
+                // 4-byte key of protocol 3.0.
                 hex("00000010 04d2162e 00001f40 0badc0de"),
+                // Protocol 3.2 (PostgreSQL 18): a 256-byte key.
+                [hex("0000010c 04d2162e 00001f40"), vec![0x5a; 256]].concat(),
                 startup_message(),
             ],
             // TPKT (T.123) of 19 bytes, X.224 CR (LI 14, code 0xE0,
@@ -435,6 +505,15 @@ mod tests {
                 hex("000e 38 0102030405060708 00 00000000"),
                 // P_CONTROL_HARD_RESET_CLIENT_V3 (0x50), with a payload.
                 [hex("0040 50 0102030405060708 00 00000000"), vec![0x5a; 50]].concat(),
+                // Length 0x0300 with a session id whose second and third
+                // bytes read, as RDP, as an X.224 length indicator and a
+                // Connection Request code: the overlap of the two
+                // signatures before RDP's length was bounded.
+                [
+                    hex("0300 38 010ee00405060708 00 00000000"),
+                    vec![0x5a; 0x0300 - 14],
+                ]
+                .concat(),
             ],
             StreamMatcherKind::SilentClient => vec![Vec::new()],
         }
@@ -489,26 +568,55 @@ mod tests {
         }
     }
 
+    /// Bytes no kind matches: text lines and server banners (a text line
+    /// whose third byte is `8` or `P`, an OpenVPN opcode byte, included),
+    /// and each binary signature just past one of its bounds.
     #[test]
     fn bytes_no_protocol_opens_with_match_no_kind() {
-        let refused: Vec<Vec<u8>> = vec![
+        let text: Vec<&[u8]> = vec![
+            b"hello\r\n",
+            b"220 mail.example.com ESMTP\r\n",
+            b"+OK POP3 server ready\r\n",
+            b"* OK IMAP4rev1 ready\r\n",
+            b"RFB 003.008\n",
+            b"EHLO client.example.com\r\n",
+            b"UPPER CASE LINE\r\n",
+            b"ab8 third byte eight\r\n",
+            b"\r\nGET / HTTP/1.1\r\n",
+            b"PRI * HTTP/1.1\r\n",
+            b"GET\t/ HTTP/1.1\r\n",
+            b"get / HTTP/1.1\r\n",
+            b"SSH2.0\r\n",
+        ];
+        let mut refused: Vec<Vec<u8>> = text.into_iter().map(<[u8]>::to_vec).collect();
+        refused.extend([
             b"\xde\xad\xbe\xef garbage".to_vec(),
             vec![0xff; 64],
-            b"hello\r\n".to_vec(),
-            b"PRI * HTTP/1.1\r\n".to_vec(),
-            b"GET\t/ HTTP/1.1\r\n".to_vec(),
-            b"get / HTTP/1.1\r\n".to_vec(),
-            b"SSH2.0\r\n".to_vec(),
             // A PostgreSQL protocol 2 startup and an oversized one.
             [hex("00000010 00020000"), vec![0; 8]].concat(),
             hex("00002711 00030000"),
+            // CancelRequests of 15 and 269 bytes, around its bounds.
+            [hex("0000000f 04d2162e 00001f40"), vec![0x5a; 3]].concat(),
+            [hex("0000010d 04d2162e 00001f40"), vec![0x5a; 257]].concat(),
             // A TPKT carrying an X.224 Connection Confirm (0xD0).
             hex("03000013 0ed000000000 00"),
-            // An OpenVPN server's reset (opcode 8) and a client reset on
-            // key id 1.
+            // A Connection Request in a TPKT one byte too long, and with
+            // length indicators past the packet or below the fixed part.
+            [hex("03000104 ffe000000000 00"), vec![0; 249]].concat(),
+            hex("03000013 0fe000000000 00 0100080003000000"),
+            hex("03000013 05e000000000 00 0100080003000000"),
+            // An OpenVPN server's reset (opcode 8), a client reset on
+            // key id 1, and client resets one byte and one high byte too
+            // long.
             hex("000e 40 0102030405060708 00 00000000"),
             hex("000e 39 0102030405060708 00 00000000"),
-        ];
+            [
+                hex("0801 38 0102030405060708 00 00000000"),
+                vec![0; 0x0801 - 14],
+            ]
+            .concat(),
+            hex("0900 38 0102030405060708 00 00000000"),
+        ]);
         for bytes in &refused {
             for kind in kinds() {
                 assert_eq!(

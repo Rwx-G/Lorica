@@ -1450,8 +1450,9 @@ paths:
         each behind a source allowlist or its acknowledgement
         (`no_sni_acknowledged`, `silent_client_acknowledged`);
         `allow_local_backend` lets a stream reach the node's own
-        addresses, its HTTPS listener included on a TCP stream sending
-        PROXY `v2` (the hairpin); `transparent` and
+        addresses, its HTTPS listener included on a TCP stream leaving
+        from the node's own loopback, which is always sent a PROXY `v2`
+        header (the hairpin); `transparent` and
         `udp.unbounded_responses` are the others. A `tls_mode` of
         `detect` routes each client by the protocol its first bytes
         open and refuses bytes no rule recognises.

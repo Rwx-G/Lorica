@@ -1194,8 +1194,9 @@ pub const READS: &[ToolSpec] = &[
                   name no server, a match rule of kind `silent_client` admits clients that \
                   send nothing (acknowledged by `silent_client_acknowledged` when no source \
                   allowlist fences the stream), `allow_local_backend` lets the stream forward \
-                  to this node's own addresses (on a TCP stream sending PROXY `v2`, its HTTPS \
-                  listener included), `transparent` connects a TCP stream to its backends \
+                  to this node's own addresses (on a TCP stream leaving from the node's own \
+                  loopback, its HTTPS listener included, always sent a PROXY `v2` header), \
+                  `transparent` connects a TCP stream to its backends \
                   from the client's own address, and `drains_on_upgrade` says a hot upgrade \
                   drains its connections. A `tls_mode` of `detect` routes each client by the \
                   protocol its first bytes open, and refuses the bytes no rule recognises. \

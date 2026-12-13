@@ -567,6 +567,12 @@ pub enum StreamMatcherKind {
 }
 
 impl StreamMatcherKind {
+    /// Every kind, in declaration order: strum's `VARIANTS`, for a crate
+    /// that does not depend on strum.
+    pub fn all() -> &'static [StreamMatcherKind] {
+        Self::VARIANTS
+    }
+
     /// The `kind` word of the API, the logs and `detected_protocol`.
     pub fn as_str(&self) -> &'static str {
         self.into()
@@ -656,7 +662,8 @@ pub enum StreamMatcher {
     /// An OpenVPN-over-TCP client's hard reset, opcode
     /// `P_CONTROL_HARD_RESET_CLIENT_V2` or `_V3`.
     Openvpn {},
-    /// A client that has sent no byte `after_ms` after accept (D7): for
+    /// A client that has sent no byte `after_ms` after accept, or after
+    /// a trusted peer's PROXY header when the stream reads one (D7): for
     /// server-first protocols, explicit, acknowledged or behind a source
     /// allowlist, counted, and pointed at one primary backend.
     SilentClient {

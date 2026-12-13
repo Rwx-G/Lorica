@@ -15,8 +15,8 @@
 //! `localhost`) may not reach a reserved port or a stream listen port of
 //! such a node, `allow_local_backend` or not: refused `409` too
 //! ([`STREAM_LOCAL_BACKEND_CODE`]). The one exception is the HTTPS
-//! hairpin of Story 12.15: a TCP stream sending PROXY v2 may reach the
-//! node's HTTPS listener on a loopback address
+//! hairpin of Story 12.15: a TCP stream leaving from the node's own
+//! loopback may reach the node's HTTPS listener on a loopback address
 //! (`lorica_config::listen_ports::is_https_hairpin`), still under
 //! `allow_local_backend`. A create or an update is then
 //! checked against the fd budget of each node that would bind it
@@ -214,11 +214,13 @@ pub struct StreamResponse {
     /// per rule.
     pub backend_ids: Vec<String>,
     /// IDs of the backup backends, sorted: candidates only when no
-    /// primary is (Story 12.3 D-f); empty on a TLS stream.
+    /// primary is (Story 12.3 D-f); empty on a stream that routes by
+    /// rules.
     pub backup_backend_ids: Vec<String>,
     /// The cap of each link in `backend_ids` and `backup_backend_ids`
     /// that has one (`StreamBackend.max_active`), by backend id; a link
-    /// absent from it is uncapped. Empty on a TLS stream.
+    /// absent from it is uncapped. Empty on a stream that routes by
+    /// rules.
     pub backend_max_active: BTreeMap<String, u32>,
     /// RFC 3339 creation timestamp.
     pub created_at: String,

@@ -28,8 +28,9 @@
 //!
 //! The one reserved port rule B lets through is the HTTPS listener's, for
 //! the HTTPS hairpin of Story 12.15 ([`HttpsHairpin`]): a TCP stream
-//! sending PROXY v2 to a loopback literal on that port, so HTTPS routes
-//! see the client's address. The listener must then trust the loopback
+//! leaving from the node's own loopback to a loopback literal on that
+//! port, which always receives PROXY v2, so HTTPS routes see the
+//! client's address. The listener must then trust the loopback
 //! source the connection arrives from ([`hairpin_source`]), which each
 //! node reads from its own PROXY settings: untrusted, the destination is
 //! refused, so no PROXY header reaches a listener that would not read it.

@@ -1398,10 +1398,10 @@ mod tests {
         }
     }
 
-    /// A TCP stream on `port` sending PROXY v2, linked to `backend`.
+    /// A TCP stream on `port` that may reach loopback, sending no PROXY
+    /// header of its own: its hairpin backend receives v2 regardless.
     fn hairpin_stream(id: &str, port: u16) -> Stream {
         let mut s = tcp(id, port);
-        s.proxy_protocol_send = lorica_config::models::StreamProxyProtocol::V2;
         s.allow_local_backend = true;
         s
     }
@@ -1462,15 +1462,17 @@ mod tests {
         ));
         assert!(both.is_empty(), "{both:?}");
 
-        // No PROXY v2, no hairpin: rule B refuses it elsewhere.
-        let mut plain = streams.clone();
-        plain[0].proxy_protocol_send = lorica_config::models::StreamProxyProtocol::Off;
+        // Leaving from another source, no hairpin: rule B refuses it
+        // elsewhere.
+        let mut sourced = streams.clone();
+        sourced[0].source_addresses = vec!["192.0.2.10".parse().unwrap()];
+        sourced[1].transparent = true;
         let gate = ProxyProtocolGate::new();
         assert!(
-            !untrusted_hairpins(&plain, &links, &backends, https, |source| {
+            untrusted_hairpins(&sourced, &links, &backends, https, |source| {
                 gate.trusts(HttpListener::Https, &SocketAddr::new(source, 0))
             })
-            .contains_key("h1")
+            .is_empty()
         );
     }
 

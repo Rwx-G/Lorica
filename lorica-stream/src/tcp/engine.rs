@@ -33,7 +33,8 @@
 //!    ends.
 //! 3. **Connect** ([`super::connect`]) over the matched rule's links,
 //!    then the PROXY header to the backend in plaintext, before anything
-//!    else on the socket; with upstream TLS the header and the handshake
+//!    else on the socket (v2 to the HTTPS hairpin whatever the stream
+//!    sends, Story 12.15); with upstream TLS the header and the handshake
 //!    are part of the attempt.
 //! 4. **Forward** ([`super::forward`]).
 //! 5. **End**: the end reason; the record to the observer, or, for a
@@ -93,9 +94,9 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tracing::debug;
 
-use super::connect::{Connected, Request, Rotation, Shared, UpstreamAttempt};
+use super::connect::{Connected, ProxyHeaderTo, Request, Rotation, Shared, UpstreamAttempt};
 use super::forward::{close, Forwarder};
-use super::proxy_header::{read_trusted, send_header, HeaderRead, TrustedPeers};
+use super::proxy_header::{read_trusted, HeaderRead, TrustedPeers};
 use crate::admission::{AdmissionControl, Admitted};
 use crate::counters::{
     ClientHelloOutcome, HandshakeOutcome, ProxyHeaderOutcome, StreamCounters, StreamStats,
@@ -930,8 +931,8 @@ impl Inner {
     /// Phase 2 past the PROXY read on a detect stream (Story 12.15): the
     /// client's first bytes, `leftover` first, read into the
     /// [`CLIENTHELLO_BUFFER`] until [`detect::decide`] routes them or
-    /// refuses them, or, for a client still silent when its stream's
-    /// `silent_client` rule fires, that rule. Everything ends by
+    /// refuses them, or, for a client still silent `after_ms` past the
+    /// PROXY read, its stream's `silent_client` rule. Everything ends by
     /// `deadline`, else `detection_timeout`. `classify`: an untrusted
     /// peer of a stream that accepts PROXY headers opening with a PROXY
     /// signature is refused as such, as on every other stream.
@@ -948,10 +949,14 @@ impl Inner {
         buf[..leftover.len()].copy_from_slice(&leftover);
         let mut filled = leftover.len();
         let peer = live.conn.record.peer;
+        // Silence counts from here, past a trusted peer's PROXY header, so
+        // the header's own time never eats into `after_ms`; the read
+        // deadline still bounds it.
+        let listening_since = Instant::now();
         let silent = detect::silent_client_rule(&snapshot.match_rules).map(|(rule, after_ms)| {
             (
                 rule,
-                live.conn.accepted_at + Duration::from_millis(u64::from(after_ms)),
+                listening_since + Duration::from_millis(u64::from(after_ms)),
             )
         });
         loop {
@@ -1084,11 +1089,11 @@ impl Inner {
         // whose own bound is the connect timeout.
         conn.admitted.end_pending();
         let backend_caps = conn.admitted.worker_caps();
-        let header = send_header(
-            snapshot.proxy_protocol_send,
-            conn.record.client,
-            route.destination,
-        );
+        let proxy_header = ProxyHeaderTo {
+            mode: snapshot.proxy_protocol_send,
+            client: conn.record.client,
+            destination: route.destination,
+        };
         let upstream_tls = snapshot
             .upstream_tls
             .as_ref()
@@ -1099,7 +1104,6 @@ impl Inner {
                     .clone()
                     .unwrap_or(Err("the stream's upstream TLS has no config")),
                 client_sni: route.client_sni,
-                proxy_header: header.as_deref(),
             });
 
         // Phase 3: connect.
@@ -1114,6 +1118,7 @@ impl Inner {
             stats,
             rule: route.rule,
             upstream_tls,
+            proxy_header,
             backend_caps: backend_caps.as_ref(),
         };
         let mut attempts = 0;
@@ -1131,6 +1136,7 @@ impl Inner {
             socket: mut upstream,
             latency,
             backend_slot: _backend_slot,
+            hairpin,
         } = match connected {
             Err(reason) => return reason,
             Ok(Err(reason)) => {
@@ -1162,7 +1168,10 @@ impl Inner {
         // The PROXY header goes first, in plaintext. Committed: a failure
         // here is the backend's close, never a retry. With upstream TLS
         // the attempt already sent it, before its handshake.
-        let sent = match header.filter(|_| !upstream.is_tls()) {
+        let header = (!upstream.is_tls())
+            .then(|| proxy_header.encode(hairpin))
+            .flatten();
+        let sent = match header {
             Some(header) => {
                 match guarded(&mut conn.tracked, conn.total, upstream.write_all(&header)).await {
                     Err(reason) => Err(reason),

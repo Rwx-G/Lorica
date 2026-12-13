@@ -36,7 +36,7 @@ use lorica_config::models::{
     StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
 };
 use lorica_core::protocols::proxy_protocol::{parse, Addresses, Parsed};
-use lorica_stream::counters::StreamCountersSnapshot;
+use lorica_stream::counters::{ClientHelloOutcome, ProxyHeaderOutcome, StreamCountersSnapshot};
 use lorica_stream::{
     AcceptedConnection, BoundPorts, CapsRegistry, ConnectionRecord, ConnectionTracker,
     NodeCapsRegions, RefusalRecord, ResolverCache, SourceGate, StreamCounters, StreamHandler,
@@ -597,6 +597,173 @@ async fn an_untrusted_peer_opening_with_a_proxy_signature_is_refused_as_such() {
     assert_eq!(record.end_reason, StreamEndReason::ProxyHeaderInvalid);
 }
 
+/// The "PROXY prefix still forming" arm: `PRO` is no rule's opening but
+/// may still be a PROXY header, so the reader waits for the rest, then
+/// refuses the header an untrusted peer sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrusted_peer_sending_a_proxy_header_in_pieces_is_refused_once_it_forms() {
+    let mut h = Harness::new(None).await;
+    let (addr, _rx) = sink().await;
+    let mut s = detect_stream(vec![rule("http1", StreamMatcher::Http1 {})], 2_000);
+    s.proxy_protocol_accept = true;
+    s.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+    h.set(s, vec![(backend("b1", addr), Some("http1"))]);
+    let mut client = h.connect().await;
+    client.write_all(b"PRO").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = client
+        .write_all(b"XY TCP4 192.0.2.10 198.51.100.1 51000 443\r\n")
+        .await;
+    let record = h.record().await;
+    assert_eq!(record.end_reason, StreamEndReason::ProxyHeaderInvalid);
+    assert_eq!(
+        h.stats()
+            .proxy_header
+            .get(&ProxyHeaderOutcome::RefusedUntrustedPeer),
+        Some(&1)
+    );
+}
+
+/// A detect stream that trusts loopback's PROXY headers.
+fn behind_a_trusted_peer(rules: Vec<StreamMatchRule>, deadline_ms: u32) -> Stream {
+    let mut s = detect_stream(rules, deadline_ms);
+    s.proxy_protocol_accept = true;
+    s.proxy_protocol_trusted_cidrs = vec!["127.0.0.0/8".to_string()];
+    s
+}
+
+const CARRIED: &[u8] = b"PROXY TCP4 192.0.2.10 198.51.100.1 51000 443\r\n";
+
+/// A trusted peer's header and the client's first bytes in one segment:
+/// the bytes read past the header are what detection reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_peer_s_header_and_the_first_bytes_in_one_write_are_detected() {
+    let mut h = Harness::new(None).await;
+    let (addr, mut received) = sink().await;
+    h.set(
+        behind_a_trusted_peer(vec![rule("ssh", StreamMatcher::Ssh {})], 2_000),
+        vec![(backend("b-ssh", addr), Some("ssh"))],
+    );
+    let banner = b"SSH-2.0-OpenSSH_9.6\r\n";
+    let mut client = h.connect().await;
+    client
+        .write_all(&[CARRIED, banner.as_slice()].concat())
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let got = common::next(&mut received, "the backend's bytes").await;
+    assert_eq!(got, banner, "exactly the client's bytes");
+    let record = h.record().await;
+    assert_eq!(record.client, "192.0.2.10:51000".parse().unwrap());
+    assert_eq!(record.detected_protocol.as_deref(), Some("ssh"));
+}
+
+/// The same with a silent rule beside: bytes that came with the header
+/// are bytes, never silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_bytes_that_came_with_the_header_are_never_taken_for_silent() {
+    let mut h = Harness::new(None).await;
+    let (addr, mut received) = sink().await;
+    let banner = banner_server(b"220 ready\r\n").await;
+    h.set(
+        behind_a_trusted_peer(
+            vec![
+                rule("http1", StreamMatcher::Http1 {}),
+                rule("smtp", StreamMatcher::SilentClient { after_ms: 200 }),
+            ],
+            2_000,
+        ),
+        vec![
+            (backend("b-http1", addr), Some("http1")),
+            (backend("b-smtp", banner), Some("smtp")),
+        ],
+    );
+    let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    let mut client = h.connect().await;
+    client
+        .write_all(&[CARRIED, request.as_slice()].concat())
+        .await
+        .unwrap();
+    client.shutdown().await.unwrap();
+    let got = common::next(&mut received, "the backend's bytes").await;
+    assert_eq!(got, request);
+    assert_eq!(h.record().await.detected_protocol.as_deref(), Some("http1"));
+    assert_eq!(h.stats().silent_client_matched, 0);
+}
+
+/// Silence counts from the end of the PROXY read: a trusted peer whose
+/// header arrives after `after_ms`, its client's bytes soon after, is
+/// not taken for silent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_proxy_header_does_not_eat_into_the_silent_delay() {
+    let mut h = Harness::new(None).await;
+    let (addr, mut received) = sink().await;
+    let banner = banner_server(b"220 ready\r\n").await;
+    h.set(
+        behind_a_trusted_peer(
+            vec![
+                rule("http1", StreamMatcher::Http1 {}),
+                rule("smtp", StreamMatcher::SilentClient { after_ms: 300 }),
+            ],
+            3_000,
+        ),
+        vec![
+            (backend("b-http1", addr), Some("http1")),
+            (backend("b-smtp", banner), Some("smtp")),
+        ],
+    );
+    let mut client = h.connect().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.write_all(CARRIED).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let request = b"GET / HTTP/1.1\r\n\r\n";
+    client.write_all(request).await.unwrap();
+    client.shutdown().await.unwrap();
+    let got = common::next(&mut received, "the backend's bytes").await;
+    assert_eq!(got, request);
+    let record = h.record().await;
+    assert_eq!(record.detected_protocol.as_deref(), Some("http1"));
+    assert_eq!(h.stats().silent_client_matched, 0);
+}
+
+/// The TLS arm's counters and log fields on a detect stream: a
+/// ClientHello without SNI offering ALPN `postgresql`, through a
+/// `no_sni` rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_hello_without_sni_reaches_the_no_sni_rule_counted_and_logged() {
+    let mut h = Harness::new(None).await;
+    let (addr, mut received) = sink().await;
+    let mut s = detect_stream(
+        vec![
+            rule(
+                "nameless",
+                StreamMatcher::NoSni {
+                    alpn: vec!["postgresql".to_string()],
+                },
+            ),
+            rule("ssh", StreamMatcher::Ssh {}),
+        ],
+        2_000,
+    );
+    s.no_sni_acknowledged = true;
+    h.set(s, vec![(backend("b-nameless", addr), Some("nameless"))]);
+    let hello = client_hello("192.0.2.10", &["postgresql"]);
+    let mut client = h.connect().await;
+    client.write_all(&hello).await.unwrap();
+    client.shutdown().await.unwrap();
+    let got = common::next(&mut received, "the backend's bytes").await;
+    assert_eq!(got, hello);
+    let record = h.record().await;
+    assert_eq!(record.detected_protocol.as_deref(), Some("no_sni"));
+    let tls = record.tls.expect("a TLS record");
+    assert_eq!(tls.server_name, None);
+    assert_eq!(tls.offered_alpn, vec![b"postgresql".to_vec()]);
+    assert_eq!(tls.rule.as_deref(), Some("nameless"));
+    let stats = h.stats();
+    assert_eq!(stats.no_sni_matched, 1);
+    assert_eq!(stats.clienthello.get(&ClientHelloOutcome::Parsed), Some(&1));
+}
+
 // ---- the HTTPS hairpin -------------------------------------------------
 
 /// The node's reserved ports, its HTTPS listener on `https`.
@@ -612,11 +779,10 @@ fn reserved_with_https(https: u16) -> ReservedPorts {
 }
 
 /// A detect stream on 443's behalf: a `tls` rule to this node's HTTPS
-/// listener over loopback with PROXY v2.
+/// listener over loopback, the stream sending no PROXY header of its
+/// own: the hairpin receives v2 regardless.
 fn hairpin_stream() -> Stream {
-    let mut s = detect_stream(vec![tls_rule("web", &["app.example.com"], &[])], 5_000);
-    s.proxy_protocol_send = StreamProxyProtocol::V2;
-    s
+    detect_stream(vec![tls_rule("web", &["app.example.com"], &[])], 5_000)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -683,11 +849,12 @@ async fn an_untrusted_hairpin_is_excluded_and_nothing_reaches_the_https_listener
     assert!(matches!(parse(&wire), Ok(Parsed::Complete { .. })));
 }
 
-/// The carve-out is not detection's: a stream without TLS sending PROXY
-/// v2 reaches the HTTPS listener the same way, and the same stream
-/// without PROXY v2 is refused as any reserved port is.
+/// The carve-out is not detection's: a plain TCP stream sending no
+/// PROXY header reaches the HTTPS listener the same way, with v2; the
+/// same stream leaving from a source address is no hairpin, refused as
+/// any reserved port is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_hairpin_needs_proxy_v2_on_any_tcp_stream() {
+async fn the_hairpin_gets_v2_on_any_tcp_stream_leaving_from_the_node_s_loopback() {
     let (https, mut received) = sink().await;
     let mut h = Harness::new(Some(reserved_with_https(https.port()))).await;
     h.gate.https_trusted.lock().unwrap().insert(LOOPBACK);
@@ -701,18 +868,66 @@ async fn the_hairpin_needs_proxy_v2_on_any_tcp_stream() {
         Utc::now(),
     );
     s.allow_local_backend = true;
-    s.proxy_protocol_send = StreamProxyProtocol::V2;
-    h.set(s.clone(), vec![(backend("https", https), None)]);
-    let mut client = h.connect().await;
-    client.write_all(b"bytes").await.unwrap();
-    client.shutdown().await.unwrap();
-    let wire = common::next(&mut received, "the HTTPS listener's bytes").await;
-    assert!(matches!(parse(&wire), Ok(Parsed::Complete { .. })));
-    assert_eq!(h.record().await.backend_id.as_deref(), Some("https"));
+    for mode in [StreamProxyProtocol::Off, StreamProxyProtocol::V1] {
+        s.proxy_protocol_send = mode;
+        h.set(s.clone(), vec![(backend("https", https), None)]);
+        let mut client = h.connect().await;
+        client.write_all(b"bytes").await.unwrap();
+        client.shutdown().await.unwrap();
+        let wire = common::next(&mut received, "the HTTPS listener's bytes").await;
+        assert!(
+            wire.starts_with(lorica_core::protocols::proxy_protocol::V2_SIGNATURE),
+            "{mode:?}: {wire:02x?}"
+        );
+        assert_eq!(h.record().await.backend_id.as_deref(), Some("https"));
+    }
 
-    s.proxy_protocol_send = StreamProxyProtocol::Off;
+    s.source_addresses = vec![LOOPBACK];
     h.set(s, vec![(backend("https", https), None)]);
     let _client = h.connect().await;
     let record = h.record().await;
     assert_eq!(record.end_reason, StreamEndReason::NoHealthyBackend);
+}
+
+/// The I/O matrix's "Hairpin, stream PROXY off": the hairpin backend
+/// receives a v2 header, the SSH backend beside it none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn beside_the_hairpin_a_backend_gets_the_stream_s_own_proxy_setting() {
+    let (https, mut received) = sink().await;
+    let (ssh, mut ssh_received) = sink().await;
+    let mut h = Harness::new(Some(reserved_with_https(https.port()))).await;
+    h.gate.https_trusted.lock().unwrap().insert(LOOPBACK);
+    let mut s = hairpin_stream();
+    s.match_rules.push(rule("ssh", StreamMatcher::Ssh {}));
+    assert_eq!(s.proxy_protocol_send, StreamProxyProtocol::Off);
+    h.set(
+        s,
+        vec![
+            (backend("https", https), Some("web")),
+            (backend("ssh", ssh), Some("ssh")),
+        ],
+    );
+
+    let hello = client_hello("app.example.com", &[]);
+    let mut client = h.connect().await;
+    client.write_all(&hello).await.unwrap();
+    client.shutdown().await.unwrap();
+    let wire = common::next(&mut received, "the HTTPS listener's bytes").await;
+    let Ok(Parsed::Complete { header, consumed }) = parse(&wire) else {
+        panic!("a PROXY header first: {wire:02x?}");
+    };
+    assert_eq!(
+        header.version,
+        lorica_core::protocols::proxy_protocol::Version::V2
+    );
+    assert_eq!(&wire[consumed..], hello.as_slice());
+    assert_eq!(h.record().await.backend_id.as_deref(), Some("https"));
+
+    let banner = b"SSH-2.0-OpenSSH_9.6\r\n";
+    let mut client = h.connect().await;
+    client.write_all(banner).await.unwrap();
+    client.shutdown().await.unwrap();
+    let got = common::next(&mut ssh_received, "the SSH backend's bytes").await;
+    assert_eq!(got, banner, "no header before the client's bytes");
+    assert_eq!(h.record().await.backend_id.as_deref(), Some("ssh"));
 }
