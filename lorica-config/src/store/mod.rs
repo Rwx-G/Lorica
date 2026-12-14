@@ -109,9 +109,11 @@ const MIGRATION_V19: &str = include_str!("../migrations/019_sessions.sql");
 type Migration = (i64, fn(&Connection) -> rusqlite::Result<()>);
 
 /// Every schema migration, in ascending version order.
-/// [`ConfigStore::run_migrations`] applies each entry whose version is
-/// greater than the highest recorded in `schema_migrations`, then
-/// records that version.
+/// [`ConfigStore::run_migrations`] applies each entry up to
+/// [`REPLAYED_AFTER`] whose version is greater than the highest recorded
+/// in `schema_migrations`, then records that version; it runs every
+/// entry above [`REPLAYED_AFTER`] on every open, and records each such
+/// version it does not find.
 ///
 /// Versions 1-22 map to the historical gates: the numbered `.sql`
 /// batches, a few inline column additions, and the RBAC backfill at
@@ -218,6 +220,27 @@ const MIGRATIONS: &[Migration] = &[
     (84, migrate_certificate_renewal_leaf),
     (85, migrate_certificate_issuer),
 ];
+
+/// The last migration `v1.11.0` shipped, after which the migration
+/// numbers stop being identities.
+///
+/// From there on two release lines add migrations at once: the patch
+/// line of the released minor, and the next minor, which takes each
+/// patch in at merge-back and renumbers its own migrations after the
+/// patch's. A version recorded in `schema_migrations` then says only
+/// that the build which wrote it ran the body it had under that number.
+/// A database opened by a pre-merge build of the next minor records the
+/// minor's own migration under the number the patch's took, and the
+/// reverse: neither "above the highest recorded" nor "not recorded yet"
+/// tells the runner that the other body never ran.
+///
+/// So [`ConfigStore::run_migrations`] runs every body above this version
+/// on every open, whatever is recorded, and records each such version it
+/// does not find. A body above it must be idempotent and cheap: it runs
+/// on its own output at every start, which
+/// `every_migration_above_the_floor_is_a_no_op_on_its_own_output` holds
+/// it to.
+const REPLAYED_AFTER: i64 = 81;
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
 #[cfg(test)]
@@ -2460,6 +2483,16 @@ impl ConfigStore {
         }
     }
 
+    /// Bring the schema to the head of [`MIGRATIONS`], recording each
+    /// version applied in its own `schema_migrations` row, a fresh
+    /// database included.
+    ///
+    /// Two rules, either side of [`REPLAYED_AFTER`]. Up to it, a version
+    /// is applied when it is above the highest recorded, the rule every
+    /// release has used. Above it, every body runs on every open and a
+    /// version not recorded is recorded: a recorded number does not prove
+    /// that this build's body ran (see [`REPLAYED_AFTER`]), and every
+    /// body there is idempotent.
     fn run_migrations(&self) -> Result<()> {
         // Ensure schema_migrations table exists before querying it.
         self.conn.execute_batch(
@@ -2476,11 +2509,42 @@ impl ConfigStore {
         )?;
 
         for &(version, migrate) in MIGRATIONS {
-            if version > current_version {
+            if version <= REPLAYED_AFTER && version > current_version {
                 self.apply_migration(version, migrate)?;
             }
         }
+        self.replay_migrations_after_the_floor()
+    }
 
+    /// Run every migration above [`REPLAYED_AFTER`] and record each of
+    /// their versions not recorded yet, in one IMMEDIATE transaction, for
+    /// the reason [`ConfigStore::apply_migration`] gives.
+    fn replay_migrations_after_the_floor(&self) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        for &(version, migrate) in MIGRATIONS {
+            if version <= REPLAYED_AFTER {
+                continue;
+            }
+            let recorded: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![version],
+                |row| row.get(0),
+            )?;
+            if !recorded {
+                tracing::info!("applying schema migration v{version}");
+            }
+            migrate(&tx)?;
+            if !recorded {
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1)",
+                    params![version],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3009,14 +3073,147 @@ mod migration_tests {
         assert_eq!(version_after_first, max_migration_version());
         drop(first);
 
-        // Re-opening runs run_migrations again; every entry is already
-        // recorded, so the loop body never fires and nothing changes.
+        // Re-opening runs run_migrations again: every version is already
+        // recorded, so only the bodies above the floor run, on their own
+        // output, and nothing changes.
         let second = ConfigStore::open(&db_path, None).expect("second open is a no-op");
         assert_eq!(
             second.schema_version().expect("version read"),
             version_after_first,
             "a second run must not advance or regress the version"
         );
+    }
+
+    /// Every table, index and trigger, with its DDL.
+    fn schema_of(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("sqlite_master query");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("sqlite_master rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("sqlite_master read")
+    }
+
+    /// Every version `schema_migrations` records, in order.
+    fn recorded_versions(conn: &Connection) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .expect("schema_migrations query");
+        stmt.query_map([], |row| row.get(0))
+            .expect("schema_migrations rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("schema_migrations read")
+    }
+
+    fn listed_versions() -> Vec<i64> {
+        MIGRATIONS.iter().map(|&(version, _)| version).collect()
+    }
+
+    /// The bodies above the floor run on every open, so each must leave
+    /// its own output as it found it.
+    #[test]
+    fn every_migration_above_the_floor_is_a_no_op_on_its_own_output() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        let before = schema_of(&store.conn);
+        let replayed: Vec<i64> = listed_versions()
+            .into_iter()
+            .filter(|version| *version > REPLAYED_AFTER)
+            .collect();
+        assert!(!replayed.is_empty(), "the floor is below the head");
+        for &(version, migrate) in MIGRATIONS {
+            if version > REPLAYED_AFTER {
+                migrate(&store.conn)
+                    .unwrap_or_else(|e| panic!("migration {version} on its own output: {e}"));
+                assert_eq!(
+                    schema_of(&store.conn),
+                    before,
+                    "migration {version} changed the schema on a second run"
+                );
+            }
+        }
+    }
+
+    /// A fresh database records each listed version in a row of its own,
+    /// and opening it again leaves its shape and its records as they are.
+    #[test]
+    fn a_fresh_database_records_every_version_and_a_reopen_changes_nothing() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        let shape = schema_of(&store.conn);
+
+        store.run_migrations().expect("a second run");
+        assert_eq!(schema_of(&store.conn), shape);
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+    }
+
+    /// The merge-back case: above the floor, a version recorded for
+    /// another body (here the issuer column's number, with the column
+    /// absent) and a version not recorded at all both end with their own
+    /// body's effect, and the rows already stored stay as they were.
+    #[test]
+    fn a_version_above_the_floor_runs_whether_or_not_its_number_is_recorded() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .create_certificate(&crate::models::Certificate {
+                id: "c-1".to_string(),
+                domain: "web.example.com".to_string(),
+                san_domains: vec!["web.example.com".to_string()],
+                fingerprint: "fp".to_string(),
+                cert_pem: "pem".to_string(),
+                key_pem: "key".to_string(),
+                issuer: "Test Root".to_string(),
+                not_before: chrono::Utc::now(),
+                not_after: chrono::Utc::now(),
+                is_acme: false,
+                acme_auto_renew: false,
+                created_at: chrono::Utc::now(),
+                acme_method: None,
+                acme_dns_provider_id: None,
+                adcs_authority_id: None,
+                adcs_template: None,
+                adcs_template_oid: None,
+                adcs_request_id: None,
+                acme_contact_email: Some("admin@example.com".to_string()),
+                issuer_cert_pem: None,
+            })
+            .expect("test setup: a certificate");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificate_renewals (certificate_id, attempted_at, outcome)
+                     VALUES ('c-1', '2026-12-01T00:00:00+00:00', 'renewed');
+                 ALTER TABLE certificates DROP COLUMN issuer_cert_pem;
+                 DELETE FROM schema_migrations WHERE version = 83;",
+            )
+            .expect("test setup: 85 recorded for another body, 83 not recorded");
+        assert!(
+            listed_versions().contains(&83)
+                && listed_versions().contains(&85)
+                && REPLAYED_AFTER < 83,
+            "test setup: both versions are above the floor"
+        );
+
+        store.run_migrations().expect("migrations run");
+
+        assert!(column_exists(&store.conn, "certificates", "issuer_cert_pem").expect("pragma"));
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(
+            cert.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+        assert_eq!(cert.issuer_cert_pem, None);
+        let renewals: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM certificate_renewals", [], |row| {
+                row.get(0)
+            })
+            .expect("renewals count");
+        assert_eq!(renewals, 1, "re-running 83 kept the table's rows");
     }
 
     // ---- 1.11.0: migrations 71 to 74 ----

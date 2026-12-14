@@ -31,6 +31,32 @@
 > version numbers past 16: `017_acme_method.sql` is version 19 and
 > `019_sessions.sql` is version 21, and no `018_*.sql` exists.
 >
+> ## How the runner applies them
+>
+> Each version applied is recorded in a row of its own in
+> `schema_migrations`, a fresh database included. The runner then
+> follows two rules, either side of the `REPLAYED_AFTER` constant beside
+> `MIGRATIONS`, the last migration v1.11.0 shipped:
+>
+> - Up to it, a version is applied when it is above the highest one
+>   recorded, the rule every release has used.
+> - Above it, every migration runs on every open, whatever is recorded,
+>   and a version not recorded yet is recorded. From v1.11.0 on, a patch
+>   line and the next minor add migrations at the same time, and the
+>   minor renumbers its own after each patch it takes in, so a recorded
+>   number no longer proves that this build's body ran: a database opened
+>   by a pre-merge build of the minor records the minor's migration under
+>   the number the patch's now holds, and a pre-merge build of the minor
+>   opening a patch's database skips its own migration of that number
+>   the same way. Running the whole tail heals either database the first
+>   time a build carrying this runner opens it.
+>
+> So a migration above the floor must be idempotent and cheap, since it
+> runs on its own output at every start; the
+> `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
+> holds each one to the first half. `schema_version` still reports the
+> highest version recorded.
+>
 > ## The rest of the current sources
 >
 > - `lorica-config/src/store/mod.rs` - besides `MIGRATIONS`, the
