@@ -561,7 +561,9 @@ stays manual. Lorica offers to take over the ones your authority issued.
 **Candidates** are manual certificates whose leaf is signed by the
 authority's **issuing CA certificate**, checked by signature and
 authority key identifier, never by issuer name and never against a root
-(every issuing CA under the same root would match), and whose names all
+above the issuing CA (every issuing CA under the same root would match;
+a root that signs leaves directly is itself the issuing CA), and whose
+names all
 satisfy the allowlist. When the authority's issuing CA field holds more
 than one certificate, only the first is used, so paste the issuing CA
 first. Detection needs that issuing CA certificate:

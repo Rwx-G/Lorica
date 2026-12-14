@@ -27,8 +27,9 @@
 //! certificate's subject, and, when the leaf carries an authority key
 //! identifier and the CA a subject key identifier, the two are equal. The issuer name alone
 //! proves nothing (anyone can mint a CA with the same name), and a root
-//! would match every issuing CA under it, so only the first certificate
-//! of the authority's `issuing_ca_pem` is ever used.
+//! above the issuing CA would match every issuing CA under it, so only
+//! the first certificate of the authority's `issuing_ca_pem` is ever
+//! used. A root that signs leaves directly is that first certificate.
 //!
 //! Detection is a pure read: nothing about a candidate is stored, so
 //! there is nothing to keep in sync when the certificates or the issuing
