@@ -13,7 +13,7 @@ use lorica_config::models::CertificateSource;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-pub(crate) use crate::cert_metadata::parse_cert_pem;
+use crate::cert_metadata::parse_cert_pem;
 use crate::cert_metadata::refresh_derived_metadata;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
