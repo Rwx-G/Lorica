@@ -1371,7 +1371,16 @@ fn write_issued(
             }
         }
     }
-    backfill_certificate_issuers(store)?;
+    // The certificate is issued at the authority whatever happens here:
+    // a failure to bring the other rows in line must not roll its row
+    // back. The next start, or the next write of the authority, runs
+    // the backfill again.
+    if let Err(err) = backfill_certificate_issuers(store) {
+        tracing::warn!(
+            error = %err,
+            "could not bring the certificate issuers in line after an AD CS issuance"
+        );
+    }
     let cert: Certificate = store
         .get_certificate(&cert.id)?
         .ok_or_else(|| ApiError::NotFound(format!("certificate {}", cert.id)))?;
