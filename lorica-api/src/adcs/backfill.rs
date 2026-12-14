@@ -26,8 +26,10 @@
 //!
 //! Only that column is read and written: the rows are listed without
 //! their private keys, each PEM is parsed once, and a row changes through
-//! [`ConfigStore::set_certificate_issuer`]. A backfill that fails never
-//! fails the write that ran it ([`or_logged`]).
+//! [`ConfigStore::set_certificate_issuer`]. A backfill that fails writes
+//! nothing, and never fails the write that ran it ([`or_logged`]): a row
+//! it wrote and kept would reach no follower, since the caller announces
+//! a change only for what a backfill reports written.
 
 use lorica_config::models::{AdcsAuthority, Certificate};
 use lorica_config::ConfigStore;
@@ -125,22 +127,28 @@ fn row_change(cert: &Certificate, clear: bool, issuing_ca: Option<&IssuingCa<'_>
     RowChange { cleared, filled }
 }
 
-/// Write the [`row_change`] of each of `rows` that changes.
+/// Write the [`row_change`] of each of `rows` that changes, all of them
+/// or, when one write fails, none: inside a savepoint, so a failure in
+/// the caller's transaction leaves no row written that the caller,
+/// seeing an error, would not announce to the followers.
 fn write_changes(
     store: &ConfigStore,
     rows: &[Certificate],
     clear: bool,
     issuing_ca: Option<&IssuingCa<'_>>,
 ) -> Result<IssuerBackfill, ApiError> {
-    let mut outcome = IssuerBackfill::default();
-    for cert in rows {
-        let change: RowChange = row_change(cert, clear, issuing_ca);
-        let Some(issuer) = change.new_issuer() else {
-            continue;
-        };
-        store.set_certificate_issuer(&cert.id, issuer)?;
-        outcome.count(&change);
-    }
+    let outcome: IssuerBackfill = store.in_savepoint(|store: &ConfigStore| {
+        let mut outcome = IssuerBackfill::default();
+        for cert in rows {
+            let change: RowChange = row_change(cert, clear, issuing_ca);
+            let Some(issuer) = change.new_issuer() else {
+                continue;
+            };
+            store.set_certificate_issuer(&cert.id, issuer)?;
+            outcome.count(&change);
+        }
+        Ok::<_, ApiError>(outcome)
+    })?;
     if outcome.written > 0 {
         tracing::info!(
             filled = outcome.filled,

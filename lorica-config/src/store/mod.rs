@@ -2880,19 +2880,43 @@ impl ConfigStore {
         Ok(out)
     }
 
-    /// Run `f` inside a SQLite savepoint: its writes are kept when it
-    /// returns `Ok` and undone when it returns `Err`.
+    /// Run `f` inside a SQLite savepoint: every store call it makes is
+    /// kept when it returns `Ok` and undone when it returns `Err`, inside
+    /// a transaction the caller holds or on its own.
     ///
-    /// A savepoint rather than a transaction because a checked write
-    /// (one that writes, then verifies a rule over the resulting rows)
-    /// is also called from inside [`ConfigStore::in_transaction`], and
-    /// SQLite refuses a `BEGIN` inside a `BEGIN` but nests savepoints.
-    pub(crate) fn within_savepoint<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("SAVEPOINT lorica_checked_write")?;
-        match f() {
+    /// A savepoint rather than a transaction because SQLite refuses a
+    /// `BEGIN` inside a `BEGIN` but nests savepoints: a write that must
+    /// leave nothing behind when it fails, while the caller's transaction
+    /// keeps whatever else it did, runs here. The error type is the
+    /// caller's, as in [`ConfigStore::in_transaction`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever `f` returns, plus a database error when the savepoint
+    /// cannot be opened or released.
+    ///
+    /// ```
+    /// use lorica_config::{ConfigError, ConfigStore};
+    ///
+    /// let store = ConfigStore::open_in_memory()?;
+    /// let failed: Result<(), ConfigError> =
+    ///     store.in_savepoint(|store| store.set_certificate_issuer("absent", None));
+    /// assert!(failed.is_err());
+    /// # Ok::<(), ConfigError>(())
+    /// ```
+    pub fn in_savepoint<T, E, F>(&self, f: F) -> std::result::Result<T, E>
+    where
+        E: From<ConfigError>,
+        F: FnOnce(&ConfigStore) -> std::result::Result<T, E>,
+    {
+        self.conn
+            .execute_batch("SAVEPOINT lorica_savepoint")
+            .map_err(ConfigError::from)?;
+        match f(self) {
             Ok(value) => {
                 self.conn
-                    .execute_batch("RELEASE SAVEPOINT lorica_checked_write")?;
+                    .execute_batch("RELEASE SAVEPOINT lorica_savepoint")
+                    .map_err(ConfigError::from)?;
                 Ok(value)
             }
             Err(e) => {
@@ -2900,12 +2924,19 @@ impl ConfigStore {
                 // caller needs to see, and the savepoint is released
                 // either way.
                 let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT lorica_checked_write; \
-                     RELEASE SAVEPOINT lorica_checked_write",
+                    "ROLLBACK TO SAVEPOINT lorica_savepoint; \
+                     RELEASE SAVEPOINT lorica_savepoint",
                 );
                 Err(e)
             }
         }
+    }
+
+    /// [`ConfigStore::in_savepoint`] for a write of this crate: a checked
+    /// write (one that writes, then verifies a rule over the resulting
+    /// rows) is also called from inside [`ConfigStore::in_transaction`].
+    pub(crate) fn within_savepoint<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.in_savepoint(|_| f())
     }
 }
 

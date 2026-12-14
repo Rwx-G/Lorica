@@ -330,6 +330,66 @@ async fn an_unreadable_row(f: &Fixture, raw: &rusqlite::Connection, pki: &Pki) {
     );
 }
 
+/// A backfill whose write of one row fails, after it wrote another,
+/// leaves neither written: the authority is saved, announced with no
+/// certificate change, and no row holds an issuer no follower was told
+/// about. The same backfill without the failure fills both.
+#[tokio::test]
+async fn a_backfill_that_fails_midway_leaves_no_row_written() {
+    let pki = pki();
+    let (f, raw, _dir) = on_a_file(StubAuthority::new(Answer::DirectFromRoot)).await;
+    let authority_id: String = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_adcs_authority()
+        .expect("read")
+        .expect("authority")
+        .id;
+    // Listed by domain, so `first` is written before `second` fails.
+    for (id, domain) in [("first", "a.example.com"), ("second", "b.example.com")] {
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+        f.state
+            .store
+            .lock()
+            .await
+            .create_certificate(&Certificate {
+                domain: domain.to_string(),
+                ..row(id, Some(&authority_id), test_leaf(&pki.root, &key), None)
+            })
+            .expect("test setup: row");
+    }
+    raw.execute_batch(
+        "CREATE TRIGGER refuse_second BEFORE UPDATE OF issuer_cert_pem ON certificates \
+         WHEN NEW.id = 'second' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+    )
+    .expect("test setup: the second write fails");
+
+    let mut request = body(None);
+    request["issuing_ca_pem"] = serde_json::json!(pki.root_pem);
+    let resp = f.send("PUT", AUTHORITY, &f.admin, Some(request)).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    assert_eq!(issuer_of(&f, "first").await, None, "rolled back");
+    assert_eq!(issuer_of(&f, "second").await, None);
+
+    raw.execute_batch("DROP TRIGGER refuse_second;")
+        .expect("test setup: the failure removed");
+    let outcome = {
+        let store = f.state.store.lock().await;
+        backfill_certificate_issuers(&store).expect("backfill")
+    };
+    assert_eq!(outcome.written, 2);
+    for id in ["first", "second"] {
+        assert_eq!(
+            issuer_of(&f, id).await,
+            Some(stored_form(&pki.root_pem)),
+            "{id}"
+        );
+    }
+}
+
 /// A certificate row the backfill cannot read does not stop a SuperAdmin
 /// saving the authority, its issuing CA certificate included.
 #[tokio::test]
