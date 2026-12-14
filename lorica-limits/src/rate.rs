@@ -172,7 +172,7 @@ impl Rate {
             }
             Err(new) => {
                 // another thread beats us to it
-                assert!(new >= now.saturating_sub(1000)); // double check that the new timestamp looks right // double check that the new timestamp looks right
+                assert!(new >= now.saturating_sub(1000)); // double check that the new timestamp looks right
             }
         }
 
