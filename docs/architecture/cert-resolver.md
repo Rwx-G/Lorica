@@ -5,11 +5,26 @@ selects a `rustls` `CertifiedKey` per TLS handshake from the SNI
 hostname. It is lock-free on the read path (`arc-swap`) and hot-swapped
 on config change with no dropped connections.
 
-As of v1.6.0 (Story 8.5) the resolver has two independent write paths
-that never block each other on the network:
+As of v1.6.0 (Story 8.5) the resolver has two write paths:
 
 1. **Reload** swaps certificate bodies.
 2. **OCSP refresh** swaps OCSP staples.
+
+Each builds the next table from the current one and publishes it with
+one `arc-swap`. They take turns on a mutex the resolver owns, so neither
+publishes a table built from one the other has replaced meanwhile (a
+refresh never brings back a certificate a reload removed), and neither
+holds it across the network.
+
+## Which certificates the resolver serves
+
+`lorica::reload::served_certificate_ids` names them: each route's
+`certificate_id`, and each terminating stream's
+`tls_terminate.certificate_ids`, since such a stream answers from this
+resolver. A stream's upstream client certificate is presented, never
+served, and is not among them. The reload, both boot loaders
+(single-process and worker) and the OCSP refresh loop all read this one
+set.
 
 ## Reload: certificate bodies only
 
@@ -17,16 +32,18 @@ that never block each other on the network:
 (single-process `config_reload_rx` watch, worker two-phase
 `ConfigReloadCommit` RPC, legacy `ConfigReload` fallback). It:
 
-1. Reads the certificates referenced by at least one route from the
-   store.
+1. Reads the certificates the resolver serves from the store.
 2. Builds `CertData` with `ocsp_response: None` - **no OCSP fetch on
    this path**.
 3. Calls `CertResolver::reload`, which is partial-tolerant: a malformed
    row (truncated key, wrong encryption key, mismatched cert/key pair)
    is logged and skipped, and the rest of the batch still publishes.
-   `ReloadStats::skipped_domains` names each skipped vhost.
+   `ReloadStats::skipped_domains` names each skipped vhost. A
+   certificate whose leaf (`LeafFingerprint`, the SHA-256 of the leaf)
+   is loaded already keeps the staple it is served with; a new leaf, a
+   renewal included, starts without one.
 4. Publishes the new table with a single `arc-swap`.
-5. Fires `OCSP_REFRESH_NOTIFY` so the background loop staples the fresh
+5. Fires `OCSP_REFRESH_NOTIFY` so the background loop staples the new
    certs within a few seconds.
 
 Before v1.6.0 the reload fetched OCSP staples inline with a
@@ -38,37 +55,64 @@ the listener in ~200 ms.
 ## OCSP refresh: background task
 
 `lorica::startup::spawn_ocsp_refresh_loop` runs once per process that
-owns a resolver (single-process, and each worker in worker mode). It:
+owns a resolver (single-process, and each worker in worker mode). Its
+schedule, `lorica_tls::ocsp::StapleSchedule`, holds every rule below
+and is told the time and the outcomes, so each rule is unit-tested
+without a clock or a network. Each pass:
 
-1. Runs at start, immediately when `OCSP_REFRESH_NOTIFY` fires after a
-   reload, every 6 hours, and earlier when a staple it serves is
-   halfway through its validity or, its responder failing, reaches its
-   nextUpdate (`lorica_tls::ocsp::next_wake`), never more than once a
-   minute on its own. A response without nextUpdate counts as valid for
-   a day after its thisUpdate.
-2. Re-reads the route-referenced certs from the store.
-3. Fetches a fresh staple per certificate over the shared
-   `lorica_tls::ocsp::OCSP_CLIENT` connection pool (redirects disabled -
-   the responder URL comes from the attacker-influenced AIA extension).
-   The request names the certificate by its issuer: the first
-   certificate that signed the leaf among the rest of the stored bundle,
-   the issuer stored with the certificate (`issuer_cert_pem`, filled for
-   an AD CS certificate whose root signed it directly, whose chain is
-   served without that root), and the certificates at the leaf's first
-   two `http(s)` caIssuers URLs, cached per URL. The response is stapled
+1. Starts at process start, immediately when `OCSP_REFRESH_NOTIFY` fires
+   after a reload, and otherwise when the schedule next needs one, the
+   wait it gives lying between `MIN_WAKE_INTERVAL` and
+   `REFRESH_PERIOD`.
+2. Re-reads the certificates the resolver serves from the store,
+   without their private keys, and keeps those whose leaf the resolver
+   loaded.
+3. Withdraws, before fetching anything, each staple that nothing
+   replaced and that is within its withdrawal lead of expiring: the
+   longest a pass can start late plus the longest one fetch can take
+   (`LONGEST_FETCH`). A strict client refuses an expired staple, where
+   it soft-fails on a missing one. The schedule also looks after each
+   fetch, so a long pass over many slow responders withdraws in time
+   too. A response without nextUpdate expires
+   `LIFETIME_WITHOUT_NEXT_UPDATE` after its thisUpdate, and is refused
+   outright when that is already past.
+4. Fetches only what is due, a few at a time: a certificate never
+   fetched, one whose staple is halfway through its validity, one the
+   resolver serves without the staple the schedule gave it (a reload
+   removed it and loaded it again), and one whose earlier fetch failed
+   and whose retry has come. A failed refresh is retried several times
+   within the validity left, no sooner than `MIN_WAKE_INTERVAL` apart,
+   so a responder briefly down is asked again before the staple goes. A certificate with no staple is retried on a
+   backoff that doubles from `MIN_WAKE_INTERVAL` up to
+   `REFRESH_PERIOD`. A certificate naming no OCSP responder is looked at
+   again after `REFRESH_PERIOD`.
+5. Each fetch goes over the shared `OCSP_CLIENT` connection pool
+   (redirects disabled - the responder URL comes from the
+   attacker-influenced AIA extension). The request names the certificate
+   by its issuer: the first certificate that signed the leaf among the
+   rest of the stored bundle, the issuer stored with the certificate
+   (`issuer_cert_pem`, one certificate, filled for an AD CS certificate
+   whose root signed it directly, whose chain is served without that
+   root), and the certificates at the leaf's first `http(s)` caIssuers
+   URLs (`MAX_CA_ISSUERS_URLS`), cached per URL. The response is stapled
    only once `lorica_tls::ocsp_verify::verify_response` accepts it for
-   that leaf and issuer; a revoked status is stapled, and warned about.
-4. Calls `CertResolver::refresh_staples` with the staples keyed by
-   certificate (`LeafFingerprint`, the SHA-256 of the leaf), never by
-   name, so two certificates sharing a name each keep their own
-   response. It builds one new `CertifiedKey` per stapled certificate
-   from the already parsed chain and the `Arc`-shared signing key (no
-   PEM re-parse), shared by every name and IP address that certificate
-   is served under, then publishes the whole table with one
-   `arc-swap`. A certificate whose fetch failed keeps its previous
-   staple until that staple expires, when it is withdrawn
-   (`StapleUpdate::Withdraw`); a body-only reload with no staple yet
-   simply has none until the next successful fetch.
+   that leaf and issuer, and as it rebuilds it from the parts it
+   verified: the certificates the signature does not cover are dropped
+   but for the delegated responder that signed. A response older than
+   the one served is not stapled. A revoked status is stapled, and
+   warned about.
+6. Logs each outcome with the certificate ids and domains it concerns:
+   a revoked status as a warning, a failure as a warning when it is new
+   for that certificate, differs from its last one, or was warned about
+   `FAILURE_REWARN_AFTER` ago, and at debug level in between.
+7. Calls `CertResolver::refresh_staples` with the staples keyed by
+   certificate (`LeafFingerprint`), never by name, so two certificates
+   sharing a name each keep their own response. It builds one new
+   `CertifiedKey` per stapled certificate from the already parsed chain
+   and the `Arc`-shared signing key (no PEM re-parse), shared by every
+   name and IP address that certificate is served under, then publishes
+   the whole table with one `arc-swap`. A withdrawal is a
+   `StapleUpdate::Withdraw`.
 
 In-flight TLS handshakes are unaffected by either swap: they keep
 serving the `CertifiedKey` they already negotiated.
@@ -77,8 +121,10 @@ serving the `CertifiedKey` they already negotiated.
 
 - `lorica_cert_resolver_reload_total{result="ok|fail"}` - reload
   outcomes (per-worker aggregated).
-- `lorica_ocsp_refresh_total{result="ok|fail"}` - background staple
-  fetches by outcome (per-worker aggregated).
+- `lorica_ocsp_refresh_total{result="ok|revoked|fail"}` - background
+  staple fetches by outcome: a good staple, a revoked one (stapled
+  too), or no staple (per-worker aggregated). A certificate naming no
+  responder is not counted.
 - `lorica_cert_resolver_active_domains` - distinct domains served,
   refreshed supervisor-side from the store on every `/metrics` scrape.
 - `lorica_cert_resolver_pending_ocsp_seconds{domain}` - seconds since a
