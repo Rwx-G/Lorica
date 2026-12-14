@@ -13,9 +13,9 @@
 //! This avoids clients having to contact the CA themselves, reducing latency
 //! and improving privacy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, warn};
 use rustls_pki_types::pem::PemObject;
@@ -26,25 +26,71 @@ use x509_parser::der_parser::oid::Oid;
 /// Per-fetch timeout applied to every OCSP responder request.
 const OCSP_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A CA certificate is a few KiB; a caIssuers answer past this is not
-/// one, and is not read to the end.
-const MAX_ISSUER_DOWNLOAD_BYTES: usize = 64 * 1024;
+/// A CA certificate is a few KiB and an OCSP response a few more; an
+/// answer past this is neither, and is not read to the end.
+const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// Issuer certificates downloaded from a caIssuers URL, by URL, kept
-/// only once they verified a leaf's signature. A certificate whose chain
-/// stops before its issuer (an AD CS root signing leaves directly, whose
-/// chain is served without the root) would otherwise download it again
-/// on every refresh. An entry is checked again against each leaf it
-/// serves, and replaced when it no longer signs one.
-static DOWNLOADED_ISSUERS: LazyLock<Mutex<HashMap<String, Vec<u8>>>> =
+/// How many caIssuers URLs of one certificate are tried. A CA lists one
+/// or two; the list comes from the certificate, and each URL may cost a
+/// full [`OCSP_FETCH_TIMEOUT`], so a certificate listing thousands must
+/// not hold the refresh loop for hours.
+const MAX_CA_ISSUERS_URLS: usize = 2;
+
+/// A caIssuers URL longer than this is not tried, nor kept as a cache
+/// key.
+const MAX_CA_ISSUERS_URL_LEN: usize = 2048;
+
+/// The most caIssuers URLs [`ISSUER_CACHE`] remembers; past it the
+/// oldest entry goes. The URLs come from certificates, so without a
+/// bound an operator rotating them could grow the map for the life of
+/// the process.
+const ISSUER_CACHE_CAPACITY: usize = 256;
+
+/// How long a downloaded issuer is reused before it is downloaded again.
+const ISSUER_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a caIssuers URL that failed, or that served no issuer of the
+/// certificate, is left alone: a reload nudges the refresh loop, and an
+/// unreachable URL must not be tried at every one.
+const ISSUER_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// How long a failure that keeps repeating unchanged stays at debug level
+/// before it is warned about again.
+const FAILURE_REWARN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A failing bundle not tried for this long, deleted or renewed, is
+/// forgotten.
+const FAILURE_FORGET_AFTER: Duration = Duration::from_secs(48 * 60 * 60);
+
+/// What a caIssuers URL gave last time.
+struct CachedIssuer {
+    /// The certificate it served that issued a leaf, if any.
+    der: Option<Vec<u8>>,
+    /// Why it gave none, when it gave none.
+    failure: Option<String>,
+    at: Instant,
+}
+
+/// Issuer certificates downloaded from caIssuers URLs, and the URLs that
+/// failed, by URL. A certificate whose chain stops before its issuer
+/// would otherwise download it at every refresh. A cached issuer is used
+/// for a leaf only when it issued that leaf.
+static ISSUER_CACHE: LazyLock<Mutex<HashMap<String, CachedIssuer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The SHA-256 of every certificate bundle whose last fetch failed, so
-/// [`try_fetch_ocsp`] warns on the first failure and logs the repeats at
-/// debug level: a failure that does not resolve itself would otherwise
-/// flood the journal at every refresh and every reload.
-static FAILING_FETCHES: LazyLock<Mutex<HashSet<Vec<u8>>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// The last failure logged for a certificate bundle.
+struct FailureNote {
+    error: String,
+    warned_at: Instant,
+}
+
+/// Bundles whose last fetch failed, by the SHA-256 of the bundle, so
+/// [`try_fetch_ocsp`] warns when a failure is new, changes, or has
+/// repeated for a day, and logs the repeats in between at debug level: a
+/// failure that does not resolve itself would otherwise flood the journal
+/// at every refresh and reload.
+static FAILING_FETCHES: LazyLock<Mutex<HashMap<Vec<u8>, FailureNote>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Shared HTTP client for OCSP fetches.
 ///
@@ -77,16 +123,25 @@ static OCSP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(||
     client
 });
 
+/// The certificates of a PEM bundle, DER, in order; blocks other than
+/// certificates are skipped.
+fn bundle_certificates(cert_pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
+        .map_err(|e| format!("parse certificate PEM: {e}"))
+}
+
 /// Extract the OCSP responder URL from a PEM-encoded certificate chain.
 ///
 /// Parses the end-entity certificate's Authority Information Access (AIA)
 /// extension and returns the first OCSP responder URI found.
 pub fn extract_ocsp_responder_url(cert_pem: &str) -> Option<String> {
-    use x509_parser::pem::parse_x509_pem;
+    let blocks: Vec<CertificateDer<'static>> = bundle_certificates(cert_pem).ok()?;
+    responder_url(blocks.first()?)
+}
 
-    let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).ok()?;
-    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
-
+fn responder_url(leaf_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf_der).ok()?;
     access_locations(
         &cert,
         &x509_parser::oid_registry::OID_PKIX_ACCESS_DESCRIPTOR_OCSP,
@@ -121,18 +176,24 @@ fn access_locations<'a>(cert: &'a X509Certificate<'_>, method: &Oid<'_>) -> Vec<
 ///
 /// The issuer, whose name and key the request identifies the
 /// certificate by, is the first certificate after the leaf in
-/// `cert_pem` that signed it, or failing that the certificate at the
-/// leaf's AIA caIssuers URL, which must have signed it too: the URL comes
-/// from the certificate, not from a trusted source. A chain is rightly served without its
-/// root, so a leaf a root signs directly finds no issuer in its bundle.
+/// `cert_pem` that issued it ([`crate::x509::issued_by`]), or failing
+/// that a certificate from the leaf's AIA caIssuers URLs that issued it
+/// too: the URLs come from the certificate, not from a trusted source.
+/// A chain is rightly served without its root, so a leaf a root signs
+/// directly finds no issuer in its bundle.
 ///
 /// Builds a minimal OCSP request containing the certificate serial number,
 /// issuer name hash and issuer key hash, then POSTs it to the responder.
 /// Returns the raw OCSP response bytes on success.
 pub async fn fetch_ocsp_response(cert_pem: &str, responder_url: &str) -> Result<Vec<u8>, String> {
-    let blocks: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("parse certificate PEM: {e}"))?;
+    let blocks: Vec<CertificateDer<'static>> = bundle_certificates(cert_pem)?;
+    fetch_for_bundle(&blocks, responder_url).await
+}
+
+async fn fetch_for_bundle(
+    blocks: &[CertificateDer<'static>],
+    responder_url: &str,
+) -> Result<Vec<u8>, String> {
     let (leaf_der, rest) = blocks
         .split_first()
         .ok_or_else(|| "no certificate in the PEM bundle".to_string())?;
@@ -179,13 +240,25 @@ pub async fn fetch_ocsp_response(cert_pem: &str, responder_url: &str) -> Result<
         return Err(format!("OCSP responder returned {}", resp.status()));
     }
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("read OCSP response: {e}"))?;
-
+    let bytes: Vec<u8> = read_capped(resp).await?;
     validate_ocsp_response_bytes(&bytes)?;
-    Ok(bytes.to_vec())
+    Ok(bytes)
+}
+
+/// The body of `resp`, refused past [`MAX_ANSWER_BYTES`].
+async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read the answer: {e}"))?
+    {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return Err(format!("answer larger than {MAX_ANSWER_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Whether `issuer_der` is the certificate that issued `leaf_der`, by
@@ -202,52 +275,169 @@ fn issuer_in_bundle<'a>(leaf_der: &[u8], rest: &'a [CertificateDer<'_>]) -> Opti
         .find(|der: &&[u8]| signed_leaf(leaf_der, der))
 }
 
-/// The issuer of `leaf_der` from the `http` and `https` caIssuers URLs of
-/// its AIA extension (RFC 5280 4.2.2.1), in the certificate's order: the
-/// cached copy when it still signs the leaf, else a download through the
-/// OCSP client, which follows no redirect. A download that does not sign
-/// the leaf is refused, and only one that does is cached.
-async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
-    let urls: Vec<String> = {
-        let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der)
-            .map_err(|e| format!("parse EE cert: {e}"))?;
-        access_locations(
-            &leaf,
-            &x509_parser::oid_registry::OID_PKIX_ACCESS_DESCRIPTOR_CA_ISSUERS,
-        )
-        .into_iter()
-        .filter(|uri: &&str| uri.starts_with("http://") || uri.starts_with("https://"))
-        .map(str::to_owned)
-        .collect()
+/// The `http` and `https` caIssuers URLs of `leaf_der`'s AIA extension
+/// (RFC 5280 4.2.2.1) Lorica tries, in the certificate's order: the first
+/// [`MAX_CA_ISSUERS_URLS`] no longer than [`MAX_CA_ISSUERS_URL_LEN`].
+fn ca_issuers_urls(leaf_der: &[u8]) -> Result<Vec<String>, String> {
+    let (_, leaf) =
+        x509_parser::parse_x509_certificate(leaf_der).map_err(|e| format!("parse EE cert: {e}"))?;
+    Ok(access_locations(
+        &leaf,
+        &x509_parser::oid_registry::OID_PKIX_ACCESS_DESCRIPTOR_CA_ISSUERS,
+    )
+    .into_iter()
+    .filter(|uri: &&str| {
+        (uri.starts_with("http://") || uri.starts_with("https://"))
+            && uri.len() <= MAX_CA_ISSUERS_URL_LEN
+    })
+    .take(MAX_CA_ISSUERS_URLS)
+    .map(str::to_owned)
+    .collect())
+}
+
+/// What [`ISSUER_CACHE`] says of a URL for one leaf.
+#[derive(Debug, PartialEq, Eq)]
+enum CacheLookup {
+    /// It served this leaf's issuer, recently enough to reuse.
+    Issuer(Vec<u8>),
+    /// It failed, or served no issuer of this leaf, too recently to try
+    /// again; why.
+    HeldOff(String),
+    /// Nothing usable: download.
+    Miss,
+}
+
+fn cache_lookup(url: &str, leaf_der: &[u8], now: Instant) -> CacheLookup {
+    lookup_in(
+        &ISSUER_CACHE.lock().unwrap_or_else(PoisonError::into_inner),
+        url,
+        leaf_der,
+        now,
+    )
+}
+
+fn lookup_in(
+    cache: &HashMap<String, CachedIssuer>,
+    url: &str,
+    leaf_der: &[u8],
+    now: Instant,
+) -> CacheLookup {
+    let Some(entry) = cache.get(url) else {
+        return CacheLookup::Miss;
     };
+    let age: Duration = now.saturating_duration_since(entry.at);
+    match &entry.der {
+        Some(der) if age < ISSUER_CACHE_TTL && signed_leaf(leaf_der, der) => {
+            CacheLookup::Issuer(der.clone())
+        }
+        // An issuer of another leaf, or one past its time: a CA that
+        // renewed its key under the same URL is downloaded at once.
+        Some(_) => CacheLookup::Miss,
+        None if age < ISSUER_RETRY_AFTER => CacheLookup::HeldOff(
+            entry
+                .failure
+                .clone()
+                .unwrap_or_else(|| NOT_THE_ISSUER.to_string()),
+        ),
+        None => CacheLookup::Miss,
+    }
+}
+
+const NOT_THE_ISSUER: &str = "no certificate it served issued this one";
+
+fn cache_store(url: &str, entry: CachedIssuer) {
+    store_in(
+        &mut ISSUER_CACHE.lock().unwrap_or_else(PoisonError::into_inner),
+        url,
+        entry,
+    );
+}
+
+/// Records what `url` gave, dropping what is past [`ISSUER_CACHE_TTL`]
+/// and, at [`ISSUER_CACHE_CAPACITY`], the oldest entry. A failure does
+/// not replace an issuer still fresh: two certificates under different
+/// CAs listing one URL would otherwise take turns erasing each other's.
+fn store_in(cache: &mut HashMap<String, CachedIssuer>, url: &str, entry: CachedIssuer) {
+    let now: Instant = entry.at;
+    cache.retain(|_, kept: &mut CachedIssuer| {
+        now.saturating_duration_since(kept.at) < ISSUER_CACHE_TTL
+    });
+    if entry.der.is_none() {
+        if let Some(CachedIssuer { der: Some(_), .. }) = cache.get(url) {
+            return;
+        }
+    }
+    if !cache.contains_key(url) && cache.len() >= ISSUER_CACHE_CAPACITY {
+        let oldest: Option<String> = cache
+            .iter()
+            .min_by_key(|(_, kept)| kept.at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            cache.remove(&oldest);
+        }
+    }
+    cache.insert(url.to_owned(), entry);
+}
+
+/// The issuer of `leaf_der` from its caIssuers URLs ([`ca_issuers_urls`]):
+/// a cached issuer of this leaf when any URL has one, else a download of
+/// each URL not held off, through the OCSP client, which follows no
+/// redirect. Only a certificate that issued the leaf is used and cached.
+async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
+    let urls: Vec<String> = ca_issuers_urls(leaf_der)?;
     if urls.is_empty() {
         return Err(
-            "no issuer certificate in chain and no http caIssuers URL in the \
-                    certificate - cannot build OCSP request"
+            "no issuer certificate in chain and no http caIssuers URL in the certificate - \
+             cannot build OCSP request"
                 .to_string(),
         );
     }
     let mut failures: Vec<String> = Vec::new();
+    let mut to_download: Vec<&String> = Vec::new();
     for url in &urls {
-        let cached: Option<Vec<u8>> = DOWNLOADED_ISSUERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(url)
-            .cloned();
-        if let Some(der) = cached.filter(|der: &Vec<u8>| signed_leaf(leaf_der, der)) {
-            return Ok(der);
+        match cache_lookup(url, leaf_der, Instant::now()) {
+            CacheLookup::Issuer(der) => return Ok(der),
+            CacheLookup::HeldOff(reason) => {
+                failures.push(format!("{url:?}: {reason}, not tried again yet"))
+            }
+            CacheLookup::Miss => to_download.push(url),
         }
-        match download_issuer(url).await {
-            Ok(der) if signed_leaf(leaf_der, &der) => {
-                debug!("OCSP: issuer certificate downloaded from caIssuers {url}");
-                DOWNLOADED_ISSUERS
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(url.clone(), der.clone());
+    }
+    for url in to_download {
+        let outcome: Result<Vec<u8>, String> =
+            download_certificates(url)
+                .await
+                .and_then(|certificates: Vec<Vec<u8>>| {
+                    certificates
+                        .into_iter()
+                        .find(|der: &Vec<u8>| signed_leaf(leaf_der, der))
+                        .ok_or_else(|| NOT_THE_ISSUER.to_string())
+                });
+        let now: Instant = Instant::now();
+        match outcome {
+            Ok(der) => {
+                debug!("OCSP: issuer certificate downloaded from caIssuers {url:?}");
+                cache_store(
+                    url,
+                    CachedIssuer {
+                        der: Some(der.clone()),
+                        failure: None,
+                        at: now,
+                    },
+                );
                 return Ok(der);
             }
-            Ok(_) => failures.push(format!("{url}: not the certificate's issuer")),
-            Err(e) => failures.push(format!("{url}: {e}")),
+            Err(e) => {
+                failures.push(format!("{url:?}: {e}"));
+                cache_store(
+                    url,
+                    CachedIssuer {
+                        der: None,
+                        failure: Some(e),
+                        at: now,
+                    },
+                );
+            }
         }
     }
     Err(format!(
@@ -257,9 +447,9 @@ async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
     ))
 }
 
-/// The certificate at `url`, DER, from a DER or a PEM answer.
-async fn download_issuer(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = OCSP_CLIENT
+/// The certificates at `url`, DER.
+async fn download_certificates(url: &str) -> Result<Vec<Vec<u8>>, String> {
+    let resp = OCSP_CLIENT
         .as_ref()
         .map_err(Clone::clone)?
         .get(url)
@@ -269,31 +459,29 @@ async fn download_issuer(url: &str) -> Result<Vec<u8>, String> {
     if !resp.status().is_success() {
         return Err(format!("returned {}", resp.status()));
     }
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("read the answer: {e}"))?
-    {
-        if body.len() + chunk.len() > MAX_ISSUER_DOWNLOAD_BYTES {
-            return Err(format!(
-                "answer larger than {MAX_ISSUER_DOWNLOAD_BYTES} bytes"
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    certificate_der(&body)
+    certificates_in_answer(&read_capped(resp).await?)
 }
 
-/// A caIssuers answer as DER: a PEM answer is decoded, anything else is
-/// taken as DER and left to the signature check to accept or refuse.
-fn certificate_der(body: &[u8]) -> Result<Vec<u8>, String> {
+/// The certificates of a caIssuers answer, DER: every certificate of a
+/// PEM answer, or the answer itself when it parses as one DER
+/// certificate. A certs-only CMS answer (`.p7c`), the other form RFC 5280
+/// allows, is not read.
+fn certificates_in_answer(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if body.trim_ascii_start().starts_with(b"-----BEGIN") {
-        CertificateDer::from_pem_slice(body)
-            .map(|der: CertificateDer<'static>| der.to_vec())
-            .map_err(|e| format!("parse PEM answer: {e}"))
-    } else {
-        Ok(body.to_vec())
+        let certificates: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(body)
+            .map(|der| der.map(|der: CertificateDer<'static>| der.to_vec()))
+            .collect::<Result<Vec<Vec<u8>>, _>>()
+            .map_err(|e| format!("parse PEM answer: {e}"))?;
+        if certificates.is_empty() {
+            return Err("a PEM answer without a certificate".to_string());
+        }
+        return Ok(certificates);
+    }
+    match x509_parser::parse_x509_certificate(body) {
+        Ok(_) => Ok(vec![body.to_vec()]),
+        Err(_) => {
+            Err("not a DER or PEM certificate (a PKCS#7 .p7c answer is not read)".to_string())
+        }
     }
 }
 
@@ -358,21 +546,35 @@ pub fn validate_ocsp_response_bytes(bytes: &[u8]) -> Result<(), String> {
 
 /// Fetch OCSP response for a certificate, returning None on any error.
 /// Does not fail - OCSP stapling is best-effort. A failure is a warning
-/// the first time for a given certificate bundle and a debug line on
-/// every repeat, until a fetch for it succeeds.
+/// when it is new for the bundle, differs from the bundle's last one, or
+/// has repeated unchanged for [`FAILURE_REWARN_AFTER`], and a debug line
+/// otherwise.
 pub async fn try_fetch_ocsp(cert_pem: &str) -> Option<Vec<u8>> {
-    let url = extract_ocsp_responder_url(cert_pem)?;
-    match fetch_ocsp_response(cert_pem, &url).await {
+    let blocks: Vec<CertificateDer<'static>> = match bundle_certificates(cert_pem) {
+        Ok(blocks) => blocks,
+        Err(e) => {
+            debug!("OCSP: no staple, {e}");
+            return None;
+        }
+    };
+    let Some(url) = blocks.first().and_then(|leaf| responder_url(leaf)) else {
+        debug!("OCSP: no staple, the certificate names no OCSP responder");
+        return None;
+    };
+    match fetch_for_bundle(&blocks, &url).await {
         Ok(resp) => {
-            note_fetch_succeeded(cert_pem);
-            log::info!("OCSP response fetched ({} bytes) from {url}", resp.len());
+            forget_failure(cert_pem);
+            log::info!("OCSP response fetched ({} bytes) from {url:?}", resp.len());
             Some(resp)
         }
         Err(e) => {
-            if note_fetch_failed(cert_pem) {
-                warn!("OCSP fetch failed for {url}: {e} (repeats are logged at debug level)");
+            if failure_is_news(cert_pem, &e, Instant::now()) {
+                warn!(
+                    "OCSP fetch failed for {url:?}: {e} (logged at debug level while it repeats \
+                     unchanged)"
+                );
             } else {
-                debug!("OCSP fetch failed again for {url}: {e}");
+                debug!("OCSP fetch failed again for {url:?}: {e}");
             }
             None
         }
@@ -385,16 +587,38 @@ fn bundle_key(cert_pem: &str) -> Vec<u8> {
         .to_vec()
 }
 
-/// Records a failed fetch for `cert_pem`; true when its previous fetch
-/// did not fail too.
-fn note_fetch_failed(cert_pem: &str) -> bool {
-    FAILING_FETCHES
+/// Records that the fetch for `cert_pem` failed with `error`; true when
+/// that deserves a warning: the bundle's last fetch did not fail, failed
+/// otherwise, or was warned about [`FAILURE_REWARN_AFTER`] ago. Bundles
+/// not seen for [`FAILURE_FORGET_AFTER`] are dropped.
+fn failure_is_news(cert_pem: &str, error: &str, now: Instant) -> bool {
+    let mut failing = FAILING_FETCHES
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(bundle_key(cert_pem))
+        .unwrap_or_else(PoisonError::into_inner);
+    failing.retain(|_, note: &mut FailureNote| {
+        now.saturating_duration_since(note.warned_at) < FAILURE_FORGET_AFTER
+    });
+    let key: Vec<u8> = bundle_key(cert_pem);
+    let news: bool = match failing.get(&key) {
+        None => true,
+        Some(note) => {
+            note.error != error
+                || now.saturating_duration_since(note.warned_at) >= FAILURE_REWARN_AFTER
+        }
+    };
+    if news {
+        failing.insert(
+            key,
+            FailureNote {
+                error: error.to_owned(),
+                warned_at: now,
+            },
+        );
+    }
+    news
 }
 
-fn note_fetch_succeeded(cert_pem: &str) {
+fn forget_failure(cert_pem: &str) {
     FAILING_FETCHES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -571,7 +795,6 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let _ = validate_ocsp_response_bytes(&truncated);
     }
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use rcgen::{
@@ -609,19 +832,20 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     }
 
     /// An AuthorityInfoAccessSyntax extension (RFC 5280 4.2.2.1) giving
-    /// an OCSP responder and a caIssuers URI.
-    fn aia(ocsp: &str, ca_issuers: &str) -> CustomExtension {
+    /// an OCSP responder and caIssuers URIs.
+    fn aia(ocsp: &str, ca_issuers: &[&str]) -> CustomExtension {
         let description = |method: u8, uri: &str| -> Vec<u8> {
             // id-ad = 1.3.6.1.5.5.7.48; ocsp is .1, caIssuers .2.
             let oid: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, method];
             der_tlv(0x30, &[&oid[..], &der_tlv(0x86, uri.as_bytes())].concat())
         };
+        let mut descriptions: Vec<u8> = description(0x01, ocsp);
+        for uri in ca_issuers {
+            descriptions.extend(description(0x02, uri));
+        }
         CustomExtension::from_oid_content(
             &[1, 3, 6, 1, 5, 5, 7, 1, 1],
-            der_tlv(
-                0x30,
-                &[description(0x01, ocsp), description(0x02, ca_issuers)].concat(),
-            ),
+            der_tlv(0x30, &descriptions),
         )
     }
 
@@ -679,38 +903,173 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     }
 
     #[test]
-    fn a_ca_issuers_answer_is_read_as_der_or_pem() {
+    fn a_ca_issuers_answer_is_read_as_der_or_every_pem_certificate() {
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let other: CertifiedIssuer<'static, KeyPair> = root_ca("Other Root");
         assert_eq!(
-            certificate_der(root.der()).expect("DER"),
-            root.der().to_vec()
+            certificates_in_answer(root.der()).expect("DER"),
+            vec![root.der().to_vec()]
         );
-        let pem: String = format!("\r\n{}", root.pem());
+        let pem: String = format!("\r\n{}{}", other.pem(), root.pem());
         assert_eq!(
-            certificate_der(pem.as_bytes()).expect("PEM"),
-            root.der().to_vec()
+            certificates_in_answer(pem.as_bytes()).expect("PEM"),
+            vec![other.der().to_vec(), root.der().to_vec()]
         );
-        assert!(certificate_der(b"-----BEGIN CERTIFICATE-----\nnot base64").is_err());
+        assert!(certificates_in_answer(b"-----BEGIN CERTIFICATE-----\nnot base64").is_err());
+        let not_a_certificate: String =
+            certificates_in_answer(b"\x30\x03\x02\x01\x00").expect_err("not a certificate");
+        assert!(not_a_certificate.contains("not a DER or PEM certificate"));
     }
 
     #[test]
-    fn a_failure_warns_once_until_a_fetch_succeeds() {
-        let bundle: &str = "a_failure_warns_once_until_a_fetch_succeeds";
-        assert!(note_fetch_failed(bundle));
-        assert!(!note_fetch_failed(bundle));
-        assert!(!note_fetch_failed(bundle));
-        note_fetch_succeeded(bundle);
-        assert!(note_fetch_failed(bundle));
-        assert!(note_fetch_failed("another bundle, its own first failure"));
+    fn only_the_first_short_http_ca_issuers_urls_are_tried() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let long: String = format!("http://192.0.2.10/{}", "a".repeat(MAX_CA_ISSUERS_URL_LEN));
+        let tried: Vec<String> = (0..MAX_CA_ISSUERS_URLS + 2)
+            .map(|index| {
+                let scheme: &str = if index % 2 == 0 { "http" } else { "https" };
+                format!("{scheme}://192.0.2.10/{index}.crt")
+            })
+            .collect();
+        let mut listed: Vec<&str> = vec!["ldap:///CN=Test%20Root,CN=AIA", &long];
+        listed.extend(tried.iter().map(String::as_str));
+        let leaf: rcgen::Certificate =
+            leaf_signed_by(&root, vec![aia("http://192.0.2.10/ocsp", &listed)]);
+        assert_eq!(
+            ca_issuers_urls(leaf.der()).expect("urls"),
+            tried[..MAX_CA_ISSUERS_URLS].to_vec()
+        );
     }
 
-    /// A local HTTP server: `GET /issuer.crt` answers `issuer_der` and
-    /// counts the downloads, `POST /ocsp` keeps the request body and
-    /// answers [`SUCCESSFUL_OCSP_RESPONSE`].
+    fn cached(der: Option<&[u8]>, failure: Option<&str>, at: Instant) -> CachedIssuer {
+        CachedIssuer {
+            der: der.map(<[u8]>::to_vec),
+            failure: failure.map(str::to_owned),
+            at,
+        }
+    }
+
+    #[test]
+    fn the_issuer_cache_holds_off_failures_and_serves_only_a_signer() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let other: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, Vec::new());
+        let start: Instant = Instant::now();
+        let mut cache: HashMap<String, CachedIssuer> = HashMap::new();
+
+        store_in(&mut cache, "u", cached(None, Some("returned 404"), start));
+        assert_eq!(
+            lookup_in(&cache, "u", leaf.der(), start + Duration::from_secs(60)),
+            CacheLookup::HeldOff("returned 404".to_string())
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", leaf.der(), start + ISSUER_RETRY_AFTER),
+            CacheLookup::Miss
+        );
+
+        store_in(&mut cache, "u", cached(Some(root.der()), None, start));
+        assert_eq!(
+            lookup_in(&cache, "u", leaf.der(), start),
+            CacheLookup::Issuer(root.der().to_vec())
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", leaf.der(), start + ISSUER_CACHE_TTL),
+            CacheLookup::Miss,
+            "an issuer is downloaded again after a day"
+        );
+        store_in(&mut cache, "u", cached(None, Some("timed out"), start));
+        assert_eq!(
+            lookup_in(&cache, "u", leaf.der(), start),
+            CacheLookup::Issuer(root.der().to_vec()),
+            "a failure does not erase a fresh issuer"
+        );
+
+        store_in(&mut cache, "v", cached(Some(other.der()), None, start));
+        assert_eq!(
+            lookup_in(&cache, "v", leaf.der(), start),
+            CacheLookup::Miss,
+            "an issuer of another leaf is downloaded again at once"
+        );
+    }
+
+    #[test]
+    fn the_issuer_cache_is_bounded_and_forgets_old_entries() {
+        let start: Instant = Instant::now();
+        let mut cache: HashMap<String, CachedIssuer> = HashMap::new();
+        for index in 0..ISSUER_CACHE_CAPACITY {
+            let at: Instant = start + Duration::from_secs(index as u64);
+            store_in(
+                &mut cache,
+                &format!("u{index}"),
+                cached(None, Some("x"), at),
+            );
+        }
+        assert_eq!(cache.len(), ISSUER_CACHE_CAPACITY);
+        let next: Instant = start + Duration::from_secs(ISSUER_CACHE_CAPACITY as u64);
+        store_in(&mut cache, "newest", cached(None, Some("x"), next));
+        assert_eq!(cache.len(), ISSUER_CACHE_CAPACITY);
+        assert!(!cache.contains_key("u0"), "the oldest entry went");
+        assert!(cache.contains_key("newest"));
+
+        store_in(
+            &mut cache,
+            "later",
+            cached(None, Some("x"), next + ISSUER_CACHE_TTL),
+        );
+        assert_eq!(cache.len(), 1, "entries a day old are dropped");
+    }
+
+    #[test]
+    fn a_failure_is_warned_when_new_changed_or_a_day_old() {
+        let bundle: &str = "a_failure_is_warned_when_new_changed_or_a_day_old";
+        let start: Instant = Instant::now();
+        assert!(failure_is_news(bundle, "timed out", start));
+        assert!(!failure_is_news(bundle, "timed out", start));
+        assert!(!failure_is_news(
+            bundle,
+            "timed out",
+            start + Duration::from_secs(6 * 60 * 60)
+        ));
+        assert!(
+            failure_is_news(bundle, "returned 503", start),
+            "another failure is news"
+        );
+        assert!(
+            failure_is_news(bundle, "returned 503", start + FAILURE_REWARN_AFTER),
+            "a day of the same failure is warned again"
+        );
+        forget_failure(bundle);
+        assert!(failure_is_news(
+            bundle,
+            "returned 503",
+            start + FAILURE_REWARN_AFTER
+        ));
+        assert!(failure_is_news(
+            "another bundle, its own first failure",
+            "timed out",
+            start
+        ));
+    }
+
+    /// A local HTTP server: `GET /issuer.crt` answers `issuer_der`,
+    /// `POST /ocsp` keeps the request body and answers
+    /// [`SUCCESSFUL_OCSP_RESPONSE`], anything else a 404. Every request
+    /// line is recorded.
     struct Responder {
         base: String,
-        downloads: Arc<AtomicUsize>,
-        ocsp_requests: Arc<Mutex<Vec<Vec<u8>>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+        ocsp_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Responder {
+        fn count(&self, request_line: &str) -> usize {
+            self.requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .filter(|line| line.as_str() == request_line)
+                .count()
+        }
     }
 
     async fn responder(issuer_der: Vec<u8>) -> Responder {
@@ -718,16 +1077,19 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             .await
             .expect("test setup: bind");
         let base: String = format!("http://{}", listener.local_addr().expect("address"));
-        let downloads: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
-        let ocsp_requests: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-        let (counted, kept) = (downloads.clone(), ocsp_requests.clone());
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ocsp_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (lines, bodies) = (requests.clone(), ocsp_bodies.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request: Vec<u8> = Vec::new();
                 let mut buffer: [u8; 4096] = [0; 4096];
-                let (head_end, body_len) = loop {
-                    let read: usize = stream.read(&mut buffer).await.expect("read");
-                    assert!(read > 0, "the client closed before its request ended");
+                let mut complete: Option<(usize, usize)> = None;
+                while complete.is_none() {
+                    let read: usize = stream.read(&mut buffer).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
                     request.extend_from_slice(&buffer[..read]);
                     if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head: String =
@@ -735,44 +1097,51 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                         let body_len: usize = head
                             .lines()
                             .find_map(|line| line.strip_prefix("content-length:"))
-                            .map_or(0, |value| value.trim().parse().expect("length"));
-                        break (end + 4, body_len);
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + body_len {
+                            complete = Some((end + 4, body_len));
+                        }
                     }
-                };
-                while request.len() < head_end + body_len {
-                    let read: usize = stream.read(&mut buffer).await.expect("read");
-                    request.extend_from_slice(&buffer[..read]);
                 }
-                let (content_type, body): (&str, Vec<u8>) =
-                    if request.starts_with(b"GET /issuer.crt ") {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        ("application/pkix-cert", issuer_der.clone())
-                    } else if request.starts_with(b"POST /ocsp ") {
-                        kept.lock()
-                            .expect("requests")
-                            .push(request[head_end..].to_vec());
+                let Some((head_end, body_len)) = complete else {
+                    continue;
+                };
+                let line: String = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .rsplit_once(' ')
+                    .map(|(method_and_path, _)| method_and_path.to_owned())
+                    .unwrap_or_default();
+                lines.lock().expect("requests").push(line.clone());
+                let (status, content_type, body): (&str, &str, Vec<u8>) = match line.as_str() {
+                    "GET /issuer.crt" => ("200 OK", "application/pkix-cert", issuer_der.clone()),
+                    "POST /ocsp" => {
+                        bodies
+                            .lock()
+                            .expect("bodies")
+                            .push(request[head_end..head_end + body_len].to_vec());
                         (
+                            "200 OK",
                             "application/ocsp-response",
                             SUCCESSFUL_OCSP_RESPONSE.to_vec(),
                         )
-                    } else {
-                        panic!("unexpected request: {}", String::from_utf8_lossy(&request));
-                    };
+                    }
+                    _ => ("404 Not Found", "text/plain", Vec::new()),
+                };
                 let head: String = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
                      Connection: close\r\n\r\n",
                     body.len()
                 );
-                stream
-                    .write_all(&[head.as_bytes(), &body].concat())
-                    .await
-                    .expect("write");
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat()).await;
             }
         });
         Responder {
             base,
-            downloads,
-            ocsp_requests,
+            requests,
+            ocsp_bodies,
         }
     }
 
@@ -786,7 +1155,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let ocsp_url: String = format!("{}/ocsp", server.base);
         let leaf: rcgen::Certificate = leaf_signed_by(
             &root,
-            vec![aia(&ocsp_url, &format!("{}/issuer.crt", server.base))],
+            vec![aia(&ocsp_url, &[&format!("{}/issuer.crt", server.base)])],
         );
         let cert_pem: String = leaf.pem();
         assert_eq!(
@@ -801,7 +1170,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             assert_eq!(staple, SUCCESSFUL_OCSP_RESPONSE.to_vec());
         }
         assert_eq!(
-            server.downloads.load(Ordering::SeqCst),
+            server.count("GET /issuer.crt"),
             1,
             "the second fetch reuses the downloaded issuer"
         );
@@ -812,40 +1181,91 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
             parsed_root.public_key().subject_public_key.as_ref(),
         );
-        let requests: Vec<Vec<u8>> = server.ocsp_requests.lock().expect("requests").clone();
-        assert_eq!(requests.len(), 2);
-        for request in requests {
+        let bodies: Vec<Vec<u8>> = server.ocsp_bodies.lock().expect("bodies").clone();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies {
             assert!(
-                request
-                    .windows(root_key_hash.as_ref().len())
+                body.windows(root_key_hash.as_ref().len())
                     .any(|window| window == root_key_hash.as_ref()),
                 "the CertID names the root's key"
             );
         }
     }
 
+    // A CA that renewed its key under the same URL: the cached issuer no
+    // longer signs the new leaf, and the new one is downloaded at once.
     #[tokio::test]
-    async fn a_ca_issuers_certificate_that_did_not_sign_the_leaf_is_refused() {
+    async fn a_cached_issuer_that_does_not_sign_the_leaf_is_downloaded_again() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let previous: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let server: Responder = responder(root.der().to_vec()).await;
+        let ca_issuers: String = format!("{}/issuer.crt", server.base);
+        cache_store(
+            &ca_issuers,
+            cached(Some(previous.der()), None, Instant::now()),
+        );
+        let ocsp_url: String = format!("{}/ocsp", server.base);
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[&ca_issuers])]);
+
+        fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+            .await
+            .expect("the renewed issuer is downloaded");
+        assert_eq!(server.count("GET /issuer.crt"), 1);
+        assert_eq!(
+            cache_lookup(&ca_issuers, leaf.der(), Instant::now()),
+            CacheLookup::Issuer(root.der().to_vec()),
+            "the cache now holds the renewed issuer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ca_issuers_certificate_that_did_not_sign_the_leaf_is_refused_and_held_off() {
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let lookalike: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let server: Responder = responder(lookalike.der().to_vec()).await;
         let ocsp_url: String = format!("{}/ocsp", server.base);
         let leaf: rcgen::Certificate = leaf_signed_by(
             &root,
-            vec![aia(&ocsp_url, &format!("{}/issuer.crt", server.base))],
+            vec![aia(&ocsp_url, &[&format!("{}/issuer.crt", server.base)])],
         );
-        for _ in 0..2 {
-            let error: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
-                .await
-                .expect_err("a certificate that did not sign the leaf is no issuer");
-            assert!(error.contains("not the certificate's issuer"), "{error}");
-        }
+        let first: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+            .await
+            .expect_err("a certificate that did not sign the leaf is no issuer");
+        assert!(first.contains(NOT_THE_ISSUER), "{first}");
+        let second: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+            .await
+            .expect_err("still no issuer");
+        assert!(second.contains("not tried again yet"), "{second}");
         assert_eq!(
-            server.downloads.load(Ordering::SeqCst),
-            2,
-            "a refused download is not cached"
+            server.count("GET /issuer.crt"),
+            1,
+            "a refused URL is not downloaded again within the hour"
         );
-        assert!(server.ocsp_requests.lock().expect("requests").is_empty());
+        assert!(server.ocsp_bodies.lock().expect("bodies").is_empty());
+    }
+
+    #[tokio::test]
+    async fn at_most_two_ca_issuers_urls_are_downloaded() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let server: Responder = responder(root.der().to_vec()).await;
+        let ocsp_url: String = format!("{}/ocsp", server.base);
+        let missing: Vec<String> = (0..5)
+            .map(|index| format!("{}/missing{index}.crt", server.base))
+            .collect();
+        let missing_refs: Vec<&str> = missing.iter().map(String::as_str).collect();
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &missing_refs)]);
+        let error: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+            .await
+            .expect_err("no URL serves the issuer");
+        assert!(error.contains("returned 404"), "{error}");
+        let downloads: usize = server
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|line| line.starts_with("GET /missing"))
+            .count();
+        assert_eq!(downloads, MAX_CA_ISSUERS_URLS);
     }
 
     #[tokio::test]
@@ -855,6 +1275,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let error: String = fetch_ocsp_response(&leaf.pem(), "http://192.0.2.10/ocsp")
             .await
             .expect_err("nothing to build the request from");
+        assert!(error.contains("no issuer certificate in chain"), "{error}");
         assert!(error.contains("no http caIssuers URL"), "{error}");
     }
 }
