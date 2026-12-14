@@ -64,6 +64,11 @@ tokio-rustls = { version = "0.26.0", default-features = false, features = ["aws_
 x509-parser = { version = "0.18", features = ["verify-aws"] }
 reqwest = { workspace = true }
 
+[lints.rust]
+# `ocsp_verify::fuzz_single_response` exists only for the fuzz targets;
+# cargo-fuzz builds every crate with `--cfg fuzzing`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
+
 [features]
 # `http_client::blocking_client_builder`, for the binary's OTLP/HTTP
 # exporters (`lorica/otel`). Off by default so no other build compiles

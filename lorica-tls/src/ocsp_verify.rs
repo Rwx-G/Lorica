@@ -554,6 +554,31 @@ impl<'a> SingleResponse<'a> {
     }
 }
 
+/// What [`verify_response`] reads of the SingleResponse it uses, run on
+/// `der`: the SingleResponse and CertID parse, whether it names
+/// `leaf_der` issued by `issuer_der`, the certStatus and both times.
+/// For the fuzz target only: that parsing runs after the signature
+/// check, which random input never passes, so the verifier alone would
+/// leave it unfuzzed.
+#[cfg(fuzzing)]
+pub fn fuzz_single_response(der: &[u8], leaf_der: &[u8], issuer_der: &[u8]) {
+    let (Ok((_, leaf)), Ok((_, issuer))) = (
+        x509_parser::parse_x509_certificate(leaf_der),
+        x509_parser::parse_x509_certificate(issuer_der),
+    ) else {
+        return;
+    };
+    let Ok(single) = SingleResponse::parse(der) else {
+        return;
+    };
+    let _ = single.is_for(&leaf, &issuer);
+    let _ = single.status();
+    let _ = generalized_time(single.this_update);
+    if let Some(next_update) = single.next_update {
+        let _ = generalized_time(next_update);
+    }
+}
+
 /// A DER GeneralizedTime as a `SystemTime`.
 fn generalized_time(der: &[u8]) -> Result<SystemTime, String> {
     let (_, time): (&[u8], GeneralizedTime) = GeneralizedTime::from_der(der)

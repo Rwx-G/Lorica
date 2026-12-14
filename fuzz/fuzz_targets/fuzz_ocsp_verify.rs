@@ -10,12 +10,16 @@
 //! (`lorica_tls::ocsp_verify::verify_response`), v1.11.3.
 //!
 //! The verifier walks a responder's answer, which reaches Lorica over
-//! plain HTTP more often than not, with hand-rolled DER navigation: the
-//! OCSPResponse, its responseBytes, the BasicOCSPResponse, the
-//! responderID, the certs and the SingleResponses. The certificate and
-//! its issuer are a fixed valid pair, so every input reaches that
-//! navigation; past the signature check the input would have to be
-//! signed, which the unit tests cover with real signatures.
+//! plain HTTP more often than not, with hand-rolled DER navigation.
+//! Before the signature check it reads the OCSPResponse, its
+//! responseBytes, the BasicOCSPResponse, the responderID, the certs and
+//! the outer element of each SingleResponse. The certificate and its
+//! issuer are a fixed valid pair, so every input reaches that
+//! navigation. Random input never passes the signature check, after
+//! which the verifier parses the SingleResponse it uses: its CertID,
+//! certStatus and GeneralizedTimes. The same input therefore also goes
+//! to `fuzz_single_response`, a fuzzing-only entry point to that
+//! parsing.
 //!
 //! The invariant pinned here is "must not panic": `Ok` and `Err` are
 //! both well-formed outcomes. Run with:
@@ -30,7 +34,7 @@ use std::sync::LazyLock;
 use std::time::SystemTime;
 
 use libfuzzer_sys::fuzz_target;
-use lorica_tls::ocsp_verify::verify_response;
+use lorica_tls::ocsp_verify::{fuzz_single_response, verify_response};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 
@@ -62,4 +66,5 @@ fuzz_target!(|data: &[u8]| {
         &CERTIFICATE_DER,
         SystemTime::now(),
     );
+    fuzz_single_response(data, &CERTIFICATE_DER, &CERTIFICATE_DER);
 });
