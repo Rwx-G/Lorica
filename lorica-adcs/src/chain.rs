@@ -24,9 +24,10 @@
 //! key identifier must not pass for it. The CMC signature, the
 //! encapsulated `PKIResponse` and the signer infos are ignored.
 
+use lorica_tls::der::{constructed_children, is_tag};
 use lorica_tls::x509::{issued_by, self_issued};
 use x509_parser::certificate::X509Certificate;
-use x509_parser::der_parser::asn1_rs::{Any, Class, FromDer, Oid, Tag};
+use x509_parser::der_parser::asn1_rs::{Class, FromDer, Oid, Tag};
 
 use crate::AdcsError;
 
@@ -172,38 +173,6 @@ fn signed_data_certificates(der: &[u8]) -> Result<Vec<&[u8]>, AdcsError> {
         .into_iter()
         .filter(|choice: &&[u8]| is_tag(choice, Class::Universal, Tag::Sequence))
         .collect())
-}
-
-fn is_tag(der: &[u8], class: Class, tag: Tag) -> bool {
-    Any::from_der(der)
-        .map(|(_, any)| any.header.class() == class && any.header.tag() == tag)
-        .unwrap_or(false)
-}
-
-/// The raw TLVs inside the constructed element `der`, which must be
-/// exactly one element of `class` and `tag`.
-fn constructed_children(der: &[u8], class: Class, tag: Tag) -> Result<Vec<&[u8]>, String> {
-    let (rest, outer): (&[u8], Any<'_>) = Any::from_der(der).map_err(|err| err.to_string())?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after the element".to_owned());
-    }
-    if outer.header.class() != class || outer.header.tag() != tag || !outer.header.is_constructed()
-    {
-        return Err(format!(
-            "expected a constructed {class:?} {tag:?}, found {:?} {:?}",
-            outer.header.class(),
-            outer.header.tag()
-        ));
-    }
-    let mut children: Vec<&[u8]> = Vec::new();
-    let mut remaining: &[u8] = outer.data;
-    while !remaining.is_empty() {
-        let (after, _): (&[u8], Any<'_>) =
-            Any::from_der(remaining).map_err(|err| err.to_string())?;
-        children.push(&remaining[..remaining.len() - after.len()]);
-        remaining = after;
-    }
-    Ok(children)
 }
 
 #[cfg(test)]

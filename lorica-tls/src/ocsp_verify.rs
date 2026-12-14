@@ -33,6 +33,7 @@ use x509_parser::time::ASN1Time;
 use x509_parser::verify::verify_signature;
 use x509_parser::x509::AlgorithmIdentifier;
 
+use crate::der::{constructed_children, is_tag, primitive_content};
 use crate::x509::issued_by;
 
 /// id-pkix-ocsp-basic, the only response type RFC 6960 makes mandatory.
@@ -517,58 +518,6 @@ fn asn1_time_to_system(time: ASN1Time) -> Option<SystemTime> {
 
 fn octet_string(der: &[u8]) -> Result<&[u8], String> {
     primitive_content(der, Tag::OctetString)
-}
-
-/// The content of `der`, which must be exactly one primitive universal
-/// element of `tag`.
-fn primitive_content(der: &[u8], tag: Tag) -> Result<&[u8], String> {
-    let (rest, element): (&[u8], Any<'_>) = Any::from_der(der).map_err(|err| err.to_string())?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after the element".to_owned());
-    }
-    if element.header.class() != Class::Universal
-        || element.header.tag() != tag
-        || element.header.is_constructed()
-    {
-        return Err(format!(
-            "expected a {tag:?}, found {:?} {:?}",
-            element.header.class(),
-            element.header.tag()
-        ));
-    }
-    Ok(element.data)
-}
-
-fn is_tag(der: &[u8], class: Class, tag: Tag) -> bool {
-    Any::from_der(der)
-        .map(|(_, any)| any.header.class() == class && any.header.tag() == tag)
-        .unwrap_or(false)
-}
-
-/// The raw TLVs inside the constructed element `der`, which must be
-/// exactly one element of `class` and `tag`.
-fn constructed_children(der: &[u8], class: Class, tag: Tag) -> Result<Vec<&[u8]>, String> {
-    let (rest, outer): (&[u8], Any<'_>) = Any::from_der(der).map_err(|err| err.to_string())?;
-    if !rest.is_empty() {
-        return Err("trailing bytes after the element".to_owned());
-    }
-    if outer.header.class() != class || outer.header.tag() != tag || !outer.header.is_constructed()
-    {
-        return Err(format!(
-            "expected a constructed {class:?} {tag:?}, found {:?} {:?}",
-            outer.header.class(),
-            outer.header.tag()
-        ));
-    }
-    let mut children: Vec<&[u8]> = Vec::new();
-    let mut remaining: &[u8] = outer.data;
-    while !remaining.is_empty() {
-        let (after, _): (&[u8], Any<'_>) =
-            Any::from_der(remaining).map_err(|err| err.to_string())?;
-        children.push(&remaining[..remaining.len() - after.len()]);
-        remaining = after;
-    }
-    Ok(children)
 }
 
 #[cfg(test)]

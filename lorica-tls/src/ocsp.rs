@@ -23,6 +23,7 @@ use rustls_pki_types::CertificateDer;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
 
+use crate::der::tlv;
 use crate::ocsp_verify::{verify_response, CertStatus, VerifiedResponse};
 
 /// Per-fetch timeout applied to every OCSP responder request.
@@ -746,28 +747,6 @@ fn forget_failure(cert_pem: &str) {
 
 // --- ASN.1 DER encoding helpers (minimal OCSP request) ---
 
-/// Encode a TLV (tag-length-value) in DER.
-fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    let len = content.len();
-    debug_assert!(
-        len <= 0xFFFF,
-        "DER TLV content exceeds 2-byte length encoding"
-    );
-    if len < 128 {
-        out.push(len as u8);
-    } else if len < 256 {
-        out.push(0x81);
-        out.push(len as u8);
-    } else {
-        out.push(0x82);
-        out.push((len >> 8) as u8);
-        out.push(len as u8);
-    }
-    out.extend_from_slice(content);
-    out
-}
-
 /// Build a CertID (RFC 6960 section 4.1.1):
 /// CertID ::= SEQUENCE {
 ///   hashAlgorithm  AlgorithmIdentifier (SHA-1),
@@ -781,11 +760,11 @@ fn build_cert_id(issuer_name_hash: &[u8], issuer_key_hash: &[u8], serial: &[u8])
     let null = [0x05, 0x00];
     let mut algo_id = sha1_oid.to_vec();
     algo_id.extend_from_slice(&null);
-    let algo_seq = der_tlv(0x30, &algo_id);
+    let algo_seq = tlv(0x30, &algo_id);
 
-    let name_hash = der_tlv(0x04, issuer_name_hash);
-    let key_hash = der_tlv(0x04, issuer_key_hash);
-    let serial_int = der_tlv(0x02, serial);
+    let name_hash = tlv(0x04, issuer_name_hash);
+    let key_hash = tlv(0x04, issuer_key_hash);
+    let serial_int = tlv(0x02, serial);
 
     let mut cert_id_content = Vec::new();
     cert_id_content.extend_from_slice(&algo_seq);
@@ -793,7 +772,7 @@ fn build_cert_id(issuer_name_hash: &[u8], issuer_key_hash: &[u8], serial: &[u8])
     cert_id_content.extend_from_slice(&key_hash);
     cert_id_content.extend_from_slice(&serial_int);
 
-    der_tlv(0x30, &cert_id_content)
+    tlv(0x30, &cert_id_content)
 }
 
 /// Build a minimal OCSPRequest (RFC 6960 section 4.1.1):
@@ -805,10 +784,10 @@ fn build_cert_id(issuer_name_hash: &[u8], issuer_key_hash: &[u8], serial: &[u8])
 ///   }
 /// }
 fn build_ocsp_request(cert_id: &[u8]) -> Vec<u8> {
-    let request = der_tlv(0x30, cert_id); // Request
-    let request_list = der_tlv(0x30, &request); // SEQUENCE OF Request
-    let tbs_request = der_tlv(0x30, &request_list); // TBSRequest
-    der_tlv(0x30, &tbs_request) // OCSPRequest
+    let request = tlv(0x30, cert_id); // Request
+    let request_list = tlv(0x30, &request); // SEQUENCE OF Request
+    let tbs_request = tlv(0x30, &request_list); // TBSRequest
+    tlv(0x30, &tbs_request) // OCSPRequest
 }
 
 #[cfg(test)]
@@ -828,13 +807,6 @@ DJx2E3oFHiWJMA0GCSqGSIb3DQEBCwUAA0EAJqIj5+MYtXm5M2JaANzFNoHh1evB
 LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
 -----END CERTIFICATE-----";
         assert!(extract_ocsp_responder_url(self_signed).is_none());
-    }
-
-    #[test]
-    fn test_der_tlv_short_length() {
-        let data = vec![0x01, 0x02, 0x03];
-        let encoded = der_tlv(0x04, &data);
-        assert_eq!(encoded, vec![0x04, 0x03, 0x01, 0x02, 0x03]);
     }
 
     #[test]
@@ -958,16 +930,13 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let description = |method: u8, uri: &str| -> Vec<u8> {
             // id-ad = 1.3.6.1.5.5.7.48; ocsp is .1, caIssuers .2.
             let oid: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, method];
-            der_tlv(0x30, &[&oid[..], &der_tlv(0x86, uri.as_bytes())].concat())
+            tlv(0x30, &[&oid[..], &tlv(0x86, uri.as_bytes())].concat())
         };
         let mut descriptions: Vec<u8> = description(0x01, ocsp);
         for uri in ca_issuers {
             descriptions.extend(description(0x02, uri));
         }
-        CustomExtension::from_oid_content(
-            &[1, 3, 6, 1, 5, 5, 7, 1, 1],
-            der_tlv(0x30, &descriptions),
-        )
+        CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], tlv(0x30, &descriptions))
     }
 
     fn leaf_signed_by(
