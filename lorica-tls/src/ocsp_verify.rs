@@ -82,7 +82,8 @@ pub struct VerifiedResponse {
 /// - its signature over `tbsResponseData` verifies under the issuer's
 ///   key, or under a certificate in `certs` that the issuer issued, that
 ///   carries the id-kp-OCSPSigning extended key usage and that is valid
-///   at `now`;
+///   at `now`, and its responderID names that signer, by subject or by
+///   key hash, as a strict client looks it up;
 /// - one of its SingleResponses has a CertID, hashed with SHA-1 or
 ///   SHA-256, naming the leaf's issuer name, the issuer's key and the
 ///   leaf's serial number; that one is the response used;
@@ -197,9 +198,61 @@ struct BasicResponse<'a> {
     signature_algorithm: AlgorithmIdentifier<'a>,
     signature: BitString<'a>,
     certs: Vec<X509Certificate<'a>>,
+    responder_id: ResponderId<'a>,
     /// The raw SingleResponses, parsed one at a time while looking for
     /// the leaf's.
     responses: Vec<&'a [u8]>,
+}
+
+/// The `responderID` of a response: who says they signed it.
+enum ResponderId<'a> {
+    /// The signer's subject, as raw DER.
+    ByName(&'a [u8]),
+    /// The SHA-1 of the signer's public key, the BIT STRING's value.
+    ByKey(&'a [u8]),
+}
+
+impl<'a> ResponderId<'a> {
+    /// Whether the responderID names `signer`. A strict client looks for
+    /// the signing certificate by the responderID, and refuses a response
+    /// whose responderID names another one whatever the signature says.
+    fn names(&self, signer: &X509Certificate<'_>) -> bool {
+        match self {
+            ResponderId::ByName(name) => *name == signer.subject().as_raw(),
+            ResponderId::ByKey(key_hash) => {
+                *key_hash
+                    == digest::digest(
+                        &digest::SHA1_FOR_LEGACY_USE_ONLY,
+                        &signer.public_key().subject_public_key.data,
+                    )
+                    .as_ref()
+            }
+        }
+    }
+
+    fn parse(der: &'a [u8]) -> Result<Self, String> {
+        let malformed = |reason: String| format!("the responderID is malformed: {reason}");
+        if is_tag(der, Class::ContextSpecific, Tag(1)) {
+            let inner: Vec<&[u8]> =
+                constructed_children(der, Class::ContextSpecific, Tag(1)).map_err(malformed)?;
+            let [name] = inner.as_slice() else {
+                return Err(malformed("byName holds more than a Name".to_owned()));
+            };
+            constructed_children(name, Class::Universal, Tag::Sequence).map_err(malformed)?;
+            Ok(ResponderId::ByName(name))
+        } else if is_tag(der, Class::ContextSpecific, Tag(2)) {
+            let inner: Vec<&[u8]> =
+                constructed_children(der, Class::ContextSpecific, Tag(2)).map_err(malformed)?;
+            let [key_hash] = inner.as_slice() else {
+                return Err(malformed("byKey holds more than a KeyHash".to_owned()));
+            };
+            Ok(ResponderId::ByKey(
+                octet_string(key_hash).map_err(malformed)?,
+            ))
+        } else {
+            Err(malformed("neither byName nor byKey".to_owned()))
+        }
+    }
 }
 
 impl<'a> BasicResponse<'a> {
@@ -220,12 +273,14 @@ impl<'a> BasicResponse<'a> {
             Some(certs) => parse_certs(certs)?,
             None => Vec::new(),
         };
+        let (responder_id, responses) = responder_and_responses_of(tbs_response_data)?;
         Ok(Self {
             tbs_response_data,
             signature_algorithm,
             signature,
             certs,
-            responses: responses_of(tbs_response_data)?,
+            responder_id,
+            responses,
         })
     }
 
@@ -267,8 +322,10 @@ fn parse_certs(field: &[u8]) -> Result<Vec<X509Certificate<'_>>, String> {
         .collect()
 }
 
-/// The raw SingleResponses of a `ResponseData`.
-fn responses_of(tbs_response_data: &[u8]) -> Result<Vec<&[u8]>, String> {
+/// The responderID and the raw SingleResponses of a `ResponseData`.
+fn responder_and_responses_of(
+    tbs_response_data: &[u8],
+) -> Result<(ResponderId<'_>, Vec<&[u8]>), String> {
     let fields: Vec<&[u8]> =
         constructed_children(tbs_response_data, Class::Universal, Tag::Sequence)
             .map_err(|reason| format!("the tbsResponseData is malformed: {reason}"))?;
@@ -279,6 +336,10 @@ fn responses_of(tbs_response_data: &[u8]) -> Result<Vec<&[u8]>, String> {
             .first()
             .is_some_and(|field: &&[u8]| is_tag(field, Class::ContextSpecific, Tag(0))),
     );
+    let Some(responder_id) = fields.get(skip_version) else {
+        return Err("the tbsResponseData carries no responderID".to_owned());
+    };
+    let responder_id: ResponderId<'_> = ResponderId::parse(responder_id)?;
     let Some(responses) = fields.get(skip_version + 2) else {
         return Err("the tbsResponseData carries no responses".to_owned());
     };
@@ -290,7 +351,7 @@ fn responses_of(tbs_response_data: &[u8]) -> Result<Vec<&[u8]>, String> {
             responses.len()
         ));
     }
-    Ok(responses)
+    Ok((responder_id, responses))
 }
 
 /// The response must be signed by the issuer itself, or by a responder
@@ -300,17 +361,21 @@ fn check_signer(
     issuer: &X509Certificate<'_>,
     now: SystemTime,
 ) -> Result<(), String> {
-    if basic.signed_by(issuer.public_key()) {
+    let signs = |signer: &X509Certificate<'_>| -> bool {
+        basic.responder_id.names(signer) && basic.signed_by(signer.public_key())
+    };
+    if signs(issuer) {
         return Ok(());
     }
     let by_delegate: bool = basic.certs.iter().any(|responder: &X509Certificate<'_>| {
-        is_delegated_responder(responder, issuer, now) && basic.signed_by(responder.public_key())
+        is_delegated_responder(responder, issuer, now) && signs(responder)
     });
     if by_delegate {
         Ok(())
     } else {
         Err(
-            "the response is signed neither by the issuer nor by a responder it delegated"
+            "the response is signed neither by the issuer nor by a responder it delegated, \
+             under the responderID it names"
                 .to_owned(),
         )
     }
@@ -646,12 +711,19 @@ mod tests {
         }
     }
 
-    fn tbs_response_data(singles: &[Single]) -> Vec<u8> {
-        let responder_id: Vec<u8> = tlv(0xA2, &tlv(0x04, &[0u8; 20]));
+    /// A byKey responderID naming `signer`: the SHA-1 of its public key.
+    fn by_key(signer: &KeyPair) -> Vec<u8> {
+        tlv(
+            0xA2,
+            &tlv(0x04, &Hash::Sha1.digest(signer.public_key_raw())),
+        )
+    }
+
+    fn tbs_response_data(singles: &[Single], responder_id: &[u8]) -> Vec<u8> {
         let responses: Vec<Vec<u8>> = singles.iter().map(Single::der).collect();
         let responses: Vec<&[u8]> = responses.iter().map(Vec::as_slice).collect();
         seq(&[
-            &responder_id,
+            responder_id,
             &generalized_time(now() - HOUR),
             &seq(&responses),
         ])
@@ -698,7 +770,17 @@ mod tests {
     }
 
     fn response(singles: &[Single], signer: &KeyPair, certs: &[&[u8]]) -> Vec<u8> {
-        let tbs: Vec<u8> = tbs_response_data(singles);
+        response_naming(singles, &by_key(signer), signer, certs)
+    }
+
+    /// [`response`] with the responderID `responder_id`, whoever signs.
+    fn response_naming(
+        singles: &[Single],
+        responder_id: &[u8],
+        signer: &KeyPair,
+        certs: &[&[u8]],
+    ) -> Vec<u8> {
+        let tbs: Vec<u8> = tbs_response_data(singles, responder_id);
         ocsp_response_of_type(&BASIC_OID, &basic_signed_over(&tbs, &tbs, signer, certs))
     }
 
@@ -831,6 +913,115 @@ mod tests {
         );
     }
 
+    // RSASSA-PSS, which AD CS uses when its CA key is set to sign with
+    // it: x509-parser takes the hash from the parameters, and accepts
+    // SHA-256 to SHA-512 only.
+    #[test]
+    fn a_response_signed_by_the_issuer_with_rsa_pss_is_accepted() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{RsaKeyPair, RSA_PSS_SHA256};
+
+        let fixture: Fixture = Fixture::new(&PKCS_RSA_SHA256);
+        let tbs: Vec<u8> = tbs_response_data(
+            std::slice::from_ref(&fixture.single),
+            &by_key(&fixture.ca.key),
+        );
+        let key: RsaKeyPair =
+            RsaKeyPair::from_pkcs8(&fixture.ca.key.serialize_der()).expect("test setup: key");
+        let pss_over = |data: &[u8]| -> Vec<u8> {
+            let mut signature: Vec<u8> = vec![0; key.public_modulus_len()];
+            key.sign(&RSA_PSS_SHA256, &SystemRandom::new(), data, &mut signature)
+                .expect("test setup: sign");
+            signature
+        };
+        // RSASSA-PSS-params: SHA-256, MGF1 with SHA-256, a 32-byte salt.
+        let sha256: Vec<u8> = Hash::Sha256.algorithm_identifier();
+        let mgf1: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
+        let rsassa_pss: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+        let algorithm: Vec<u8> = seq(&[
+            &tlv(0x06, &rsassa_pss),
+            &seq(&[
+                &tlv(0xA0, &sha256),
+                &tlv(0xA1, &seq(&[&tlv(0x06, &mgf1), &sha256])),
+                &tlv(0xA2, &tlv(0x02, &[32])),
+            ]),
+        ]);
+        let pss_response = |signature: &[u8]| -> Vec<u8> {
+            let bit_string: Vec<u8> = tlv(0x03, &[&[0x00][..], signature].concat());
+            ocsp_response_of_type(&BASIC_OID, &seq(&[&tbs, &algorithm, &bit_string]))
+        };
+
+        assert_eq!(
+            fixture
+                .verify(&pss_response(&pss_over(&tbs)))
+                .map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+        refused(
+            fixture.verify(&pss_response(&pss_over(b"other bytes"))),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_response_naming_the_issuer_by_name_is_accepted() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (_, ca) = x509_parser::parse_x509_certificate(&fixture.ca.der).expect("test setup");
+        let by_name: Vec<u8> = tlv(0xA1, ca.subject().as_raw());
+        assert_eq!(
+            fixture
+                .verify(&response_naming(
+                    std::slice::from_ref(&fixture.single),
+                    &by_name,
+                    &fixture.ca.key,
+                    &[],
+                ))
+                .map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+    }
+
+    // A strict client finds the signing certificate by the responderID:
+    // a response that names someone other than its signer is one it
+    // refuses, however good the signature.
+    #[test]
+    fn a_response_whose_responder_id_names_another_signer_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let single: &[Single] = std::slice::from_ref(&fixture.single);
+        let stranger: KeyPair = key(&PKCS_ECDSA_P256_SHA256);
+        refused(
+            fixture.verify(&response_naming(
+                single,
+                &by_key(&stranger),
+                &fixture.ca.key,
+                &[],
+            )),
+            BAD_SIGNER,
+        );
+        let (_, ca) = x509_parser::parse_x509_certificate(&fixture.ca.der).expect("test setup");
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        refused(
+            fixture.verify(&response_naming(
+                single,
+                &tlv(0xA1, ca.subject().as_raw()),
+                &responder_key,
+                &[&responder],
+            )),
+            BAD_SIGNER,
+        );
+        refused(
+            fixture.verify(&response_naming(
+                single,
+                &tlv(0xA3, &tlv(0x04, &[0u8; 20])),
+                &fixture.ca.key,
+                &[],
+            )),
+            "the responderID is malformed",
+        );
+    }
+
     #[test]
     fn a_response_signed_by_a_delegated_responder_is_accepted() {
         let fixture: Fixture = Fixture::ecdsa();
@@ -895,8 +1086,12 @@ mod tests {
     #[test]
     fn a_signature_over_other_response_data_is_refused() {
         let fixture: Fixture = Fixture::ecdsa();
-        let signed: Vec<u8> = tbs_response_data(&[fixture.single.revoked()]);
-        let served: Vec<u8> = tbs_response_data(std::slice::from_ref(&fixture.single));
+        let signed: Vec<u8> =
+            tbs_response_data(&[fixture.single.revoked()], &by_key(&fixture.ca.key));
+        let served: Vec<u8> = tbs_response_data(
+            std::slice::from_ref(&fixture.single),
+            &by_key(&fixture.ca.key),
+        );
         let basic: Vec<u8> = basic_signed_over(&served, &signed, &fixture.ca.key, &[]);
         refused(
             fixture.verify(&ocsp_response_of_type(&BASIC_OID, &basic)),
@@ -1036,7 +1231,10 @@ mod tests {
     #[test]
     fn a_response_type_other_than_basic_is_refused() {
         let fixture: Fixture = Fixture::ecdsa();
-        let tbs: Vec<u8> = tbs_response_data(std::slice::from_ref(&fixture.single));
+        let tbs: Vec<u8> = tbs_response_data(
+            std::slice::from_ref(&fixture.single),
+            &by_key(&fixture.ca.key),
+        );
         let basic: Vec<u8> = basic_signed_over(&tbs, &tbs, &fixture.ca.key, &[]);
         let mut other_type: [u8; 9] = BASIC_OID;
         other_type[8] = 0x02;
