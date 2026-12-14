@@ -176,6 +176,30 @@ impl ConfigStore {
         Ok(())
     }
 
+    /// Set or clear the issuer certificate of certificate `id`
+    /// (`issuer_cert_pem`), and nothing else: no other column is read or
+    /// rewritten, and the private key is neither decrypted nor
+    /// re-encrypted.
+    ///
+    /// The row reaches the followers as any certificate write does: the
+    /// column is part of the canonical blob, so the caller notifies the
+    /// configuration change and the next round carries it.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::NotFound`] when no certificate has that id, and the
+    /// database's error.
+    pub fn set_certificate_issuer(&self, id: &str, issuer_cert_pem: Option<&str>) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE certificates SET issuer_cert_pem = ?2 WHERE id = ?1",
+            params![id, issuer_cert_pem],
+        )?;
+        if changed == 0 {
+            return Err(ConfigError::NotFound(format!("certificate {id}")));
+        }
+        Ok(())
+    }
+
     /// Reassign all routes referencing `old_cert_id` to `new_cert_id`.
     /// Returns the number of routes updated.
     ///
@@ -307,5 +331,74 @@ mod tests {
         assert!(in_use.contains("served"));
         assert!(in_use.contains("presented"));
         assert_eq!(in_use.len(), 2);
+    }
+
+    /// The issuer writer changes what a whole-row update making the same
+    /// change does, so the canonical blob the followers receive, and the
+    /// generation a notified change moves, come out the same; and it
+    /// leaves the key as it was.
+    #[test]
+    fn the_issuer_writer_changes_what_a_row_update_changes() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let now = chrono::Utc::now();
+        let cert = crate::models::Certificate {
+            id: "c-1".to_string(),
+            domain: "web.example.com".to_string(),
+            san_domains: vec!["web.example.com".to_string()],
+            fingerprint: "fp".to_string(),
+            cert_pem: "leaf".to_string(),
+            key_pem: "key".to_string(),
+            issuer: "Test Root".to_string(),
+            not_before: now,
+            not_after: now,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: now,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: Some("adcs-1".to_string()),
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: None,
+            issuer_cert_pem: None,
+        };
+        store
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        let blob = |store: &ConfigStore| {
+            crate::canonical::encode_canonical(
+                &crate::canonical::canonical_config(store).expect("canonical config"),
+            )
+            .expect("encode")
+        };
+        let issuer = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        let before = blob(&store);
+        store
+            .update_certificate(&crate::models::Certificate {
+                issuer_cert_pem: Some(issuer.to_string()),
+                ..cert.clone()
+            })
+            .expect("whole-row update");
+        let updated = blob(&store);
+        assert_ne!(updated, before, "the column is replicated");
+        store.update_certificate(&cert).expect("test setup: back");
+        assert_eq!(blob(&store), before);
+
+        store
+            .set_certificate_issuer("c-1", Some(issuer))
+            .expect("issuer set");
+        assert_eq!(blob(&store), updated);
+        let stored = store.get_certificate("c-1").expect("reads").expect("row");
+        assert_eq!(stored.issuer_cert_pem.as_deref(), Some(issuer));
+        assert_eq!(stored.key_pem, cert.key_pem);
+        store
+            .set_certificate_issuer("c-1", None)
+            .expect("issuer cleared");
+        assert_eq!(blob(&store), before);
+        assert!(matches!(
+            store.set_certificate_issuer("absent", None),
+            Err(crate::ConfigError::NotFound(_))
+        ));
     }
 }

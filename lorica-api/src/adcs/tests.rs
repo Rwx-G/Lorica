@@ -151,7 +151,7 @@ pub(in crate::adcs) async fn fixture(
 
 /// [`fixture`] on `store`, for a test that also reaches the database
 /// file behind it.
-async fn fixture_on(
+pub(in crate::adcs) async fn fixture_on(
     store: ConfigStore,
     client: Arc<impl AdcsClient + 'static>,
     alerts: Option<lorica_notify::AlertSender>,

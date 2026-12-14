@@ -23,74 +23,155 @@
 //! The authority, and so its issuing CA certificate, stays on the node
 //! that holds it (D13), while every node staples: what is filled here is
 //! a column of the certificate row, and reaches followers with it.
+//!
+//! Only that column is read and written: the rows are listed without
+//! their private keys, each PEM is parsed once, and a row changes through
+//! [`ConfigStore::set_certificate_issuer`]. A backfill that fails never
+//! fails the write that ran it ([`or_logged`]).
 
 use lorica_config::models::{AdcsAuthority, Certificate};
 use lorica_config::ConfigStore;
+use lorica_tls::x509::{certificates_in_pem, issuer_among};
+use x509_parser::certificate::X509Certificate;
 
 use super::leaf::pem_certificate;
-use crate::cert_metadata::forget_issuer_unless_it_issued_the_leaf;
+use crate::cert_metadata::stored_issuer_issued;
 use crate::db::db_blocking;
 use crate::error::ApiError;
 use crate::server::AppState;
 
-/// What [`backfill_certificate_issuers`] wrote.
+/// What a backfill wrote.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IssuerBackfill {
     /// Certificates given the authority's issuing CA as their issuer.
     pub filled: usize,
     /// Certificates whose stored issuer had not issued their leaf, and
     /// lost it: rows a release without this rule wrote over (a rollback
-    /// that renewed or replaced a leaf, then an upgrade back).
+    /// that renewed or replaced a leaf, then an upgrade back). A row
+    /// whose stored issuer was replaced by the authority's issuing CA
+    /// counts here and in `filled`.
     pub cleared: usize,
+    /// Certificate rows written, each once whatever it counts in.
+    pub written: usize,
 }
 
-impl IssuerBackfill {
-    /// How many certificate rows were written.
-    pub fn written(&self) -> usize {
-        self.filled + self.cleared
+/// The authority's issuing CA certificate, as a pass fills with it.
+struct IssuingCa<'a> {
+    /// The authority whose certificates it may fill.
+    authority_id: &'a str,
+    /// Its DER.
+    der: &'a [u8],
+}
+
+/// What bringing one certificate's issuer in line changes.
+#[derive(Debug, Default)]
+struct RowChange {
+    /// The stored issuer had not issued the leaf, and is dropped.
+    cleared: bool,
+    /// The issuer certificate the row is given.
+    filled: Option<String>,
+}
+
+impl RowChange {
+    /// The row's new `issuer_cert_pem`, when it changes.
+    fn new_issuer(&self) -> Option<Option<&str>> {
+        match (&self.filled, self.cleared) {
+            (Some(filled), _) => Some(Some(filled.as_str())),
+            (None, true) => Some(None),
+            (None, false) => None,
+        }
     }
 }
 
-/// Whether a certificate after the leaf in `cert_pem` issued it.
-fn bundle_carries_its_issuer(cert_pem: &str) -> bool {
-    let Ok(blocks) = pem::parse_many(cert_pem) else {
-        return false;
+impl IssuerBackfill {
+    fn count(&mut self, change: &RowChange) {
+        self.filled += usize::from(change.filled.is_some());
+        self.cleared += usize::from(change.cleared);
+        self.written += 1;
+    }
+}
+
+/// What bringing `cert`'s issuer in line changes, its PEM parsed once.
+///
+/// With `clear`, a stored issuer that did not issue the leaf, signature
+/// checked, is dropped. Then, given `issuing_ca`, a certificate of that
+/// authority with no issuer, whose bundle carries no certificate that
+/// issued its leaf, takes the issuing CA when it issued the leaf. A
+/// certificate of the same name that did not sign the leaf is never taken
+/// for its issuer.
+fn row_change(cert: &Certificate, clear: bool, issuing_ca: Option<&IssuingCa<'_>>) -> RowChange {
+    let bundle: Vec<Vec<u8>> = certificates_in_pem(cert.cert_pem.as_bytes()).unwrap_or_default();
+    let leaf: Option<X509Certificate<'_>> = bundle
+        .first()
+        .and_then(|der: &Vec<u8>| x509_parser::parse_x509_certificate(der).ok())
+        .map(|(_, leaf)| leaf);
+    let stored_issued_the_leaf: bool = match (&leaf, cert.issuer_cert_pem.as_deref()) {
+        (Some(leaf), Some(issuer)) => stored_issuer_issued(leaf, issuer),
+        _ => false,
     };
-    let mut certificates = blocks
-        .iter()
-        .filter(|block: &&pem::Pem| block.tag() == "CERTIFICATE");
-    let Some(leaf) = certificates.next() else {
-        return false;
+    let cleared: bool = clear && cert.issuer_cert_pem.is_some() && !stored_issued_the_leaf;
+    let keeps_an_issuer: bool = cert.issuer_cert_pem.is_some() && !cleared;
+    let filled: Option<String> = match (issuing_ca, &leaf) {
+        (Some(ca), Some(leaf))
+            if !keeps_an_issuer
+                && cert.adcs_authority_id.as_deref() == Some(ca.authority_id)
+                && issuer_among(leaf, bundle.iter().skip(1).map(Vec::as_slice)).is_none()
+                && issuer_among(leaf, [ca.der]).is_some() =>
+        {
+            Some(pem_certificate(ca.der))
+        }
+        _ => None,
     };
-    certificates.any(|issuer: &pem::Pem| {
-        lorica_tls::x509::der_issued_by(leaf.contents(), issuer.contents())
-    })
+    RowChange { cleared, filled }
+}
+
+/// Write the [`row_change`] of each of `rows` that changes.
+fn write_changes(
+    store: &ConfigStore,
+    rows: &[Certificate],
+    clear: bool,
+    issuing_ca: Option<&IssuingCa<'_>>,
+) -> Result<IssuerBackfill, ApiError> {
+    let mut outcome = IssuerBackfill::default();
+    for cert in rows {
+        let change: RowChange = row_change(cert, clear, issuing_ca);
+        let Some(issuer) = change.new_issuer() else {
+            continue;
+        };
+        store.set_certificate_issuer(&cert.id, issuer)?;
+        outcome.count(&change);
+    }
+    if outcome.written > 0 {
+        tracing::info!(
+            filled = outcome.filled,
+            cleared = outcome.cleared,
+            "certificate issuers brought in line with their leaves: OCSP stapling asks about \
+             each leaf with the certificate that issued it"
+        );
+    }
+    Ok(outcome)
 }
 
 /// Give `cert` the issuer certificate `ca_der` when it is `authority`'s,
 /// has none, its bundle carries no certificate that issued its leaf, and
-/// `ca_der` did, signature checked. A certificate of the same name that
-/// did not sign the leaf is never taken for its issuer. Returns whether
+/// `ca_der` did, signature checked ([`row_change`]). Returns whether
 /// `cert` changed.
 pub(super) fn fill_issuer(
     cert: &mut Certificate,
     authority: &AdcsAuthority,
     ca_der: &[u8],
 ) -> bool {
-    if cert.issuer_cert_pem.is_some()
-        || cert.adcs_authority_id.as_deref() != Some(authority.id.as_str())
-        || bundle_carries_its_issuer(&cert.cert_pem)
-    {
-        return false;
-    }
-    let Some(leaf_der) = lorica_tls::x509::first_certificate_in_pem(&cert.cert_pem) else {
-        return false;
+    let ca = IssuingCa {
+        authority_id: &authority.id,
+        der: ca_der,
     };
-    if !lorica_tls::x509::der_issued_by(&leaf_der, ca_der) {
-        return false;
+    match row_change(cert, false, Some(&ca)).filled {
+        Some(issuer) => {
+            cert.issuer_cert_pem = Some(issuer);
+            true
+        }
+        None => false,
     }
-    cert.issuer_cert_pem = Some(pem_certificate(ca_der));
-    true
 }
 
 /// The DER of the first certificate the authority stores as its issuing
@@ -106,7 +187,7 @@ pub(super) fn issuing_ca_der(authority: &AdcsAuthority) -> Result<Option<Vec<u8>
     let Some(text) = authority.issuing_ca_pem.as_deref() else {
         return Ok(None);
     };
-    let certificates: Vec<Vec<u8>> = lorica_tls::x509::certificates_in_pem(text.as_bytes())
+    let certificates: Vec<Vec<u8>> = certificates_in_pem(text.as_bytes())
         .map_err(|err| ApiError::Internal(format!("stored AD CS issuing CA certificate: {err}")))?;
     Ok(certificates.into_iter().next())
 }
@@ -122,20 +203,21 @@ pub(super) fn issuing_ca_der(authority: &AdcsAuthority) -> Result<Option<Vec<u8>
 /// an authority, or one with no issuing CA certificate, nothing is
 /// filled.
 ///
-/// Rows are written through [`ConfigStore::update_certificate`], as any
-/// certificate write; the caller makes the change reach the followers as
-/// it does for one ([`AppState::notify_config_changed`]) when
+/// The caller makes the written rows reach the followers as it does for
+/// any certificate write ([`AppState::notify_config_changed`]) when
 /// [`IssuerBackfill::written`] is not zero. Run it inside the caller's
 /// transaction where it has one.
 ///
 /// # Errors
 ///
-/// The store's error reading or writing a certificate or the authority.
+/// The store's error reading the authority or the certificates, or
+/// writing one, and an unreadable stored issuing CA
+/// ([`issuing_ca_der`]).
 ///
 /// ```no_run
 /// # fn demo(store: &lorica_config::ConfigStore) -> Result<(), lorica_api::error::ApiError> {
-/// let written = lorica_api::adcs::backfill_certificate_issuers(store)?;
-/// if written.written() > 0 {
+/// let outcome = lorica_api::adcs::backfill_certificate_issuers(store)?;
+/// if outcome.written > 0 {
 ///     // Notify the configuration change, so followers receive the rows.
 /// }
 /// # Ok(())
@@ -143,57 +225,99 @@ pub(super) fn issuing_ca_der(authority: &AdcsAuthority) -> Result<Option<Vec<u8>
 /// ```
 pub fn backfill_certificate_issuers(store: &ConfigStore) -> Result<IssuerBackfill, ApiError> {
     let authority: Option<AdcsAuthority> = store.get_adcs_authority()?;
-    let issuing_ca: Option<(AdcsAuthority, Vec<u8>)> = match authority {
-        Some(authority) => issuing_ca_der(&authority)?.map(|ca_der: Vec<u8>| (authority, ca_der)),
+    let ca_der: Option<Vec<u8>> = match &authority {
+        Some(authority) => issuing_ca_der(authority)?,
         None => None,
     };
-    let mut outcome = IssuerBackfill::default();
-    for mut cert in store.list_certificates()? {
-        let had_issuer: bool = cert.issuer_cert_pem.is_some();
-        forget_issuer_unless_it_issued_the_leaf(&mut cert);
-        let cleared: bool = had_issuer && cert.issuer_cert_pem.is_none();
-        let filled: bool = issuing_ca
+    let issuing_ca: Option<IssuingCa<'_>> =
+        authority
             .as_ref()
-            .is_some_and(|(authority, ca_der)| fill_issuer(&mut cert, authority, ca_der));
-        if !(cleared || filled) {
-            continue;
-        }
-        store.update_certificate(&cert)?;
-        if filled {
-            outcome.filled += 1;
-        } else {
-            outcome.cleared += 1;
-        }
-    }
-    if outcome.written() > 0 {
-        tracing::info!(
-            filled = outcome.filled,
-            cleared = outcome.cleared,
-            "certificate issuers brought in line with their leaves: OCSP stapling asks about \
-             each leaf with the certificate that issued it"
-        );
-    }
-    Ok(outcome)
+            .zip(ca_der.as_deref())
+            .map(|(authority, der)| IssuingCa {
+                authority_id: &authority.id,
+                der,
+            });
+    write_changes(
+        store,
+        &store.list_certificates_without_private_keys()?,
+        true,
+        issuing_ca.as_ref(),
+    )
 }
 
-/// [`backfill_certificate_issuers`] once, when the management API starts
-/// on a node that runs AD CS operations, then the configuration change
-/// that carries the written rows to the followers. Covers the
-/// certificates issued before issuance stored their issuer. A failure is
-/// logged, not fatal: the next start, or the next write of the authority,
-/// runs it again.
-pub async fn backfill_certificate_issuers_at_startup(state: &AppState) {
-    match db_blocking(&state.store, |store| {
-        store.in_transaction(backfill_certificate_issuers)
-    })
-    .await
-    {
-        Ok(outcome) if outcome.written() > 0 => state.notify_config_changed(),
-        Ok(_) => {}
-        Err(err) => tracing::warn!(
+/// What an AD CS issuance of `authority` that stored `issued` can change
+/// about the issuers, inside the issuance's transaction.
+///
+/// When the issuance taught the authority its issuing CA
+/// (`learned_issuing_ca`), each of the authority's certificates with no
+/// issuer whose bundle stops before it may now be filled, and is. Without
+/// that, the stored issuing CA is the one every earlier pass already
+/// filled with, so only the issued certificate can change: it takes the
+/// stored issuing CA when the answer gave none that verifies. Nothing
+/// else can have moved, so nothing is cleared.
+///
+/// # Errors
+///
+/// As [`backfill_certificate_issuers`].
+pub(super) fn fill_issuers_after_issuance(
+    store: &ConfigStore,
+    authority: &AdcsAuthority,
+    issued: &Certificate,
+    learned_issuing_ca: bool,
+) -> Result<IssuerBackfill, ApiError> {
+    let Some(ca_der) = issuing_ca_der(authority)? else {
+        return Ok(IssuerBackfill::default());
+    };
+    let ca = IssuingCa {
+        authority_id: &authority.id,
+        der: &ca_der,
+    };
+    if !learned_issuing_ca {
+        return write_changes(store, std::slice::from_ref(issued), false, Some(&ca));
+    }
+    let rows: Vec<Certificate> = store
+        .list_certificates_without_private_keys()?
+        .into_iter()
+        .filter(|cert: &Certificate| cert.adcs_authority_id.as_deref() == Some(&authority.id))
+        .collect();
+    write_changes(store, &rows, false, Some(&ca))
+}
+
+/// The one failure policy of the issuer backfill: logged, never fatal to
+/// the write that ran it (an issuance, a save of the authority, a start),
+/// which stands whatever the other certificate rows hold. The next start
+/// of a node that issues for itself, or the next save of the authority,
+/// runs it again. `after` says when it ran, for the log line.
+pub(super) fn or_logged(result: Result<IssuerBackfill, ApiError>, after: &str) -> IssuerBackfill {
+    result.unwrap_or_else(|err: ApiError| {
+        tracing::warn!(
             error = %err,
-            "could not bring the certificate issuers in line with their leaves at startup"
-        ),
+            "could not bring the certificate issuers in line with their leaves {after}"
+        );
+        IssuerBackfill::default()
+    })
+}
+
+/// [`backfill_certificate_issuers`] once, in a transaction of its own,
+/// when a node takes up the duties of a node that issues for itself: at
+/// the boot of a node that is not a follower, and when a follower leaves
+/// the fleet. Then the configuration change that carries the written rows
+/// to the followers.
+///
+/// It fills the certificates issued before issuance stored their issuer,
+/// and drops a stored issuer that did not issue its certificate's leaf,
+/// which a release without this rule may have left after renewing or
+/// replacing the leaf. A failure is logged ([`or_logged`]).
+pub async fn backfill_certificate_issuers_at_startup(state: &AppState) {
+    let outcome: IssuerBackfill = or_logged(
+        db_blocking(&state.store, |store| {
+            store.in_transaction(backfill_certificate_issuers)
+        })
+        .await,
+        "at startup",
+    );
+    if outcome.written > 0 {
+        state.notify_config_changed();
     }
 }
 

@@ -488,7 +488,7 @@ pub async fn put_adcs_authority(
     };
     crate::audit::record(&state, &ctx, &action, target, None, None).await;
     // The authority never replicates; the certificate rows it filled do.
-    if outcome.issuers.written() > 0 {
+    if outcome.issuers.written > 0 {
         state.notify_config_changed();
     }
     if outcome.left_failed_state {
@@ -590,8 +590,12 @@ fn write_authority(
     // row back, so the stored authority and the file never disagree.
     write_krb5_conf(data_dir, &krb5_config_of(&authority)?)?;
     // An issuing CA certificate given now is the issuer of the
-    // certificates it signed whose bundle stops before it.
-    let issuers: IssuerBackfill = backfill_certificate_issuers(store)?;
+    // certificates it signed whose bundle stops before it. The authority
+    // is saved whatever the other certificate rows hold.
+    let issuers: IssuerBackfill = backfill::or_logged(
+        backfill_certificate_issuers(store),
+        "after the AD CS authority was saved",
+    );
 
     let stored: AdcsAuthority = store.get_adcs_authority()?.ok_or_else(|| {
         ApiError::Internal("the AD CS authority vanished inside its own write".to_string())

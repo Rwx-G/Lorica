@@ -73,7 +73,7 @@ use lorica_config::ConfigStore;
 use lorica_tls::x509::first_certificate_in_pem;
 use serde::{Deserialize, Serialize};
 
-use super::backfill::backfill_certificate_issuers;
+use super::backfill::{fill_issuers_after_issuance, or_logged};
 use super::error::{
     IssuanceStep, BUSY, BUSY_MESSAGE, DENIED, FAILED, SAN_REFUSED, STILL_RUNNING,
     STILL_RUNNING_MESSAGE, TEMPLATE_REFUSED,
@@ -1309,12 +1309,12 @@ struct WriteMode {
 /// The store side of an issued certificate, inside one transaction:
 /// the row, created or replaced in place, and the issuing CA
 /// certificate on the authority when it has none yet and the leaf
-/// verifies under it (D12). Then the issuer certificates are brought in
-/// line ([`backfill_certificate_issuers`]): a CA certificate learned
-/// here is the issuer of the earlier certificates it signed whose bundle
-/// stops before it, and the stored one is the issuer of this leaf when
-/// it signed it, the bundle stops before it, and the answer gave none
-/// that verifies.
+/// verifies under it (D12). Then the issuer certificates this issuance
+/// can change are brought in line ([`fill_issuers_after_issuance`]): a
+/// CA certificate learned here is the issuer of the earlier certificates
+/// it signed whose bundle stops before it, and the stored one is the
+/// issuer of this leaf when it signed it, the bundle stops before it,
+/// and the answer gave none that verifies.
 ///
 /// A replacement is written only while the row is still managed by
 /// this authority: a reversion, or a PEM replaced through the generic
@@ -1348,41 +1348,38 @@ fn write_issued(
     }
 
     let mut learned_issuing_ca: bool = false;
-    if let (Some(pem), Some(mut authority)) = (issuing_ca_pem, store.get_adcs_authority()?) {
-        if authority.id == authority_id {
-            match authority.issuing_ca_pem.as_deref() {
-                None => {
-                    authority.issuing_ca_pem = Some(pem);
-                    store.upsert_adcs_authority(&authority)?;
-                    learned_issuing_ca = true;
-                }
-                // A renewed CA certificate, or a stored one pasted for
-                // another CA: adoption verifies against the stored one
-                // only, so it would stop recognising what this CA signs.
-                // Replacing it is a SuperAdmin's decision, not an
-                // issuance's.
-                Some(stored)
-                    if first_certificate_in_pem(stored) != first_certificate_in_pem(&pem) =>
-                {
-                    tracing::warn!(
+    let mut authority: Option<AdcsAuthority> = store
+        .get_adcs_authority()?
+        .filter(|authority: &AdcsAuthority| authority.id == authority_id);
+    if let (Some(pem), Some(authority)) = (issuing_ca_pem, authority.as_mut()) {
+        match authority.issuing_ca_pem.as_deref() {
+            None => {
+                authority.issuing_ca_pem = Some(pem);
+                store.upsert_adcs_authority(authority)?;
+                learned_issuing_ca = true;
+            }
+            // A renewed CA certificate, or a stored one pasted for
+            // another CA: adoption verifies against the stored one
+            // only, so it would stop recognising what this CA signs.
+            // Replacing it is a SuperAdmin's decision, not an
+            // issuance's.
+            Some(stored) if first_certificate_in_pem(stored) != first_certificate_in_pem(&pem) => {
+                tracing::warn!(
                     authority_id = %authority.id,
                     "AD CS issuance: the issued certificate verifies under an issuing CA \
                      certificate other than the authority's stored one; adoption keeps verifying \
                      against the stored one until a SuperAdmin replaces it"
-                    )
-                }
-                Some(_) => {}
+                )
             }
+            Some(_) => {}
         }
     }
     // The certificate is issued at the authority whatever happens here:
-    // a failure to bring the other rows in line must not roll its row
-    // back. The next start, or the next write of the authority, runs
-    // the backfill again.
-    if let Err(err) = backfill_certificate_issuers(store) {
-        tracing::warn!(
-            error = %err,
-            "could not bring the certificate issuers in line after an AD CS issuance"
+    // a failure to bring the rows in line must not roll its row back.
+    if let Some(authority) = &authority {
+        or_logged(
+            fill_issuers_after_issuance(store, authority, &cert, learned_issuing_ca),
+            "after an AD CS issuance",
         );
     }
     let cert: Certificate = store

@@ -15,7 +15,8 @@
 //! Tests for the issuer certificate backfill: which rows it fills and
 //! which it leaves, run directly and from each of its three callers
 //! (an issuance that learns the issuing CA, a write of the authority,
-//! the start of a node that holds it).
+//! the start of a node that holds it), and that none of those callers
+//! fails when it fails.
 
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ use super::{
 };
 use crate::adcs::issue::tests::{issuing, web01, Answer, StubAuthority};
 use crate::adcs::leaf::pem_certificate;
-use crate::adcs::tests::{body, fixture, Fixture, AUTHORITY, PASSWORD};
+use crate::adcs::tests::{body, fixture, fixture_on, Fixture, AUTHORITY, PASSWORD};
 use crate::tests::{body_json, test_leaf, test_root};
 
 /// The authority's root, which signs leaves directly, and another root
@@ -36,15 +37,17 @@ use crate::tests::{body_json, test_leaf, test_root};
 struct Pki {
     root_pem: String,
     root: rcgen::Issuer<'static, rcgen::KeyPair>,
+    lookalike_pem: String,
     lookalike: rcgen::Issuer<'static, rcgen::KeyPair>,
 }
 
 fn pki() -> Pki {
     let (root_pem, root) = test_root("Example Root CA");
-    let (_, lookalike) = test_root("Example Root CA");
+    let (lookalike_pem, lookalike) = test_root("Example Root CA");
     Pki {
         root_pem,
         root,
+        lookalike_pem,
         lookalike,
     }
 }
@@ -204,7 +207,8 @@ async fn the_backfill_fills_exactly_the_certificates_the_issuing_ca_signed() {
         outcome,
         IssuerBackfill {
             filled: 1,
-            cleared: 1
+            cleared: 1,
+            written: 2,
         }
     );
     assert_backfilled(&f, &pki, &already_filled).await;
@@ -213,7 +217,11 @@ async fn the_backfill_fills_exactly_the_certificates_the_issuing_ca_signed() {
         let store = f.state.store.lock().await;
         backfill_certificate_issuers(&store).expect("backfill")
     };
-    assert_eq!(again.written(), 0, "a second run writes nothing");
+    assert_eq!(
+        again,
+        IssuerBackfill::default(),
+        "a second run writes nothing"
+    );
 }
 
 /// Without an issuing CA certificate nothing is filled, and a stored
@@ -231,10 +239,156 @@ async fn without_an_issuing_ca_nothing_is_filled() {
         outcome,
         IssuerBackfill {
             filled: 0,
-            cleared: 1
+            cleared: 1,
+            written: 1,
         }
     );
     assert_eq!(issuer_of(&f, "target").await, None);
+}
+
+/// A row whose stored issuer did not sign its leaf, while the
+/// authority's issuing CA did, loses the one and takes the other: it
+/// counts as cleared and as filled, and as one row written.
+#[tokio::test]
+async fn a_row_cleared_and_refilled_counts_as_both_and_is_written_once() {
+    let pki = pki();
+    let (f, authority_id) = authority(Some(&pki.root_pem)).await;
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+    f.state
+        .store
+        .lock()
+        .await
+        .create_certificate(&row(
+            "refilled",
+            Some(&authority_id),
+            test_leaf(&pki.root, &key),
+            Some(pki.lookalike_pem.clone()),
+        ))
+        .expect("test setup: row");
+
+    let outcome = {
+        let store = f.state.store.lock().await;
+        backfill_certificate_issuers(&store).expect("backfill")
+    };
+    assert_eq!(
+        outcome,
+        IssuerBackfill {
+            filled: 1,
+            cleared: 1,
+            written: 1,
+        }
+    );
+    assert_eq!(
+        issuer_of(&f, "refilled").await,
+        Some(stored_form(&pki.root_pem))
+    );
+}
+
+/// A fixture on a database file, with the authority saved without an
+/// issuing CA certificate, and a raw connection to that file for a test
+/// that breaks a row the store would never write.
+async fn on_a_file(stub: Arc<StubAuthority>) -> (Fixture, rusqlite::Connection, tempfile::TempDir) {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("test setup: tempdir");
+    let db_path = dir.path().join("lorica.db");
+    let key = lorica_config::EncryptionKey::generate().expect("test setup: key");
+    let store =
+        lorica_config::ConfigStore::open(&db_path, Some(key)).expect("test setup: file store");
+    let f = fixture_on(store, stub, None).await;
+    let resp = f
+        .send("PUT", AUTHORITY, &f.admin, Some(body(Some(PASSWORD))))
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let raw = rusqlite::Connection::open(&db_path).expect("test setup: raw open");
+    (f, raw, dir)
+}
+
+/// Store an unrelated manual certificate, then make its row unreadable
+/// as the store reads certificates: its SAN list is no longer JSON.
+async fn an_unreadable_row(f: &Fixture, raw: &rusqlite::Connection, pki: &Pki) {
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+    f.state
+        .store
+        .lock()
+        .await
+        .create_certificate(&row("unreadable", None, test_leaf(&pki.root, &key), None))
+        .expect("test setup: row");
+    raw.execute(
+        "UPDATE certificates SET san_domains = 'not JSON' WHERE id = 'unreadable'",
+        [],
+    )
+    .expect("test setup: row broken");
+    assert!(
+        f.state
+            .store
+            .lock()
+            .await
+            .list_certificates_without_private_keys()
+            .is_err(),
+        "test setup: the backfill's read fails"
+    );
+}
+
+/// A certificate row the backfill cannot read does not stop a SuperAdmin
+/// saving the authority, its issuing CA certificate included.
+#[tokio::test]
+async fn an_unreadable_certificate_row_does_not_block_saving_the_authority() {
+    let pki = pki();
+    let (f, raw, _dir) = on_a_file(StubAuthority::new(Answer::DirectFromRoot)).await;
+    an_unreadable_row(&f, &raw, &pki).await;
+
+    let mut request = body(None);
+    request["issuing_ca_pem"] = serde_json::json!(pki.root_pem);
+    let resp = f.send("PUT", AUTHORITY, &f.admin, Some(request)).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+    let stored = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_adcs_authority()
+        .expect("read")
+        .expect("authority")
+        .issuing_ca_pem;
+    assert_eq!(
+        stored.as_deref().map(str::trim_end),
+        Some(pki.root_pem.trim_end()),
+        "saved as given, but for the trailing newline"
+    );
+}
+
+/// An issuance that learns the issuing CA, whose backfill of the earlier
+/// certificates fails on a row it cannot read, still answers the
+/// certificate and stores it with its issuer.
+#[tokio::test]
+async fn an_issuance_whose_backfill_fails_still_stores_its_certificate() {
+    let pki = pki();
+    let stub: Arc<StubAuthority> = StubAuthority::new(Answer::DirectFromRoot);
+    let (f, raw, _dir) = on_a_file(Arc::clone(&stub)).await;
+    an_unreadable_row(&f, &raw, &pki).await;
+
+    let response = f.issue(web01()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(issuer_of(&f, &id).await, Some(stub.root_pem()));
+    let learned = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_adcs_authority()
+        .expect("read")
+        .expect("authority")
+        .issuing_ca_pem;
+    assert_eq!(
+        learned,
+        Some(stub.root_pem()),
+        "the issuance learned its CA"
+    );
 }
 
 /// A SuperAdmin giving the authority its issuing CA certificate fills
