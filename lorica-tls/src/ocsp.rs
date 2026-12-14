@@ -382,8 +382,31 @@ async fn fetch_for_bundle(
     }
 
     let bytes: Vec<u8> = read_capped(resp).await?;
-    verify_response(&bytes, leaf_der, &issuer_der, SystemTime::now())
-        .map_err(|reason| format!("OCSP response refused: {reason}"))
+    accept_response(&bytes, leaf_der, &issuer_der, SystemTime::now())
+}
+
+/// The staple `response` gives `leaf_der`, issued by `issuer_der`, at
+/// `now`: what [`verify_response`] accepts, unless it has already
+/// expired. A response without nextUpdate verifies whatever the age of
+/// its thisUpdate, and served past [`LIFETIME_WITHOUT_NEXT_UPDATE`] it
+/// is one the strictest clients refuse: a replay, or a responder serving
+/// a stale cache.
+fn accept_response(
+    response: &[u8],
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    now: SystemTime,
+) -> Result<Staple, String> {
+    let staple: Staple = verify_response(response, leaf_der, issuer_der, now)
+        .map_err(|reason| format!("OCSP response refused: {reason}"))?;
+    if staple.expires_at() <= now {
+        return Err(
+            "OCSP response refused: it has no nextUpdate, and its thisUpdate is older than a \
+             response without one is served"
+                .to_string(),
+        );
+    }
+    Ok(staple)
 }
 
 /// The certificate of `issuer_pem`, the issuer stored with the
@@ -857,7 +880,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     use tokio::net::TcpListener;
 
     use crate::der::{constructed_children, primitive_content};
-    use crate::ocsp_verify::tests::issuer_signed_response_at;
+    use crate::ocsp_verify::tests::{issuer_signed_good_response, issuer_signed_response_at};
     use x509_parser::der_parser::asn1_rs::{Class, FromDer, Tag};
     use x509_parser::oid_registry::OID_HASH_SHA1;
     use x509_parser::x509::AlgorithmIdentifier;
@@ -1520,6 +1543,27 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                 next_update,
             },
         }
+    }
+
+    #[test]
+    fn a_response_without_next_update_is_refused_past_its_lifetime() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, Vec::new());
+        let now: SystemTime = SystemTime::now();
+        let answered_at = |this_update: SystemTime| -> Vec<u8> {
+            issuer_signed_good_response(leaf.der(), root.der(), root.key(), this_update, None)
+        };
+
+        let within: Vec<u8> = answered_at(now - LIFETIME_WITHOUT_NEXT_UPDATE / 2);
+        let staple: Staple =
+            accept_response(&within, leaf.der(), root.der(), now).expect("still within");
+        assert_eq!(staple.verified.next_update, None);
+
+        let past: Vec<u8> =
+            answered_at(now - LIFETIME_WITHOUT_NEXT_UPDATE - Duration::from_secs(60));
+        let error: String = accept_response(&past, leaf.der(), root.der(), now)
+            .expect_err("a response past its lifetime is not stapled");
+        assert!(error.contains("no nextUpdate"), "{error}");
     }
 
     #[test]

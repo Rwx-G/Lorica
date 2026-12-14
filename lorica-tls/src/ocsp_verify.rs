@@ -803,14 +803,52 @@ pub(crate) mod tests {
         at: SystemTime,
         revoked: bool,
     ) -> Vec<u8> {
+        let status: Vec<u8> = if revoked {
+            tlv(0xA1, &generalized_time(at - 2 * HOUR))
+        } else {
+            GOOD.to_vec()
+        };
+        issuer_signed_response(
+            leaf_der,
+            issuer_der,
+            issuer_key,
+            at - HOUR,
+            Some(at + 24 * HOUR),
+            status,
+        )
+    }
+
+    /// A good response an issuer's own responder gives for `leaf_der`,
+    /// with these thisUpdate and nextUpdate.
+    pub(crate) fn issuer_signed_good_response(
+        leaf_der: &[u8],
+        issuer_der: &[u8],
+        issuer_key: &KeyPair,
+        this_update: SystemTime,
+        next_update: Option<SystemTime>,
+    ) -> Vec<u8> {
+        issuer_signed_response(
+            leaf_der,
+            issuer_der,
+            issuer_key,
+            this_update,
+            next_update,
+            GOOD.to_vec(),
+        )
+    }
+
+    fn issuer_signed_response(
+        leaf_der: &[u8],
+        issuer_der: &[u8],
+        issuer_key: &KeyPair,
+        this_update: SystemTime,
+        next_update: Option<SystemTime>,
+        status: Vec<u8>,
+    ) -> Vec<u8> {
         let single: Single = Single {
-            this_update: at - HOUR,
-            next_update: Some(at + 24 * HOUR),
-            status: if revoked {
-                tlv(0xA1, &generalized_time(at - 2 * HOUR))
-            } else {
-                GOOD.to_vec()
-            },
+            this_update,
+            next_update,
+            status,
             ..Single::for_leaf(leaf_der, issuer_der, Hash::Sha1)
         };
         response(&[single], issuer_key, &[])
