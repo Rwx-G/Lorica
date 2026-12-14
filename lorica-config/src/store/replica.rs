@@ -1619,6 +1619,47 @@ mod tests {
         assert_eq!(replicated.issuer_cert_pem, None);
     }
 
+    /// A control plane rolled back to a release whose blob has no
+    /// issuer field: a follower reads that as no issuer, and the row it
+    /// writes loses the one it stored, its key kept.
+    #[test]
+    fn a_blob_without_the_issuer_field_clears_the_stored_issuer() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        target
+            .create_certificate(&Certificate {
+                issuer_cert_pem: Some(root.to_string()),
+                ..make_certificate("cert-1", CERT_KEY)
+            })
+            .expect("test setup: the follower holds the pair and its issuer");
+
+        let mut blob: serde_json::Value =
+            serde_json::from_slice(&canonical_bytes(&source).expect("encode")).expect("json");
+        for cert in blob["certificates"]
+            .as_array_mut()
+            .expect("test setup: certificates")
+        {
+            cert.as_object_mut()
+                .expect("test setup: a certificate")
+                .remove("issuer_cert_pem")
+                .expect("test setup: the field is on the wire");
+        }
+        let older: Vec<u8> = serde_json::to_vec(&blob).expect("test setup: re-encode");
+        let config = ConfigStore::prepare_replica(&older, &sha256_hex(&older)).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+
+        let applied = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(applied.issuer_cert_pem, None);
+        assert_eq!(applied.key_pem, CERT_KEY);
+    }
+
     #[test]
     fn a_certificate_whose_key_is_absent_lands_without_one() {
         let source = ConfigStore::open_in_memory().expect("source opens");

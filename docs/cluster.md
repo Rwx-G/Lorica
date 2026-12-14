@@ -1529,6 +1529,16 @@ control-plane outage. Already-configured traffic keeps flowing on the
 refused followers; they simply stop receiving changes until they are
 upgraded.
 
+Followers ahead are admitted, but a field the control plane's build
+does not know reaches them as absent. A 1.11.3 follower under a control
+plane rolled back to 1.11.2 reads every certificate as having no issuer
+certificate, and each row it writes from those configurations loses the
+one it stored: it staples OCSP for an AD CS certificate its root signs
+directly only when the certificate names an `http` or `https`
+caIssuers URL serving that root, until a 1.11.3 control plane sends it
+a configuration again ([Hot upgrade](hot-upgrade.md), from 1.11.3 back
+to 1.11.2).
+
 Per-recipient payloads do not change that order, because they change no
 message. A 1.7.x follower under a 1.8.0 control plane receives its own
 cut, applies it, and reports the hash of what it applied, which is

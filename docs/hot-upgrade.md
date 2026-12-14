@@ -435,6 +435,16 @@ the AD CS certificates the authority's issuing CA signed. A 1.11.3
 export that carries an issuer certificate is refused by 1.11.2, which
 does not know the field.
 
+A fleet whose control plane is rolled back to 1.11.2 while its
+followers stay on 1.11.3 runs, as any fleet with followers ahead does,
+but the configurations it sends have no issuer field, which a 1.11.3
+follower reads as no issuer certificate: each certificate row it
+writes from them loses the one it stored. A follower then staples OCSP
+for an AD CS certificate its root signs directly only when the
+certificate names an `http` or `https` caIssuers URL that serves the
+root. It gets the issuer back with the first configuration a 1.11.3
+control plane sends it.
+
 ## Metrics to watch
 
 - `lorica_hot_upgrade_total{outcome="ok"}` - a successful verify + stage.
