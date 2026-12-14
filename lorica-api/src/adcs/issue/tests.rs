@@ -1026,6 +1026,7 @@ async fn a_replacement_of_a_missing_row_is_refused_and_a_failed_one_names_its_ce
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         })
         .expect("test setup: certificate");
     match issue(&f.state, &ctx, request("current")).await {

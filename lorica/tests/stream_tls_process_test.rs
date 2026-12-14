@@ -301,6 +301,7 @@ fn seed(data_dir: &Path, pki: &Pki) -> Ports {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         })
         .expect("test setup: certificate");
     let mut terminate = tcp_stream(TERMINATE_ID, "terminate", ports.terminate);

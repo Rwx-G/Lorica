@@ -216,6 +216,7 @@ const MIGRATIONS: &[Migration] = &[
     (82, migrate_certificate_acme_contact),
     (83, migrate_certificate_renewals),
     (84, migrate_certificate_renewal_leaf),
+    (85, migrate_certificate_issuer),
 ];
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -2016,6 +2017,16 @@ fn migrate_certificate_renewal_leaf(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// The certificate that issued a certificate's leaf, kept beside the row
+/// when the served bundle stops before it: a root that signs leaves
+/// directly is never part of what a server sends, and OCSP stapling
+/// cannot build a request without it. A column of `certificates` rather
+/// than a table of its own, because it must reach every follower with
+/// the certificate it belongs to. NULL for every existing row.
+fn migrate_certificate_issuer(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_absent(conn, "certificates", "issuer_cert_pem", "TEXT DEFAULT NULL")
+}
+
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3161,6 +3172,51 @@ mod migration_tests {
             read.acme_contact_email.as_deref(),
             Some("admin@example.com")
         );
+    }
+
+    /// A certificate stored by 1.11.2, before migration 85, reads back
+    /// once it has run (twice) with no issuer certificate, version 85 is
+    /// recorded, and the column then takes one.
+    #[test]
+    fn a_certificate_stored_before_migration_85_reads_with_no_issuer() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute("ALTER TABLE certificates DROP COLUMN issuer_cert_pem", [])
+            .expect("test setup: back to the 1.11.2 shape");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     adcs_authority_id)
+                 VALUES ('c-1', 'web.example.com', '[\"web.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=Example Root', '2026-11-01T00:00:00+00:00',
+                     '2027-11-01T00:00:00+00:00', 0, 1, '2026-11-01T00:00:00+00:00', 'adcs-1');",
+            )
+            .expect("test setup: a 1.11.2 row");
+        for _ in 0..2 {
+            migrate_certificate_issuer(&store.conn).expect("migration 85 runs");
+        }
+        assert!(column_exists(&store.conn, "certificates", "issuer_cert_pem").expect("pragma"));
+        assert!(MIGRATIONS.iter().any(|(version, _)| *version == 85));
+        assert_eq!(store.schema_version().expect("version reads"), SCHEMA_HEAD);
+
+        let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.issuer_cert_pem, None);
+        assert_eq!(read.adcs_authority_id.as_deref(), Some("adcs-1"));
+
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        read.issuer_cert_pem = Some(root.to_string());
+        store
+            .update_certificate(&read)
+            .expect("the column takes an issuer");
+        let read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.issuer_cert_pem.as_deref(), Some(root));
+        let listed = store
+            .list_certificates_without_private_keys()
+            .expect("lists");
+        assert_eq!(listed[0].issuer_cert_pem.as_deref(), Some(root));
     }
 
     /// A stream and a link written with the 12.1 columns only read back,

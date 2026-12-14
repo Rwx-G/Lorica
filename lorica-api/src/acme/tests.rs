@@ -206,6 +206,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     // Cert expiring in 2 days (critical level)
@@ -230,6 +231,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     // Cert expiring in 30 days (no alert)
@@ -254,6 +256,7 @@ async fn test_check_cert_expiry_dispatches_alerts() {
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     store
@@ -823,6 +826,7 @@ fn renewal_cert_fixture(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     }
 }
 
@@ -890,6 +894,7 @@ fn should_auto_renew_accepts_exactly_at_threshold() {
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
     assert!(
         should_auto_renew(&cert, now, 30),
@@ -1150,6 +1155,7 @@ fn orphan_cert_fixture(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     }
 }
 

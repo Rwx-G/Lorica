@@ -688,6 +688,7 @@ pub async fn create_certificate(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -1081,6 +1082,7 @@ pub async fn generate_self_signed(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     let (certificate, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -1445,6 +1447,7 @@ mod download_tests {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         };
         refresh_derived_metadata(&mut row);
         let parsed = parse_cert_pem(&pem);

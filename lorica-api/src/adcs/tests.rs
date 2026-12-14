@@ -576,6 +576,7 @@ async fn delete_is_refused_with_the_certificates_that_use_the_authority() {
         adcs_template_oid: None,
         adcs_request_id: Some("4242".to_string()),
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
     f.state
         .store
@@ -1117,6 +1118,7 @@ async fn the_import_response_carries_the_import_warnings() {
                 adcs_template_oid: None,
                 adcs_request_id: None,
                 acme_contact_email: None,
+                issuer_cert_pem: None,
             })
             .expect("test setup: certificate");
         // The export redacts private keys and the import refuses a

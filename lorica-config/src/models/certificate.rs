@@ -72,6 +72,13 @@ pub struct Certificate {
     /// one to write to about the certificate.
     #[serde(default)]
     pub acme_contact_email: Option<String>,
+    /// The PEM of the certificate that issued the leaf, when the served
+    /// bundle `cert_pem` does not carry it: a root that signs leaves
+    /// directly, which a server never sends. Never served; read to
+    /// build OCSP requests, on every node that holds the certificate.
+    /// `None` when the bundle carries the issuer, or none is known.
+    #[serde(default)]
+    pub issuer_cert_pem: Option<String>,
 }
 
 /// Where a certificate comes from and what renews it (PRD D14).
@@ -338,6 +345,7 @@ mod tests {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         }
     }
 

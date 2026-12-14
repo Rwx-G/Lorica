@@ -1066,6 +1066,7 @@ mod tests {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         }
     }
 
@@ -1551,6 +1552,50 @@ mod tests {
             replicated.acme_contact_email.as_deref(),
             Some("admin@example.com")
         );
+    }
+
+    /// The certificate that issued a leaf its bundle stops before rides
+    /// with the row: the follower staples OCSP for it and never holds
+    /// the authority that learned it. Clearing it on the control plane
+    /// clears it on the follower.
+    #[test]
+    fn a_certificate_s_issuer_replicates_and_its_clearing_too() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        seed_source(&source);
+        let mut cert = source
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        cert.issuer_cert_pem = Some(root.to_string());
+        source
+            .update_certificate(&cert)
+            .expect("test setup: issuer");
+
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 1, "h1")
+            .expect("apply");
+        let replicated = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(replicated.issuer_cert_pem.as_deref(), Some(root));
+
+        cert.issuer_cert_pem = None;
+        source
+            .update_certificate(&cert)
+            .expect("test setup: cleared");
+        let config = prepared(&source).expect("prepare");
+        target
+            .apply_replica(&config, "edge-1", 2, "h2")
+            .expect("apply");
+        let replicated = target
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        assert_eq!(replicated.issuer_cert_pem, None);
     }
 
     #[test]
