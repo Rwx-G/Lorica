@@ -809,23 +809,56 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert!(extract_ocsp_responder_url(self_signed).is_none());
     }
 
-    #[test]
-    fn test_build_cert_id_structure() {
-        let name_hash = vec![0u8; 20]; // SHA-1 produces 20 bytes
-        let key_hash = vec![1u8; 20];
-        let serial = vec![0x01, 0x00, 0x01];
-
-        let cert_id = build_cert_id(&name_hash, &key_hash, &serial);
-        // Must be a SEQUENCE (tag 0x30)
-        assert_eq!(cert_id[0], 0x30);
+    /// The elements of the constructed SEQUENCE `der`.
+    fn sequence_children(der: &[u8]) -> Vec<&[u8]> {
+        constructed_children(der, Class::Universal, Tag::Sequence).expect("a SEQUENCE")
     }
 
     #[test]
-    fn test_build_ocsp_request_structure() {
-        let cert_id = vec![0x30, 0x03, 0x01, 0x02, 0x03]; // dummy CertID
-        let request = build_ocsp_request(&cert_id);
-        // Nested SEQUENCEs: OCSPRequest > TBSRequest > RequestList > Request
-        assert_eq!(request[0], 0x30); // OCSPRequest SEQUENCE
+    fn a_cert_id_carries_the_sha1_algorithm_both_hashes_and_the_serial() {
+        let name_hash: [u8; 20] = [0x11; 20];
+        let key_hash: [u8; 20] = [0x22; 20];
+        let serial: [u8; 3] = [0x01, 0x00, 0x01];
+        let cert_id: Vec<u8> = build_cert_id(&name_hash, &key_hash, &serial);
+        let fields: Vec<&[u8]> = sequence_children(&cert_id);
+        let [algorithm, issuer_name_hash, issuer_key_hash, serial_number] = fields.as_slice()
+        else {
+            panic!("a CertID has four fields, this one {}", fields.len());
+        };
+        let (_, algorithm): (&[u8], AlgorithmIdentifier<'_>) =
+            AlgorithmIdentifier::from_der(algorithm).expect("an AlgorithmIdentifier");
+        assert_eq!(algorithm.algorithm, OID_HASH_SHA1);
+        assert_eq!(
+            primitive_content(issuer_name_hash, Tag::OctetString),
+            Ok(&name_hash[..])
+        );
+        assert_eq!(
+            primitive_content(issuer_key_hash, Tag::OctetString),
+            Ok(&key_hash[..])
+        );
+        assert_eq!(
+            primitive_content(serial_number, Tag::Integer),
+            Ok(&serial[..])
+        );
+    }
+
+    #[test]
+    fn an_ocsp_request_carries_the_cert_id_as_its_one_request() {
+        let cert_id: Vec<u8> = build_cert_id(&[0x11; 20], &[0x22; 20], &[0x01]);
+        let request: Vec<u8> = build_ocsp_request(&cert_id);
+        let [tbs_request] = sequence_children(&request)[..] else {
+            panic!("an OCSPRequest without signature holds its TBSRequest alone");
+        };
+        let [request_list] = sequence_children(tbs_request)[..] else {
+            panic!("a TBSRequest without version or extensions holds its requestList alone");
+        };
+        let [single_request] = sequence_children(request_list)[..] else {
+            panic!("the requestList holds one Request");
+        };
+        let [req_cert] = sequence_children(single_request)[..] else {
+            panic!("a Request without extensions holds its reqCert alone");
+        };
+        assert_eq!(req_cert, cert_id.as_slice());
     }
 
     // v1.5.1 audit L-4 : the OCSP response validator is extracted
@@ -895,7 +928,11 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    use crate::der::{constructed_children, primitive_content};
     use crate::ocsp_verify::tests::issuer_signed_response_at;
+    use x509_parser::der_parser::asn1_rs::{Class, FromDer, Tag};
+    use x509_parser::oid_registry::OID_HASH_SHA1;
+    use x509_parser::x509::AlgorithmIdentifier;
 
     /// The smallest successful OCSPResponse `validate_ocsp_response_bytes`
     /// accepts.
