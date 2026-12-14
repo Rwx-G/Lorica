@@ -20,9 +20,10 @@
 //! order means nothing and it includes the root, so the path is rebuilt
 //! from the leaf, each link verified by signature: the first link, or the
 //! root when the root signed the leaf itself, is the certificate Lorica
-//! learns as the issuing CA, the anchor of adoption (Epic 13 D9), so a certificate that merely carries the right name and
-//! key identifier must not pass for it. The CMC signature, the
-//! encapsulated `PKIResponse` and the signer infos are ignored.
+//! learns as the issuing CA, the anchor of adoption (Epic 13 D9), so a
+//! certificate that merely carries the right name and key identifier
+//! must not pass for it. The CMC signature, the encapsulated
+//! `PKIResponse` and the signer infos are ignored.
 
 use lorica_tls::der::{constructed_children, is_tag};
 use lorica_tls::x509::{issued_by, self_issued};
