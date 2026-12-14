@@ -1,0 +1,1139 @@
+// Copyright 2026 Rwx-G (Lorica)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Whether an OCSP response (RFC 6960) may be stapled for a certificate.
+//!
+//! A responder is often reached over plain HTTP, so whoever sits on that
+//! path chooses the bytes Lorica receives. A staple is only worth serving
+//! when a strict client would accept it: one that is signed for the
+//! issuer, about this very certificate, and current. A staple that fails
+//! any of those makes such a client refuse the handshake, which is worse
+//! than serving none, so [`verify_response`] refuses it instead.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aws_lc_rs::digest;
+use x509_parser::certificate::X509Certificate;
+use x509_parser::der_parser::asn1_rs::{
+    Any, BitString, Class, Enumerated, FromDer, GeneralizedTime, Oid, Tag,
+};
+use x509_parser::oid_registry::{OID_HASH_SHA1, OID_NIST_HASH_SHA256};
+use x509_parser::time::ASN1Time;
+use x509_parser::verify::verify_signature;
+use x509_parser::x509::AlgorithmIdentifier;
+
+use crate::x509::issued_by;
+
+/// id-pkix-ocsp-basic, the only response type RFC 6960 makes mandatory.
+const OCSP_BASIC_OID: &str = "1.3.6.1.5.5.7.48.1.1";
+
+/// How far ahead of the local clock a thisUpdate may be: the responder's
+/// clock and ours are never exactly in step.
+const CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
+/// A response for one certificate carries one SingleResponse and at most
+/// a short responder chain; these caps bound the hashing and the
+/// signature checks a hostile responder can make Lorica perform.
+const MAX_RESPONSES: usize = 16;
+const MAX_CERTS: usize = 16;
+
+/// The revocation status a verified response gives the certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertStatus {
+    /// The responder vouches that the certificate is not revoked.
+    Good,
+    /// The responder says the certificate is revoked. Still worth
+    /// stapling: a client that would soft-fail on a missing staple
+    /// refuses the certificate when it sees this one.
+    Revoked,
+}
+
+/// What a response that passed [`verify_response`] says about the
+/// certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedResponse {
+    /// The status of the certificate.
+    pub status: CertStatus,
+    /// When the responder knew the status to be correct.
+    pub this_update: SystemTime,
+    /// When newer information will be available, if the responder said.
+    pub next_update: Option<SystemTime>,
+}
+
+/// Verify the DER `OCSPResponse` `response` for `leaf_der`, whose issuer
+/// is `issuer_der`, at the time `now`.
+///
+/// `issuer_der` must already be established as the issuer of `leaf_der`
+/// (signature checked); this function trusts it as the authority the
+/// response must come from. The response is accepted only when:
+///
+/// - it is a successful id-pkix-ocsp-basic response;
+/// - its signature over `tbsResponseData` verifies under the issuer's
+///   key, or under a certificate in `certs` that the issuer issued, that
+///   carries the id-kp-OCSPSigning extended key usage and that is valid
+///   at `now`;
+/// - one of its SingleResponses has a CertID, hashed with SHA-1 or
+///   SHA-256, naming the leaf's issuer name, the issuer's key and the
+///   leaf's serial number; that one is the response used;
+/// - that SingleResponse says good or revoked, not unknown;
+/// - its thisUpdate is no later than `now` plus a few minutes of clock
+///   skew, and its nextUpdate, when present, is after `now`.
+///
+/// The error says which of these failed, for the log.
+///
+/// ```
+/// # fn demo(response: &[u8], leaf_der: &[u8], issuer_der: &[u8]) {
+/// use lorica_tls::ocsp_verify::{verify_response, CertStatus};
+///
+/// match verify_response(response, leaf_der, issuer_der, std::time::SystemTime::now()) {
+///     Ok(verified) if verified.status == CertStatus::Good => { /* staple it */ }
+///     Ok(_revoked) => { /* staple it too: the client refuses the certificate */ }
+///     Err(reason) => { /* do not staple; log `reason` */ }
+/// }
+/// # }
+/// ```
+pub fn verify_response(
+    response: &[u8],
+    leaf_der: &[u8],
+    issuer_der: &[u8],
+    now: SystemTime,
+) -> Result<VerifiedResponse, String> {
+    let (_, leaf): (&[u8], X509Certificate<'_>) = x509_parser::parse_x509_certificate(leaf_der)
+        .map_err(|err| format!("the certificate does not parse: {err}"))?;
+    let (_, issuer): (&[u8], X509Certificate<'_>) = x509_parser::parse_x509_certificate(issuer_der)
+        .map_err(|err| format!("the issuer certificate does not parse: {err}"))?;
+
+    let basic: BasicResponse<'_> = BasicResponse::parse(basic_response_bytes(response)?)?;
+    check_signer(&basic, &issuer, now)?;
+
+    let single: SingleResponse<'_> = basic
+        .responses
+        .iter()
+        .map(|raw: &&[u8]| SingleResponse::parse(raw))
+        .find(|parsed: &Result<SingleResponse<'_>, String>| match parsed {
+            Ok(single) => single.is_for(&leaf, &issuer),
+            Err(_) => true,
+        })
+        .ok_or_else(|| "no SingleResponse in the response is for this certificate".to_owned())??;
+
+    let status: CertStatus = single.status()?;
+    let this_update: SystemTime = generalized_time(single.this_update)?;
+    let next_update: Option<SystemTime> = single.next_update.map(generalized_time).transpose()?;
+
+    let latest_this_update: SystemTime = now
+        .checked_add(CLOCK_SKEW)
+        .ok_or_else(|| "the current time is out of range".to_owned())?;
+    if this_update > latest_this_update {
+        return Err("the response's thisUpdate is in the future".to_owned());
+    }
+    if let Some(next_update) = next_update {
+        if now >= next_update {
+            return Err("the response is past its nextUpdate".to_owned());
+        }
+    }
+    Ok(VerifiedResponse {
+        status,
+        this_update,
+        next_update,
+    })
+}
+
+/// The DER BasicOCSPResponse inside a successful, basic `OCSPResponse`.
+fn basic_response_bytes(response: &[u8]) -> Result<&[u8], String> {
+    let fields: Vec<&[u8]> = constructed_children(response, Class::Universal, Tag::Sequence)
+        .map_err(|reason| format!("the OCSPResponse is malformed: {reason}"))?;
+    let Some(status) = fields.first() else {
+        return Err("the OCSPResponse is empty".to_owned());
+    };
+    let (_, status): (&[u8], Enumerated) = Enumerated::from_der(status)
+        .map_err(|err| format!("the responseStatus is not an ENUMERATED: {err}"))?;
+    if status.0 != 0 {
+        return Err(format!(
+            "the responseStatus is {}, not successful",
+            status.0
+        ));
+    }
+    let [_, response_bytes] = fields.as_slice() else {
+        return Err(
+            "a successful OCSPResponse does not carry exactly one responseBytes".to_owned(),
+        );
+    };
+    let explicit: Vec<&[u8]> = constructed_children(response_bytes, Class::ContextSpecific, Tag(0))
+        .map_err(|reason| format!("the responseBytes are malformed: {reason}"))?;
+    let [response_bytes] = explicit.as_slice() else {
+        return Err("the responseBytes are malformed".to_owned());
+    };
+    let fields: Vec<&[u8]> = constructed_children(response_bytes, Class::Universal, Tag::Sequence)
+        .map_err(|reason| format!("the responseBytes are malformed: {reason}"))?;
+    let [response_type, response] = fields.as_slice() else {
+        return Err("the responseBytes do not have two fields".to_owned());
+    };
+    let (_, response_type): (&[u8], Oid<'_>) = Oid::from_der(response_type)
+        .map_err(|err| format!("the responseType is not an OID: {err}"))?;
+    if response_type.to_id_string() != OCSP_BASIC_OID {
+        return Err(format!(
+            "the responseType is {}, not id-pkix-ocsp-basic",
+            response_type.to_id_string()
+        ));
+    }
+    octet_string(response).map_err(|reason| format!("the response is malformed: {reason}"))
+}
+
+/// The parts of a BasicOCSPResponse the verification reads.
+struct BasicResponse<'a> {
+    /// The raw `tbsResponseData`, header included: what is signed.
+    tbs_response_data: &'a [u8],
+    signature_algorithm: AlgorithmIdentifier<'a>,
+    signature: BitString<'a>,
+    certs: Vec<X509Certificate<'a>>,
+    /// The raw SingleResponses, parsed one at a time while looking for
+    /// the leaf's.
+    responses: Vec<&'a [u8]>,
+}
+
+impl<'a> BasicResponse<'a> {
+    fn parse(der: &'a [u8]) -> Result<Self, String> {
+        let fields: Vec<&[u8]> = constructed_children(der, Class::Universal, Tag::Sequence)
+            .map_err(|reason| format!("the BasicOCSPResponse is malformed: {reason}"))?;
+        let (tbs_response_data, signature_algorithm, signature, certs) = match fields.as_slice() {
+            [tbs, algorithm, signature] => (*tbs, *algorithm, *signature, None),
+            [tbs, algorithm, signature, certs] => (*tbs, *algorithm, *signature, Some(*certs)),
+            _ => return Err("the BasicOCSPResponse does not have three or four fields".to_owned()),
+        };
+        let (_, signature_algorithm): (&[u8], AlgorithmIdentifier<'_>) =
+            AlgorithmIdentifier::from_der(signature_algorithm)
+                .map_err(|err| format!("the signatureAlgorithm is malformed: {err}"))?;
+        let (_, signature): (&[u8], BitString<'_>) = BitString::from_der(signature)
+            .map_err(|err| format!("the signature is not a BIT STRING: {err}"))?;
+        let certs: Vec<X509Certificate<'_>> = match certs {
+            Some(certs) => parse_certs(certs)?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            tbs_response_data,
+            signature_algorithm,
+            signature,
+            certs,
+            responses: responses_of(tbs_response_data)?,
+        })
+    }
+
+    /// Whether the signature over `tbsResponseData` verifies under `key`.
+    fn signed_by(&self, key: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> bool {
+        verify_signature(
+            key,
+            &self.signature_algorithm,
+            &self.signature,
+            self.tbs_response_data,
+        )
+        .is_ok()
+    }
+}
+
+/// The certificates of the `certs [0] EXPLICIT SEQUENCE OF Certificate`
+/// field.
+fn parse_certs(field: &[u8]) -> Result<Vec<X509Certificate<'_>>, String> {
+    let explicit: Vec<&[u8]> = constructed_children(field, Class::ContextSpecific, Tag(0))
+        .map_err(|reason| format!("the certs field is malformed: {reason}"))?;
+    let [certs] = explicit.as_slice() else {
+        return Err("the certs field is malformed".to_owned());
+    };
+    let certs: Vec<&[u8]> = constructed_children(certs, Class::Universal, Tag::Sequence)
+        .map_err(|reason| format!("the certs field is malformed: {reason}"))?;
+    if certs.len() > MAX_CERTS {
+        return Err(format!(
+            "the response carries {} certificates, more than {MAX_CERTS}",
+            certs.len()
+        ));
+    }
+    certs
+        .into_iter()
+        .map(|der: &[u8]| {
+            x509_parser::parse_x509_certificate(der)
+                .map(|(_, cert)| cert)
+                .map_err(|err| format!("a certificate in the response does not parse: {err}"))
+        })
+        .collect()
+}
+
+/// The raw SingleResponses of a `ResponseData`.
+fn responses_of(tbs_response_data: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let fields: Vec<&[u8]> =
+        constructed_children(tbs_response_data, Class::Universal, Tag::Sequence)
+            .map_err(|reason| format!("the tbsResponseData is malformed: {reason}"))?;
+    // version [0] is DEFAULT v1 and so absent in DER, but tolerated;
+    // responderID and producedAt come before the responses.
+    let skip_version: usize = usize::from(
+        fields
+            .first()
+            .is_some_and(|field: &&[u8]| is_tag(field, Class::ContextSpecific, Tag(0))),
+    );
+    let Some(responses) = fields.get(skip_version + 2) else {
+        return Err("the tbsResponseData carries no responses".to_owned());
+    };
+    let responses: Vec<&[u8]> = constructed_children(responses, Class::Universal, Tag::Sequence)
+        .map_err(|reason| format!("the responses are malformed: {reason}"))?;
+    if responses.len() > MAX_RESPONSES {
+        return Err(format!(
+            "the response carries {} SingleResponses, more than {MAX_RESPONSES}",
+            responses.len()
+        ));
+    }
+    Ok(responses)
+}
+
+/// The response must be signed by the issuer itself, or by a responder
+/// the issuer delegated to (RFC 6960 4.2.2.2).
+fn check_signer(
+    basic: &BasicResponse<'_>,
+    issuer: &X509Certificate<'_>,
+    now: SystemTime,
+) -> Result<(), String> {
+    if basic.signed_by(issuer.public_key()) {
+        return Ok(());
+    }
+    let by_delegate: bool = basic.certs.iter().any(|responder: &X509Certificate<'_>| {
+        is_delegated_responder(responder, issuer, now) && basic.signed_by(responder.public_key())
+    });
+    if by_delegate {
+        Ok(())
+    } else {
+        Err(
+            "the response is signed neither by the issuer nor by a responder it delegated"
+                .to_owned(),
+        )
+    }
+}
+
+/// Whether `responder` may sign responses for certificates `issuer`
+/// issued: the issuer signed it, for OCSP signing, and it is current.
+fn is_delegated_responder(
+    responder: &X509Certificate<'_>,
+    issuer: &X509Certificate<'_>,
+    now: SystemTime,
+) -> bool {
+    let for_ocsp_signing: bool = matches!(
+        responder.extended_key_usage(),
+        Ok(Some(eku)) if eku.value.ocsp_signing
+    );
+    let validity = responder.validity();
+    let current: bool = matches!(
+        (
+            asn1_time_to_system(validity.not_before),
+            asn1_time_to_system(validity.not_after),
+        ),
+        (Some(not_before), Some(not_after)) if not_before <= now && now <= not_after
+    );
+    for_ocsp_signing && current && issued_by(responder, issuer)
+}
+
+/// The fields of a SingleResponse.
+struct SingleResponse<'a> {
+    hash_algorithm: AlgorithmIdentifier<'a>,
+    issuer_name_hash: &'a [u8],
+    issuer_key_hash: &'a [u8],
+    serial_number: &'a [u8],
+    cert_status: &'a [u8],
+    this_update: &'a [u8],
+    next_update: Option<&'a [u8]>,
+}
+
+impl<'a> SingleResponse<'a> {
+    fn parse(der: &'a [u8]) -> Result<Self, String> {
+        let fields: Vec<&[u8]> = constructed_children(der, Class::Universal, Tag::Sequence)
+            .map_err(|reason| format!("a SingleResponse is malformed: {reason}"))?;
+        let [cert_id, cert_status, this_update, optional @ ..] = fields.as_slice() else {
+            return Err("a SingleResponse has fewer than three fields".to_owned());
+        };
+        let next_update: Option<&[u8]> = match optional
+            .first()
+            .filter(|field: &&&[u8]| is_tag(field, Class::ContextSpecific, Tag(0)))
+        {
+            Some(explicit) => {
+                let inner: Vec<&[u8]> =
+                    constructed_children(explicit, Class::ContextSpecific, Tag(0))
+                        .map_err(|reason| format!("the nextUpdate is malformed: {reason}"))?;
+                let [next_update] = inner.as_slice() else {
+                    return Err("the nextUpdate is malformed".to_owned());
+                };
+                Some(*next_update)
+            }
+            None => None,
+        };
+        let cert_id: Vec<&[u8]> = constructed_children(cert_id, Class::Universal, Tag::Sequence)
+            .map_err(|reason| format!("a CertID is malformed: {reason}"))?;
+        let [hash_algorithm, issuer_name_hash, issuer_key_hash, serial_number] = cert_id.as_slice()
+        else {
+            return Err("a CertID does not have four fields".to_owned());
+        };
+        let (_, hash_algorithm): (&[u8], AlgorithmIdentifier<'_>) =
+            AlgorithmIdentifier::from_der(hash_algorithm)
+                .map_err(|err| format!("a CertID hashAlgorithm is malformed: {err}"))?;
+        Ok(Self {
+            hash_algorithm,
+            issuer_name_hash: octet_string(issuer_name_hash)
+                .map_err(|reason| format!("a CertID issuerNameHash is malformed: {reason}"))?,
+            issuer_key_hash: octet_string(issuer_key_hash)
+                .map_err(|reason| format!("a CertID issuerKeyHash is malformed: {reason}"))?,
+            serial_number: primitive_content(serial_number, Tag::Integer)
+                .map_err(|reason| format!("a CertID serialNumber is malformed: {reason}"))?,
+            cert_status,
+            this_update,
+            next_update,
+        })
+    }
+
+    /// Whether the CertID names `leaf`, issued by `issuer`. A CertID
+    /// hashed with an algorithm other than SHA-1 or SHA-256 names
+    /// nothing Lorica can recognise.
+    fn is_for(&self, leaf: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
+        let algorithm: &'static digest::Algorithm =
+            if self.hash_algorithm.algorithm == OID_HASH_SHA1 {
+                &digest::SHA1_FOR_LEGACY_USE_ONLY
+            } else if self.hash_algorithm.algorithm == OID_NIST_HASH_SHA256 {
+                &digest::SHA256
+            } else {
+                return false;
+            };
+        let name_hash = digest::digest(algorithm, leaf.issuer().as_raw());
+        let key_hash = digest::digest(algorithm, &issuer.public_key().subject_public_key.data);
+        self.serial_number == leaf.raw_serial()
+            && self.issuer_name_hash == name_hash.as_ref()
+            && self.issuer_key_hash == key_hash.as_ref()
+    }
+
+    fn status(&self) -> Result<CertStatus, String> {
+        let (_, status): (&[u8], Any<'_>) = Any::from_der(self.cert_status)
+            .map_err(|err| format!("the certStatus is malformed: {err}"))?;
+        if status.header.class() != Class::ContextSpecific {
+            return Err("the certStatus is not a context-specific choice".to_owned());
+        }
+        match status.header.tag() {
+            Tag(0) => Ok(CertStatus::Good),
+            Tag(1) => Ok(CertStatus::Revoked),
+            Tag(2) => Err("the responder does not know the certificate".to_owned()),
+            Tag(other) => Err(format!("the certStatus choice [{other}] does not exist")),
+        }
+    }
+}
+
+/// A DER GeneralizedTime as a `SystemTime`.
+fn generalized_time(der: &[u8]) -> Result<SystemTime, String> {
+    let (_, time): (&[u8], GeneralizedTime) = GeneralizedTime::from_der(der)
+        .map_err(|err| format!("a time is not a GeneralizedTime: {err}"))?;
+    let datetime = time
+        .utc_datetime()
+        .map_err(|err| format!("a GeneralizedTime is not a date: {err}"))?;
+    asn1_time_to_system(ASN1Time::from(datetime))
+        .ok_or_else(|| "a GeneralizedTime is out of range".to_owned())
+}
+
+/// `time` as a `SystemTime`, `None` when the platform cannot hold it.
+fn asn1_time_to_system(time: ASN1Time) -> Option<SystemTime> {
+    let seconds: i64 = time.timestamp();
+    let offset: Duration = Duration::from_secs(seconds.unsigned_abs());
+    if seconds >= 0 {
+        UNIX_EPOCH.checked_add(offset)
+    } else {
+        UNIX_EPOCH.checked_sub(offset)
+    }
+}
+
+fn octet_string(der: &[u8]) -> Result<&[u8], String> {
+    primitive_content(der, Tag::OctetString)
+}
+
+/// The content of `der`, which must be exactly one primitive universal
+/// element of `tag`.
+fn primitive_content(der: &[u8], tag: Tag) -> Result<&[u8], String> {
+    let (rest, element): (&[u8], Any<'_>) = Any::from_der(der).map_err(|err| err.to_string())?;
+    if !rest.is_empty() {
+        return Err("trailing bytes after the element".to_owned());
+    }
+    if element.header.class() != Class::Universal
+        || element.header.tag() != tag
+        || element.header.is_constructed()
+    {
+        return Err(format!(
+            "expected a {tag:?}, found {:?} {:?}",
+            element.header.class(),
+            element.header.tag()
+        ));
+    }
+    Ok(element.data)
+}
+
+fn is_tag(der: &[u8], class: Class, tag: Tag) -> bool {
+    Any::from_der(der)
+        .map(|(_, any)| any.header.class() == class && any.header.tag() == tag)
+        .unwrap_or(false)
+}
+
+/// The raw TLVs inside the constructed element `der`, which must be
+/// exactly one element of `class` and `tag`.
+fn constructed_children(der: &[u8], class: Class, tag: Tag) -> Result<Vec<&[u8]>, String> {
+    let (rest, outer): (&[u8], Any<'_>) = Any::from_der(der).map_err(|err| err.to_string())?;
+    if !rest.is_empty() {
+        return Err("trailing bytes after the element".to_owned());
+    }
+    if outer.header.class() != class || outer.header.tag() != tag || !outer.header.is_constructed()
+    {
+        return Err(format!(
+            "expected a constructed {class:?} {tag:?}, found {:?} {:?}",
+            outer.header.class(),
+            outer.header.tag()
+        ));
+    }
+    let mut children: Vec<&[u8]> = Vec::new();
+    let mut remaining: &[u8] = outer.data;
+    while !remaining.is_empty() {
+        let (after, _): (&[u8], Any<'_>) =
+            Any::from_der(remaining).map_err(|err| err.to_string())?;
+        children.push(&remaining[..remaining.len() - after.len()]);
+        remaining = after;
+    }
+    Ok(children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyPair, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256,
+        PKCS_RSA_SHA256,
+    };
+
+    /// A fixed clock, well inside rcgen's default validity.
+    fn now() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    const GOOD: [u8; 2] = [0x80, 0x00];
+    const UNKNOWN: [u8; 2] = [0x82, 0x00];
+
+    /// id-pkix-ocsp-basic.
+    const BASIC_OID: [u8; 9] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01];
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let len: usize = content.len();
+        let length: Vec<u8> = if len < 0x80 {
+            vec![len as u8]
+        } else if len <= 0xFF {
+            vec![0x81, len as u8]
+        } else {
+            vec![0x82, (len >> 8) as u8, len as u8]
+        };
+        [&[tag][..], &length, content].concat()
+    }
+
+    fn seq(parts: &[&[u8]]) -> Vec<u8> {
+        tlv(0x30, &parts.concat())
+    }
+
+    fn generalized_time(time: SystemTime) -> Vec<u8> {
+        let seconds: u64 = time
+            .duration_since(UNIX_EPOCH)
+            .expect("test setup: time")
+            .as_secs();
+        let datetime = ASN1Time::from_timestamp(i64::try_from(seconds).expect("test setup: time"))
+            .expect("test setup: time")
+            .to_datetime();
+        let text: String = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            datetime.year(),
+            u8::from(datetime.month()),
+            datetime.day(),
+            datetime.hour(),
+            datetime.minute(),
+            datetime.second()
+        );
+        tlv(0x18, text.as_bytes())
+    }
+
+    #[derive(Clone, Copy)]
+    enum Hash {
+        Sha1,
+        Sha256,
+        Sha384,
+    }
+
+    impl Hash {
+        fn algorithm_identifier(self) -> Vec<u8> {
+            let oid: &[u8] = match self {
+                Hash::Sha1 => &[0x2b, 0x0e, 0x03, 0x02, 0x1a],
+                Hash::Sha256 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+                Hash::Sha384 => &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02],
+            };
+            seq(&[&tlv(0x06, oid), &[0x05, 0x00]])
+        }
+
+        fn digest(self, data: &[u8]) -> Vec<u8> {
+            let algorithm: &'static digest::Algorithm = match self {
+                Hash::Sha1 => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+                Hash::Sha256 => &digest::SHA256,
+                Hash::Sha384 => &digest::SHA384,
+            };
+            digest::digest(algorithm, data).as_ref().to_vec()
+        }
+    }
+
+    /// The fields of one SingleResponse, built right for a leaf and then
+    /// spoiled one at a time by the tests.
+    #[derive(Clone)]
+    struct Single {
+        hash: Hash,
+        issuer_name_hash: Vec<u8>,
+        issuer_key_hash: Vec<u8>,
+        serial: Vec<u8>,
+        status: Vec<u8>,
+        this_update: SystemTime,
+        next_update: Option<SystemTime>,
+    }
+
+    impl Single {
+        fn for_leaf(leaf_der: &[u8], issuer_der: &[u8], hash: Hash) -> Self {
+            let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der).expect("test setup");
+            let (_, issuer) = x509_parser::parse_x509_certificate(issuer_der).expect("test setup");
+            Self {
+                hash,
+                issuer_name_hash: hash.digest(leaf.issuer().as_raw()),
+                issuer_key_hash: hash.digest(&issuer.public_key().subject_public_key.data),
+                serial: leaf.raw_serial().to_vec(),
+                status: GOOD.to_vec(),
+                this_update: now() - HOUR,
+                next_update: Some(now() + 24 * HOUR),
+            }
+        }
+
+        fn revoked(&self) -> Self {
+            Self {
+                status: tlv(0xA1, &generalized_time(now() - 2 * HOUR)),
+                ..self.clone()
+            }
+        }
+
+        fn der(&self) -> Vec<u8> {
+            let cert_id: Vec<u8> = seq(&[
+                &self.hash.algorithm_identifier(),
+                &tlv(0x04, &self.issuer_name_hash),
+                &tlv(0x04, &self.issuer_key_hash),
+                &tlv(0x02, &self.serial),
+            ]);
+            let next_update: Vec<u8> = self
+                .next_update
+                .map(|time: SystemTime| tlv(0xA0, &generalized_time(time)))
+                .unwrap_or_default();
+            seq(&[
+                &cert_id,
+                &self.status,
+                &generalized_time(self.this_update),
+                &next_update,
+            ])
+        }
+    }
+
+    fn tbs_response_data(singles: &[Single]) -> Vec<u8> {
+        let responder_id: Vec<u8> = tlv(0xA2, &tlv(0x04, &[0u8; 20]));
+        let responses: Vec<Vec<u8>> = singles.iter().map(Single::der).collect();
+        let responses: Vec<&[u8]> = responses.iter().map(Vec::as_slice).collect();
+        seq(&[
+            &responder_id,
+            &generalized_time(now() - HOUR),
+            &seq(&responses),
+        ])
+    }
+
+    fn signature_algorithm(key: &KeyPair) -> Vec<u8> {
+        let algorithm: &SignatureAlgorithm = key.algorithm();
+        if algorithm == &PKCS_RSA_SHA256 {
+            // sha256WithRSAEncryption, NULL parameters.
+            seq(&[
+                &tlv(
+                    0x06,
+                    &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b],
+                ),
+                &[0x05, 0x00],
+            ])
+        } else if algorithm == &PKCS_ECDSA_P256_SHA256 {
+            // ecdsa-with-SHA256, no parameters.
+            seq(&[&tlv(
+                0x06,
+                &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02],
+            )])
+        } else {
+            panic!("test setup: no AlgorithmIdentifier for {algorithm:?}")
+        }
+    }
+
+    /// A BasicOCSPResponse carrying `tbs` and `signer`'s signature over
+    /// `signed`, which is `tbs` unless a test wants them to differ.
+    fn basic_signed_over(tbs: &[u8], signed: &[u8], signer: &KeyPair, certs: &[&[u8]]) -> Vec<u8> {
+        let signature: Vec<u8> = signer.sign(signed).expect("test setup: sign");
+        let bit_string: Vec<u8> = tlv(0x03, &[&[0x00][..], &signature].concat());
+        let certs: Vec<u8> = if certs.is_empty() {
+            Vec::new()
+        } else {
+            tlv(0xA0, &seq(certs))
+        };
+        seq(&[tbs, &signature_algorithm(signer), &bit_string, &certs])
+    }
+
+    fn ocsp_response_of_type(response_type: &[u8], basic: &[u8]) -> Vec<u8> {
+        let response_bytes: Vec<u8> = seq(&[&tlv(0x06, response_type), &tlv(0x04, basic)]);
+        seq(&[&tlv(0x0A, &[0x00]), &tlv(0xA0, &response_bytes)])
+    }
+
+    fn response(singles: &[Single], signer: &KeyPair, certs: &[&[u8]]) -> Vec<u8> {
+        let tbs: Vec<u8> = tbs_response_data(singles);
+        ocsp_response_of_type(&BASIC_OID, &basic_signed_over(&tbs, &tbs, signer, certs))
+    }
+
+    fn named(common_name: &str) -> CertificateParams {
+        let mut params: CertificateParams = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params
+    }
+
+    fn key(algorithm: &'static SignatureAlgorithm) -> KeyPair {
+        KeyPair::generate_for(algorithm).expect("test setup: key")
+    }
+
+    /// A self-signed CA whose key stays at hand to sign responses.
+    struct Ca {
+        key: KeyPair,
+        params: CertificateParams,
+        der: Vec<u8>,
+    }
+
+    impl Ca {
+        fn new(common_name: &str, algorithm: &'static SignatureAlgorithm) -> Self {
+            let key: KeyPair = key(algorithm);
+            let mut params: CertificateParams = named(common_name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            let der: Vec<u8> = params
+                .self_signed(&key)
+                .expect("test setup: ca")
+                .der()
+                .to_vec();
+            Self { key, params, der }
+        }
+
+        fn issue(&self, params: &CertificateParams, subject_key: &KeyPair) -> Vec<u8> {
+            let issuer: Issuer<'_, &KeyPair> = Issuer::from_params(&self.params, &self.key);
+            params
+                .signed_by(subject_key, &issuer)
+                .expect("test setup: issue")
+                .der()
+                .to_vec()
+        }
+
+        fn leaf(&self) -> Vec<u8> {
+            self.issue(&named("web01.example.com"), &key(&PKCS_ECDSA_P256_SHA256))
+        }
+
+        /// A responder certificate this CA issues, with `eku` and
+        /// rcgen's default validity.
+        fn responder(&self, eku: Vec<ExtendedKeyUsagePurpose>) -> (KeyPair, Vec<u8>) {
+            let mut params: CertificateParams = named("OCSP Responder");
+            params.extended_key_usages = eku;
+            self.responder_from(&params)
+        }
+
+        fn responder_from(&self, params: &CertificateParams) -> (KeyPair, Vec<u8>) {
+            let responder_key: KeyPair = key(&PKCS_ECDSA_P256_SHA256);
+            let der: Vec<u8> = self.issue(params, &responder_key);
+            (responder_key, der)
+        }
+    }
+
+    /// A CA, a leaf it issued, and the leaf's correct SingleResponse.
+    struct Fixture {
+        ca: Ca,
+        leaf: Vec<u8>,
+        single: Single,
+    }
+
+    impl Fixture {
+        fn new(algorithm: &'static SignatureAlgorithm) -> Self {
+            let ca: Ca = Ca::new("Test Issuing CA", algorithm);
+            let leaf: Vec<u8> = ca.leaf();
+            let single: Single = Single::for_leaf(&leaf, &ca.der, Hash::Sha1);
+            Self { ca, leaf, single }
+        }
+
+        fn ecdsa() -> Self {
+            Self::new(&PKCS_ECDSA_P256_SHA256)
+        }
+
+        fn verify(&self, response: &[u8]) -> Result<VerifiedResponse, String> {
+            verify_response(response, &self.leaf, &self.ca.der, now())
+        }
+
+        /// `single` alone, signed by the CA itself.
+        fn verify_single(&self, single: &Single) -> Result<VerifiedResponse, String> {
+            self.verify(&response(std::slice::from_ref(single), &self.ca.key, &[]))
+        }
+
+        /// The leaf's correct SingleResponse, signed by `responder_key`
+        /// and carrying `certs`.
+        fn signed_with(&self, responder_key: &KeyPair, certs: &[&[u8]]) -> Vec<u8> {
+            response(std::slice::from_ref(&self.single), responder_key, certs)
+        }
+    }
+
+    #[track_caller]
+    fn refused(result: Result<VerifiedResponse, String>, reason: &str) {
+        match result {
+            Ok(verified) => panic!("accepted {verified:?}, expected a refusal for {reason:?}"),
+            Err(err) => assert!(err.contains(reason), "refused for {err:?}, not {reason:?}"),
+        }
+    }
+
+    const BAD_SIGNER: &str = "signed neither by the issuer nor by a responder it delegated";
+    const NO_MATCH: &str = "no SingleResponse in the response is for this certificate";
+
+    #[test]
+    fn a_response_signed_by_the_issuer_with_ecdsa_is_accepted() {
+        let fixture: Fixture = Fixture::ecdsa();
+        assert_eq!(
+            fixture.verify_single(&fixture.single),
+            Ok(VerifiedResponse {
+                status: CertStatus::Good,
+                this_update: now() - HOUR,
+                next_update: Some(now() + 24 * HOUR),
+            })
+        );
+    }
+
+    #[test]
+    fn a_response_signed_by_the_issuer_with_rsa_pkcs1_is_accepted() {
+        let fixture: Fixture = Fixture::new(&PKCS_RSA_SHA256);
+        assert_eq!(
+            fixture.verify_single(&fixture.single).map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+    }
+
+    #[test]
+    fn a_response_signed_by_a_delegated_responder_is_accepted() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        assert_eq!(
+            fixture
+                .verify(&fixture.signed_with(&responder_key, &[&responder]))
+                .map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+    }
+
+    #[test]
+    fn a_responder_without_the_ocsp_signing_usage_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::ServerAuth]);
+        refused(
+            fixture.verify(&fixture.signed_with(&responder_key, &[&responder])),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_responder_issued_by_a_lookalike_of_the_issuer_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let lookalike: Ca = Ca::new("Test Issuing CA", &PKCS_ECDSA_P256_SHA256);
+        let (responder_key, responder) =
+            lookalike.responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        refused(
+            fixture.verify(&fixture.signed_with(&responder_key, &[&responder])),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_responder_outside_its_validity_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut params: CertificateParams = named("OCSP Responder");
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
+        params.not_after = rcgen::date_time_ymd(2020, 1, 1);
+        let (responder_key, responder) = fixture.ca.responder_from(&params);
+        refused(
+            fixture.verify(&fixture.signed_with(&responder_key, &[&responder])),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_signature_by_an_unrelated_key_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let stranger: KeyPair = key(&PKCS_ECDSA_P256_SHA256);
+        refused(
+            fixture.verify(&fixture.signed_with(&stranger, &[])),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_signature_over_other_response_data_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let signed: Vec<u8> = tbs_response_data(&[fixture.single.revoked()]);
+        let served: Vec<u8> = tbs_response_data(std::slice::from_ref(&fixture.single));
+        let basic: Vec<u8> = basic_signed_over(&served, &signed, &fixture.ca.key, &[]);
+        refused(
+            fixture.verify(&ocsp_response_of_type(&BASIC_OID, &basic)),
+            BAD_SIGNER,
+        );
+    }
+
+    #[test]
+    fn a_response_for_another_serial_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.serial = vec![0x01];
+        refused(fixture.verify_single(&single), NO_MATCH);
+    }
+
+    #[test]
+    fn a_response_naming_another_issuer_key_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.issuer_key_hash = Hash::Sha1.digest(b"another key");
+        refused(fixture.verify_single(&single), NO_MATCH);
+    }
+
+    #[test]
+    fn a_response_naming_another_issuer_name_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.issuer_name_hash = Hash::Sha1.digest(b"another name");
+        refused(fixture.verify_single(&single), NO_MATCH);
+    }
+
+    #[test]
+    fn a_cert_id_hashed_with_sha256_is_accepted() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let single: Single = Single::for_leaf(&fixture.leaf, &fixture.ca.der, Hash::Sha256);
+        assert_eq!(
+            fixture.verify_single(&single).map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+    }
+
+    #[test]
+    fn a_cert_id_hashed_with_another_algorithm_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let single: Single = Single::for_leaf(&fixture.leaf, &fixture.ca.der, Hash::Sha384);
+        refused(fixture.verify_single(&single), NO_MATCH);
+    }
+
+    #[test]
+    fn the_single_response_for_the_leaf_is_the_one_used() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut other: Single = fixture.single.revoked();
+        other.serial = vec![0x01];
+        let signed: Vec<u8> = response(&[other, fixture.single.clone()], &fixture.ca.key, &[]);
+        assert_eq!(
+            fixture.verify(&signed).map(|v| v.status),
+            Ok(CertStatus::Good)
+        );
+    }
+
+    #[test]
+    fn an_unknown_status_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.status = UNKNOWN.to_vec();
+        refused(
+            fixture.verify_single(&single),
+            "the responder does not know the certificate",
+        );
+    }
+
+    #[test]
+    fn a_revoked_status_is_accepted_as_revoked() {
+        let fixture: Fixture = Fixture::ecdsa();
+        assert_eq!(
+            fixture
+                .verify_single(&fixture.single.revoked())
+                .map(|v| v.status),
+            Ok(CertStatus::Revoked)
+        );
+    }
+
+    #[test]
+    fn a_response_at_or_past_its_next_update_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.this_update = now() - 2 * HOUR;
+        single.next_update = Some(now() - HOUR);
+        refused(fixture.verify_single(&single), "past its nextUpdate");
+        single.next_update = Some(now());
+        refused(fixture.verify_single(&single), "past its nextUpdate");
+    }
+
+    #[test]
+    fn a_this_update_beyond_the_clock_skew_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.this_update = now() + CLOCK_SKEW + Duration::from_secs(1);
+        refused(
+            fixture.verify_single(&single),
+            "thisUpdate is in the future",
+        );
+    }
+
+    #[test]
+    fn a_this_update_within_the_clock_skew_is_accepted() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.this_update = now() + CLOCK_SKEW;
+        assert_eq!(
+            fixture.verify_single(&single).map(|v| v.this_update),
+            Ok(now() + CLOCK_SKEW)
+        );
+    }
+
+    #[test]
+    fn an_absent_next_update_is_accepted_as_none() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut single: Single = fixture.single.clone();
+        single.next_update = None;
+        assert_eq!(
+            fixture.verify_single(&single).map(|v| v.next_update),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn an_unsuccessful_response_status_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        // tryLater (3), which carries no responseBytes.
+        refused(
+            fixture.verify(&seq(&[&tlv(0x0A, &[0x03])])),
+            "the responseStatus is 3, not successful",
+        );
+    }
+
+    #[test]
+    fn a_response_type_other_than_basic_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let tbs: Vec<u8> = tbs_response_data(std::slice::from_ref(&fixture.single));
+        let basic: Vec<u8> = basic_signed_over(&tbs, &tbs, &fixture.ca.key, &[]);
+        let mut other_type: [u8; 9] = BASIC_OID;
+        other_type[8] = 0x02;
+        refused(
+            fixture.verify(&ocsp_response_of_type(&other_type, &basic)),
+            "not id-pkix-ocsp-basic",
+        );
+    }
+
+    #[test]
+    fn more_single_responses_than_the_cap_are_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let at_cap: Vec<Single> = vec![fixture.single.clone(); MAX_RESPONSES];
+        assert!(fixture
+            .verify(&response(&at_cap, &fixture.ca.key, &[]))
+            .is_ok());
+        let over_cap: Vec<Single> = vec![fixture.single.clone(); MAX_RESPONSES + 1];
+        refused(
+            fixture.verify(&response(&over_cap, &fixture.ca.key, &[])),
+            "SingleResponses, more than",
+        );
+    }
+
+    #[test]
+    fn more_certificates_than_the_cap_are_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        let at_cap: Vec<&[u8]> = vec![responder.as_slice(); MAX_CERTS];
+        assert!(fixture
+            .verify(&fixture.signed_with(&responder_key, &at_cap))
+            .is_ok());
+        let over_cap: Vec<&[u8]> = vec![responder.as_slice(); MAX_CERTS + 1];
+        refused(
+            fixture.verify(&fixture.signed_with(&responder_key, &over_cap)),
+            "certificates, more than",
+        );
+    }
+
+    #[test]
+    fn every_truncation_of_a_valid_response_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        let valid: Vec<u8> = fixture.signed_with(&responder_key, &[&responder]);
+        assert!(fixture.verify(&valid).is_ok());
+        for len in 0..valid.len() {
+            assert!(
+                fixture.verify(&valid[..len]).is_err(),
+                "prefix of {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupted_and_garbage_inputs_do_not_panic() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        let valid: Vec<u8> = fixture.signed_with(&responder_key, &[&responder]);
+        // Whether a flip is refused depends on where it lands; what none
+        // of them may do is panic.
+        for index in 0..valid.len() {
+            for flip in [0x01u8, 0x80, 0xFF] {
+                let mut corrupted: Vec<u8> = valid.clone();
+                corrupted[index] ^= flip;
+                let _ = fixture.verify(&corrupted);
+            }
+        }
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for round in 0..512usize {
+            let mut garbage: Vec<u8> = vec![0x30];
+            for _ in 0..(round % 64) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                garbage.push(state as u8);
+            }
+            assert!(fixture.verify(&garbage).is_err());
+            assert!(fixture.verify(&garbage[1..]).is_err());
+        }
+    }
+
+    #[test]
+    fn an_unparsable_leaf_or_issuer_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let valid: Vec<u8> = fixture.signed_with(&fixture.ca.key, &[]);
+        refused(
+            verify_response(&valid, b"not a certificate", &fixture.ca.der, now()),
+            "the certificate does not parse",
+        );
+        refused(
+            verify_response(&valid, &fixture.leaf, b"not a certificate", now()),
+            "the issuer certificate does not parse",
+        );
+    }
+}
