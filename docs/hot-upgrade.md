@@ -420,6 +420,21 @@ networks have not changed meanwhile: an old list, whose age the status
 shows, for the few seconds a fetch takes. Deleting the file before
 upgrading again starts with none.
 
+**From 1.11.3 back to 1.11.2.** 1.11.3 adds one migration, 85: a
+nullable `issuer_cert_pem` column on `certificates`, the certificate
+that issued a leaf its served bundle stops before (an AD CS root that
+signs leaves directly), kept for OCSP stapling and never served.
+1.11.2 opens a database at schema 85 and runs as before, for the
+reason 1.11.1 opens one at schema 84. Every statement 1.11.2 runs on
+`certificates` names its columns, so it neither reads nor writes this
+one: a certificate it renews, or whose PEM is replaced under it, keeps
+the issuer stored for the previous leaf. Back on 1.11.3, the start of
+a node that is not a follower drops every stored issuer that did not
+issue its certificate's leaf, checked by signature, and fills in again
+the AD CS certificates the authority's issuing CA signed. A 1.11.3
+export that carries an issuer certificate is refused by 1.11.2, which
+does not know the field.
+
 ## Metrics to watch
 
 - `lorica_hot_upgrade_total{outcome="ok"}` - a successful verify + stage.

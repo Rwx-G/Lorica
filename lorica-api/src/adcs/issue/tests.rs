@@ -66,8 +66,8 @@ pub(in crate::adcs) enum Answer {
     /// Sign the CSR, and answer with a chain whose first certificate is
     /// a CA of the same name that did not sign it.
     ForeignChain,
-    /// Sign the CSR, and answer as a root that signs leaves directly
-    /// does: an empty chain, and the signer as the root.
+    /// Sign the CSR with the root, and answer as a root that signs
+    /// leaves directly does: an empty chain, and the root.
     DirectFromRoot,
     Pending,
     Denied,
@@ -83,7 +83,8 @@ pub(in crate::adcs) fn issue_v2() -> Answer {
 }
 
 /// A stand-in authority: an issuing CA under a root, answering each
-/// enrollment with `answer`, recording every CSR it is sent.
+/// enrollment with `answer`, recording every CSR it is sent. The root
+/// signs leaves itself for [`Answer::DirectFromRoot`].
 pub(in crate::adcs) struct StubAuthority {
     answer: Mutex<Answer>,
     calls: AtomicUsize,
@@ -92,6 +93,8 @@ pub(in crate::adcs) struct StubAuthority {
     delay: Duration,
     issuing_ca: rcgen::Issuer<'static, rcgen::KeyPair>,
     issuing_ca_der: Vec<u8>,
+    root: rcgen::Issuer<'static, rcgen::KeyPair>,
+    root_der: Vec<u8>,
 }
 
 impl StubAuthority {
@@ -103,6 +106,11 @@ impl StubAuthority {
         let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .expect("test setup: root key");
         let root_params = ca_params("Example Root CA");
+        let root_der: Vec<u8> = root_params
+            .self_signed(&root_key)
+            .expect("test setup: the root signs itself")
+            .der()
+            .to_vec();
         let root = rcgen::Issuer::new(root_params, root_key);
         let issuing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
             .expect("test setup: issuing key");
@@ -118,6 +126,8 @@ impl StubAuthority {
             delay,
             issuing_ca: rcgen::Issuer::new(issuing_params, issuing_key),
             issuing_ca_der: issuing_cert.der().to_vec(),
+            root,
+            root_der,
         })
     }
 
@@ -147,6 +157,10 @@ impl StubAuthority {
         super::pem_certificate(&self.issuing_ca_der)
     }
 
+    pub(in crate::adcs) fn root_pem(&self) -> String {
+        super::pem_certificate(&self.root_der)
+    }
+
     fn sign(&self, csr_der: &[u8], template: TemplateExtension, sans: Option<&[&str]>) -> Vec<u8> {
         self.sign_tweaked(csr_der, template, sans, |_| {})
     }
@@ -155,6 +169,18 @@ impl StubAuthority {
     /// changed by `tweak`.
     fn sign_tweaked(
         &self,
+        csr_der: &[u8],
+        template: TemplateExtension,
+        sans: Option<&[&str]>,
+        tweak: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> Vec<u8> {
+        self.sign_with(&self.issuing_ca, csr_der, template, sans, tweak)
+    }
+
+    /// [`StubAuthority::sign_tweaked`] with `signer` for the issuing CA.
+    fn sign_with(
+        &self,
+        signer: &rcgen::Issuer<'static, rcgen::KeyPair>,
         csr_der: &[u8],
         template: TemplateExtension,
         sans: Option<&[&str]>,
@@ -176,8 +202,8 @@ impl StubAuthority {
         }
         tweak(&mut request.params);
         request
-            .signed_by(&self.issuing_ca)
-            .expect("the issuing CA signs")
+            .signed_by(signer)
+            .expect("the CA signs")
             .der()
             .to_vec()
     }
@@ -245,9 +271,9 @@ impl AdcsClient for StubAuthority {
                 })
             }
             Answer::DirectFromRoot => Ok(EnrollOutcome::Issued {
-                leaf_der: self.sign(csr_der, TemplateExtension::V2, None),
+                leaf_der: self.sign_with(&self.root, csr_der, TemplateExtension::V2, None, |_| {}),
                 chain_der: Vec::new(),
-                root_der: Some(self.issuing_ca_der.clone()),
+                root_der: Some(self.root_der.clone()),
                 request_id: Some("4244".to_string()),
                 disposition_message: Some("Issued".to_string()),
             }),
@@ -497,6 +523,10 @@ async fn an_issued_certificate_is_stored_with_its_chain_and_its_adcs_fields() {
     let blocks = pem::parse_many(&stored.cert_pem).expect("cert_pem parses");
     assert_eq!(blocks.len(), 2, "leaf then chain");
     assert_eq!(blocks[1].contents(), stub.issuing_ca_der.as_slice());
+    assert_eq!(
+        stored.issuer_cert_pem, None,
+        "the served chain carries the issuer"
+    );
     lorica_tls::validate_certificate_bundle(&stored.cert_pem, &stored.key_pem)
         .expect("the stored key is the CSR's");
     assert_eq!(
@@ -1391,11 +1421,66 @@ async fn a_root_that_signed_the_leaf_directly_is_learned_and_not_served() {
         .expect("row");
     let blocks = pem::parse_many(&stored.cert_pem).expect("cert_pem parses");
     assert_eq!(blocks.len(), 1, "the leaf alone");
-    assert_eq!(f.authority_issuing_ca().await, Some(stub.issuing_ca_pem()));
+    assert_eq!(f.authority_issuing_ca().await, Some(stub.root_pem()));
+    assert_eq!(
+        stored.issuer_cert_pem,
+        Some(stub.root_pem()),
+        "stored beside the leaf for OCSP, never served"
+    );
+    assert!(lorica_tls::x509::der_issued_by(
+        blocks[0].contents(),
+        &stub.root_der
+    ));
     assert!(f
         .audit_actions()
         .await
         .contains(&"adcs.authority.issuing_ca.learned".to_string()));
+}
+
+/// A renewal stores the issuer of the new leaf: the root again when it
+/// signed the leaf directly, none once the answer carries a chain.
+#[tokio::test]
+async fn a_renewal_stores_the_issuer_of_its_own_leaf() {
+    let stub = StubAuthority::new(Answer::DirectFromRoot);
+    let f = issuing(&stub, None).await;
+    let id = body_json(f.issue(web01()).await).await["data"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let renew = |answer: Answer| {
+        stub.set_answer(answer);
+        let request = IssueRequest {
+            sans: vec!["web01.corp.example.org".to_string()],
+            template: None,
+            key_type: None,
+            subject: IssueSubject::Exact(AdcsSubjectDefaults::default()),
+            auto_renew: None,
+            replace: Some(id.clone()),
+        };
+        let state = f.state.clone();
+        async move {
+            match issue(&state, &AuditContext::node("adcs-renewal"), request).await {
+                Ok(IssueOutcome::Issued(cert)) => *cert,
+                other => panic!("expected an issued certificate, got {other:?}"),
+            }
+        }
+    };
+
+    let renewed: Certificate = renew(Answer::DirectFromRoot).await;
+    assert_eq!(renewed.id, id);
+    assert_eq!(renewed.issuer_cert_pem, Some(stub.root_pem()));
+
+    let renewed: Certificate = renew(issue_v2()).await;
+    assert_eq!(renewed.issuer_cert_pem, None, "the chain carries it now");
+    let stored: Certificate = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_certificate(&id)
+        .expect("read")
+        .expect("row");
+    assert_eq!(stored.issuer_cert_pem, None);
 }
 
 /// Arch M1: a renewal whose certificate was reverted to manual while it

@@ -312,9 +312,10 @@ pub(crate) async fn run_api_server(
 }
 
 /// The certificate duties a node runs when no control plane issues for
-/// it: the orphan purge, the Kerberos configuration AD CS reads, ACME
-/// renewal and expiry alerting. Started at boot on a node that is not a
-/// follower, and when a follower leaves the fleet.
+/// it: the orphan purge, the Kerberos configuration AD CS reads, the
+/// issuer certificates OCSP stapling reads, ACME renewal and expiry
+/// alerting. Started at boot on a node that is not a follower, and when
+/// a follower leaves the fleet.
 async fn start_issuance_duties(state: &AppState) {
     // One-shot purge of superseded orphan ACME certs (fix 1.5.12).
     // Shared by both modes here so single-process and supervisor cannot
@@ -324,6 +325,9 @@ async fn start_issuance_duties(state: &AppState) {
     // AD CS operations run here and only here (Epic 13 D13), and
     // `KRB5_CONFIG` already points at this file (set in `main`).
     lorica_api::adcs::write_krb5_conf_at_startup(state).await;
+    // Only the node holding the AD CS authority knows its issuing CA,
+    // and the rows it fills replicate to the nodes that staple.
+    lorica_api::adcs::backfill_certificate_issuers_at_startup(state).await;
 
     let _acme_renewal = lorica_api::acme::spawn_renewal_task(
         state.clone(),

@@ -64,6 +64,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use x509_parser::certificate::X509Certificate;
 
+use super::backfill::fill_issuer;
 use super::error::{NOT_CANDIDATE, NO_ISSUING_CA};
 use super::issue::{check_sans, normalize_sans, IssueError};
 use super::leaf::template_oid_of;
@@ -477,6 +478,9 @@ fn write_adoption(
     // none (see `observed_template`).
     after.adcs_request_id = None;
     after.acme_auto_renew = auto_renew.unwrap_or(authority.auto_renew_default);
+    // An upload of the leaf alone, signed by a root that signs leaves
+    // directly, staples OCSP only with that root beside it.
+    fill_issuer(&mut after, &authority, &ca_der);
     store.update_certificate(&after)?;
     Ok(Written { before, after })
 }
@@ -492,6 +496,8 @@ fn write_reversion(store: &ConfigStore, id: &str) -> Result<Written, ApiError> {
         )));
     }
     let mut after: Certificate = before.clone();
+    // `issuer_cert_pem` stays: the leaf is the same, and so is what
+    // issued it. Replacing the PEM afterwards drops it.
     after.adcs_authority_id = None;
     store.update_certificate(&after)?;
     Ok(Written { before, after })

@@ -72,6 +72,7 @@ use lorica_config::models::{
 use lorica_config::ConfigStore;
 use serde::{Deserialize, Serialize};
 
+use super::backfill::backfill_certificate_issuers;
 use super::error::{
     IssuanceStep, BUSY, BUSY_MESSAGE, DENIED, FAILED, SAN_REFUSED, STILL_RUNNING,
     STILL_RUNNING_MESSAGE, TEMPLATE_REFUSED,
@@ -82,7 +83,7 @@ use super::{
     subject_fields, validate_subject, AdcsOperation, AdcsUnavailable, LazySession, NotRun,
 };
 use crate::audit::{AuditContext, ClientConnectInfo};
-use crate::certificates::{cert_to_response, parse_cert_pem};
+use crate::certificates::{cert_to_response, first_certificate_der, parse_cert_pem};
 use crate::db::db_blocking;
 use crate::error::{json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
@@ -1186,6 +1187,13 @@ async fn store_issued(
         &issued.chain_der,
         issued.root_der.as_deref(),
     );
+    // A root that signs leaves directly answers no chain, and the served
+    // bundle is the leaf alone: OCSP stapling needs that root beside it.
+    let issuer_cert_pem: Option<String> = if issued.chain_der.is_empty() {
+        issuing_ca_pem.clone()
+    } else {
+        None
+    };
     let parsed = parse_cert_pem(&cert_pem);
     let now = Utc::now();
     let cert: Certificate = Certificate {
@@ -1211,7 +1219,7 @@ async fn store_issued(
         adcs_template_oid: facts.template_oid,
         adcs_request_id: issued.request_id.clone(),
         acme_contact_email: None,
-        issuer_cert_pem: None,
+        issuer_cert_pem,
     };
 
     let authority_id: String = authority.id.clone();
@@ -1286,16 +1294,6 @@ async fn store_issued(
     Ok(IssueOutcome::Issued(Box::new(stored.cert)))
 }
 
-/// The DER of the first certificate in the PEM `text`, the one adoption
-/// verifies against.
-fn first_certificate_der(text: &str) -> Option<Vec<u8>> {
-    pem::parse_many(text)
-        .ok()?
-        .into_iter()
-        .find(|block: &pem::Pem| block.tag() == "CERTIFICATE")
-        .map(|block: pem::Pem| block.contents().to_vec())
-}
-
 /// How [`write_issued`] treats the row.
 struct WriteMode {
     /// Replace the row with the certificate's id in place, keeping its
@@ -1309,7 +1307,12 @@ struct WriteMode {
 /// The store side of an issued certificate, inside one transaction:
 /// the row, created or replaced in place, and the issuing CA
 /// certificate on the authority when it has none yet and the leaf
-/// verifies under it (D12).
+/// verifies under it (D12). Then the issuer certificates are brought in
+/// line ([`backfill_certificate_issuers`]): a CA certificate learned
+/// here is the issuer of the earlier certificates it signed whose bundle
+/// stops before it, and the stored one is the issuer of this leaf when
+/// it signed it, the bundle stops before it, and the answer gave none
+/// that verifies.
 ///
 /// A replacement is written only while the row is still managed by
 /// this authority: a reversion, or a PEM replaced through the generic
@@ -1368,6 +1371,10 @@ fn write_issued(
             }
         }
     }
+    backfill_certificate_issuers(store)?;
+    let cert: Certificate = store
+        .get_certificate(&cert.id)?
+        .ok_or_else(|| ApiError::NotFound(format!("certificate {}", cert.id)))?;
     let export_snapshot = crate::cert_export::snapshot_export_inputs(store);
     Ok(Stored {
         cert,
