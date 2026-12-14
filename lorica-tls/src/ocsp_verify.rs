@@ -43,10 +43,15 @@ const OCSP_BASIC_OID: &str = "1.3.6.1.5.5.7.48.1.1";
 /// clock and ours are never exactly in step.
 const CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
 
-/// A response for one certificate carries one SingleResponse and at most
-/// a short responder chain; these caps bound the hashing and the
-/// signature checks a hostile responder can make Lorica perform.
+/// The most SingleResponses a response may carry. A response for one
+/// certificate carries one; the cap bounds the CertID hashing a hostile
+/// responder can make Lorica perform.
 const MAX_RESPONSES: usize = 16;
+
+/// The most certificates a response's `certs` may carry. A delegated
+/// responder sends its own certificate and at most a short chain; the
+/// cap bounds the parsing and the signature checks a hostile responder
+/// can make Lorica perform.
 const MAX_CERTS: usize = 16;
 
 /// The revocation status a verified response gives the certificate.
