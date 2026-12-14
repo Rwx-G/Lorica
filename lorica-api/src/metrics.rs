@@ -2321,17 +2321,21 @@ pub fn inc_cert_resolver_reload(result: &str) {
 }
 
 /// Counter: OCSP staple background-refresh fetches by outcome. `result`
-/// is `"ok"` (staple fetched and swapped in) or `"fail"` (a responder
-/// fetch failed for a still-registered cert). Per-worker aggregated.
+/// is `"ok"` (a staple saying the certificate is good, swapped in),
+/// `"revoked"` (a staple saying it is revoked, swapped in too: the client
+/// refuses the certificate) or `"fail"` (no staple: the fetch failed, or
+/// its response was refused). A certificate naming no OCSP responder
+/// has nothing to fetch and is not counted. Per-worker aggregated.
 static OCSP_REFRESH_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     lorica_metrics::register_int_counter_vec(
         "ocsp_refresh_total",
-        "OCSP staple background-refresh fetches by outcome (result=ok|fail)",
+        "OCSP staple background-refresh fetches by outcome (result=ok|revoked|fail)",
         &["result"],
     )
 });
 
-/// Bump the OCSP-refresh counter by `count` for `result` (`"ok"`|`"fail"`).
+/// Bump the OCSP-refresh counter by `count` for `result` (`"ok"`,
+/// `"revoked"` or `"fail"`).
 pub fn inc_ocsp_refresh_by(result: &str, count: u64) {
     if count == 0 {
         return;

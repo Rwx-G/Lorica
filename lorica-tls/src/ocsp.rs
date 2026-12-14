@@ -68,10 +68,6 @@ const ISSUER_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// before it is warned about again.
 const FAILURE_REWARN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A failing bundle not tried for this long, deleted or renewed, is
-/// forgotten.
-const FAILURE_FORGET_AFTER: Duration = Duration::from_secs(48 * 60 * 60);
-
 /// What a caIssuers URL gave, each part with when it was learned.
 #[derive(Default)]
 struct CachedIssuer {
@@ -135,20 +131,6 @@ enum Downloaded {
 /// issuer would otherwise download it at every refresh. A cached issuer
 /// is used for a leaf only when it issued that leaf.
 static ISSUER_CACHE: LazyLock<Mutex<HashMap<String, CachedIssuer>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// The last failure logged for a certificate bundle.
-struct FailureNote {
-    error: String,
-    warned_at: Instant,
-}
-
-/// Bundles whose last fetch failed, by the SHA-256 of the bundle, so
-/// [`try_fetch_ocsp`] warns when a failure is new, changes, or has
-/// repeated for [`FAILURE_REWARN_AFTER`], and logs the repeats in between at debug level: a
-/// failure that does not resolve itself would otherwise flood the journal
-/// at every refresh and reload.
-static FAILING_FETCHES: LazyLock<Mutex<HashMap<Vec<u8>, FailureNote>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Shared HTTP client for OCSP fetches.
@@ -243,9 +225,10 @@ impl Staple {
         })
     }
 
-    /// When to fetch a fresher one: halfway through its validity, so a
-    /// responder briefly down has the other half to come back before the
-    /// staple expires.
+    /// When to fetch a fresher one: halfway through its validity. A
+    /// refresh that fails is retried within the half left
+    /// ([`StapleSchedule`]), so a responder briefly down has that half to
+    /// come back before the staple is withdrawn.
     pub fn refresh_at(&self) -> SystemTime {
         let validity: Duration = self
             .expires_at()
@@ -258,35 +241,361 @@ impl Staple {
     }
 }
 
-/// When the refresh loop has something to do for the staples it serves,
-/// given as `(refresh_at, expires_at)`: the earliest refresh still ahead
-/// of `now`, or for a staple whose refresh is behind (its responder
-/// failed), its expiry, when it must be withdrawn. `None` when no staple
-/// needs anything before the loop's own period.
-///
-/// ```
-/// use std::time::{Duration, SystemTime};
-/// use lorica_tls::ocsp::next_wake;
-///
-/// let now: SystemTime = SystemTime::now();
-/// let hour: Duration = Duration::from_secs(3600);
-/// // One staple to refresh in an hour, one whose refresh failed and
-/// // that expires in two.
-/// let wake = next_wake([(now + hour, now + 4 * hour), (now - hour, now + 2 * hour)], now);
-/// assert_eq!(wake, Some(now + hour));
-/// ```
-pub fn next_wake(
-    staples: impl IntoIterator<Item = (SystemTime, SystemTime)>,
-    now: SystemTime,
-) -> Option<SystemTime> {
-    staples
-        .into_iter()
-        .filter_map(|(refresh_at, expires_at): (SystemTime, SystemTime)| {
-            [refresh_at, expires_at]
-                .into_iter()
-                .find(|at: &SystemTime| *at > now)
+/// The shortest wait between two passes of the refresh loop, however
+/// soon something is due: a responder answering with a validity of
+/// seconds, or failing at once, must not make the loop spin.
+pub const MIN_WAKE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The longest wait between two passes of the refresh loop, and the
+/// longest backoff of a certificate that has no staple.
+pub const REFRESH_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The longest one fetch can take: a download of each caIssuers URL
+/// tried, then the OCSP request, each bounded by [`OCSP_FETCH_TIMEOUT`].
+pub const LONGEST_FETCH: Duration =
+    Duration::from_secs(OCSP_FETCH_TIMEOUT.as_secs() * (1 + MAX_CA_ISSUERS_URLS as u64));
+
+/// How long before its expiry a staple nothing replaced is withdrawn.
+/// The loop looks at the staples it serves at the start of each pass,
+/// which comes at most [`MIN_WAKE_INTERVAL`] after one was due, and after
+/// each fetch, which ends within [`LONGEST_FETCH`]; withdrawn this early,
+/// a staple is never served past its expiry for want of a look.
+const WITHDRAW_LEAD: Duration =
+    Duration::from_secs(MIN_WAKE_INTERVAL.as_secs() + LONGEST_FETCH.as_secs());
+
+/// What fetching the staple of one certificate gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchOutcome {
+    /// A verified response saying the certificate is good.
+    Good(Staple),
+    /// A verified response saying the certificate is revoked. It is
+    /// stapled too: a client that would carry on without a staple refuses
+    /// the certificate when it sees this one.
+    Revoked(Staple),
+    /// No staple, and why.
+    Failed(String),
+    /// The certificate names no OCSP responder: there is nothing to fetch.
+    NoResponder,
+}
+
+/// Fetch and verify the staple of the leaf of the PEM bundle `cert_pem`,
+/// from the OCSP responder its AIA extension names. The issuer the
+/// request names, and the response must come from, is the first
+/// certificate that signed the leaf among the rest of `cert_pem`, the
+/// stored `issuer_pem`, and the certificates at the leaf's caIssuers
+/// URLs. Logs nothing: the caller knows which certificate this is, and
+/// says so.
+pub async fn fetch_staple(cert_pem: &str, issuer_pem: Option<&str>) -> FetchOutcome {
+    let blocks: Vec<Vec<u8>> = match certificates_in_pem(cert_pem.as_bytes()) {
+        Ok(blocks) => blocks,
+        Err(reason) => return FetchOutcome::Failed(reason),
+    };
+    let Some(leaf) = blocks.first() else {
+        return FetchOutcome::Failed("no certificate in the PEM bundle".to_string());
+    };
+    let Some(url) = responder_url(leaf) else {
+        return FetchOutcome::NoResponder;
+    };
+    match fetch_for_bundle(&blocks, issuer_pem, &url).await {
+        Ok(staple) if staple.verified.status == CertStatus::Revoked => {
+            FetchOutcome::Revoked(staple)
+        }
+        Ok(staple) => FetchOutcome::Good(staple),
+        Err(reason) => FetchOutcome::Failed(format!("responder {url:?}: {reason}")),
+    }
+}
+
+/// The staple served for a certificate, as the schedule needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Served {
+    this_update: SystemTime,
+    /// When to fetch a fresher one.
+    refresh_at: SystemTime,
+    /// When it is withdrawn if nothing replaced it: [`WITHDRAW_LEAD`]
+    /// before its expiry.
+    withdraw_at: SystemTime,
+}
+
+/// When a staple expiring at `expires_at` is withdrawn.
+fn withdraw_at(expires_at: SystemTime) -> SystemTime {
+    expires_at.checked_sub(WITHDRAW_LEAD).unwrap_or(expires_at)
+}
+
+/// What the refresh loop knows of one certificate.
+#[derive(Debug, Clone, Default)]
+struct Scheduled {
+    /// The staple served, if any.
+    served: Option<Served>,
+    /// When to fetch again after a fetch that gave no staple; `None`
+    /// once one gave a staple.
+    retry_at: Option<SystemTime>,
+    /// Fetches in a row that gave no staple while none was served.
+    failures_unserved: u32,
+    /// The failure last warned about, and when.
+    warned: Option<(String, SystemTime)>,
+}
+
+impl Scheduled {
+    /// Whether a pass at `now` fetches for this certificate: never
+    /// fetched yet, its retry due after a failure, or its staple due for
+    /// a refresh.
+    fn due(&self, now: SystemTime) -> bool {
+        match (self.retry_at, self.served) {
+            (Some(retry_at), _) => retry_at <= now,
+            (None, Some(served)) => served.refresh_at <= now,
+            (None, None) => true,
+        }
+    }
+
+    /// When this certificate next needs a pass: its fetch, or the
+    /// withdrawal of its staple, whichever comes first.
+    fn next_due(&self) -> Option<SystemTime> {
+        let fetch: Option<SystemTime> = self
+            .retry_at
+            .or(self.served.map(|served: Served| served.refresh_at));
+        let withdraw: Option<SystemTime> = self.served.map(|served: Served| served.withdraw_at);
+        fetch.into_iter().chain(withdraw).min()
+    }
+
+    /// Take the staple back if it is due to be withdrawn at `now`.
+    fn withdraw_if_due(&mut self, now: SystemTime) -> bool {
+        let due: bool = self
+            .served
+            .is_some_and(|served: Served| served.withdraw_at <= now);
+        if due {
+            self.served = None;
+        }
+        due
+    }
+
+    /// Serve `staple` from `now` on, or say why not: it expires before a
+    /// later pass could replace it, or it is older than the one served.
+    fn accept(&mut self, staple: Staple, now: SystemTime) -> Result<Recorded, String> {
+        let withdraw_at: SystemTime = withdraw_at(staple.expires_at());
+        if withdraw_at <= now {
+            return Err(
+                "the response expires before a later pass could replace it, so it is not served"
+                    .to_string(),
+            );
+        }
+        if let Some(served) = self.served {
+            // A replay of an older response, valid as it may be, must not
+            // replace a newer one, a revocation in particular.
+            if staple.verified.this_update < served.this_update {
+                return Err("the response is older than the one served".to_string());
+            }
+        }
+        // Halfway through its validity; for a response already past
+        // that (a responder serving an aged cache), on the backoff of a
+        // failed refresh rather than at every pass.
+        let refresh_at: SystemTime = staple
+            .refresh_at()
+            .max(now + backoff_within(withdraw_at, now));
+        self.served = Some(Served {
+            this_update: staple.verified.this_update,
+            refresh_at,
+            withdraw_at,
+        });
+        self.retry_at = None;
+        self.failures_unserved = 0;
+        self.warned = None;
+        Ok(Recorded::Staple {
+            der: staple.der,
+            status: staple.verified.status,
         })
-        .min()
+    }
+
+    /// Note that the fetch at `now` gave no staple because of `reason`,
+    /// and when to try again: within the validity left to the staple
+    /// served, or on a backoff that doubles from [`MIN_WAKE_INTERVAL`] up
+    /// to [`REFRESH_PERIOD`] when none is served.
+    fn fail(&mut self, reason: String, now: SystemTime) -> Recorded {
+        let delay: Duration = match self.served {
+            Some(served) => backoff_within(served.withdraw_at, now),
+            None => {
+                self.failures_unserved = self.failures_unserved.saturating_add(1);
+                let doublings: u32 = (self.failures_unserved - 1).min(u32::BITS - 1);
+                MIN_WAKE_INTERVAL
+                    .saturating_mul(1u32 << doublings)
+                    .min(REFRESH_PERIOD)
+            }
+        };
+        self.retry_at = Some(now + delay);
+        let warn: bool = match &self.warned {
+            None => true,
+            Some((last, warned_at)) => {
+                *last != reason
+                    || now.duration_since(*warned_at).unwrap_or_default() >= FAILURE_REWARN_AFTER
+            }
+        };
+        if warn {
+            self.warned = Some((reason.clone(), now));
+        }
+        Recorded::Failed { reason, warn }
+    }
+}
+
+/// How long after `now` to fetch again for a staple withdrawn at
+/// `withdraw_at`: a quarter of the time left, so a responder that comes
+/// back is asked several times before the staple goes, and never less
+/// than [`MIN_WAKE_INTERVAL`].
+fn backoff_within(withdraw_at: SystemTime, now: SystemTime) -> Duration {
+    (withdraw_at.duration_since(now).unwrap_or_default() / 4).max(MIN_WAKE_INTERVAL)
+}
+
+/// What a pass of the refresh loop does before it fetches.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pass {
+    /// Certificates whose staple must be withdrawn now, before fetching:
+    /// it expires before a later look could replace it.
+    pub withdraw: Vec<LeafFingerprint>,
+    /// Certificates to fetch a staple for.
+    pub fetch: Vec<LeafFingerprint>,
+}
+
+/// What a fetch leads the refresh loop to do for one certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recorded {
+    /// Staple `der` from now on.
+    Staple {
+        /// The response to staple.
+        der: Vec<u8>,
+        /// What it says of the certificate.
+        status: CertStatus,
+    },
+    /// Keep serving what is served. `warn` when the failure deserves a
+    /// warning: the certificate's last fetch did not fail, failed
+    /// otherwise, or this failure was warned about
+    /// [`FAILURE_REWARN_AFTER`] ago; a debug line otherwise, so a failure
+    /// that does not resolve itself does not flood the journal.
+    Failed {
+        /// Why there is no staple.
+        reason: String,
+        /// Whether to warn.
+        warn: bool,
+    },
+    /// The certificate names no OCSP responder; it is looked at again
+    /// after [`REFRESH_PERIOD`].
+    NoResponder,
+}
+
+/// The refresh loop's schedule: for each certificate the resolver
+/// serves, by [`LeafFingerprint`], the staple served and when to fetch
+/// again. It is told the time and the outcomes, and fetches and staples
+/// nothing itself, so each rule is tested without a clock or a network.
+///
+/// A pass fetches only what is due ([`Self::plan`]): a certificate never
+/// fetched, one whose staple is halfway through its validity, one whose
+/// earlier fetch failed and whose retry has come. A failed refresh is
+/// retried within the validity left; a certificate with no staple is
+/// retried on a backoff. A staple is withdrawn [`WITHDRAW_LEAD`] before
+/// its expiry when nothing replaced it, so it is never served expired.
+///
+/// ```
+/// use std::time::SystemTime;
+/// use lorica_tls::cert_resolver::LeafFingerprint;
+/// use lorica_tls::ocsp::{FetchOutcome, Recorded, StapleSchedule, MIN_WAKE_INTERVAL};
+///
+/// let mut schedule = StapleSchedule::new();
+/// let leaf = LeafFingerprint::of_der(b"a leaf");
+/// let now = SystemTime::now();
+/// // Loaded in the resolver, without a staple.
+/// assert_eq!(schedule.plan([(leaf, false)], now).fetch, vec![leaf]);
+/// let recorded = schedule.record(leaf, FetchOutcome::Failed("timed out".into()), now);
+/// assert_eq!(recorded, Recorded::Failed { reason: "timed out".into(), warn: true });
+/// assert!(schedule.plan([(leaf, false)], now).fetch.is_empty(), "the retry is not due yet");
+/// assert_eq!(schedule.wait(now), MIN_WAKE_INTERVAL);
+/// ```
+#[derive(Debug, Default)]
+pub struct StapleSchedule {
+    certificates: HashMap<LeafFingerprint, Scheduled>,
+}
+
+impl StapleSchedule {
+    /// A schedule that knows no certificate: the first pass fetches every
+    /// one.
+    pub fn new() -> StapleSchedule {
+        StapleSchedule::default()
+    }
+
+    /// Start a pass at `now` over the certificates the resolver serves,
+    /// each with whether the resolver staples it: forget the others,
+    /// take back each staple that expires before a later look could
+    /// replace it, and pick what to fetch. A certificate the resolver
+    /// serves without the staple the schedule gave it (a reload removed
+    /// it and loaded it again) is fetched at once.
+    pub fn plan(
+        &mut self,
+        loaded: impl IntoIterator<Item = (LeafFingerprint, bool)>,
+        now: SystemTime,
+    ) -> Pass {
+        let loaded: HashMap<LeafFingerprint, bool> = loaded.into_iter().collect();
+        self.certificates
+            .retain(|leaf: &LeafFingerprint, _| loaded.contains_key(leaf));
+        let mut pass: Pass = Pass::default();
+        for (leaf, stapled) in loaded {
+            let scheduled: &mut Scheduled = self.certificates.entry(leaf).or_default();
+            if !stapled && scheduled.served.is_some() {
+                scheduled.served = None;
+                scheduled.retry_at = None;
+            }
+            if scheduled.withdraw_if_due(now) {
+                pass.withdraw.push(leaf);
+            }
+            if scheduled.due(now) {
+                pass.fetch.push(leaf);
+            }
+        }
+        pass
+    }
+
+    /// What the fetch for `leaf` that ended at `now` leads to, recorded
+    /// for the passes to come.
+    pub fn record(
+        &mut self,
+        leaf: LeafFingerprint,
+        outcome: FetchOutcome,
+        now: SystemTime,
+    ) -> Recorded {
+        let scheduled: &mut Scheduled = self.certificates.entry(leaf).or_default();
+        let reason: String = match outcome {
+            FetchOutcome::Good(staple) | FetchOutcome::Revoked(staple) => {
+                match scheduled.accept(staple, now) {
+                    Ok(recorded) => return recorded,
+                    Err(reason) => reason,
+                }
+            }
+            FetchOutcome::Failed(reason) => reason,
+            FetchOutcome::NoResponder => {
+                scheduled.retry_at = Some(now + REFRESH_PERIOD);
+                return Recorded::NoResponder;
+            }
+        };
+        scheduled.fail(reason, now)
+    }
+
+    /// The certificates whose staple must be withdrawn at `now`, taken
+    /// back: for the loop to look between two fetches of a pass, which
+    /// may last long with many slow responders.
+    pub fn withdraw_expiring(&mut self, now: SystemTime) -> Vec<LeafFingerprint> {
+        self.certificates
+            .iter_mut()
+            .filter_map(|(leaf, scheduled)| scheduled.withdraw_if_due(now).then_some(*leaf))
+            .collect()
+    }
+
+    /// How long the loop waits, from `now`, before its next pass: until
+    /// the first certificate needs one, never less than
+    /// [`MIN_WAKE_INTERVAL`] nor more than [`REFRESH_PERIOD`].
+    pub fn wait(&self, now: SystemTime) -> Duration {
+        self.certificates
+            .values()
+            .filter_map(Scheduled::next_due)
+            .min()
+            .map(|at: SystemTime| at.duration_since(now).unwrap_or_default())
+            .unwrap_or(REFRESH_PERIOD)
+            .clamp(MIN_WAKE_INTERVAL, REFRESH_PERIOD)
+    }
 }
 
 /// [`fetch_for_bundle`] for the PEM bundle `cert_pem`.
@@ -657,100 +966,6 @@ fn certificates_in_answer(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             Err("not a DER or PEM certificate (a PKCS#7 .p7c answer is not read)".to_string())
         }
     }
-}
-
-/// Fetch and verify the OCSP response for a certificate, returning None
-/// on any error: OCSP stapling is best-effort. The issuer is the first
-/// certificate that signed the leaf among the rest of `cert_pem`, the
-/// stored `issuer_pem`, and the leaf's caIssuers URLs. A failure
-/// is a warning when it is new for the bundle, differs from the bundle's
-/// last one, or has repeated unchanged for [`FAILURE_REWARN_AFTER`], and
-/// a debug line otherwise. A response saying the certificate is revoked
-/// is returned, to be stapled, and warned about at every fetch.
-pub async fn try_fetch_ocsp(cert_pem: &str, issuer_pem: Option<&str>) -> Option<Staple> {
-    let blocks: Vec<Vec<u8>> = match certificates_in_pem(cert_pem.as_bytes()) {
-        Ok(blocks) => blocks,
-        Err(e) => {
-            debug!("OCSP: no staple, {e}");
-            return None;
-        }
-    };
-    let Some(url) = blocks.first().and_then(|leaf| responder_url(leaf)) else {
-        debug!("OCSP: no staple, the certificate names no OCSP responder");
-        return None;
-    };
-    match fetch_for_bundle(&blocks, issuer_pem, &url).await {
-        Ok(staple) => {
-            forget_failure(cert_pem);
-            if staple.verified.status == CertStatus::Revoked {
-                warn!(
-                    "OCSP: the responder at {url:?} says the certificate is revoked; the staple \
-                     tells clients so"
-                );
-            } else {
-                log::info!(
-                    "OCSP response fetched ({} bytes) from {url:?}",
-                    staple.der.len()
-                );
-            }
-            Some(staple)
-        }
-        Err(e) => {
-            if failure_is_news(cert_pem, &e, Instant::now()) {
-                warn!(
-                    "OCSP fetch failed for {url:?}: {e} (logged at debug level while it repeats \
-                     unchanged)"
-                );
-            } else {
-                debug!("OCSP fetch failed again for {url:?}: {e}");
-            }
-            None
-        }
-    }
-}
-
-fn bundle_key(cert_pem: &str) -> Vec<u8> {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert_pem.as_bytes())
-        .as_ref()
-        .to_vec()
-}
-
-/// Records that the fetch for `cert_pem` failed with `error`; true when
-/// that deserves a warning: the bundle's last fetch did not fail, failed
-/// otherwise, or was warned about [`FAILURE_REWARN_AFTER`] ago. Bundles
-/// not seen for [`FAILURE_FORGET_AFTER`] are dropped.
-fn failure_is_news(cert_pem: &str, error: &str, now: Instant) -> bool {
-    let mut failing = FAILING_FETCHES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    failing.retain(|_, note: &mut FailureNote| {
-        now.saturating_duration_since(note.warned_at) < FAILURE_FORGET_AFTER
-    });
-    let key: Vec<u8> = bundle_key(cert_pem);
-    let news: bool = match failing.get(&key) {
-        None => true,
-        Some(note) => {
-            note.error != error
-                || now.saturating_duration_since(note.warned_at) >= FAILURE_REWARN_AFTER
-        }
-    };
-    if news {
-        failing.insert(
-            key,
-            FailureNote {
-                error: error.to_owned(),
-                warned_at: now,
-            },
-        );
-    }
-    news
-}
-
-fn forget_failure(cert_pem: &str) {
-    FAILING_FETCHES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&bundle_key(cert_pem));
 }
 
 // --- ASN.1 DER encoding helpers (minimal OCSP request) ---
@@ -1158,38 +1373,6 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
-    #[test]
-    fn a_failure_is_warned_when_new_changed_or_repeated_past_the_rewarn_delay() {
-        let bundle: &str = "a_failure_is_warned_when_new_changed_or_repeated_past_the_rewarn_delay";
-        let start: Instant = Instant::now();
-        assert!(failure_is_news(bundle, "timed out", start));
-        assert!(!failure_is_news(bundle, "timed out", start));
-        assert!(!failure_is_news(
-            bundle,
-            "timed out",
-            start + FAILURE_REWARN_AFTER / 2
-        ));
-        assert!(
-            failure_is_news(bundle, "returned 503", start),
-            "another failure is news"
-        );
-        assert!(
-            failure_is_news(bundle, "returned 503", start + FAILURE_REWARN_AFTER),
-            "the same failure repeated past the rewarn delay is warned again"
-        );
-        forget_failure(bundle);
-        assert!(failure_is_news(
-            bundle,
-            "returned 503",
-            start + FAILURE_REWARN_AFTER
-        ));
-        assert!(failure_is_news(
-            "another bundle, its own first failure",
-            "timed out",
-            start
-        ));
-    }
-
     /// A local HTTP server: `GET /issuer.crt` answers `issuer_der`,
     /// `POST /ocsp` keeps the request body and answers what
     /// [`Responder::answer`] last set, [`SUCCESSFUL_OCSP_RESPONSE`] at
@@ -1419,7 +1602,10 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             .await
             .expect_err("a response another key signed is refused");
         assert!(forged.contains("OCSP response refused"), "{forged}");
-        assert_eq!(try_fetch_ocsp(&leaf.pem(), Some(&stored)).await, None);
+        assert!(matches!(
+            fetch_staple(&leaf.pem(), Some(&stored)).await,
+            FetchOutcome::Failed(reason) if reason.contains("OCSP response refused")
+        ));
     }
 
     #[tokio::test]
@@ -1429,10 +1615,21 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let ocsp_url: String = format!("{}/ocsp", server.base);
         let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[])]);
         server.answer_for(&leaf, &root, true);
-        let staple: Staple = try_fetch_ocsp(&leaf.pem(), Some(&root.pem()))
-            .await
-            .expect("a revoked answer is still a verified one");
+        let FetchOutcome::Revoked(staple) = fetch_staple(&leaf.pem(), Some(&root.pem())).await
+        else {
+            panic!("a revoked answer is still a verified one");
+        };
         assert_eq!(staple.verified.status, CertStatus::Revoked);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_naming_no_responder_has_nothing_to_fetch() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, Vec::new());
+        assert_eq!(
+            fetch_staple(&leaf.pem(), Some(&root.pem())).await,
+            FetchOutcome::NoResponder
+        );
     }
 
     // A CA that renewed its key under the same URL: the cached issuer no
@@ -1585,31 +1782,233 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
+    fn leaf_named(name: &str) -> LeafFingerprint {
+        LeafFingerprint::of_der(name.as_bytes())
+    }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    /// A fresh good staple at `now`, valid a day.
+    fn fresh(now: SystemTime) -> FetchOutcome {
+        FetchOutcome::Good(staple(now - HOUR, Some(now + 23 * HOUR)))
+    }
+
     #[test]
-    fn the_loop_wakes_for_the_earliest_refresh_or_expiry_still_ahead() {
+    fn a_pass_fetches_only_what_is_due() {
+        let start: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (stapled, new) = (leaf_named("stapled"), leaf_named("new"));
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        assert_eq!(
+            schedule.plan([(stapled, false)], start).fetch,
+            vec![stapled]
+        );
+        schedule.record(stapled, fresh(start), start);
+
+        let later: SystemTime = start + HOUR;
+        let pass: Pass = schedule.plan([(stapled, true), (new, false)], later);
+        assert_eq!(pass.fetch, vec![new], "a staple not halfway is not fetched");
+        assert!(pass.withdraw.is_empty());
+
+        let refresh_at: SystemTime = staple(start - HOUR, Some(start + 23 * HOUR)).refresh_at();
+        assert_eq!(
+            schedule.plan([(stapled, true)], refresh_at).fetch,
+            vec![stapled],
+            "halfway through its validity, it is"
+        );
+        assert_eq!(
+            schedule.wait(refresh_at - 2 * MIN_WAKE_INTERVAL),
+            2 * MIN_WAKE_INTERVAL,
+            "the loop wakes for it"
+        );
+    }
+
+    #[test]
+    fn a_staple_a_reload_dropped_is_fetched_again_at_once() {
         let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let hour: Duration = Duration::from_secs(60 * 60);
-        assert_eq!(next_wake([], now), None);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        schedule.record(leaf, fresh(now), now);
+        assert!(schedule.plan([(leaf, true)], now).fetch.is_empty());
+        assert_eq!(schedule.plan([(leaf, false)], now).fetch, vec![leaf]);
+    }
+
+    #[test]
+    fn a_certificate_without_a_staple_is_retried_on_a_doubling_backoff() {
+        let start: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        let mut now: SystemTime = start;
+        let mut delays: Vec<Duration> = Vec::new();
+        for _ in 0..16 {
+            assert_eq!(schedule.plan([(leaf, false)], now).fetch, vec![leaf]);
+            schedule.record(leaf, FetchOutcome::Failed("timed out".into()), now);
+            let delay: Duration = schedule.wait(now);
+            assert!(
+                schedule
+                    .plan([(leaf, false)], now + delay - Duration::from_secs(1))
+                    .fetch
+                    .is_empty(),
+                "not before its retry"
+            );
+            delays.push(delay);
+            now += delay;
+        }
+        assert_eq!(delays[0], MIN_WAKE_INTERVAL);
+        assert_eq!(delays[1], 2 * MIN_WAKE_INTERVAL);
+        assert!(delays.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert_eq!(delays.last(), Some(&REFRESH_PERIOD));
+    }
+
+    #[test]
+    fn a_certificate_without_a_responder_is_looked_at_again_after_the_period() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
         assert_eq!(
-            next_wake([(now + 3 * hour, now + 6 * hour)], now),
-            Some(now + 3 * hour)
+            schedule.record(leaf, FetchOutcome::NoResponder, now),
+            Recorded::NoResponder
         );
+        assert!(schedule.plan([(leaf, false)], now + HOUR).fetch.is_empty());
+        assert_eq!(schedule.wait(now), REFRESH_PERIOD);
+    }
+
+    #[test]
+    fn a_response_older_than_the_one_served_is_not_stapled() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        let revoked: Staple = Staple {
+            der: vec![0x01],
+            verified: VerifiedResponse {
+                status: CertStatus::Revoked,
+                this_update: now - HOUR,
+                next_update: Some(now + 23 * HOUR),
+            },
+        };
         assert_eq!(
-            next_wake(
-                [
-                    (now - hour, now + 2 * hour),
-                    (now + 3 * hour, now + 6 * hour)
-                ],
-                now
-            ),
-            Some(now + 2 * hour),
-            "a staple whose refresh failed wakes the loop at its expiry"
+            schedule.record(leaf, FetchOutcome::Revoked(revoked), now),
+            Recorded::Staple {
+                der: vec![0x01],
+                status: CertStatus::Revoked
+            }
         );
-        assert_eq!(
-            next_wake([(now - 2 * hour, now - hour)], now),
-            None,
-            "an expired staple has nothing left to wake for"
+
+        let replayed: Staple = staple(now - 2 * HOUR, Some(now + 22 * HOUR));
+        let recorded: Recorded = schedule.record(leaf, FetchOutcome::Good(replayed), now);
+        assert!(
+            matches!(&recorded, Recorded::Failed { reason, .. } if reason.contains("older")),
+            "{recorded:?}"
         );
-        assert_eq!(next_wake([(now, now + hour)], now), Some(now + hour));
+        let as_new: Staple = staple(now - HOUR, Some(now + 23 * HOUR));
+        assert!(matches!(
+            schedule.record(leaf, FetchOutcome::Good(as_new), now),
+            Recorded::Staple { .. }
+        ));
+    }
+
+    #[test]
+    fn a_response_expiring_before_a_later_look_is_not_stapled() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        let brief: Staple = staple(now - HOUR, Some(now + WITHDRAW_LEAD));
+        assert!(matches!(
+            schedule.record(leaf, FetchOutcome::Good(brief), now),
+            Recorded::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_failure_is_warned_when_new_changed_or_repeated_past_the_rewarn_delay() {
+        let start: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        let mut warned = |reason: &str, at: SystemTime| -> bool {
+            match schedule.record(leaf, FetchOutcome::Failed(reason.into()), at) {
+                Recorded::Failed { warn, .. } => warn,
+                other => panic!("a failure is recorded as one: {other:?}"),
+            }
+        };
+        assert!(warned("timed out", start));
+        assert!(!warned("timed out", start + FAILURE_REWARN_AFTER / 2));
+        assert!(warned("returned 503", start), "another failure is news");
+        assert!(
+            warned("returned 503", start + FAILURE_REWARN_AFTER),
+            "the same failure repeated past the rewarn delay is warned again"
+        );
+        assert!(
+            !warned("returned 503", start + FAILURE_REWARN_AFTER),
+            "and then not again"
+        );
+        schedule.record(leaf, fresh(start), start);
+        let mut warned_after_staple = |at: SystemTime| -> bool {
+            matches!(
+                schedule.record(leaf, FetchOutcome::Failed("returned 503".into()), at),
+                Recorded::Failed { warn: true, .. }
+            )
+        };
+        assert!(warned_after_staple(start), "a staple in between resets it");
+    }
+
+    // The loop looks at the staples it serves at the start of each pass,
+    // after waiting what the schedule says, and after each fetch. With a
+    // responder failing on every fetch, each as slow as a fetch can be,
+    // a staple is retried several times inside its validity and then
+    // withdrawn before it expires, whatever that validity.
+    #[test]
+    fn a_staple_whose_responder_keeps_failing_is_retried_then_withdrawn_before_it_expires() {
+        let start: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        for validity in [
+            WITHDRAW_LEAD + MIN_WAKE_INTERVAL,
+            10 * MIN_WAKE_INTERVAL,
+            HOUR,
+            24 * HOUR,
+            7 * 24 * HOUR,
+        ] {
+            let expires_at: SystemTime = start + validity;
+            let mut schedule: StapleSchedule = StapleSchedule::new();
+            schedule.plan([(leaf, false)], start);
+            assert!(matches!(
+                schedule.record(
+                    leaf,
+                    FetchOutcome::Good(staple(start, Some(expires_at))),
+                    start
+                ),
+                Recorded::Staple { .. }
+            ));
+            let mut now: SystemTime = start;
+            let mut fetches: usize = 0;
+            let withdrawn_at: SystemTime = loop {
+                now += schedule.wait(now);
+                let pass: Pass = schedule.plan([(leaf, true)], now);
+                if !pass.withdraw.is_empty() {
+                    break now;
+                }
+                assert!(now < expires_at);
+                if pass.fetch.contains(&leaf) {
+                    fetches += 1;
+                    now += LONGEST_FETCH;
+                    schedule.record(leaf, FetchOutcome::Failed("timed out".into()), now);
+                    if !schedule.withdraw_expiring(now).is_empty() {
+                        break now;
+                    }
+                }
+            };
+            assert!(
+                withdrawn_at < expires_at,
+                "{validity:?}: withdrawn at {withdrawn_at:?}, past {expires_at:?}"
+            );
+            if validity >= 10 * MIN_WAKE_INTERVAL {
+                assert!(fetches >= 1, "{validity:?}: no retry");
+            }
+            if validity >= HOUR {
+                assert!(fetches >= 3, "{validity:?}: {fetches} retries only");
+            }
+        }
     }
 }

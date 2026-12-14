@@ -410,6 +410,20 @@ impl CertResolver {
         }
     }
 
+    /// Each loaded certificate, by leaf, with whether it is served with
+    /// an OCSP staple: what the OCSP refresh loop plans its passes over
+    /// ([`crate::ocsp::StapleSchedule::plan`]).
+    pub fn loaded_leaves(&self) -> HashMap<LeafFingerprint, bool> {
+        let current = self.inner.load();
+        current
+            .certs
+            .values()
+            .chain(current.certs_by_ip.values())
+            .flatten()
+            .map(|entry: &CertEntry| (entry.leaf, entry.key.ocsp.is_some()))
+            .collect()
+    }
+
     /// Snapshot of every registered domain key, lowercased, in no
     /// particular order. The OCSP refresh loop uses it only for logging
     /// and gauge cardinality; staple fetching is driven from the cert
@@ -1424,6 +1438,15 @@ mod tests {
             "a new leaf under a known name gets no staple of the old one"
         );
         assert_eq!(resolver.staple_for("added.example.com"), None);
+        let leaf_of = |cert: &IpCert| LeafFingerprint::of_der(&cert.der);
+        let loaded: HashMap<LeafFingerprint, bool> = resolver.loaded_leaves();
+        assert_eq!(loaded.len(), 3, "the three certificates of the last reload");
+        assert_eq!(loaded.get(&leaf_of(&kept)), Some(&true));
+        assert_eq!(
+            loaded.get(&leaf_of(&renewed)),
+            None,
+            "the renewed one is gone"
+        );
 
         let mut given: CertData = kept.data.clone();
         given.ocsp_response = Some(vec![0xCC]);
