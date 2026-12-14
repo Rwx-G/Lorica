@@ -256,7 +256,7 @@ dashboard, on the control plane. One authority per installation.
 | Service principal | `svc-lorica` or `svc-lorica@CORP.EXAMPLE.ORG`, in the realm above |
 | Service account password | Write-only (see below) |
 | Endpoint CA bundle | Optional PEM. When set, these certificates alone are trusted for the CES endpoint's TLS certificate, instead of the system and webpki roots |
-| Issuing CA certificate | Optional PEM: the CA that signs Lorica's certificates. Learned from the first issuance when left empty; needed for adoption. A save that leaves the field out keeps the stored certificate, so a form loaded before the first issuance does not erase what it learned; a blank value clears it |
+| Issuing CA certificate | Optional PEM: the CA that signs Lorica's certificates. Learned from the first issuance when left empty, the root itself when it signs Lorica's certificates directly; needed for adoption. A save that leaves the field out keeps the stored certificate, so a form loaded before the first issuance does not erase what it learned; a blank value clears it |
 | Default template | The template's common name |
 | Allowed templates | Other template common names an issuance may request; the default template is always allowed. An authority saved before v1.10.0 final starts with its default template alone |
 | Default key type | RSA 2048 (default), RSA 3072, ECDSA P-256 |

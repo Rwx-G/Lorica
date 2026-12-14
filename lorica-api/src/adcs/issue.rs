@@ -1101,12 +1101,14 @@ async fn record_outcome(
         Ok(EnrollOutcome::Issued {
             leaf_der,
             chain_der,
+            root_der,
             request_id,
             ..
         }) => {
             let issued: Issued = Issued {
                 leaf_der,
                 chain_der,
+                root_der,
                 request_id,
                 private_key_pem: csr.private_key_pem,
             };
@@ -1119,6 +1121,7 @@ async fn record_outcome(
 struct Issued {
     leaf_der: Vec<u8>,
     chain_der: Vec<Vec<u8>>,
+    root_der: Option<Vec<u8>>,
     request_id: Option<String>,
     private_key_pem: String,
 }
@@ -1178,7 +1181,11 @@ async fn store_issued(
         )
         .await);
     }
-    let issuing_ca_pem: Option<String> = verified_issuing_ca(&issued.leaf_der, &issued.chain_der);
+    let issuing_ca_pem: Option<String> = verified_issuing_ca(
+        &issued.leaf_der,
+        &issued.chain_der,
+        issued.root_der.as_deref(),
+    );
     let parsed = parse_cert_pem(&cert_pem);
     let now = Utc::now();
     let cert: Certificate = Certificate {

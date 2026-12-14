@@ -66,6 +66,9 @@ pub(in crate::adcs) enum Answer {
     /// Sign the CSR, and answer with a chain whose first certificate is
     /// a CA of the same name that did not sign it.
     ForeignChain,
+    /// Sign the CSR, and answer as a root that signs leaves directly
+    /// does: an empty chain, and the signer as the root.
+    DirectFromRoot,
     Pending,
     Denied,
     Fault(FaultKind),
@@ -216,12 +219,14 @@ impl AdcsClient for StubAuthority {
             Answer::Issue { template, sans } => Ok(EnrollOutcome::Issued {
                 leaf_der: self.sign(csr_der, template, sans.as_deref()),
                 chain_der: vec![self.issuing_ca_der.clone()],
+                root_der: None,
                 request_id: Some("4242".to_string()),
                 disposition_message: Some("Issued".to_string()),
             }),
             Answer::Tweaked(tweak) => Ok(EnrollOutcome::Issued {
                 leaf_der: self.sign_tweaked(csr_der, TemplateExtension::V2, None, tweak),
                 chain_der: vec![self.issuing_ca_der.clone()],
+                root_der: None,
                 request_id: Some("4242".to_string()),
                 disposition_message: Some("Issued".to_string()),
             }),
@@ -234,10 +239,18 @@ impl AdcsClient for StubAuthority {
                 Ok(EnrollOutcome::Issued {
                     leaf_der: self.sign(csr_der, TemplateExtension::V2, None),
                     chain_der: vec![impostor.der().to_vec()],
+                    root_der: None,
                     request_id: Some("4243".to_string()),
                     disposition_message: Some("Issued".to_string()),
                 })
             }
+            Answer::DirectFromRoot => Ok(EnrollOutcome::Issued {
+                leaf_der: self.sign(csr_der, TemplateExtension::V2, None),
+                chain_der: Vec::new(),
+                root_der: Some(self.issuing_ca_der.clone()),
+                request_id: Some("4244".to_string()),
+                disposition_message: Some("Issued".to_string()),
+            }),
             Answer::Pending => Ok(EnrollOutcome::Pending {
                 request_id: "77".to_string(),
             }),
@@ -1353,6 +1366,35 @@ async fn an_issuing_ca_that_did_not_sign_the_leaf_is_not_learned() {
     stub.set_answer(issue_v2());
     assert_eq!(f.issue(web01()).await.status(), StatusCode::CREATED);
     assert_eq!(f.authority_issuing_ca().await, Some(stub.issuing_ca_pem()));
+}
+
+/// A root that signs leaves directly: nothing is served beside the
+/// leaf, and the root, which signed it, is the issuing CA learned.
+#[tokio::test]
+async fn a_root_that_signed_the_leaf_directly_is_learned_and_not_served() {
+    let stub = StubAuthority::new(Answer::DirectFromRoot);
+    let f = issuing(&stub, None).await;
+    let response = f.issue(web01()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let id = body_json(response).await["data"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let stored: Certificate = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_certificate(&id)
+        .expect("read")
+        .expect("row");
+    let blocks = pem::parse_many(&stored.cert_pem).expect("cert_pem parses");
+    assert_eq!(blocks.len(), 1, "the leaf alone");
+    assert_eq!(f.authority_issuing_ca().await, Some(stub.issuing_ca_pem()));
+    assert!(f
+        .audit_actions()
+        .await
+        .contains(&"adcs.authority.issuing_ca.learned".to_string()));
 }
 
 /// Arch M1: a renewal whose certificate was reverted to manual while it

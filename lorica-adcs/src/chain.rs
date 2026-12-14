@@ -44,17 +44,30 @@ fn chain_error(reason: impl Into<String>) -> AdcsError {
     }
 }
 
+/// What the CMC set of an issued certificate holds above it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CmcChain {
+    /// The certificates from the leaf's issuer upwards, in path order,
+    /// DER, without the self-signed root: the chain served beside the
+    /// leaf.
+    pub(crate) chain: Vec<Vec<u8>>,
+    /// The self-issued certificate the path ended on, DER, when the set
+    /// carries it. Never served, a client anchors on its own copy; but
+    /// when `chain` is empty it is the leaf's issuer, a root that signs
+    /// leaves directly, and the issuing CA Lorica learns.
+    pub(crate) root: Option<Vec<u8>>,
+}
+
 /// The issuing chain of `leaf_der` from the CMS `ContentInfo`
-/// `cmc_der`: the certificates from the leaf's issuer upwards, in path
-/// order, DER, without the self-signed root. The leaf itself, if the set
+/// `cmc_der`, and the root it ends on. The leaf itself, if the set
 /// carries it, is not repeated.
 ///
 /// Each link is the certificate that [`issued_by`] says issued the
 /// current one. The walk stops at a self-issued certificate, which is
-/// dropped, or where the set has no issuer, which keeps the chain up to
-/// there. A set holding no issuer of the leaf at all is refused, as is a
-/// set larger than a CMC response carries.
-pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<Vec<Vec<u8>>, AdcsError> {
+/// kept apart as the root, or where the set has no issuer, which keeps
+/// the chain up to there. A set holding no issuer of the leaf at all is
+/// refused, as is a set larger than a CMC response carries.
+pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<CmcChain, AdcsError> {
     let (_, leaf): (&[u8], X509Certificate<'_>) = x509_parser::parse_x509_certificate(leaf_der)
         .map_err(|err| chain_error(format!("the issued certificate does not parse: {err}")))?;
     let set: Vec<&[u8]> = signed_data_certificates(cmc_der)?;
@@ -80,6 +93,7 @@ pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<Vec<Vec<
     }
 
     let mut chain: Vec<Vec<u8>> = Vec::new();
+    let mut root: Option<Vec<u8>> = None;
     let mut used: Vec<bool> = vec![false; candidates.len()];
     let mut current: &X509Certificate<'_> = &leaf;
     loop {
@@ -94,17 +108,18 @@ pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<Vec<Vec<
         used[index] = true;
         let (der, issuer) = &candidates[index];
         if is_self_issued(issuer) {
+            root = Some(der.to_vec());
             break;
         }
         chain.push(der.to_vec());
         current = issuer;
     }
-    if chain.is_empty() && !used.iter().any(|was_used: &bool| *was_used) {
+    if chain.is_empty() && root.is_none() {
         return Err(chain_error(
             "no certificate of the CMC set issued the certificate",
         ));
     }
-    Ok(chain)
+    Ok(CmcChain { chain, root })
 }
 
 fn authority_key_id<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a [u8]> {
@@ -262,8 +277,11 @@ mod tests {
             vec![&pki.leaf, &pki.root, &pki.intermediate],
         ] {
             let set: Vec<&[u8]> = order.iter().map(|der: &&Vec<u8>| der.as_slice()).collect();
-            let chain: Vec<Vec<u8>> = chain_from_cmc(&pki.leaf, &signed_data(&set)).expect("chain");
-            assert_eq!(chain, vec![pki.intermediate.clone()]);
+            let found: CmcChain = chain_from_cmc(&pki.leaf, &signed_data(&set)).expect("chain");
+            assert_eq!(found.chain, vec![pki.intermediate.clone()]);
+            let root: Option<Vec<u8>> =
+                set.contains(&pki.root.as_slice()).then(|| pki.root.clone());
+            assert_eq!(found.root, root);
         }
     }
 
@@ -276,8 +294,12 @@ mod tests {
                 .expect("sub ca");
         let leaf: Vec<u8> = leaf_signed_by(&sub, "web02.corp.example.org");
         let cmc: Vec<u8> = signed_data(&[&pki.root, &pki.intermediate, sub.der(), &leaf]);
-        let chain: Vec<Vec<u8>> = chain_from_cmc(&leaf, &cmc).expect("chain");
-        assert_eq!(chain, vec![sub.der().to_vec(), pki.intermediate.clone()]);
+        let found: CmcChain = chain_from_cmc(&leaf, &cmc).expect("chain");
+        assert_eq!(
+            found.chain,
+            vec![sub.der().to_vec(), pki.intermediate.clone()]
+        );
+        assert_eq!(found.root, Some(pki.root.clone()));
     }
 
     #[test]
@@ -289,8 +311,9 @@ mod tests {
             CertifiedIssuer::self_signed(ca_params("Test Issuing CA"), impostor_key)
                 .expect("impostor");
         let cmc: Vec<u8> = signed_data(&[impostor.der(), &pki.root, &pki.intermediate]);
-        let chain: Vec<Vec<u8>> = chain_from_cmc(&pki.leaf, &cmc).expect("chain");
-        assert_eq!(chain, vec![pki.intermediate.clone()]);
+        let found: CmcChain = chain_from_cmc(&pki.leaf, &cmc).expect("chain");
+        assert_eq!(found.chain, vec![pki.intermediate.clone()]);
+        assert_eq!(found.root, Some(pki.root.clone()));
     }
 
     // Security audit Low / pen L1: a CA forged with the real issuing
@@ -320,12 +343,13 @@ mod tests {
         assert!(!issued_by(&leaf, &parsed));
         assert!(issued_by(&leaf, &intermediate));
 
-        let chain: Vec<Vec<u8>> = chain_from_cmc(
+        let found: CmcChain = chain_from_cmc(
             &pki.leaf,
             &signed_data(&[lookalike.der(), &pki.root, &pki.intermediate]),
         )
         .expect("chain");
-        assert_eq!(chain, vec![pki.intermediate.clone()]);
+        assert_eq!(found.chain, vec![pki.intermediate.clone()]);
+        assert_eq!(found.root, Some(pki.root.clone()));
         assert!(matches!(
             chain_from_cmc(&pki.leaf, &signed_data(&[lookalike.der(), &pki.root])),
             Err(AdcsError::Chain { .. })
@@ -360,16 +384,19 @@ mod tests {
         }
     }
 
+    // A one-level PKI: the root signs server certificates itself. Nothing
+    // is served beside the leaf, and the root is its issuer.
     #[test]
-    fn a_leaf_issued_by_the_root_directly_has_an_empty_chain() {
+    fn a_leaf_issued_by_the_root_directly_has_an_empty_chain_and_its_root() {
         let pki: TestPki = TestPki::generate();
         let root_key: KeyPair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("key");
         let root: CertifiedIssuer<'static, KeyPair> =
             CertifiedIssuer::self_signed(ca_params("Test Root Only"), root_key).expect("root");
         let leaf: Vec<u8> = leaf_signed_by(&root, "web03.corp.example.org");
-        let chain: Vec<Vec<u8>> =
-            chain_from_cmc(&leaf, &signed_data(&[root.der(), &pki.root])).expect("chain");
-        assert!(chain.is_empty());
+        let found: CmcChain =
+            chain_from_cmc(&leaf, &signed_data(&[&pki.root, root.der()])).expect("chain");
+        assert!(found.chain.is_empty());
+        assert_eq!(found.root, Some(root.der().to_vec()));
     }
 
     #[test]
