@@ -809,8 +809,8 @@ pub(crate) async fn next_config_change(
 /// The cert resolver reloads cert bodies only (OCSP fetching was lifted
 /// off the reload critical path, so a slow responder no longer delays a
 /// freshly installed cert from being served). This loop attaches the
-/// staples out-of-band: it re-reads the route-referenced certs from the
-/// store, fetches and verifies a fresh staple per cert over the shared
+/// staples out-of-band: it re-reads the certs the resolver serves
+/// ([`lorica::reload::served_certificate_ids`]) from the store, fetches and verifies a fresh staple per cert over the shared
 /// `lorica_tls::ocsp` HTTP client, giving it the issuer stored with the
 /// certificate when there is one, and arc-swaps them into the resolver
 /// via [`lorica_tls::cert_resolver::CertResolver::refresh_staples`].
@@ -861,31 +861,27 @@ pub(crate) fn spawn_ocsp_refresh_loop(
             }
             first_pass = false;
 
-            // Snapshot the route-referenced certs under the store lock,
-            // then drop it before any network I/O.
+            // Snapshot the served certs under the store lock, then drop
+            // it before any network I/O. The loop needs no private key.
             let active_certs = {
                 let s = config_store.lock().await;
-                let certs = match s.list_certificates() {
-                    Ok(c) => c,
+                let served: HashSet<String> = match lorica::reload::served_certificate_ids(&s) {
+                    Ok(ids) => ids,
+                    Err(e) => {
+                        warn!(error = %e, "OCSP refresh: failed to list the served certificates");
+                        continue;
+                    }
+                };
+                match s.list_certificates_without_private_keys() {
+                    Ok(certs) => certs
+                        .into_iter()
+                        .filter(|c| served.contains(&c.id))
+                        .collect::<Vec<_>>(),
                     Err(e) => {
                         warn!(error = %e, "OCSP refresh: failed to list certificates");
                         continue;
                     }
-                };
-                let active_ids: HashSet<String> = match s.list_routes() {
-                    Ok(routes) => routes
-                        .iter()
-                        .filter_map(|r| r.certificate_id.clone())
-                        .collect(),
-                    Err(e) => {
-                        warn!(error = %e, "OCSP refresh: failed to list routes");
-                        continue;
-                    }
-                };
-                certs
-                    .into_iter()
-                    .filter(|c| active_ids.contains(&c.id))
-                    .collect::<Vec<_>>()
+                }
             };
 
             let leaves: Vec<Option<LeafFingerprint>> = active_certs

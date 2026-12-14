@@ -1600,23 +1600,20 @@ async fn build_proxy_config_inner(
     })
 }
 
-/// Per-process serialisation guard for `reload_cert_resolver`. The
-/// reload involves an SQLite read of the cert table + parallel OCSP
-/// fetches with a 10 s per-responder timeout. If two reload calls
-/// land back-to-back (e.g. the supervisor's two-phase coordinator
-/// fires Commit RPCs for two consecutive generations within the OCSP
-/// fetch window), without this guard both futures race ; the LAST
-/// one to finish wins the `cert_resolver.reload(cert_data)` arc-swap,
-/// which can leave the resolver pinned to the OLDER db state if its
-/// OCSP fetches happened to finish second. Audit L-16 ; serialising
-/// at the per-process level is the simplest correct fix.
+/// Per-process serialisation guard for `reload_cert_resolver`. Each
+/// call reads the certificate table, then publishes what it read. Two
+/// calls back to back (the supervisor's two-phase coordinator firing
+/// Commit RPCs for two consecutive generations) must publish in the
+/// order they read, or the resolver is left on the OLDER database
+/// state. Audit L-16 ; serialising at the per-process level is the
+/// simplest correct fix.
 static CERT_RESOLVER_RELOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Process-wide nudge from [`reload_cert_resolver`] to the background
-/// `ocsp_refresh_loop` (Story 8.5). Reload now swaps cert bodies with no
-/// OCSP staple; firing this after the swap lets the loop staple the
-/// fresh certs within a few seconds instead of waiting for its next
-/// periodic tick.
+/// `ocsp_refresh_loop` (Story 8.5). A reload loads a certificate it did
+/// not serve before without an OCSP staple (one it loads again keeps its
+/// own); firing this after the swap lets the loop staple the new ones
+/// within a few seconds instead of waiting for its next periodic tick.
 static OCSP_REFRESH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Handle to the OCSP-refresh nudge. The background loop awaits
@@ -1666,63 +1663,62 @@ pub fn cert_data_for_resolver(certs: &[lorica_config::models::Certificate]) -> V
         .collect()
 }
 
-/// Reload the TLS certificate resolver from the database.
-/// Only loads certificates that are actively referenced by at least one
-/// route's `certificate_id` or one stream's `tls_terminate.certificate_ids`.
+/// The ids of the certificates the TLS certificate resolver serves: each
+/// route's `certificate_id` and each terminating stream's
+/// `tls_terminate.certificate_ids`, since such a stream answers from
+/// that resolver (Story 12.4 D-f). A stream's upstream client
+/// certificate is presented, never served: the stream table carries it,
+/// not the resolver.
+///
+/// The reload, both boot loaders and the OCSP refresh loop all read this
+/// one set, so the loop staples every certificate a handshake can be
+/// answered with, a certificate only a stream names included.
+pub fn served_certificate_ids(
+    store: &ConfigStore,
+) -> lorica_config::Result<std::collections::HashSet<String>> {
+    let mut ids: std::collections::HashSet<String> = store
+        .list_routes()?
+        .into_iter()
+        .filter_map(|route| route.certificate_id)
+        .collect();
+    ids.extend(
+        store
+            .list_streams()?
+            .into_iter()
+            .filter_map(|stream| stream.tls_terminate)
+            .flat_map(|terminate| terminate.certificate_ids),
+    );
+    Ok(ids)
+}
+
+/// The certificates the resolver serves ([`served_certificate_ids`]),
+/// private keys included.
+pub fn served_certificates(
+    store: &ConfigStore,
+) -> lorica_config::Result<Vec<lorica_config::models::Certificate>> {
+    let served: std::collections::HashSet<String> = served_certificate_ids(store)?;
+    Ok(store
+        .list_certificates()?
+        .into_iter()
+        .filter(|certificate| served.contains(&certificate.id))
+        .collect())
+}
+
+/// Reload the TLS certificate resolver from the database, with the
+/// certificates it serves ([`served_certificates`]).
 /// Called alongside `reload_proxy_config` when certificates change.
 pub async fn reload_cert_resolver(
     store: &Arc<Mutex<ConfigStore>>,
     cert_resolver: &Arc<CertResolver>,
 ) {
     // Serialise concurrent invocations so two back-to-back commits
-    // cannot have their OCSP fetches finish out-of-order and end up
-    // arc-swapping the older db state on top of the newer (audit
-    // L-16). Lock is per-process ; held for the whole reload
-    // (SQLite read + OCSP fetch + arc-swap) so the next caller sees
-    // a complete predecessor.
+    // cannot publish out of order and leave the older db state on top
+    // of the newer (audit L-16). Lock is per-process ; held for the
+    // whole reload (SQLite read + arc-swap) so the next caller sees a
+    // complete predecessor.
     let _reload_guard = CERT_RESOLVER_RELOAD_LOCK.lock().await;
 
     let s = store.lock().await;
-    let db_certs = match s.list_certificates() {
-        Ok(c) => c,
-        Err(e) => {
-            lorica_api::metrics::inc_cert_resolver_reload("fail");
-            warn!(error = %e, "failed to list certificates for resolver reload");
-            return;
-        }
-    };
-
-    // Only load certificates referenced by at least one route or served
-    // by one terminating stream: such a stream answers from this
-    // resolver (Story 12.4 D-f), so a certificate only a stream names
-    // must survive a reload, a renewal's included. A stream's upstream
-    // client certificate is presented, never served: the stream table
-    // carries it, not the resolver.
-    let mut active_cert_ids: std::collections::HashSet<String> = match s.list_routes() {
-        Ok(routes) => routes
-            .iter()
-            .filter_map(|r| r.certificate_id.clone())
-            .collect(),
-        Err(e) => {
-            lorica_api::metrics::inc_cert_resolver_reload("fail");
-            warn!(error = %e, "failed to list routes for resolver reload");
-            return;
-        }
-    };
-    match s.list_streams() {
-        Ok(streams) => active_cert_ids.extend(
-            streams
-                .iter()
-                .filter_map(|stream| stream.tls_terminate.as_ref())
-                .flat_map(|terminate| terminate.certificate_ids.iter().cloned()),
-        ),
-        Err(e) => {
-            lorica_api::metrics::inc_cert_resolver_reload("fail");
-            warn!(error = %e, "failed to list streams for resolver reload");
-            return;
-        }
-    }
-
     // Build cert bodies only - no OCSP fetch on the reload critical
     // path (Story 8.5 AC #3). Stapling used to run a 10 s-per-responder
     // parallel fetch here, so a slow OCSP responder delayed the TLS
@@ -1731,11 +1727,14 @@ pub async fn reload_cert_resolver(
     // nudged via `OCSP_REFRESH_NOTIFY` right after this swap (typically
     // stapled within a few seconds). Drop the store lock before the
     // (now purely CPU) key parsing in `reload`.
-    let active_certs: Vec<_> = db_certs
-        .iter()
-        .filter(|c| active_cert_ids.contains(&c.id))
-        .cloned()
-        .collect();
+    let active_certs = match served_certificates(&s) {
+        Ok(certs) => certs,
+        Err(e) => {
+            lorica_api::metrics::inc_cert_resolver_reload("fail");
+            warn!(error = %e, "failed to list the served certificates for resolver reload");
+            return;
+        }
+    };
     drop(s);
 
     let cert_data = cert_data_for_resolver(&active_certs);
@@ -2107,7 +2106,7 @@ mod environment_certificate_tests {
             .with_timezone(&Utc)
     }
 
-    fn certificate(id: &str, domain: &str, not_after: &str) -> Certificate {
+    pub(super) fn certificate(id: &str, domain: &str, not_after: &str) -> Certificate {
         Certificate {
             id: id.to_string(),
             domain: domain.to_string(),
@@ -2132,7 +2131,7 @@ mod environment_certificate_tests {
         }
     }
 
-    fn route(id: &str, certificate_id: &str) -> Route {
+    pub(super) fn route(id: &str, certificate_id: &str) -> Route {
         let now = at("2026-01-01T00:00:00Z");
         Route {
             id: id.to_string(),
@@ -2413,6 +2412,78 @@ mod environment_certificate_tests {
                 .any(|environment| environment.contains("pr-42")),
             "a WARN must name the environment; warned: {warned:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod served_certificate_tests {
+    use lorica_config::models::{
+        Stream, StreamMatchRule, StreamMatcher, StreamProtocol, StreamTlsMode, StreamTlsTerminate,
+        StreamUpstreamTls,
+    };
+    use lorica_config::ConfigStore;
+
+    use super::environment_certificate_tests::{certificate, route};
+    use super::{served_certificate_ids, served_certificates};
+
+    /// The resolver serves what a route or a terminating stream names,
+    /// and nothing else: not a stream's upstream client certificate, not
+    /// a certificate nothing names.
+    #[test]
+    fn the_served_certificates_are_those_a_route_or_a_terminating_stream_names() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        for id in ["routed", "terminated", "presented", "unnamed"] {
+            store
+                .create_certificate(&certificate(
+                    id,
+                    &format!("{id}.example.com"),
+                    "2027-01-01T00:00:00Z",
+                ))
+                .expect("test setup: certificate");
+        }
+        store
+            .create_route(&route("route-1", "routed"))
+            .expect("test setup: route");
+        let mut stream = Stream::new(
+            "00000000-0000-4000-8000-000000000001".to_string(),
+            "smtps".to_string(),
+            StreamProtocol::Tcp,
+            "0.0.0.0".parse().expect("an address"),
+            465,
+            465,
+            chrono::Utc::now(),
+        );
+        stream.tls_mode = StreamTlsMode::Terminate;
+        stream.match_rules = vec![StreamMatchRule {
+            name: "mail".to_string(),
+            matcher: StreamMatcher::Tls {
+                server_names: vec!["terminated.example.com".to_string()],
+                alpn: Vec::new(),
+            },
+        }];
+        stream.tls_terminate = Some(StreamTlsTerminate {
+            certificate_ids: vec!["terminated".to_string()],
+            client_auth: None,
+        });
+        stream.upstream_tls = Some(StreamUpstreamTls {
+            client_certificate_id: Some("presented".to_string()),
+            ..StreamUpstreamTls::default()
+        });
+        store.create_stream(&stream).expect("test setup: stream");
+
+        let mut ids: Vec<String> = served_certificate_ids(&store)
+            .expect("listed")
+            .into_iter()
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["routed", "terminated"]);
+        let mut served: Vec<String> = served_certificates(&store)
+            .expect("listed")
+            .into_iter()
+            .map(|certificate| certificate.id)
+            .collect();
+        served.sort();
+        assert_eq!(served, ids, "the certificates of those ids");
     }
 }
 
