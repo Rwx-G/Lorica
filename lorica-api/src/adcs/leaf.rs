@@ -164,9 +164,7 @@ pub(super) fn verified_issuing_ca(
     root_der: Option<&[u8]>,
 ) -> Option<String> {
     let issuer_der: &[u8] = chain_der.first().map(Vec::as_slice).or(root_der)?;
-    let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der).ok()?;
-    let (_, issuer) = x509_parser::parse_x509_certificate(issuer_der).ok()?;
-    lorica_adcs::issued_by(&leaf, &issuer).then(|| pem_certificate(issuer_der))
+    lorica_tls::x509::der_issued_by(leaf_der, issuer_der).then(|| pem_certificate(issuer_der))
 }
 
 /// The template an issued certificate names: the OID of extension

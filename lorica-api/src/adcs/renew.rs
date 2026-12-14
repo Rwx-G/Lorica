@@ -157,12 +157,10 @@ impl AdcsRenewalMemory {
 
 /// The DER of `cert`'s leaf, the first certificate of its `cert_pem`.
 pub(super) fn stored_leaf_der(cert: &Certificate) -> Result<Vec<u8>, String> {
-    let blocks: Vec<pem::Pem> = pem::parse_many(&cert.cert_pem)
-        .map_err(|err| format!("the stored certificate is not PEM: {err}"))?;
-    blocks
-        .iter()
-        .find(|block| block.tag() == "CERTIFICATE")
-        .map(|block| block.contents().to_vec())
+    lorica_tls::x509::certificates_in_pem(cert.cert_pem.as_bytes())
+        .map_err(|err| format!("the stored certificate is not PEM: {err}"))?
+        .into_iter()
+        .next()
         .ok_or_else(|| "the stored certificate holds no CERTIFICATE block".to_string())
 }
 

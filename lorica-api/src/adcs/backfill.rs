@@ -94,12 +94,21 @@ pub(super) fn fill_issuer(
 }
 
 /// The DER of the first certificate the authority stores as its issuing
-/// CA, when it has one.
-pub(super) fn stored_issuing_ca_der(authority: &AdcsAuthority) -> Option<Vec<u8>> {
-    authority
-        .issuing_ca_pem
-        .as_deref()
-        .and_then(lorica_tls::x509::first_certificate_in_pem)
+/// CA, `None` when it stores none. Only the first is ever used: a root
+/// above the issuing CA would match every issuing CA under it.
+///
+/// # Errors
+///
+/// [`ApiError::Internal`] when a certificate block of the stored PEM does
+/// not decode. It is validated when written or learned, so that means
+/// the row was changed behind the API's back.
+pub(super) fn issuing_ca_der(authority: &AdcsAuthority) -> Result<Option<Vec<u8>>, ApiError> {
+    let Some(text) = authority.issuing_ca_pem.as_deref() else {
+        return Ok(None);
+    };
+    let certificates: Vec<Vec<u8>> = lorica_tls::x509::certificates_in_pem(text.as_bytes())
+        .map_err(|err| ApiError::Internal(format!("stored AD CS issuing CA certificate: {err}")))?;
+    Ok(certificates.into_iter().next())
 }
 
 /// Bring every certificate's issuer certificate in line with its leaf,
@@ -134,9 +143,10 @@ pub(super) fn stored_issuing_ca_der(authority: &AdcsAuthority) -> Option<Vec<u8>
 /// ```
 pub fn backfill_certificate_issuers(store: &ConfigStore) -> Result<IssuerBackfill, ApiError> {
     let authority: Option<AdcsAuthority> = store.get_adcs_authority()?;
-    let issuing_ca: Option<(AdcsAuthority, Vec<u8>)> = authority.and_then(|authority| {
-        stored_issuing_ca_der(&authority).map(|ca_der: Vec<u8>| (authority, ca_der))
-    });
+    let issuing_ca: Option<(AdcsAuthority, Vec<u8>)> = match authority {
+        Some(authority) => issuing_ca_der(&authority)?.map(|ca_der: Vec<u8>| (authority, ca_der)),
+        None => None,
+    };
     let mut outcome = IssuerBackfill::default();
     for mut cert in store.list_certificates()? {
         let had_issuer: bool = cert.issuer_cert_pem.is_some();
