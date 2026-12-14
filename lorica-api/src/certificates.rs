@@ -495,8 +495,10 @@ pub(crate) fn parse_cert_pem(cert_pem: &str) -> ParsedCertInfo {
 
 /// Overwrite the metadata a certificate row derives from its PEM (the
 /// issuer, the validity window, the SAN names and the fingerprint) with
-/// what the leaf of `cert.cert_pem` says. A PEM whose leaf does not
-/// parse leaves the row as it was.
+/// what the leaf of `cert.cert_pem` says, and drop the stored issuer
+/// certificate unless it issued that leaf
+/// ([`forget_issuer_unless_it_issued_the_leaf`]). A PEM whose leaf does
+/// not parse leaves the derived metadata as it was.
 ///
 /// For a path that replaces the PEM of an existing row without the
 /// metadata that came with it, such as a follower installing a key the
@@ -509,6 +511,50 @@ pub fn refresh_derived_metadata(cert: &mut lorica_config::models::Certificate) {
         cert.not_after = parsed.not_after;
         cert.san_domains = parsed.san_domains;
         cert.fingerprint = parsed.fingerprint;
+    }
+    forget_issuer_unless_it_issued_the_leaf(cert);
+}
+
+/// The DER of the first `CERTIFICATE` block of the PEM `text`: the leaf
+/// of a bundle.
+pub(crate) fn first_certificate_der(text: &str) -> Option<Vec<u8>> {
+    pem::parse_many(text)
+        .ok()?
+        .into_iter()
+        .find(|block: &pem::Pem| block.tag() == "CERTIFICATE")
+        .map(|block: pem::Pem| block.contents().to_vec())
+}
+
+/// Whether the first certificate of `issuer_pem` issued the leaf of the
+/// bundle `cert_pem`, signature checked ([`lorica_tls::x509::der_issued_by`]).
+pub(crate) fn issued_the_leaf(cert_pem: &str, issuer_pem: &str) -> bool {
+    match (
+        first_certificate_der(cert_pem),
+        first_certificate_der(issuer_pem),
+    ) {
+        (Some(leaf), Some(issuer)) => lorica_tls::x509::der_issued_by(&leaf, &issuer),
+        _ => false,
+    }
+}
+
+/// Drop `cert.issuer_cert_pem` unless it issued the leaf `cert.cert_pem`
+/// now holds.
+///
+/// For every path that replaces the PEM of an existing row without
+/// setting the issuer itself: OCSP stapling builds its request from that
+/// certificate, and one that did not sign the leaf asks about a
+/// certificate the responder does not know. A leaf renewed under the
+/// same root keeps it, so a follower installing a renewed pair before
+/// the generation that describes it still staples.
+pub(crate) fn forget_issuer_unless_it_issued_the_leaf(
+    cert: &mut lorica_config::models::Certificate,
+) {
+    if cert
+        .issuer_cert_pem
+        .as_deref()
+        .is_some_and(|issuer: &str| !issued_the_leaf(&cert.cert_pem, issuer))
+    {
+        cert.issuer_cert_pem = None;
     }
 }
 
@@ -838,6 +884,7 @@ pub async fn update_certificate(
             cert.not_after = parsed.not_after;
             cert.san_domains = parsed.san_domains;
             cert.cert_pem = cert_pem;
+            forget_issuer_unless_it_issued_the_leaf(&mut cert);
         }
         if let Some(key_pem) = body.key_pem {
             cert.key_pem = key_pem;
@@ -1459,6 +1506,61 @@ mod download_tests {
         let before = row.fingerprint.clone();
         refresh_derived_metadata(&mut row);
         assert_eq!(row.fingerprint, before);
+    }
+
+    /// A stored issuer certificate survives a replaced PEM only while it
+    /// issued the new leaf: a leaf renewed under the same root keeps it,
+    /// one from a look-alike root of the same name, or a PEM with no
+    /// leaf, drops it.
+    #[test]
+    fn a_stored_issuer_is_kept_only_while_it_issued_the_leaf() {
+        use crate::tests::{test_leaf, test_root};
+        let (root_pem, root) = test_root("Example Root CA");
+        let (_, lookalike) = test_root("Example Root CA");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+        let now = Utc::now();
+        let mut row = lorica_config::models::Certificate {
+            id: "c1".into(),
+            domain: "web.example.com".into(),
+            san_domains: Vec::new(),
+            fingerprint: String::new(),
+            cert_pem: test_leaf(&root, &key),
+            key_pem: String::new(),
+            issuer: String::new(),
+            not_before: now,
+            not_after: now,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: now,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: None,
+            issuer_cert_pem: Some(root_pem.clone()),
+        };
+        refresh_derived_metadata(&mut row);
+        assert_eq!(row.issuer_cert_pem.as_deref(), Some(root_pem.as_str()));
+
+        row.cert_pem = test_leaf(&root, &key);
+        refresh_derived_metadata(&mut row);
+        assert_eq!(
+            row.issuer_cert_pem.as_deref(),
+            Some(root_pem.as_str()),
+            "renewed under the same root"
+        );
+
+        row.cert_pem = test_leaf(&lookalike, &key);
+        refresh_derived_metadata(&mut row);
+        assert_eq!(row.issuer_cert_pem, None, "a look-alike root signed it");
+
+        row.issuer_cert_pem = Some(root_pem);
+        row.cert_pem = "garbage".into();
+        refresh_derived_metadata(&mut row);
+        assert_eq!(row.issuer_cert_pem, None, "no leaf to have issued");
     }
 
     #[test]

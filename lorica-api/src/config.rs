@@ -219,9 +219,23 @@ fn check_imported_rows(import: &ImportData) -> Result<(), ApiError> {
 /// value, so one that is not a single address in the form the handlers
 /// store fails each of them. A contact on a certificate ACME does not
 /// renew is refused as that handler refuses it.
+///
+/// Its issuer certificate, when it has one, only if it issued the leaf
+/// (signature checked): OCSP stapling asks about the leaf with it, and
+/// a file whose `cert_pem` was replaced without it would otherwise keep
+/// the previous certificate's issuer.
 fn check_imported_certificate(cert: &lorica_config::models::Certificate) -> Result<(), ApiError> {
     if cert.key_pem != lorica_config::export::REDACTED {
         crate::certificates::validate_certificate_bundle(&cert.cert_pem, &cert.key_pem)?;
+    }
+    if let Some(issuer) = cert.issuer_cert_pem.as_deref() {
+        if !crate::certificates::issued_the_leaf(&cert.cert_pem, issuer) {
+            return Err(ApiError::BadRequest(
+                "issuer_cert_pem did not issue the leaf of cert_pem; remove the field, or put \
+                 back the cert_pem it was exported with"
+                    .into(),
+            ));
+        }
     }
     let Some(raw) = cert.acme_contact_email.as_deref() else {
         return Ok(());
@@ -801,6 +815,42 @@ mod tests {
             ),
             "a contact on a certificate ACME does not renew"
         );
+    }
+
+    /// An imported issuer certificate is taken only when it issued the
+    /// leaf; a look-alike of the same name, or none at all, is refused.
+    #[test]
+    fn an_imported_issuer_must_have_issued_the_leaf() {
+        use crate::tests::{test_leaf, test_root};
+        let (root_pem, root) = test_root("Example Root CA");
+        let (lookalike_pem, _) = test_root("Example Root CA");
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+        let imported = |issuer: Option<&str>| {
+            let cert: lorica_config::models::Certificate =
+                serde_json::from_value(serde_json::json!({
+                    "id": "c-1", "domain": "web.example.com", "san_domains": [],
+                    "fingerprint": "ab", "cert_pem": test_leaf(&root, &key),
+                    "key_pem": lorica_config::export::REDACTED,
+                    "issuer": "Example Root CA", "not_before": "2026-01-01T00:00:00Z",
+                    "not_after": "2027-01-01T00:00:00Z", "is_acme": false,
+                    "acme_auto_renew": false, "created_at": "2026-01-01T00:00:00Z",
+                    "issuer_cert_pem": issuer,
+                }))
+                .expect("test setup: a certificate");
+            super::check_imported_certificate(&cert)
+        };
+        imported(None).expect("no issuer certificate");
+        imported(Some(&root_pem)).expect("the root that signed the leaf");
+        for refused in [lookalike_pem.as_str(), "not a certificate"] {
+            assert!(
+                matches!(
+                    imported(Some(refused)),
+                    Err(crate::error::ApiError::BadRequest(m)) if m.contains("issuer_cert_pem")
+                ),
+                "{refused}"
+            );
+        }
     }
 
     /// `value` as a TOML inline value: a JSON string literal is a valid
