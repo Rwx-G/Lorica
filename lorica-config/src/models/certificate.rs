@@ -8,7 +8,7 @@ use super::hostname_pattern::matches_one_label;
 /// [`EncryptionKey`](crate::EncryptionKey) is configured. `is_acme` /
 /// `acme_*` fields drive the ACME renewal loop, `adcs_*` the AD CS one;
 /// [`Certificate::source`] says which applies.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Certificate {
     /// Stable UUID; primary key of the `certificates` table.

@@ -74,10 +74,13 @@
 //! # Certificates are metadata in this story (D3)
 //!
 //! The blob carries `sha256:<hex>` in `key_pem`, never the key. A
-//! follower that already holds a matching key keeps it; anything else
-//! gets the row with an EMPTY `key_pem` and is counted in
-//! [`ReplicaOutcome::certificates_without_key`]. Story 9.5 delivers
-//! keys over its own node-scoped path.
+//! follower that already holds a matching key keeps it; a follower that
+//! serves a previous pair keeps that row as it is; anything else gets the
+//! row with an EMPTY `key_pem`. Either of the last two is named in
+//! [`ReplicaOutcome::certificates_awaiting_key`] with the row the blob
+//! announced, which is what the key, once delivered over Story 9.5's
+//! node-scoped path, is checked against and installed onto
+//! ([`key_matches_digest`]).
 //!
 //! [`CanonicalGlobalSettings`]: crate::canonical::CanonicalGlobalSettings
 
@@ -155,17 +158,19 @@ pub struct ReplicaOutcome {
     pub route_backends: usize,
     /// Certificate rows written.
     pub certificates: usize,
-    /// Certificate rows written with an empty `key_pem` because this
-    /// node does not hold the matching private key (D3). The cert
-    /// resolver skips those with a WARN until Story 9.5 delivers the
-    /// key.
-    pub certificates_without_key: usize,
-    /// Certificates whose blob announces a key other than the one this
-    /// node holds. Their rows are left untouched, so the previous pair
-    /// keeps serving, and the follower asks the control plane for the
-    /// new key by these ids: an emptied key is not the only sign of a
-    /// key this node lacks.
-    pub certificates_awaiting_key: Vec<String>,
+    /// The certificates whose key this node does not hold (D3), each as
+    /// the blob announced it: its `key_pem` is the announced key digest.
+    ///
+    /// A row this node held no key for is written with an empty
+    /// `key_pem`, which the cert resolver skips with a WARN until Story
+    /// 9.5 delivers the key. A row whose blob announces a key other than
+    /// the one this node holds is left untouched, so the previous pair
+    /// keeps serving: an emptied key is not the only sign of a key this
+    /// node lacks. The follower asks the control plane for the key of
+    /// each, and installs a delivered key onto the announced row once it
+    /// matches the announced digest, so a key that lands before the
+    /// generation describing it is never paired with an older row.
+    pub certificates_awaiting_key: Vec<Certificate>,
     /// Operator WAF custom rules written.
     pub waf_custom_rules: usize,
     /// Disabled built-in WAF rule ids written.
@@ -201,6 +206,36 @@ pub struct ReplicaOutcome {
     /// Whether any fleet-policy global setting differed from the
     /// local value and was overwritten.
     pub global_fields_changed: bool,
+}
+
+impl ReplicaOutcome {
+    /// How many certificates of the blob this node holds no key for
+    /// ([`ReplicaOutcome::certificates_awaiting_key`]).
+    pub fn certificates_without_key(&self) -> usize {
+        self.certificates_awaiting_key.len()
+    }
+}
+
+/// Whether `key_pem` is the key a canonical blob announced as
+/// `announced`, its `key_pem` digest.
+///
+/// By material first (backlog #60), because the two sides hold their own
+/// PEM text and a line ending must not read as a different key. The
+/// raw-text form is still accepted: a 1.7.0 control plane announces that
+/// one, and a followers-first upgrade would otherwise see every
+/// certificate as changed for the length of the rollout.
+///
+/// ```
+/// use lorica_config::canonical::key_material_digest;
+/// use lorica_config::store::key_matches_digest;
+///
+/// let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+/// let announced: String = key_material_digest(key);
+/// assert!(key_matches_digest(key, &announced));
+/// assert!(!key_matches_digest("", &announced));
+/// ```
+pub fn key_matches_digest(key_pem: &str, announced: &str) -> bool {
+    key_material_digest(key_pem) == announced || secret_digest(key_pem) == announced
 }
 
 impl ConfigStore {
@@ -365,9 +400,7 @@ impl ConfigStore {
         // 2. Certificates before routes: `routes.certificate_id` has a
         //    foreign key onto them.
         outcome.certificates = config.certificates.len();
-        let (without_key, awaiting_key) = self.apply_replica_certificates(config)?;
-        outcome.certificates_without_key = without_key;
-        outcome.certificates_awaiting_key = awaiting_key;
+        outcome.certificates_awaiting_key = self.apply_replica_certificates(config)?;
 
         // 3. Backends before the links that reference them.
         self.apply_replica_backends(config)?;
@@ -474,10 +507,10 @@ impl ConfigStore {
         Ok(outcome)
     }
 
-    /// Certificates (D3). Returns how many rows landed without a key,
-    /// and the ids of the rows left on their previous pair because the
-    /// blob announces another key.
-    fn apply_replica_certificates(&self, config: &CanonicalConfig) -> Result<(usize, Vec<String>)> {
+    /// Certificates (D3). Returns the announced row of each certificate
+    /// whose key this node does not hold
+    /// ([`ReplicaOutcome::certificates_awaiting_key`]).
+    fn apply_replica_certificates(&self, config: &CanonicalConfig) -> Result<Vec<Certificate>> {
         let local: HashMap<String, Certificate> = self
             .list_certificates()?
             .into_iter()
@@ -485,25 +518,14 @@ impl ConfigStore {
             .collect();
         let blob_ids: HashSet<&str> = config.certificates.iter().map(|c| c.id.as_str()).collect();
 
-        let mut without_key = 0usize;
-        let mut awaiting_key = Vec::new();
+        let mut awaiting_key: Vec<Certificate> = Vec::new();
         for cert in &config.certificates {
             let mut row = cert.clone();
             let existing = local.get(&cert.id);
             match existing {
                 // The digest in the blob matches the key this node
                 // already holds: keep the key, refresh the metadata.
-                //
-                // By material first (backlog #60), because the two sides
-                // hold their own PEM text and a line ending must not read
-                // as a different key. The raw-text form is still accepted:
-                // a 1.7.0 control plane announces that one, and a
-                // followers-first upgrade would otherwise see every
-                // certificate as changed for the length of the rollout.
-                Some(held)
-                    if key_material_digest(&held.key_pem) == cert.key_pem
-                        || secret_digest(&held.key_pem) == cert.key_pem =>
-                {
+                Some(held) if key_matches_digest(&held.key_pem, &cert.key_pem) => {
                     row.key_pem = held.key_pem.clone();
                 }
                 // The blob announces a DIFFERENT key and this node
@@ -521,8 +543,7 @@ impl ConfigStore {
                 // what turns a renewal from a self-inflicted outage
                 // into a no-op that resolves itself.
                 Some(held) if !held.key_pem.is_empty() => {
-                    without_key += 1;
-                    awaiting_key.push(cert.id.clone());
+                    awaiting_key.push(cert.clone());
                     continue;
                 }
                 // No local row, or a local row that never had a key:
@@ -530,7 +551,7 @@ impl ConfigStore {
                 // and wait for the key.
                 _ => {
                     row.key_pem = String::new();
-                    without_key += 1;
+                    awaiting_key.push(cert.clone());
                 }
             }
             if existing.is_some() {
@@ -544,7 +565,7 @@ impl ConfigStore {
                 self.delete_certificate(id)?;
             }
         }
-        Ok((without_key, awaiting_key))
+        Ok(awaiting_key)
     }
 
     /// Backends: upsert by id, then delete the ones the blob dropped.
@@ -1395,7 +1416,7 @@ mod tests {
         assert_eq!(outcome.streams_skipped_by_selector, 0);
         assert_eq!(outcome.stream_backends, 2);
         assert_eq!(outcome.certificates, 1);
-        assert_eq!(outcome.certificates_without_key, 0);
+        assert_eq!(outcome.certificates_without_key(), 0);
         assert_eq!(outcome.waf_custom_rules, 1);
         assert_eq!(outcome.waf_disabled_rules, 2);
         assert_eq!(outcome.cert_export_acls, 1);
@@ -1610,7 +1631,11 @@ mod tests {
             .expect("apply");
 
         assert_eq!(outcome.certificates, 1);
-        assert_eq!(outcome.certificates_without_key, 1);
+        assert_eq!(outcome.certificates_without_key(), 1);
+        assert_eq!(
+            outcome.certificates_awaiting_key, config.certificates,
+            "named with the row the blob announced"
+        );
         let cert = target
             .get_certificate("cert-1")
             .expect("cert")
@@ -1625,11 +1650,22 @@ mod tests {
     /// A key replaced on the control plane: the node keeps serving its
     /// previous pair and names the row, so it can ask for the new key
     /// (B3). Before, nothing asked: the key pull only fetched empty keys.
+    /// It is named with the row the blob announced, issuer included, so
+    /// the key is installed onto that row and not onto the previous one.
     #[test]
     fn a_certificate_whose_key_changed_keeps_its_pair_and_is_named() {
         let source = ConfigStore::open_in_memory().expect("source opens");
         let target = ConfigStore::open_in_memory().expect("target opens");
         seed_source(&source);
+        let mut renewed = source
+            .get_certificate("cert-1")
+            .expect("cert")
+            .expect("row");
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        renewed.issuer_cert_pem = Some(root.to_string());
+        source
+            .update_certificate(&renewed)
+            .expect("test setup: issuer");
         let old_key = "-----BEGIN PRIVATE KEY-----\nprevious-key\n-----END PRIVATE KEY-----";
         target
             .create_certificate(&make_certificate("cert-1", old_key))
@@ -1640,10 +1676,10 @@ mod tests {
             .apply_replica(&config, "edge-1", 1, "h1")
             .expect("apply");
 
-        assert_eq!(
-            outcome.certificates_awaiting_key,
-            vec!["cert-1".to_string()]
-        );
+        assert_eq!(outcome.certificates_awaiting_key, config.certificates);
+        let announced = &outcome.certificates_awaiting_key[0];
+        assert_eq!(announced.issuer_cert_pem.as_deref(), Some(root));
+        assert!(key_matches_digest(&renewed.key_pem, &announced.key_pem));
         let held = target
             .get_certificate("cert-1")
             .expect("cert")

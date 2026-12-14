@@ -35,7 +35,7 @@
 //! Shared by both startup modes: the follower runtime lives in the
 //! supervisor (or the single process); workers never dial.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -49,7 +49,7 @@ use lorica_cluster::{
     Dialer, DialerConfig, DialerHandle, FollowerHandler, SessionHandle, MAX_CERT_PULL_IDS,
 };
 use lorica_config::canonical::CanonicalConfig;
-use lorica_config::models::ClusterIdentity;
+use lorica_config::models::{Certificate, ClusterIdentity};
 use lorica_config::store::ConfigStore;
 use lorica_fleet::FollowerRuntime;
 use lorica_notify::events::{AlertEvent, AlertType};
@@ -267,6 +267,73 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::Internal(e.to_string())
 }
 
+/// Install the private key `key_pem`, with its chain `cert_pem`, for
+/// certificate `cert_id`, and return the row written. Run under the store
+/// lock, with `awaiting` the certificates the applied generation
+/// announced a key for that this node lacks.
+///
+/// A certificate the applied generation names there takes the key only
+/// when it is the announced one, and the key lands on the announced row:
+/// that generation left the previous pair serving, so the stored row
+/// still describes the previous certificate, and pairing the key with it
+/// would lose what the generation carried, its issuer certificate
+/// included, until the next generation. The announced row's chain is the
+/// one the key belongs to, so `cert_pem` is not used there.
+///
+/// Any other certificate takes the key onto its stored row, whose
+/// metadata is then derived again from `cert_pem`: a key pushed before
+/// the generation describing it, which that generation then keeps.
+///
+/// A row that does not exist yet is refused rather than created: the row
+/// is the configuration's business, and a key without one means the
+/// push overtook the generation that introduces it.
+///
+/// # Errors
+///
+/// Why the key was refused: no row yet, a key other than the announced
+/// one, or the store's error.
+fn install_key(
+    store: &ConfigStore,
+    awaiting: &mut HashMap<String, Certificate>,
+    cert_id: &str,
+    cert_pem: String,
+    key_pem: String,
+) -> Result<Certificate, String> {
+    let existing: Certificate = store
+        .get_certificate(cert_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "no certificate row for this id yet".to_string())?;
+    let row: Certificate = match awaiting.get(cert_id) {
+        Some(announced) => {
+            if !lorica_config::store::key_matches_digest(&key_pem, &announced.key_pem) {
+                return Err(
+                    "key is not the one the applied configuration announced for this certificate"
+                        .to_string(),
+                );
+            }
+            Certificate {
+                key_pem,
+                ..announced.clone()
+            }
+        }
+        None => {
+            let mut row = Certificate {
+                cert_pem,
+                key_pem,
+                ..existing
+            };
+            lorica_api::cert_metadata::refresh_derived_metadata(&mut row);
+            row
+        }
+    };
+    // Encryption at rest happens on write, under THIS node's master key,
+    // which is all AC #2 means by re-encrypting under the follower's own
+    // key. There is no second crypto path.
+    store.update_certificate(&row).map_err(|e| e.to_string())?;
+    awaiting.remove(cert_id);
+    Ok(row)
+}
+
 /// A generation staged by `ConfigPrepare` and not yet applied.
 struct StagedConfig {
     generation: u64,
@@ -327,16 +394,23 @@ struct ReplicaHandler {
     /// refusing thousands of distinct generations has a louder problem
     /// than this map.
     alerted: StdMutex<HashSet<(u64, String)>>,
-    /// Certificates whose last applied generation announced a key this
-    /// node does not hold while it still serves the previous pair
+    /// The certificates whose key the last applied generation announced
+    /// and this node does not hold, by id, each as that generation
+    /// announced it
     /// ([`lorica_config::ReplicaOutcome::certificates_awaiting_key`]).
-    /// The key reconciler asks for them as it asks for empty keys.
+    /// The key reconciler asks for them, and a delivered key is checked
+    /// against the announced digest and installed onto the announced row
+    /// ([`install_key`]).
+    ///
+    /// Replaced inside the apply's store transaction and read inside the
+    /// install's: both hold the store lock, so an install never sees the
+    /// rows of a generation other than the one the store holds.
     ///
     /// In memory: a restart between the apply and the pull forgets
     /// them until the next generation names them again. The control
     /// plane's push on the key change is the first delivery; this is
     /// the fallback for a node the push missed.
-    awaiting_key: StdMutex<HashSet<String>>,
+    awaiting_key: Arc<StdMutex<HashMap<String, Certificate>>>,
     /// Where this node's own audit entries go (Story 9.9 AC #4).
     log_store: lorica_api::server::LogStoreSlot,
     /// The last reading a background task published (Story 9.7 AC #3).
@@ -519,12 +593,19 @@ impl ReplicaHandler {
         // "re-applies on its next pull", which never happened because
         // the pull compared against the in-memory copy updated below
         // (Epic 9 close, architecture review).
+        let awaiting_key = Arc::clone(&self.awaiting_key);
         let outcome = db_blocking(&self.store, move |store| {
-            Ok::<_, ApiError>(
-                store
-                    .apply_replica(&staged.config, &node_name, generation, &hash)
-                    .map_err(|e| e.to_string()),
-            )
+            let applied = store
+                .apply_replica(&staged.config, &node_name, generation, &hash)
+                .map_err(|e| e.to_string());
+            if let Ok(outcome) = &applied {
+                *awaiting_key.lock().unwrap_or_else(|p| p.into_inner()) = outcome
+                    .certificates_awaiting_key
+                    .iter()
+                    .map(|cert: &Certificate| (cert.id.clone(), cert.clone()))
+                    .collect();
+            }
+            Ok::<_, ApiError>(applied)
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -535,8 +616,6 @@ impl ReplicaHandler {
             break_glass: self.break_glass_active(),
         };
         *self.applied.lock().unwrap_or_else(|p| p.into_inner()) = applied.clone();
-        *self.awaiting_key.lock().unwrap_or_else(|p| p.into_inner()) =
-            outcome.certificates_awaiting_key.iter().cloned().collect();
         lorica_api::metrics::set_cluster_config_generation(&self.node_id, generation);
         // The store is the source of truth for every reload path and
         // the transaction above committed, so bumping the counter is
@@ -549,15 +628,15 @@ impl ReplicaHandler {
             routes_not_for_this_node = outcome.routes_skipped_by_selector,
             backends = outcome.backends,
             certificates = outcome.certificates,
-            certificates_without_key = outcome.certificates_without_key,
+            certificates_without_key = outcome.certificates_without_key(),
             streams = outcome.streams,
             streams_not_for_this_node = outcome.streams_skipped_by_selector,
             stream_backends = outcome.stream_backends,
             "applied a replicated configuration"
         );
-        if outcome.certificates_without_key > 0 {
+        if outcome.certificates_without_key() > 0 {
             warn!(
-                count = outcome.certificates_without_key,
+                count = outcome.certificates_without_key(),
                 "replicated certificates arrived without their private key; the TLS resolver \
                  skips them until the key is distributed"
             );
@@ -625,7 +704,8 @@ impl ReplicaHandler {
 
     /// Install certificate material the control plane sent (Story 9.5
     /// AC #7/#8), verifying each key against the digest that travelled
-    /// with it before writing anything.
+    /// with it before writing anything, then against the digest the
+    /// applied generation announced for it ([`install_key`]).
     ///
     /// A bundle whose certificate row does not exist yet is REFUSED
     /// rather than created: the row is the configuration's business,
@@ -643,8 +723,8 @@ impl ReplicaHandler {
             // digest arrived in the same message from the same sender,
             // so this detects corruption in transit, NOT a disagreement
             // between the key channel and the configuration channel.
-            // Proving that would need the digest the blob announced,
-            // and the replica apply does not keep it.
+            // That one is [`install_key`]'s, against the digest the
+            // applied generation announced.
             let computed = lorica_config::canonical::secret_digest(&bundle.key_pem);
             if computed != bundle.key_digest {
                 report.refused.push((
@@ -654,41 +734,20 @@ impl ReplicaHandler {
                 continue;
             }
             let cert_id = bundle.cert_id.clone();
+            let awaiting_key = Arc::clone(&self.awaiting_key);
             let installed = db_blocking(&self.store, move |store| {
-                let existing = match store.get_certificate(&bundle.cert_id) {
-                    Ok(Some(existing)) => existing,
-                    Ok(None) => {
-                        return Ok::<_, ApiError>(Err(
-                            "no certificate row for this id yet".to_string()
-                        ))
-                    }
-                    Err(e) => return Ok(Err(e.to_string())),
-                };
-                let mut row = lorica_config::models::Certificate {
-                    cert_pem: bundle.cert_pem,
-                    key_pem: bundle.key_pem,
-                    ..existing
-                };
-                // A replaced pair arrives without the metadata the
-                // generation carried; the row must describe the leaf it
-                // now holds, not the previous one.
-                lorica_api::cert_metadata::refresh_derived_metadata(&mut row);
-                match store.update_certificate(&row) {
-                    // Encryption at rest happens on write, under THIS
-                    // node's master key, which is all AC #2 means by
-                    // re-encrypting under the follower's own key. There
-                    // is no second crypto path.
-                    Ok(()) => Ok(Ok(row)),
-                    Err(e) => Ok(Err(e.to_string())),
-                }
+                let mut awaiting = awaiting_key.lock().unwrap_or_else(|p| p.into_inner());
+                Ok::<_, ApiError>(install_key(
+                    store,
+                    &mut awaiting,
+                    &bundle.cert_id,
+                    bundle.cert_pem,
+                    bundle.key_pem,
+                ))
             })
             .await;
             match installed {
                 Ok(Ok(row)) => {
-                    self.awaiting_key
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&cert_id);
                     self.export_installed(row).await;
                     report.installed.push(cert_id);
                 }
@@ -781,7 +840,7 @@ impl ReplicaHandler {
             .awaiting_key
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .iter()
+            .keys()
             .cloned()
             .collect();
         let missing = db_blocking(&self.store, move |store| {
@@ -1207,7 +1266,7 @@ pub(crate) async fn spawn_follower(
         staged: StdMutex::new(None),
         bans: opts.bans,
         alerted: StdMutex::new(HashSet::new()),
-        awaiting_key: StdMutex::new(HashSet::new()),
+        awaiting_key: Arc::new(StdMutex::new(HashMap::new())),
         connection: std::sync::OnceLock::new(),
         reading: StdMutex::new(None),
         log_store: opts.log_store,
@@ -1521,6 +1580,127 @@ fn reserved_ports_report(ports: &crate::cli::ReservedPorts) -> lorica_cluster::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREVIOUS_KEY: &str = "-----BEGIN PRIVATE KEY-----\nprevious\n-----END PRIVATE KEY-----\n";
+    const RENEWED_KEY: &str = "-----BEGIN PRIVATE KEY-----\nrenewed\n-----END PRIVATE KEY-----\n";
+
+    /// A follower serving the previous pair of `c-1`, and the row a
+    /// generation renewing it announced: another chain, another key
+    /// digest, and an issuer certificate the stored row does not have.
+    fn serving_the_previous_pair() -> (ConfigStore, HashMap<String, Certificate>, Certificate) {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let now = Utc::now();
+        let previous = Certificate {
+            id: "c-1".to_string(),
+            domain: "web.example.com".to_string(),
+            san_domains: vec!["web.example.com".to_string()],
+            fingerprint: "previous".to_string(),
+            cert_pem: "previous chain".to_string(),
+            key_pem: PREVIOUS_KEY.to_string(),
+            issuer: "Test Root".to_string(),
+            not_before: now,
+            not_after: now,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: now,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: Some("adcs-1".to_string()),
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: None,
+            issuer_cert_pem: None,
+        };
+        store
+            .create_certificate(&previous)
+            .expect("test setup: previous pair");
+        let announced = Certificate {
+            fingerprint: "renewed".to_string(),
+            cert_pem: "renewed chain".to_string(),
+            key_pem: lorica_config::canonical::key_material_digest(RENEWED_KEY),
+            issuer_cert_pem: Some("Test Root certificate".to_string()),
+            ..previous
+        };
+        let awaiting = HashMap::from([("c-1".to_string(), announced.clone())]);
+        (store, awaiting, announced)
+    }
+
+    /// The key of a generation that left the previous pair serving lands
+    /// on the row that generation announced, its issuer certificate
+    /// included, not on the previous row.
+    #[test]
+    fn an_awaited_key_lands_on_the_announced_row_and_keeps_its_issuer() {
+        let (store, mut awaiting, announced) = serving_the_previous_pair();
+        let row = install_key(
+            &store,
+            &mut awaiting,
+            "c-1",
+            "chain in the push".to_string(),
+            RENEWED_KEY.to_string(),
+        )
+        .expect("the announced key is installed");
+        let stored = store.get_certificate("c-1").expect("reads").expect("row");
+        assert_eq!(stored, row);
+        assert_eq!(
+            stored,
+            Certificate {
+                key_pem: RENEWED_KEY.to_string(),
+                ..announced
+            }
+        );
+        assert!(awaiting.is_empty(), "no longer awaited");
+    }
+
+    /// A key other than the one the applied generation announced is
+    /// refused, and the previous pair keeps serving.
+    #[test]
+    fn a_key_other_than_the_announced_one_is_refused() {
+        let (store, mut awaiting, _) = serving_the_previous_pair();
+        let before = store.get_certificate("c-1").expect("reads").expect("row");
+        let other = "-----BEGIN PRIVATE KEY-----\nother\n-----END PRIVATE KEY-----\n";
+        let refused = install_key(
+            &store,
+            &mut awaiting,
+            "c-1",
+            "renewed chain".to_string(),
+            other.to_string(),
+        )
+        .expect_err("refused");
+        assert!(refused.contains("announced"), "{refused}");
+        assert_eq!(
+            store.get_certificate("c-1").expect("reads").expect("row"),
+            before
+        );
+        assert!(awaiting.contains_key("c-1"), "still awaited");
+    }
+
+    /// A certificate no applied generation awaits a key for takes the key
+    /// onto its stored row; one with no row is refused.
+    #[test]
+    fn a_key_nobody_awaits_lands_on_the_stored_row_and_needs_one() {
+        let (store, _, _) = serving_the_previous_pair();
+        let mut awaiting = HashMap::new();
+        let row = install_key(
+            &store,
+            &mut awaiting,
+            "c-1",
+            "pushed chain".to_string(),
+            RENEWED_KEY.to_string(),
+        )
+        .expect("installed");
+        assert_eq!(row.cert_pem, "pushed chain");
+        assert_eq!(row.key_pem, RENEWED_KEY);
+        assert_eq!(row.adcs_authority_id.as_deref(), Some("adcs-1"));
+        assert!(install_key(
+            &store,
+            &mut awaiting,
+            "absent",
+            String::new(),
+            RENEWED_KEY.to_string()
+        )
+        .is_err());
+    }
 
     #[tokio::test]
     async fn leaving_stops_the_fleet_tasks_and_the_adopted_ones() {

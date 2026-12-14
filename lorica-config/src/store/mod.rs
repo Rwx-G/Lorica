@@ -52,7 +52,7 @@ mod oidc_issuer;
 mod preferences;
 mod probes;
 mod replica;
-pub use replica::{ReplicaError, ReplicaOutcome};
+pub use replica::{key_matches_digest, ReplicaError, ReplicaOutcome};
 mod route_protection_records;
 mod routes;
 pub use routes::HostnameClaim;
