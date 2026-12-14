@@ -95,7 +95,7 @@ struct FailureNote {
 
 /// Bundles whose last fetch failed, by the SHA-256 of the bundle, so
 /// [`try_fetch_ocsp`] warns when a failure is new, changes, or has
-/// repeated for a day, and logs the repeats in between at debug level: a
+/// repeated for [`FAILURE_REWARN_AFTER`], and logs the repeats in between at debug level: a
 /// failure that does not resolve itself would otherwise flood the journal
 /// at every refresh and reload.
 static FAILING_FETCHES: LazyLock<Mutex<HashMap<Vec<u8>, FailureNote>>> =
@@ -1102,7 +1102,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert_eq!(
             lookup_in(&cache, "u", leaf.der(), start + ISSUER_CACHE_TTL),
             CacheLookup::Miss,
-            "an issuer is downloaded again after a day"
+            "an issuer is downloaded again once its cache time is up"
         );
         store_in(&mut cache, "u", cached(None, Some("timed out"), start));
         assert_eq!(
@@ -1143,19 +1143,19 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             "later",
             cached(None, Some("x"), next + ISSUER_CACHE_TTL),
         );
-        assert_eq!(cache.len(), 1, "entries a day old are dropped");
+        assert_eq!(cache.len(), 1, "entries past the cache time are dropped");
     }
 
     #[test]
-    fn a_failure_is_warned_when_new_changed_or_a_day_old() {
-        let bundle: &str = "a_failure_is_warned_when_new_changed_or_a_day_old";
+    fn a_failure_is_warned_when_new_changed_or_repeated_past_the_rewarn_delay() {
+        let bundle: &str = "a_failure_is_warned_when_new_changed_or_repeated_past_the_rewarn_delay";
         let start: Instant = Instant::now();
         assert!(failure_is_news(bundle, "timed out", start));
         assert!(!failure_is_news(bundle, "timed out", start));
         assert!(!failure_is_news(
             bundle,
             "timed out",
-            start + Duration::from_secs(6 * 60 * 60)
+            start + FAILURE_REWARN_AFTER / 2
         ));
         assert!(
             failure_is_news(bundle, "returned 503", start),
@@ -1163,7 +1163,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
         assert!(
             failure_is_news(bundle, "returned 503", start + FAILURE_REWARN_AFTER),
-            "a day of the same failure is warned again"
+            "the same failure repeated past the rewarn delay is warned again"
         );
         forget_failure(bundle);
         assert!(failure_is_news(
@@ -1462,13 +1462,13 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert_eq!(
             server.count("GET /issuer.crt"),
             1,
-            "a refused URL is not downloaded again within the hour"
+            "a refused URL is not downloaded again while it is held off"
         );
         assert!(server.ocsp_bodies.lock().expect("bodies").is_empty());
     }
 
     #[tokio::test]
-    async fn at_most_two_ca_issuers_urls_are_downloaded() {
+    async fn only_the_capped_number_of_ca_issuers_urls_are_downloaded() {
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let server: Responder = responder(root.der().to_vec()).await;
         let ocsp_url: String = format!("{}/ocsp", server.base);
