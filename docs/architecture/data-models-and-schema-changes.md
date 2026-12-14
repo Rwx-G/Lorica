@@ -51,11 +51,22 @@
 >   the same way. Running the whole tail heals either database the first
 >   time a build carrying this runner opens it.
 >
-> So a migration above the floor must be idempotent and cheap, since it
-> runs on its own output at every start; the
-> `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
-> holds each one to the first half. `schema_version` still reports the
-> highest version recorded.
+> So a migration above the floor runs on its own output at every start,
+> and must be:
+>
+> - **DDL only**: `CREATE ... IF NOT EXISTS` and `add_column_if_absent`,
+>   never an `UPDATE`, `INSERT` or `DELETE`. A backfill or a default
+>   written by a migration here would rewrite operator data at every
+>   start, undoing every edit made since. Data a new column needs is
+>   written by application code, as the AD CS issuer backfill does for
+>   `issuer_cert_pem`, not by its migration.
+> - **Idempotent**, and **cheap**.
+>
+> The `every_migration_above_the_floor_is_a_no_op_on_its_own_output`
+> test holds each one to the first two: it replays every migration
+> above the floor on a store holding rows, and compares the schema and
+> every row of every table before and after. `schema_version` still
+> reports the highest version recorded.
 >
 > ## The rest of the current sources
 >

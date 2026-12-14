@@ -236,10 +236,18 @@ const MIGRATIONS: &[Migration] = &[
 ///
 /// So [`ConfigStore::run_migrations`] runs every body above this version
 /// on every open, whatever is recorded, and records each such version it
-/// does not find. A body above it must be idempotent and cheap: it runs
-/// on its own output at every start, which
+/// does not find. A body above it runs on its own output at every start,
+/// so it must be:
+///
+/// - DDL only (`CREATE ... IF NOT EXISTS`, [`add_column_if_absent`]),
+///   never an `UPDATE`, `INSERT` or `DELETE`: a backfill or a default
+///   written by a body here would rewrite operator data at every start.
+///   Data a new column needs is written by application code, as the AD
+///   CS issuer backfill does for `issuer_cert_pem`, not by its migration;
+/// - idempotent, and cheap.
+///
 /// `every_migration_above_the_floor_is_a_no_op_on_its_own_output` holds
-/// it to.
+/// each body to the first two, on the schema and on every table's rows.
 const REPLAYED_AFTER: i64 = 81;
 
 /// The newest schema version, the last entry of [`MIGRATIONS`].
@@ -3113,12 +3121,94 @@ mod migration_tests {
         MIGRATIONS.iter().map(|&(version, _)| version).collect()
     }
 
+    /// Every row of every table, each value in its debug form and the
+    /// rows of a table sorted: what a migration must not move.
+    fn content_of(conn: &Connection) -> Vec<(String, Vec<String>)> {
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master \
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("sqlite_master query");
+            stmt.query_map([], |row| row.get(0))
+                .expect("sqlite_master rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("sqlite_master read")
+        };
+        tables
+            .into_iter()
+            .map(|table: String| {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))
+                    .expect("table query");
+                let columns: usize = stmt.column_count();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map(|values| format!("{values:?}"))
+                    })
+                    .expect("table rows")
+                    .collect::<rusqlite::Result<_>>()
+                    .expect("table read");
+                rows.sort();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// A certificate whose columns added above the floor hold values
+    /// other than their defaults.
+    fn a_certificate() -> crate::models::Certificate {
+        crate::models::Certificate {
+            id: "c-1".to_string(),
+            domain: "web.example.com".to_string(),
+            san_domains: vec!["web.example.com".to_string()],
+            fingerprint: "fp".to_string(),
+            cert_pem: "pem".to_string(),
+            key_pem: "key".to_string(),
+            issuer: "Test Root".to_string(),
+            not_before: chrono::Utc::now(),
+            not_after: chrono::Utc::now(),
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: chrono::Utc::now(),
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: Some("admin@example.com".to_string()),
+            issuer_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n".to_string(),
+            ),
+        }
+    }
+
     /// The bodies above the floor run on every open, so each must leave
-    /// its own output as it found it.
+    /// its own output as it found it: the schema, and every row of every
+    /// table, so a body that writes data fails here instead of rewriting
+    /// operator data at every start.
     #[test]
     fn every_migration_above_the_floor_is_a_no_op_on_its_own_output() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .create_certificate(&a_certificate())
+            .expect("test setup: a certificate");
+        store
+            .conn
+            .execute(
+                "INSERT INTO certificate_renewals \
+                     (certificate_id, attempted_at, outcome, error_class, leaf_fingerprint) \
+                 VALUES ('c-1', '2026-12-01T00:00:00+00:00', 'failed', 'network', 'fp')",
+                [],
+            )
+            .expect("test setup: a renewal attempt");
         let before = schema_of(&store.conn);
+        let rows_before = content_of(&store.conn);
         let replayed: Vec<i64> = listed_versions()
             .into_iter()
             .filter(|version| *version > REPLAYED_AFTER)
@@ -3132,6 +3222,11 @@ mod migration_tests {
                     schema_of(&store.conn),
                     before,
                     "migration {version} changed the schema on a second run"
+                );
+                assert_eq!(
+                    content_of(&store.conn),
+                    rows_before,
+                    "migration {version} changed stored rows on a second run"
                 );
             }
         }
@@ -3159,26 +3254,8 @@ mod migration_tests {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
         store
             .create_certificate(&crate::models::Certificate {
-                id: "c-1".to_string(),
-                domain: "web.example.com".to_string(),
-                san_domains: vec!["web.example.com".to_string()],
-                fingerprint: "fp".to_string(),
-                cert_pem: "pem".to_string(),
-                key_pem: "key".to_string(),
-                issuer: "Test Root".to_string(),
-                not_before: chrono::Utc::now(),
-                not_after: chrono::Utc::now(),
-                is_acme: false,
-                acme_auto_renew: false,
-                created_at: chrono::Utc::now(),
-                acme_method: None,
-                acme_dns_provider_id: None,
-                adcs_authority_id: None,
-                adcs_template: None,
-                adcs_template_oid: None,
-                adcs_request_id: None,
-                acme_contact_email: Some("admin@example.com".to_string()),
                 issuer_cert_pem: None,
+                ..a_certificate()
             })
             .expect("test setup: a certificate");
         store
