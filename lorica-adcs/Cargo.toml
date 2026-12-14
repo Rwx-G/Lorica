@@ -8,8 +8,9 @@ repository = "https://github.com/Rwx-G/Lorica"
 description = "AD CS certificate enrollment client for Lorica: Kerberos SPNEGO with TLS channel binding, WS-Trust over CES"
 
 # A leaf crate (Epic 13 decision D8): it knows nothing about the store,
-# routes or the dashboard, and its one first-party dependency is the TLS
-# policy of outbound HTTP clients in `lorica-tls`. Keeping the
+# routes or the dashboard, and its one first-party dependency is
+# `lorica-tls`, for the TLS policy of outbound HTTP clients and for the
+# rule a chain is walked by (`lorica_tls::x509`). Keeping the
 # GSS-API FFI surface here keeps it in one place, although every crate
 # that depends on this one still links the system library.
 [dependencies]
@@ -49,8 +50,10 @@ reqwest = { workspace = true }
 # The TLS configuration handed to reqwest with `tls_backend_preconfigured`
 # comes from the workspace's outbound HTTP policy
 # (`lorica_tls::http_client`): the provider, the protocol versions and the
-# public roots are decided there. The one first-party dependency of this
-# crate; it carries no store, route or dashboard code (Epic 13 D8).
+# public roots are decided there. Who issued a certificate in an issued
+# chain is decided there too (`lorica_tls::x509`), the rule every crate
+# calls. The one first-party dependency of this crate; it carries no
+# store, route or dashboard code (Epic 13 D8).
 lorica-tls = { version = "0.1.0", path = "../lorica-tls" }
 # A certificate verifier that keeps the token on the certificate its
 # channel binding was computed from (Epic 13 D2). reqwest downcasts the
