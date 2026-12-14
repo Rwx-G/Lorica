@@ -60,11 +60,6 @@ static CERTIFICATE_DER: LazyLock<Vec<u8>> = LazyLock::new(|| {
 });
 
 fuzz_target!(|data: &[u8]| {
-    let _ = verify_response(
-        data,
-        &CERTIFICATE_DER,
-        &CERTIFICATE_DER,
-        SystemTime::now(),
-    );
+    let _ = verify_response(data, &CERTIFICATE_DER, &CERTIFICATE_DER, SystemTime::now());
     fuzz_single_response(data, &CERTIFICATE_DER, &CERTIFICATE_DER);
 });
