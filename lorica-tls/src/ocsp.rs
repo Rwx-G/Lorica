@@ -188,19 +188,10 @@ pub async fn fetch_ocsp_response(cert_pem: &str, responder_url: &str) -> Result<
     Ok(bytes.to_vec())
 }
 
-/// Whether `issuer_der` is the certificate that issued `leaf_der`: its
-/// subject is the leaf's issuer, byte for byte, and the leaf's signature
-/// verifies under its key. The name alone is copied at will; only the
-/// signature tells the issuer from a certificate made to look like it.
+/// Whether `issuer_der` is the certificate that issued `leaf_der`, by
+/// [`crate::x509::issued_by`].
 fn signed_leaf(leaf_der: &[u8], issuer_der: &[u8]) -> bool {
-    let Ok((_, leaf)) = x509_parser::parse_x509_certificate(leaf_der) else {
-        return false;
-    };
-    let Ok((_, issuer)) = x509_parser::parse_x509_certificate(issuer_der) else {
-        return false;
-    };
-    issuer.subject().as_raw() == leaf.issuer().as_raw()
-        && leaf.verify_signature(Some(issuer.public_key())).is_ok()
+    crate::x509::der_issued_by(leaf_der, issuer_der)
 }
 
 /// The first certificate of `rest` that issued `leaf_der`, whatever its

@@ -59,7 +59,6 @@ mod test_support;
 mod tls;
 mod wstep;
 
-pub use chain::issued_by;
 pub use client::{enroll, test_connection, CesParams, CesSession, CesTimeouts, EnrollOutcome};
 pub use csr::{build_csr, GeneratedCsr, KeyType, SubjectFields};
 pub use error::{AdcsError, FailureScope, FailureStep};
@@ -67,6 +66,7 @@ pub use gss::{kdc_error_meaning, kdc_rejection_codes, TicketFailure};
 pub use krb5conf::{
     krb5_config_is_honoured, krb5_config_path, KdcAddress, KdcTiming, Krb5Config, Realm,
 };
+pub use lorica_tls::x509::issued_by;
 pub use secret::Secret;
 pub use target::{CesEndpoint, Principal};
 pub use wstep::response::{EnrollmentResponse, FaultKind};

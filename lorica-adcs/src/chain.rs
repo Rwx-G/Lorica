@@ -18,15 +18,15 @@
 //!
 //! Only the `certificates` set of the CMS `SignedData` is read. Its
 //! order means nothing and it includes the root, so the path is rebuilt
-//! from the leaf, each link verified by signature: the first link is the
-//! certificate Lorica learns as the issuing CA, the anchor of adoption
-//! (Epic 13 D9), so a certificate that merely carries the right name and
+//! from the leaf, each link verified by signature: the first link, or the
+//! root when the root signed the leaf itself, is the certificate Lorica
+//! learns as the issuing CA, the anchor of adoption (Epic 13 D9), so a certificate that merely carries the right name and
 //! key identifier must not pass for it. The CMC signature, the
 //! encapsulated `PKIResponse` and the signer infos are ignored.
 
+use lorica_tls::x509::{issued_by, self_issued};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::asn1_rs::{Any, Class, FromDer, Oid, Tag};
-use x509_parser::extensions::ParsedExtension;
 
 use crate::AdcsError;
 
@@ -48,7 +48,7 @@ fn chain_error(reason: impl Into<String>) -> AdcsError {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CmcChain {
     /// The certificates from the leaf's issuer upwards, in path order,
-    /// DER, without the self-signed root: the chain served beside the
+    /// DER, without the self-issued root: the chain served beside the
     /// leaf.
     pub(crate) chain: Vec<Vec<u8>>,
     /// The self-issued certificate the path ended on, DER, when the set
@@ -97,7 +97,7 @@ pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<CmcChain
     let mut used: Vec<bool> = vec![false; candidates.len()];
     let mut current: &X509Certificate<'_> = &leaf;
     loop {
-        if is_self_issued(current) {
+        if self_issued(current) {
             break;
         }
         let next: Option<usize> = (0..candidates.len())
@@ -107,7 +107,7 @@ pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<CmcChain
         };
         used[index] = true;
         let (der, issuer) = &candidates[index];
-        if is_self_issued(issuer) {
+        if self_issued(issuer) {
             root = Some(der.to_vec());
             break;
         }
@@ -120,61 +120,6 @@ pub(crate) fn chain_from_cmc(leaf_der: &[u8], cmc_der: &[u8]) -> Result<CmcChain
         ));
     }
     Ok(CmcChain { chain, root })
-}
-
-fn authority_key_id<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a [u8]> {
-    cert.extensions()
-        .iter()
-        .find_map(|extension| match extension.parsed_extension() {
-            ParsedExtension::AuthorityKeyIdentifier(aki) => {
-                aki.key_identifier.as_ref().map(|id| id.0)
-            }
-            _ => None,
-        })
-}
-
-fn subject_key_id<'a>(cert: &'a X509Certificate<'_>) -> Option<&'a [u8]> {
-    cert.extensions()
-        .iter()
-        .find_map(|extension| match extension.parsed_extension() {
-            ParsedExtension::SubjectKeyIdentifier(ski) => Some(ski.0),
-            _ => None,
-        })
-}
-
-/// Whether the names and key identifiers say `issuer` issued `subject`:
-/// the issuer's subject is the subject's issuer, byte for byte, and when
-/// both carry key identifiers, the authority key identifier equals the
-/// subject key identifier.
-fn names_link(subject: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
-    if issuer.subject().as_raw() != subject.issuer().as_raw() {
-        return false;
-    }
-    match (authority_key_id(subject), subject_key_id(issuer)) {
-        (Some(aki), Some(ski)) => aki == ski,
-        _ => true,
-    }
-}
-
-/// Whether `issuer` issued `subject`: [`names_link`], and `subject`'s
-/// signature verifies under `issuer`'s key. Names and key identifiers
-/// are copied at will; only the signature tells the real issuer from a
-/// certificate made to look like it.
-///
-/// ```
-/// # fn demo(leaf: &x509_parser::certificate::X509Certificate<'_>,
-/// #         ca: &x509_parser::certificate::X509Certificate<'_>) {
-/// if lorica_adcs::issued_by(leaf, ca) {
-///     // `ca`'s key signed `leaf`.
-/// }
-/// # }
-/// ```
-pub fn issued_by(subject: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
-    names_link(subject, issuer) && subject.verify_signature(Some(issuer.public_key())).is_ok()
-}
-
-fn is_self_issued(cert: &X509Certificate<'_>) -> bool {
-    names_link(cert, cert)
 }
 
 /// The DER of each certificate in the `certificates` field of the CMS
@@ -266,6 +211,7 @@ mod tests {
     use super::*;
     use crate::der::{tlv, TAG_SEQUENCE};
     use crate::test_support::{ca_params, leaf_signed_by, oid_der, signed_data, TestPki};
+    use lorica_tls::x509::{names_link, subject_key_id};
     use rcgen::{CertifiedIssuer, KeyPair, PKCS_ECDSA_P256_SHA256};
 
     #[test]

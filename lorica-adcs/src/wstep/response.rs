@@ -68,9 +68,9 @@ pub enum EnrollmentResponse {
         /// The issued certificate, DER.
         leaf_der: Vec<u8>,
         /// The issuing chain in path order from the leaf's issuer
-        /// upwards, DER, without the self-signed root.
+        /// upwards, DER, without the self-issued root.
         chain_der: Vec<Vec<u8>>,
-        /// The self-signed root the chain ends on, DER, when the
+        /// The self-issued root the chain ends on, DER, when the
         /// authority sent it. Not to be served; when `chain_der` is
         /// empty it is the leaf's issuer, a root signing leaves
         /// directly.
