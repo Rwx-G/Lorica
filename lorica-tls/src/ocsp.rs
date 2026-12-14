@@ -281,7 +281,17 @@ async fn fetch_for_bundle(
         .or_else(|| issuer_pem.and_then(|pem: &str| stored_issuer(leaf_der, pem)))
     {
         Some(der) => der,
-        None => issuer_from_ca_issuers(leaf_der).await?,
+        None => issuer_from_ca_issuers(leaf_der)
+            .await
+            .map_err(|ca_issuers: String| {
+                let looked: &str = if issuer_pem.is_some() {
+                    "no issuer certificate in the chain, the issuer stored with the certificate is \
+                 not its issuer"
+                } else {
+                    "no issuer certificate in the chain"
+                };
+                format!("{looked}, and {ca_issuers} - cannot build OCSP request")
+            })?,
     };
 
     let (_, issuer_cert) = x509_parser::parse_x509_certificate(&issuer_der)
@@ -335,12 +345,7 @@ async fn fetch_for_bundle(
 /// trusted for being stored: it must have signed the leaf, like any
 /// other candidate.
 fn stored_issuer(leaf_der: &[u8], issuer_pem: &str) -> Option<Vec<u8>> {
-    let found: Option<Vec<u8>> =
-        first_certificate_in_pem(issuer_pem).filter(|der: &Vec<u8>| signed_leaf(leaf_der, der));
-    if found.is_none() {
-        debug!("OCSP: the issuer stored with the certificate did not issue it");
-    }
-    found
+    first_certificate_in_pem(issuer_pem).filter(|der: &Vec<u8>| signed_leaf(leaf_der, der))
 }
 
 /// The body of `resp`, refused past [`MAX_ANSWER_BYTES`].
@@ -473,14 +478,12 @@ fn store_in(cache: &mut HashMap<String, CachedIssuer>, url: &str, entry: CachedI
 /// a cached issuer of this leaf when any URL has one, else a download of
 /// each URL not held off, through the OCSP client, which follows no
 /// redirect. Only a certificate that issued the leaf is used and cached.
+/// The error says what the caIssuers URLs gave, for the caller to put
+/// beside where else it looked.
 async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
     let urls: Vec<String> = ca_issuers_urls(leaf_der)?;
     if urls.is_empty() {
-        return Err(
-            "no issuer certificate in chain and no http caIssuers URL in the certificate - \
-             cannot build OCSP request"
-                .to_string(),
-        );
+        return Err("no http(s) caIssuers URL in the certificate".to_string());
     }
     let mut failures: Vec<String> = Vec::new();
     let mut to_download: Vec<&String> = Vec::new();
@@ -530,11 +533,7 @@ async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Err(format!(
-        "no issuer certificate in chain, and none from caIssuers ({}) - cannot build OCSP \
-         request",
-        failures.join("; ")
-    ))
+    Err(format!("none from caIssuers ({})", failures.join("; ")))
 }
 
 /// The certificates at `url`, DER.
@@ -1241,7 +1240,11 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let error: String = fetch_ocsp_response(&leaf.pem(), Some(&lookalike.pem()), &ocsp_url)
             .await
             .expect_err("a stored issuer that did not sign the leaf is no issuer");
-        assert!(error.contains("no http caIssuers URL"), "{error}");
+        assert!(
+            error.contains("the issuer stored with the certificate is not its issuer"),
+            "{error}"
+        );
+        assert!(error.contains("no http(s) caIssuers URL"), "{error}");
     }
 
     #[tokio::test]
@@ -1369,8 +1372,15 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let error: String = fetch_ocsp_response(&leaf.pem(), None, "http://192.0.2.10/ocsp")
             .await
             .expect_err("nothing to build the request from");
-        assert!(error.contains("no issuer certificate in chain"), "{error}");
-        assert!(error.contains("no http caIssuers URL"), "{error}");
+        assert!(
+            error.contains("no issuer certificate in the chain"),
+            "{error}"
+        );
+        assert!(error.contains("no http(s) caIssuers URL"), "{error}");
+        assert!(
+            !error.contains("issuer stored"),
+            "no stored issuer to blame: {error}"
+        );
     }
 
     fn staple(this_update: SystemTime, next_update: Option<SystemTime>) -> Staple {
