@@ -131,11 +131,10 @@ static OCSP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(||
     client
 });
 
-/// Extract the OCSP responder URL from a PEM-encoded certificate chain.
-///
-/// Parses the end-entity certificate's Authority Information Access (AIA)
-/// extension and returns the first OCSP responder URI found.
-pub fn extract_ocsp_responder_url(cert_pem: &str) -> Option<String> {
+/// The OCSP responder URL of the leaf of the PEM bundle `cert_pem`: the
+/// first its Authority Information Access extension names.
+#[cfg(test)]
+fn extract_ocsp_responder_url(cert_pem: &str) -> Option<String> {
     responder_url(&first_certificate_in_pem(cert_pem)?)
 }
 
@@ -238,13 +237,24 @@ pub fn next_wake(
         .min()
 }
 
-/// Fetch and verify an OCSP response from `responder_url` for the first
-/// certificate of `cert_pem`.
+/// [`fetch_for_bundle`] for the PEM bundle `cert_pem`.
+#[cfg(test)]
+async fn fetch_ocsp_response(
+    cert_pem: &str,
+    issuer_pem: Option<&str>,
+    responder_url: &str,
+) -> Result<Staple, String> {
+    let blocks: Vec<Vec<u8>> = certificates_in_pem(cert_pem.as_bytes())?;
+    fetch_for_bundle(&blocks, issuer_pem, responder_url).await
+}
+
+/// Fetch and verify an OCSP response from `responder_url` for the leaf,
+/// the first of the DER certificates `blocks`.
 ///
 /// The issuer, whose name and key the request identifies the
 /// certificate by and whose authority the response must carry, is the
 /// first certificate that issued the leaf ([`crate::x509::issued_by`])
-/// among: the rest of `cert_pem`, then `issuer_pem` (the issuer stored
+/// among: the rest of `blocks`, then `issuer_pem` (the issuer stored
 /// with the certificate, one certificate: only its first is read), then
 /// the certificates at the leaf's AIA caIssuers URLs, which come from the
 /// certificate, not from a trusted source. A chain is rightly served
@@ -255,15 +265,6 @@ pub fn next_wake(
 /// number, issuer name hash and issuer key hash, POSTs it to the
 /// responder, and returns the response once [`verify_response`] accepts
 /// it for the leaf and that issuer.
-pub async fn fetch_ocsp_response(
-    cert_pem: &str,
-    issuer_pem: Option<&str>,
-    responder_url: &str,
-) -> Result<Staple, String> {
-    let blocks: Vec<Vec<u8>> = certificates_in_pem(cert_pem.as_bytes())?;
-    fetch_for_bundle(&blocks, issuer_pem, responder_url).await
-}
-
 async fn fetch_for_bundle(
     blocks: &[Vec<u8>],
     issuer_pem: Option<&str>,
@@ -572,8 +573,9 @@ fn certificates_in_answer(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 }
 
 /// Fetch and verify the OCSP response for a certificate, returning None
-/// on any error: OCSP stapling is best-effort, and
-/// [`fetch_ocsp_response`] says where the issuer comes from. A failure
+/// on any error: OCSP stapling is best-effort. The issuer is the first
+/// certificate that signed the leaf among the rest of `cert_pem`, the
+/// stored `issuer_pem`, and the leaf's caIssuers URLs. A failure
 /// is a warning when it is new for the bundle, differs from the bundle's
 /// last one, or has repeated unchanged for [`FAILURE_REWARN_AFTER`], and
 /// a debug line otherwise. A response saying the certificate is revoked
