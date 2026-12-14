@@ -28,7 +28,7 @@ use lorica_config::models::{AdcsAuthority, Certificate};
 use lorica_config::ConfigStore;
 
 use super::leaf::pem_certificate;
-use crate::certificates::{first_certificate_der, forget_issuer_unless_it_issued_the_leaf};
+use crate::cert_metadata::forget_issuer_unless_it_issued_the_leaf;
 use crate::db::db_blocking;
 use crate::error::ApiError;
 use crate::server::AppState;
@@ -83,7 +83,7 @@ pub(super) fn fill_issuer(
     {
         return false;
     }
-    let Some(leaf_der) = first_certificate_der(&cert.cert_pem) else {
+    let Some(leaf_der) = lorica_tls::x509::first_certificate_in_pem(&cert.cert_pem) else {
         return false;
     };
     if !lorica_tls::x509::der_issued_by(&leaf_der, ca_der) {
@@ -99,7 +99,7 @@ pub(super) fn stored_issuing_ca_der(authority: &AdcsAuthority) -> Option<Vec<u8>
     authority
         .issuing_ca_pem
         .as_deref()
-        .and_then(first_certificate_der)
+        .and_then(lorica_tls::x509::first_certificate_in_pem)
 }
 
 /// Bring every certificate's issuer certificate in line with its leaf,

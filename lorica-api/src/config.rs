@@ -229,7 +229,7 @@ fn check_imported_certificate(cert: &lorica_config::models::Certificate) -> Resu
         crate::certificates::validate_certificate_bundle(&cert.cert_pem, &cert.key_pem)?;
     }
     if let Some(issuer) = cert.issuer_cert_pem.as_deref() {
-        if !crate::certificates::issued_the_leaf(&cert.cert_pem, issuer) {
+        if !crate::cert_metadata::issued_the_leaf(&cert.cert_pem, issuer) {
             return Err(ApiError::BadRequest(
                 "issuer_cert_pem did not issue the leaf of cert_pem; remove the field, or put \
                  back the cert_pem it was exported with"

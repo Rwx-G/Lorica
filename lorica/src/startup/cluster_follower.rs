@@ -672,7 +672,7 @@ impl ReplicaHandler {
                 // A replaced pair arrives without the metadata the
                 // generation carried; the row must describe the leaf it
                 // now holds, not the previous one.
-                lorica_api::certificates::refresh_derived_metadata(&mut row);
+                lorica_api::cert_metadata::refresh_derived_metadata(&mut row);
                 match store.update_certificate(&row) {
                     // Encryption at rest happens on write, under THIS
                     // node's master key, which is all AC #2 means by

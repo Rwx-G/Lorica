@@ -29,7 +29,6 @@ use super::{
 use crate::adcs::issue::tests::{issuing, web01, Answer, StubAuthority};
 use crate::adcs::leaf::pem_certificate;
 use crate::adcs::tests::{body, fixture, Fixture, AUTHORITY, PASSWORD};
-use crate::certificates::first_certificate_der;
 use crate::tests::{body_json, test_leaf, test_root};
 
 /// The authority's root, which signs leaves directly, and another root
@@ -52,7 +51,9 @@ fn pki() -> Pki {
 
 /// The root as the backfill stores it: one normalised PEM block.
 fn stored_form(pem: &str) -> String {
-    pem_certificate(&first_certificate_der(pem).expect("test setup: a certificate"))
+    pem_certificate(
+        &lorica_tls::x509::first_certificate_in_pem(pem).expect("test setup: a certificate"),
+    )
 }
 
 fn row(

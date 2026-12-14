@@ -70,6 +70,7 @@ use lorica_config::models::{
     Certificate,
 };
 use lorica_config::ConfigStore;
+use lorica_tls::x509::first_certificate_in_pem;
 use serde::{Deserialize, Serialize};
 
 use super::backfill::backfill_certificate_issuers;
@@ -83,7 +84,8 @@ use super::{
     subject_fields, validate_subject, AdcsOperation, AdcsUnavailable, LazySession, NotRun,
 };
 use crate::audit::{AuditContext, ClientConnectInfo};
-use crate::certificates::{cert_to_response, first_certificate_der, parse_cert_pem};
+use crate::cert_metadata::parse_cert_pem;
+use crate::certificates::cert_to_response;
 use crate::db::db_blocking;
 use crate::error::{json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
@@ -1359,7 +1361,9 @@ fn write_issued(
                 // only, so it would stop recognising what this CA signs.
                 // Replacing it is a SuperAdmin's decision, not an
                 // issuance's.
-                Some(stored) if first_certificate_der(stored) != first_certificate_der(&pem) => {
+                Some(stored)
+                    if first_certificate_in_pem(stored) != first_certificate_in_pem(&pem) =>
+                {
                     tracing::warn!(
                     authority_id = %authority.id,
                     "AD CS issuance: the issued certificate verifies under an issuing CA \
