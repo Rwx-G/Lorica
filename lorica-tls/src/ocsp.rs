@@ -18,13 +18,12 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, warn};
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::CertificateDer;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
 
 use crate::der::tlv;
 use crate::ocsp_verify::{verify_response, CertStatus, VerifiedResponse};
+use crate::x509::{certificates_in_pem, first_certificate_in_pem, issuer_among};
 
 /// Per-fetch timeout applied to every OCSP responder request.
 const OCSP_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -132,21 +131,12 @@ static OCSP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(||
     client
 });
 
-/// The certificates of a PEM bundle, DER, in order; blocks other than
-/// certificates are skipped.
-fn bundle_certificates(cert_pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    CertificateDer::pem_slice_iter(cert_pem.as_bytes())
-        .collect::<Result<Vec<CertificateDer<'static>>, _>>()
-        .map_err(|e| format!("parse certificate PEM: {e}"))
-}
-
 /// Extract the OCSP responder URL from a PEM-encoded certificate chain.
 ///
 /// Parses the end-entity certificate's Authority Information Access (AIA)
 /// extension and returns the first OCSP responder URI found.
 pub fn extract_ocsp_responder_url(cert_pem: &str) -> Option<String> {
-    let blocks: Vec<CertificateDer<'static>> = bundle_certificates(cert_pem).ok()?;
-    responder_url(blocks.first()?)
+    responder_url(&first_certificate_in_pem(cert_pem)?)
 }
 
 fn responder_url(leaf_der: &[u8]) -> Option<String> {
@@ -255,8 +245,8 @@ pub fn next_wake(
 /// certificate by and whose authority the response must carry, is the
 /// first certificate that issued the leaf ([`crate::x509::issued_by`])
 /// among: the rest of `cert_pem`, then `issuer_pem` (the issuer stored
-/// with the certificate, which may hold several certificates), then the
-/// certificates at the leaf's AIA caIssuers URLs, which come from the
+/// with the certificate, one certificate: only its first is read), then
+/// the certificates at the leaf's AIA caIssuers URLs, which come from the
 /// certificate, not from a trusted source. A chain is rightly served
 /// without its root, so a leaf a root signs directly finds no issuer in
 /// its bundle.
@@ -270,20 +260,22 @@ pub async fn fetch_ocsp_response(
     issuer_pem: Option<&str>,
     responder_url: &str,
 ) -> Result<Staple, String> {
-    let blocks: Vec<CertificateDer<'static>> = bundle_certificates(cert_pem)?;
+    let blocks: Vec<Vec<u8>> = certificates_in_pem(cert_pem.as_bytes())?;
     fetch_for_bundle(&blocks, issuer_pem, responder_url).await
 }
 
 async fn fetch_for_bundle(
-    blocks: &[CertificateDer<'static>],
+    blocks: &[Vec<u8>],
     issuer_pem: Option<&str>,
     responder_url: &str,
 ) -> Result<Staple, String> {
     let (leaf_der, rest) = blocks
         .split_first()
         .ok_or_else(|| "no certificate in the PEM bundle".to_string())?;
+    let (_, ee_cert) =
+        x509_parser::parse_x509_certificate(leaf_der).map_err(|e| format!("parse EE cert: {e}"))?;
 
-    let issuer_der: Vec<u8> = match issuer_in_bundle(leaf_der, rest)
+    let issuer_der: Vec<u8> = match issuer_among(&ee_cert, rest.iter().map(Vec::as_slice))
         .map(<[u8]>::to_vec)
         .or_else(|| issuer_pem.and_then(|pem: &str| stored_issuer(leaf_der, pem)))
     {
@@ -291,8 +283,6 @@ async fn fetch_for_bundle(
         None => issuer_from_ca_issuers(leaf_der).await?,
     };
 
-    let (_, ee_cert) =
-        x509_parser::parse_x509_certificate(leaf_der).map_err(|e| format!("parse EE cert: {e}"))?;
     let (_, issuer_cert) = x509_parser::parse_x509_certificate(&issuer_der)
         .map_err(|e| format!("parse issuer cert: {e}"))?;
 
@@ -338,14 +328,14 @@ async fn fetch_for_bundle(
     })
 }
 
-/// The certificate of `issuer_pem` that issued `leaf_der`. The stored
-/// issuer is not trusted for being stored: it must have signed the leaf,
-/// like any other candidate.
+/// The certificate of `issuer_pem`, the issuer stored with the
+/// certificate, when it issued `leaf_der`. The column holds one
+/// certificate, so only the first is read. The stored issuer is not
+/// trusted for being stored: it must have signed the leaf, like any
+/// other candidate.
 fn stored_issuer(leaf_der: &[u8], issuer_pem: &str) -> Option<Vec<u8>> {
-    let found: Option<Vec<u8>> = CertificateDer::pem_slice_iter(issuer_pem.as_bytes())
-        .filter_map(Result::ok)
-        .find(|der: &CertificateDer<'static>| signed_leaf(leaf_der, der))
-        .map(|der: CertificateDer<'static>| der.to_vec());
+    let found: Option<Vec<u8>> =
+        first_certificate_in_pem(issuer_pem).filter(|der: &Vec<u8>| signed_leaf(leaf_der, der));
     if found.is_none() {
         debug!("OCSP: the issuer stored with the certificate did not issue it");
     }
@@ -372,14 +362,6 @@ async fn read_capped(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
 /// [`crate::x509::issued_by`].
 fn signed_leaf(leaf_der: &[u8], issuer_der: &[u8]) -> bool {
     crate::x509::der_issued_by(leaf_der, issuer_der)
-}
-
-/// The first certificate of `rest` that issued `leaf_der`, whatever its
-/// position in the bundle.
-fn issuer_in_bundle<'a>(leaf_der: &[u8], rest: &'a [CertificateDer<'_>]) -> Option<&'a [u8]> {
-    rest.iter()
-        .map(|der: &CertificateDer<'_>| der.as_ref())
-        .find(|der: &&[u8]| signed_leaf(leaf_der, der))
 }
 
 /// The `http` and `https` caIssuers URLs of `leaf_der`'s AIA extension
@@ -575,10 +557,7 @@ async fn download_certificates(url: &str) -> Result<Vec<Vec<u8>>, String> {
 /// allows, is not read.
 fn certificates_in_answer(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if body.trim_ascii_start().starts_with(b"-----BEGIN") {
-        let certificates: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(body)
-            .map(|der| der.map(|der: CertificateDer<'static>| der.to_vec()))
-            .collect::<Result<Vec<Vec<u8>>, _>>()
-            .map_err(|e| format!("parse PEM answer: {e}"))?;
+        let certificates: Vec<Vec<u8>> = certificates_in_pem(body)?;
         if certificates.is_empty() {
             return Err("a PEM answer without a certificate".to_string());
         }
@@ -600,7 +579,7 @@ fn certificates_in_answer(body: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 /// a debug line otherwise. A response saying the certificate is revoked
 /// is returned, to be stapled, and warned about at every fetch.
 pub async fn try_fetch_ocsp(cert_pem: &str, issuer_pem: Option<&str>) -> Option<Staple> {
-    let blocks: Vec<CertificateDer<'static>> = match bundle_certificates(cert_pem) {
+    let blocks: Vec<Vec<u8>> = match certificates_in_pem(cert_pem.as_bytes()) {
         Ok(blocks) => blocks,
         Err(e) => {
             debug!("OCSP: no staple, {e}");
@@ -807,6 +786,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         BasicConstraints, CertificateParams, CertifiedIssuer, CustomExtension, DistinguishedName,
         DnType, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
     };
+    use rustls_pki_types::CertificateDer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -867,9 +847,11 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         params.signed_by(&key(), issuer).expect("test setup: leaf")
     }
 
+    /// The issuer [`fetch_for_bundle`] finds for `leaf` in the rest of
+    /// its bundle.
     fn found(leaf: &rcgen::Certificate, rest: &[&CertificateDer<'static>]) -> Option<Vec<u8>> {
-        let rest: Vec<CertificateDer<'static>> = rest.iter().map(|der| (*der).clone()).collect();
-        issuer_in_bundle(leaf.der(), &rest).map(<[u8]>::to_vec)
+        let (_, leaf) = x509_parser::parse_x509_certificate(leaf.der()).expect("test setup");
+        issuer_among(&leaf, rest.iter().map(|der| der.as_ref())).map(<[u8]>::to_vec)
     }
 
     #[test]
@@ -1242,12 +1224,17 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
         server.answer_for(&leaf, &root, false);
 
-        let stored: String = format!("{}{}", lookalike.pem(), root.pem());
-        let staple: Staple = fetch_ocsp_response(&leaf.pem(), Some(&stored), &ocsp_url)
+        let staple: Staple = fetch_ocsp_response(&leaf.pem(), Some(&root.pem()), &ocsp_url)
             .await
             .expect("the stored issuer is the leaf's");
         assert_eq!(staple.verified.status, CertStatus::Good);
         assert_eq!(server.count("GET /issuer.crt"), 0);
+
+        // The column holds one certificate: a second one is not read.
+        let behind_another: String = format!("{}{}", lookalike.pem(), root.pem());
+        fetch_ocsp_response(&leaf.pem(), Some(&behind_another), &ocsp_url)
+            .await
+            .expect_err("only the first stored certificate is read");
 
         let error: String = fetch_ocsp_response(&leaf.pem(), Some(&lookalike.pem()), &ocsp_url)
             .await
