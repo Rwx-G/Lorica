@@ -223,7 +223,8 @@ fn access_locations<'a>(cert: &'a X509Certificate<'_>, method: &Oid<'_>) -> Vec<
 /// A verified OCSP response for a certificate, ready to staple.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staple {
-    /// The DER `OCSPResponse`, as the responder sent it.
+    /// The DER `OCSPResponse` to staple, which [`verify_response`]
+    /// rebuilt from the parts it verified.
     pub der: Vec<u8>,
     /// What [`verify_response`] found in it.
     pub verified: VerifiedResponse,
@@ -381,13 +382,8 @@ async fn fetch_for_bundle(
     }
 
     let bytes: Vec<u8> = read_capped(resp).await?;
-    let verified: VerifiedResponse =
-        verify_response(&bytes, leaf_der, &issuer_der, SystemTime::now())
-            .map_err(|reason| format!("OCSP response refused: {reason}"))?;
-    Ok(Staple {
-        der: bytes,
-        verified,
-    })
+    verify_response(&bytes, leaf_der, &issuer_der, SystemTime::now())
+        .map_err(|reason| format!("OCSP response refused: {reason}"))
 }
 
 /// The certificate of `issuer_pem`, the issuer stored with the

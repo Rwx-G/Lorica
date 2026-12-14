@@ -33,11 +33,14 @@ use x509_parser::time::ASN1Time;
 use x509_parser::verify::verify_signature;
 use x509_parser::x509::AlgorithmIdentifier;
 
-use crate::der::{constructed_children, is_tag, primitive_content};
+use x509_parser::der_parser::oid;
+
+use crate::der::{constructed_children, is_tag, primitive_content, tlv};
+use crate::ocsp::Staple;
 use crate::x509::issued_by;
 
 /// id-pkix-ocsp-basic, the only response type RFC 6960 makes mandatory.
-const OCSP_BASIC_OID: &str = "1.3.6.1.5.5.7.48.1.1";
+const OCSP_BASIC: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .48 .1 .1);
 
 /// How far ahead of the local clock a thisUpdate may be: the responder's
 /// clock and ours are never exactly in step.
@@ -99,12 +102,17 @@ pub struct VerifiedResponse {
 ///
 /// The error says which of these failed, for the log.
 ///
+/// The staple returned is not `response` as received: it is rebuilt
+/// from the parts checked above ([`rebuilt_response`]), so what the
+/// signature does not cover, the envelope and any certificate in `certs`
+/// but the delegated responder's, never reaches a client.
+///
 /// ```
 /// # fn demo(response: &[u8], leaf_der: &[u8], issuer_der: &[u8]) {
 /// use lorica_tls::ocsp_verify::{verify_response, CertStatus};
 ///
 /// match verify_response(response, leaf_der, issuer_der, std::time::SystemTime::now()) {
-///     Ok(verified) if verified.status == CertStatus::Good => { /* staple it */ }
+///     Ok(staple) if staple.verified.status == CertStatus::Good => { /* staple it */ }
 ///     Ok(_revoked) => { /* staple it too: the client refuses the certificate */ }
 ///     Err(reason) => { /* do not staple; log `reason` */ }
 /// }
@@ -115,14 +123,14 @@ pub fn verify_response(
     leaf_der: &[u8],
     issuer_der: &[u8],
     now: SystemTime,
-) -> Result<VerifiedResponse, String> {
+) -> Result<Staple, String> {
     let (_, leaf): (&[u8], X509Certificate<'_>) = x509_parser::parse_x509_certificate(leaf_der)
         .map_err(|err| format!("the certificate does not parse: {err}"))?;
     let (_, issuer): (&[u8], X509Certificate<'_>) = x509_parser::parse_x509_certificate(issuer_der)
         .map_err(|err| format!("the issuer certificate does not parse: {err}"))?;
 
     let basic: BasicResponse<'_> = BasicResponse::parse(basic_response_bytes(response)?)?;
-    check_signer(&basic, &issuer, now)?;
+    let delegate: Option<&[u8]> = check_signer(&basic, &issuer, now)?;
 
     let single: SingleResponse<'_> = basic
         .responses
@@ -149,11 +157,44 @@ pub fn verify_response(
             return Err("the response is past its nextUpdate".to_owned());
         }
     }
-    Ok(VerifiedResponse {
-        status,
-        this_update,
-        next_update,
+    Ok(Staple {
+        der: rebuilt_response(&basic, delegate),
+        verified: VerifiedResponse {
+            status,
+            this_update,
+            next_update,
+        },
     })
+}
+
+/// The OCSPResponse to staple, rebuilt from what [`verify_response`]
+/// checked: a successful status, the id-pkix-ocsp-basic type, the
+/// `tbsResponseData`, `signatureAlgorithm` and `signature` as received
+/// (the signature covers `tbsResponseData`, so it still verifies), and in
+/// `certs` the delegated responder that signed, or nothing when the
+/// issuer signed. The envelope is written in DER whatever the responder
+/// sent, and certificates nobody signed for are dropped: a client whose
+/// parser balks at something Lorica's accepts is never handed it.
+fn rebuilt_response(basic: &BasicResponse<'_>, delegate: Option<&[u8]>) -> Vec<u8> {
+    let mut fields: Vec<u8> = [
+        basic.tbs_response_data,
+        basic.signature_algorithm_der,
+        basic.signature_der,
+    ]
+    .concat();
+    if let Some(delegate) = delegate {
+        fields.extend(tlv(0xA0, &tlv(0x30, delegate)));
+    }
+    let response_bytes: Vec<u8> = tlv(
+        0x30,
+        &[
+            tlv(0x06, OCSP_BASIC.as_bytes()),
+            tlv(0x04, &tlv(0x30, &fields)),
+        ]
+        .concat(),
+    );
+    let successful: Vec<u8> = tlv(0x0A, &[0x00]);
+    tlv(0x30, &[successful, tlv(0xA0, &response_bytes)].concat())
 }
 
 /// The DER BasicOCSPResponse inside a successful, basic `OCSPResponse`.
@@ -188,7 +229,7 @@ fn basic_response_bytes(response: &[u8]) -> Result<&[u8], String> {
     };
     let (_, response_type): (&[u8], Oid<'_>) = Oid::from_der(response_type)
         .map_err(|err| format!("the responseType is not an OID: {err}"))?;
-    if response_type.to_id_string() != OCSP_BASIC_OID {
+    if response_type != OCSP_BASIC {
         return Err(format!(
             "the responseType is {}, not id-pkix-ocsp-basic",
             response_type.to_id_string()
@@ -202,8 +243,13 @@ struct BasicResponse<'a> {
     /// The raw `tbsResponseData`, header included: what is signed.
     tbs_response_data: &'a [u8],
     signature_algorithm: AlgorithmIdentifier<'a>,
+    /// The raw `signatureAlgorithm`, as received.
+    signature_algorithm_der: &'a [u8],
     signature: BitString<'a>,
-    certs: Vec<X509Certificate<'a>>,
+    /// The raw `signature`, as received.
+    signature_der: &'a [u8],
+    /// Each certificate of `certs`, raw and parsed.
+    certs: Vec<(&'a [u8], X509Certificate<'a>)>,
     responder_id: ResponderId<'a>,
     /// The raw SingleResponses, parsed one at a time while looking for
     /// the leaf's.
@@ -265,17 +311,19 @@ impl<'a> BasicResponse<'a> {
     fn parse(der: &'a [u8]) -> Result<Self, String> {
         let fields: Vec<&[u8]> = constructed_children(der, Class::Universal, Tag::Sequence)
             .map_err(|reason| format!("the BasicOCSPResponse is malformed: {reason}"))?;
-        let (tbs_response_data, signature_algorithm, signature, certs) = match fields.as_slice() {
+        let (tbs_response_data, signature_algorithm_der, signature_der, certs) = match fields
+            .as_slice()
+        {
             [tbs, algorithm, signature] => (*tbs, *algorithm, *signature, None),
             [tbs, algorithm, signature, certs] => (*tbs, *algorithm, *signature, Some(*certs)),
             _ => return Err("the BasicOCSPResponse does not have three or four fields".to_owned()),
         };
         let (_, signature_algorithm): (&[u8], AlgorithmIdentifier<'_>) =
-            AlgorithmIdentifier::from_der(signature_algorithm)
+            AlgorithmIdentifier::from_der(signature_algorithm_der)
                 .map_err(|err| format!("the signatureAlgorithm is malformed: {err}"))?;
-        let (_, signature): (&[u8], BitString<'_>) = BitString::from_der(signature)
+        let (_, signature): (&[u8], BitString<'_>) = BitString::from_der(signature_der)
             .map_err(|err| format!("the signature is not a BIT STRING: {err}"))?;
-        let certs: Vec<X509Certificate<'_>> = match certs {
+        let certs: Vec<(&[u8], X509Certificate<'_>)> = match certs {
             Some(certs) => parse_certs(certs)?,
             None => Vec::new(),
         };
@@ -283,7 +331,9 @@ impl<'a> BasicResponse<'a> {
         Ok(Self {
             tbs_response_data,
             signature_algorithm,
+            signature_algorithm_der,
             signature,
+            signature_der,
             certs,
             responder_id,
             responses,
@@ -303,8 +353,8 @@ impl<'a> BasicResponse<'a> {
 }
 
 /// The certificates of the `certs [0] EXPLICIT SEQUENCE OF Certificate`
-/// field.
-fn parse_certs(field: &[u8]) -> Result<Vec<X509Certificate<'_>>, String> {
+/// field, each raw and parsed.
+fn parse_certs(field: &[u8]) -> Result<Vec<(&[u8], X509Certificate<'_>)>, String> {
     let explicit: Vec<&[u8]> = constructed_children(field, Class::ContextSpecific, Tag(0))
         .map_err(|reason| format!("the certs field is malformed: {reason}"))?;
     let [certs] = explicit.as_slice() else {
@@ -322,7 +372,7 @@ fn parse_certs(field: &[u8]) -> Result<Vec<X509Certificate<'_>>, String> {
         .into_iter()
         .map(|der: &[u8]| {
             x509_parser::parse_x509_certificate(der)
-                .map(|(_, cert)| cert)
+                .map(|(_, cert)| (der, cert))
                 .map_err(|err| format!("a certificate in the response does not parse: {err}"))
         })
         .collect()
@@ -361,23 +411,28 @@ fn responder_and_responses_of(
 }
 
 /// The response must be signed by the issuer itself, or by a responder
-/// the issuer delegated to (RFC 6960 4.2.2.2).
-fn check_signer(
-    basic: &BasicResponse<'_>,
+/// the issuer delegated to (RFC 6960 4.2.2.2). The delegated responder's
+/// certificate, raw, when one signed; `None` when the issuer did.
+fn check_signer<'a>(
+    basic: &BasicResponse<'a>,
     issuer: &X509Certificate<'_>,
     now: SystemTime,
-) -> Result<(), String> {
+) -> Result<Option<&'a [u8]>, String> {
     let signs = |signer: &X509Certificate<'_>| -> bool {
         basic.responder_id.names(signer) && basic.signed_by(signer.public_key())
     };
     if signs(issuer) {
-        return Ok(());
+        return Ok(None);
     }
-    let by_delegate: bool = basic.certs.iter().any(|responder: &X509Certificate<'_>| {
-        is_delegated_responder(responder, issuer, now) && signs(responder)
-    });
-    if by_delegate {
-        Ok(())
+    let delegate: Option<&'a [u8]> = basic
+        .certs
+        .iter()
+        .find(|(_, responder): &&(&[u8], X509Certificate<'_>)| {
+            is_delegated_responder(responder, issuer, now) && signs(responder)
+        })
+        .map(|(der, _)| *der);
+    if delegate.is_some() {
+        Ok(delegate)
     } else {
         Err(
             "the response is signed neither by the issuer nor by a responder it delegated, \
@@ -842,6 +897,10 @@ pub(crate) mod tests {
         }
 
         fn verify(&self, response: &[u8]) -> Result<VerifiedResponse, String> {
+            self.staple(response).map(|staple: Staple| staple.verified)
+        }
+
+        fn staple(&self, response: &[u8]) -> Result<Staple, String> {
             verify_response(response, &self.leaf, &self.ca.der, now())
         }
 
@@ -858,9 +917,9 @@ pub(crate) mod tests {
     }
 
     #[track_caller]
-    fn refused(result: Result<VerifiedResponse, String>, reason: &str) {
+    fn refused<T: std::fmt::Debug>(result: Result<T, String>, reason: &str) {
         match result {
-            Ok(verified) => panic!("accepted {verified:?}, expected a refusal for {reason:?}"),
+            Ok(accepted) => panic!("accepted {accepted:?}, expected a refusal for {reason:?}"),
             Err(err) => assert!(err.contains(reason), "refused for {err:?}, not {reason:?}"),
         }
     }
@@ -1296,6 +1355,67 @@ pub(crate) mod tests {
             assert!(fixture.verify(&garbage).is_err());
             assert!(fixture.verify(&garbage[1..]).is_err());
         }
+    }
+
+    /// The certificates in the `certs` field of the BasicOCSPResponse of
+    /// `response`, `None` when it has no such field.
+    fn certs_field(response: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let basic: &[u8] = basic_response_bytes(response).expect("a basic response");
+        let fields: Vec<&[u8]> =
+            constructed_children(basic, Class::Universal, Tag::Sequence).expect("a SEQUENCE");
+        let certs: &[u8] = fields.get(3)?;
+        let [certs] = constructed_children(certs, Class::ContextSpecific, Tag(0))
+            .expect("an explicit [0]")[..]
+        else {
+            panic!("certs holds one SEQUENCE OF Certificate");
+        };
+        Some(
+            constructed_children(certs, Class::Universal, Tag::Sequence)
+                .expect("a SEQUENCE OF")
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect(),
+        )
+    }
+
+    // The signature covers tbsResponseData only: certificates added to
+    // `certs`, by the responder or on the path to it, are not stapled.
+    #[test]
+    fn a_response_the_issuer_signed_is_stapled_without_its_certs() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (_, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        let unrelated: Vec<u8> = fixture.ca.leaf();
+        let received: Vec<u8> = fixture.signed_with(&fixture.ca.key, &[&responder, &unrelated]);
+        assert_eq!(certs_field(&received).map(|certs| certs.len()), Some(2));
+
+        let staple: Staple = fixture.staple(&received).expect("verified");
+        assert_eq!(certs_field(&staple.der), None);
+        assert_eq!(
+            fixture.staple(&staple.der),
+            Ok(staple.clone()),
+            "the rebuilt response verifies, to itself"
+        );
+    }
+
+    #[test]
+    fn a_response_a_delegate_signed_is_stapled_with_that_delegate_alone() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let (responder_key, responder) = fixture
+            .ca
+            .responder(vec![ExtendedKeyUsagePurpose::OcspSigning]);
+        let unrelated: Vec<u8> = fixture.ca.leaf();
+        let received: Vec<u8> = fixture.signed_with(&responder_key, &[&unrelated, &responder]);
+
+        let staple: Staple = fixture.staple(&received).expect("verified");
+        assert_eq!(certs_field(&staple.der), Some(vec![responder.clone()]));
+        assert_eq!(
+            fixture
+                .staple(&staple.der)
+                .map(|again: Staple| again.verified),
+            Ok(staple.verified)
+        );
     }
 
     #[test]
