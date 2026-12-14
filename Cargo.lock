@@ -3408,6 +3408,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "tokio",
  "tokio-rustls",
  "webpki-roots",
  "x509-parser",

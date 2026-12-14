@@ -15,6 +15,8 @@ Author: Rwx-G
 
 ### Fixed
 
+- **OCSP stapling works for a certificate whose bundle stops before its issuer**, such as one from an AD CS root that signs server certificates directly, whose chain is rightly served without the root. Such a certificate was never stapled, and each worker logged `no issuer certificate in chain` for it at every six-hour refresh and every reload. The issuer is now whichever certificate of the bundle signed the leaf, wherever it sits, or else the certificate at the leaf's AIA caIssuers URL (`http` or `https`, no redirect followed, 64 KiB at most), used only once the leaf's signature verifies under it and kept per URL so a refresh does not download it again. An OCSP fetch that keeps failing now logs a warning the first time for a certificate and the repeats at debug level, until a fetch succeeds.
+
 ### Removed
 
 ### Security

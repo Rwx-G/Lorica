@@ -60,7 +60,11 @@ tokio-rustls = { version = "0.26.0", default-features = false, features = ["aws_
 # `parse_x509_certificate`, `extensions::{ParsedExtension::Authority
 # InfoAccess, GeneralName::URI}`, `oid_registry::OID_PKIX_ACCESS_
 # DESCRIPTOR_OCSP`) is stable across 0.16 -> 0.17 -> 0.18.
-x509-parser = "0.18"
+# `verify-aws` checks that the certificate OCSP names as the issuer
+# signed the leaf (`ocsp::signed_leaf`), on the `aws-lc-rs` above
+# (`verify` would bring `ring` back). `lorica-adcs` already turns it on,
+# so the binary compiles nothing more.
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 reqwest = { workspace = true }
 
 [features]
@@ -73,3 +77,7 @@ blocking = ["reqwest/blocking"]
 # Certificates for the in-memory handshakes of the `http_client` tests,
 # at the version `lorica-api` uses.
 rcgen = { workspace = true }
+# A local HTTP server standing in for a caIssuers URL and an OCSP
+# responder in the `ocsp` tests. Already a dependency of this crate
+# through `tokio-rustls`; the dev entry adds the runtime and the socket.
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
