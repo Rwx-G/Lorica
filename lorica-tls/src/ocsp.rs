@@ -21,6 +21,7 @@ use log::{debug, warn};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
 
+use crate::cert_resolver::LeafFingerprint;
 use crate::der::tlv;
 use crate::ocsp_verify::{verify_response, CertStatus, VerifiedResponse};
 use crate::x509::{certificates_in_pem, first_certificate_in_pem, issuer_among};
@@ -57,9 +58,10 @@ const ISSUER_CACHE_CAPACITY: usize = 256;
 /// How long a downloaded issuer is reused before it is downloaded again.
 const ISSUER_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a caIssuers URL that failed, or that served no issuer of the
-/// certificate, is left alone: a reload nudges the refresh loop, and an
-/// unreachable URL must not be tried at every one.
+/// How long a caIssuers URL that failed is left alone, and one that
+/// served no issuer of a certificate is left alone for that certificate:
+/// a reload nudges the refresh loop, and a URL that cannot help must not
+/// be downloaded at every one.
 const ISSUER_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long a failure that keeps repeating unchanged stays at debug level
@@ -70,19 +72,68 @@ const FAILURE_REWARN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// forgotten.
 const FAILURE_FORGET_AFTER: Duration = Duration::from_secs(48 * 60 * 60);
 
-/// What a caIssuers URL gave last time.
+/// What a caIssuers URL gave, each part with when it was learned.
+#[derive(Default)]
 struct CachedIssuer {
-    /// The certificate it served that issued a leaf, if any.
-    der: Option<Vec<u8>>,
-    /// Why it gave none, when it gave none.
-    failure: Option<String>,
-    at: Instant,
+    /// The last certificate it served that issued a leaf.
+    issuer: Option<(Vec<u8>, Instant)>,
+    /// The last time it served nothing usable (no answer, an error
+    /// status, no certificate), and why: no leaf gets anything from it.
+    unreachable: Option<(String, Instant)>,
+    /// The leaves it served certificates to, none of which issued them.
+    /// By leaf, not by URL: after a CA renews its key under the same
+    /// URL, the URL serves the new certificate, which issues the new
+    /// leaves and not those of the previous key, and each kind must be
+    /// answered without the other being downloaded again.
+    not_issuer_of: HashMap<LeafFingerprint, Instant>,
 }
 
-/// Issuer certificates downloaded from caIssuers URLs, and the URLs that
-/// failed, by URL. A certificate whose chain stops before its issuer
-/// would otherwise download it at every refresh. A cached issuer is used
-/// for a leaf only when it issued that leaf.
+impl CachedIssuer {
+    /// Forget each part past its time: an issuer after
+    /// [`ISSUER_CACHE_TTL`], a failure after [`ISSUER_RETRY_AFTER`].
+    fn forget_stale(&mut self, now: Instant) {
+        let fresh = |at: &Instant, ttl: Duration| now.saturating_duration_since(*at) < ttl;
+        self.issuer = self
+            .issuer
+            .take()
+            .filter(|(_, at)| fresh(at, ISSUER_CACHE_TTL));
+        self.unreachable = self
+            .unreachable
+            .take()
+            .filter(|(_, at)| fresh(at, ISSUER_RETRY_AFTER));
+        self.not_issuer_of
+            .retain(|_, at: &mut Instant| fresh(at, ISSUER_RETRY_AFTER));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.issuer.is_none() && self.unreachable.is_none() && self.not_issuer_of.is_empty()
+    }
+
+    /// When anything was last learned of the URL.
+    fn last_learned(&self) -> Option<Instant> {
+        self.issuer
+            .iter()
+            .map(|(_, at)| *at)
+            .chain(self.unreachable.iter().map(|(_, at)| *at))
+            .chain(self.not_issuer_of.values().copied())
+            .max()
+    }
+}
+
+/// What one download of a caIssuers URL gave the leaf asking.
+enum Downloaded {
+    /// The certificate that issued the leaf.
+    Issuer(Vec<u8>),
+    /// Certificates, none of which issued this leaf.
+    NotTheIssuerOf(LeafFingerprint),
+    /// Nothing usable, and why.
+    Unreachable(String),
+}
+
+/// Issuer certificates downloaded from caIssuers URLs, and what the URLs
+/// failed to give, by URL. A certificate whose chain stops before its
+/// issuer would otherwise download it at every refresh. A cached issuer
+/// is used for a leaf only when it issued that leaf.
 static ISSUER_CACHE: LazyLock<Mutex<HashMap<String, CachedIssuer>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -420,58 +471,81 @@ fn lookup_in(
     let Some(entry) = cache.get(url) else {
         return CacheLookup::Miss;
     };
-    let age: Duration = now.saturating_duration_since(entry.at);
-    match &entry.der {
-        Some(der) if age < ISSUER_CACHE_TTL && signed_leaf(leaf_der, der) => {
-            CacheLookup::Issuer(der.clone())
-        }
-        // An issuer of another leaf, or one past its time: a CA that
-        // renewed its key under the same URL is downloaded at once.
-        Some(_) => CacheLookup::Miss,
-        None if age < ISSUER_RETRY_AFTER => CacheLookup::HeldOff(
-            entry
-                .failure
-                .clone()
-                .unwrap_or_else(|| NOT_THE_ISSUER.to_string()),
-        ),
-        None => CacheLookup::Miss,
+    let younger_than = |at: &Instant, limit: Duration| now.saturating_duration_since(*at) < limit;
+    // An issuer of another leaf, or one past its time, is not used: a CA
+    // that renewed its key under the same URL is downloaded at once for
+    // the leaves of the new key.
+    if let Some((der, _)) = entry
+        .issuer
+        .as_ref()
+        .filter(|(der, at)| younger_than(at, ISSUER_CACHE_TTL) && signed_leaf(leaf_der, der))
+    {
+        return CacheLookup::Issuer(der.clone());
     }
+    if let Some((reason, _)) = entry
+        .unreachable
+        .as_ref()
+        .filter(|(_, at)| younger_than(at, ISSUER_RETRY_AFTER))
+    {
+        return CacheLookup::HeldOff(reason.clone());
+    }
+    let refused_recently: bool = entry
+        .not_issuer_of
+        .get(&LeafFingerprint::of_der(leaf_der))
+        .is_some_and(|at: &Instant| younger_than(at, ISSUER_RETRY_AFTER));
+    if refused_recently {
+        return CacheLookup::HeldOff(NOT_THE_ISSUER.to_string());
+    }
+    CacheLookup::Miss
 }
 
 const NOT_THE_ISSUER: &str = "no certificate it served issued this one";
 
-fn cache_store(url: &str, entry: CachedIssuer) {
-    store_in(
+fn cache_record(url: &str, downloaded: Downloaded, now: Instant) {
+    record_in(
         &mut ISSUER_CACHE.lock().unwrap_or_else(PoisonError::into_inner),
         url,
-        entry,
+        downloaded,
+        now,
     );
 }
 
-/// Records what `url` gave, dropping what is past [`ISSUER_CACHE_TTL`]
-/// and, at [`ISSUER_CACHE_CAPACITY`], the oldest entry. A failure does
-/// not replace an issuer still fresh: two certificates under different
-/// CAs listing one URL would otherwise take turns erasing each other's.
-fn store_in(cache: &mut HashMap<String, CachedIssuer>, url: &str, entry: CachedIssuer) {
-    let now: Instant = entry.at;
+/// Records what `url` gave at `now`, after forgetting what is past its
+/// time and, at [`ISSUER_CACHE_CAPACITY`] URLs, the URL learned of
+/// longest ago. A failure does not replace an issuer still fresh: two
+/// certificates under different CAs listing one URL would otherwise take
+/// turns erasing each other's.
+fn record_in(
+    cache: &mut HashMap<String, CachedIssuer>,
+    url: &str,
+    downloaded: Downloaded,
+    now: Instant,
+) {
     cache.retain(|_, kept: &mut CachedIssuer| {
-        now.saturating_duration_since(kept.at) < ISSUER_CACHE_TTL
+        kept.forget_stale(now);
+        !kept.is_empty()
     });
-    if entry.der.is_none() {
-        if let Some(CachedIssuer { der: Some(_), .. }) = cache.get(url) {
-            return;
-        }
-    }
     if !cache.contains_key(url) && cache.len() >= ISSUER_CACHE_CAPACITY {
         let oldest: Option<String> = cache
             .iter()
-            .min_by_key(|(_, kept)| kept.at)
+            .min_by_key(|(_, kept)| kept.last_learned())
             .map(|(key, _)| key.clone());
         if let Some(oldest) = oldest {
             cache.remove(&oldest);
         }
     }
-    cache.insert(url.to_owned(), entry);
+    let entry: &mut CachedIssuer = cache.entry(url.to_owned()).or_default();
+    match downloaded {
+        Downloaded::Issuer(der) => {
+            entry.issuer = Some((der, now));
+            entry.unreachable = None;
+        }
+        Downloaded::NotTheIssuerOf(leaf) => {
+            entry.not_issuer_of.insert(leaf, now);
+            entry.unreachable = None;
+        }
+        Downloaded::Unreachable(reason) => entry.unreachable = Some((reason, now)),
+    }
 }
 
 /// The issuer of `leaf_der` from its caIssuers URLs ([`ca_issuers_urls`]):
@@ -501,40 +575,31 @@ async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     for url in to_download {
-        let outcome: Result<Vec<u8>, String> =
-            download_certificates(url)
-                .await
-                .and_then(|certificates: Vec<Vec<u8>>| {
-                    certificates
-                        .into_iter()
-                        .find(|der: &Vec<u8>| signed_leaf(leaf_der, der))
-                        .ok_or_else(|| NOT_THE_ISSUER.to_string())
-                });
-        let now: Instant = Instant::now();
-        match outcome {
-            Ok(der) => {
-                debug!("OCSP: issuer certificate downloaded from caIssuers {url:?}");
-                cache_store(
-                    url,
-                    CachedIssuer {
-                        der: Some(der.clone()),
-                        failure: None,
-                        at: now,
-                    },
-                );
-                return Ok(der);
+        let downloaded: Downloaded = match download_certificates(url).await {
+            Ok(certificates) => match certificates
+                .into_iter()
+                .find(|der: &Vec<u8>| signed_leaf(leaf_der, der))
+            {
+                Some(der) => Downloaded::Issuer(der),
+                None => Downloaded::NotTheIssuerOf(LeafFingerprint::of_der(leaf_der)),
+            },
+            Err(reason) => Downloaded::Unreachable(reason),
+        };
+        let found: Option<Vec<u8>> = match &downloaded {
+            Downloaded::Issuer(der) => Some(der.clone()),
+            Downloaded::NotTheIssuerOf(_) => {
+                failures.push(format!("{url:?}: {NOT_THE_ISSUER}"));
+                None
             }
-            Err(e) => {
-                failures.push(format!("{url:?}: {e}"));
-                cache_store(
-                    url,
-                    CachedIssuer {
-                        der: None,
-                        failure: Some(e),
-                        at: now,
-                    },
-                );
+            Downloaded::Unreachable(reason) => {
+                failures.push(format!("{url:?}: {reason}"));
+                None
             }
+        };
+        cache_record(url, downloaded, Instant::now());
+        if let Some(der) = found {
+            debug!("OCSP: issuer certificate downloaded from caIssuers {url:?}");
+            return Ok(der);
         }
     }
     Err(format!("none from caIssuers ({})", failures.join("; ")))
@@ -937,14 +1002,6 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
-    fn cached(der: Option<&[u8]>, failure: Option<&str>, at: Instant) -> CachedIssuer {
-        CachedIssuer {
-            der: der.map(<[u8]>::to_vec),
-            failure: failure.map(str::to_owned),
-            at,
-        }
-    }
-
     #[test]
     fn the_issuer_cache_holds_off_failures_and_serves_only_a_signer() {
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
@@ -953,7 +1010,12 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let start: Instant = Instant::now();
         let mut cache: HashMap<String, CachedIssuer> = HashMap::new();
 
-        store_in(&mut cache, "u", cached(None, Some("returned 404"), start));
+        record_in(
+            &mut cache,
+            "u",
+            Downloaded::Unreachable("returned 404".to_string()),
+            start,
+        );
         assert_eq!(
             lookup_in(&cache, "u", leaf.der(), start + Duration::from_secs(60)),
             CacheLookup::HeldOff("returned 404".to_string())
@@ -963,7 +1025,12 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             CacheLookup::Miss
         );
 
-        store_in(&mut cache, "u", cached(Some(root.der()), None, start));
+        record_in(
+            &mut cache,
+            "u",
+            Downloaded::Issuer(root.der().to_vec()),
+            start,
+        );
         assert_eq!(
             lookup_in(&cache, "u", leaf.der(), start),
             CacheLookup::Issuer(root.der().to_vec())
@@ -973,14 +1040,24 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             CacheLookup::Miss,
             "an issuer is downloaded again once its cache time is up"
         );
-        store_in(&mut cache, "u", cached(None, Some("timed out"), start));
+        record_in(
+            &mut cache,
+            "u",
+            Downloaded::Unreachable("timed out".to_string()),
+            start,
+        );
         assert_eq!(
             lookup_in(&cache, "u", leaf.der(), start),
             CacheLookup::Issuer(root.der().to_vec()),
             "a failure does not erase a fresh issuer"
         );
 
-        store_in(&mut cache, "v", cached(Some(other.der()), None, start));
+        record_in(
+            &mut cache,
+            "v",
+            Downloaded::Issuer(other.der().to_vec()),
+            start,
+        );
         assert_eq!(
             lookup_in(&cache, "v", leaf.der(), start),
             CacheLookup::Miss,
@@ -988,31 +1065,78 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
+    // A CA renewed its key under the same URL, which now serves the new
+    // certificate: a leaf of the previous key that finds no issuer there
+    // is held off, by leaf, and the leaves of the new key keep the
+    // cached issuer.
+    #[test]
+    fn a_leaf_the_cached_issuer_did_not_sign_is_held_off_alone() {
+        let renewed: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let previous: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root");
+        let new_leaf: rcgen::Certificate = leaf_signed_by(&renewed, Vec::new());
+        let old_leaf: rcgen::Certificate = leaf_signed_by(&previous, Vec::new());
+        let other_old_leaf: rcgen::Certificate = leaf_signed_by(&previous, Vec::new());
+        let start: Instant = Instant::now();
+        let mut cache: HashMap<String, CachedIssuer> = HashMap::new();
+        record_in(
+            &mut cache,
+            "u",
+            Downloaded::Issuer(renewed.der().to_vec()),
+            start,
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", old_leaf.der(), start),
+            CacheLookup::Miss
+        );
+
+        record_in(
+            &mut cache,
+            "u",
+            Downloaded::NotTheIssuerOf(LeafFingerprint::of_der(old_leaf.der())),
+            start,
+        );
+        let later: Instant = start + Duration::from_secs(60);
+        assert_eq!(
+            lookup_in(&cache, "u", old_leaf.der(), later),
+            CacheLookup::HeldOff(NOT_THE_ISSUER.to_string())
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", new_leaf.der(), later),
+            CacheLookup::Issuer(renewed.der().to_vec())
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", other_old_leaf.der(), later),
+            CacheLookup::Miss,
+            "another leaf is not held off for this one"
+        );
+        assert_eq!(
+            lookup_in(&cache, "u", old_leaf.der(), start + ISSUER_RETRY_AFTER),
+            CacheLookup::Miss
+        );
+    }
+
     #[test]
     fn the_issuer_cache_is_bounded_and_forgets_old_entries() {
         let start: Instant = Instant::now();
         let mut cache: HashMap<String, CachedIssuer> = HashMap::new();
+        let failed = || Downloaded::Unreachable("x".to_string());
         for index in 0..ISSUER_CACHE_CAPACITY {
             let at: Instant = start + Duration::from_secs(index as u64);
-            store_in(
-                &mut cache,
-                &format!("u{index}"),
-                cached(None, Some("x"), at),
-            );
+            record_in(&mut cache, &format!("u{index}"), failed(), at);
         }
         assert_eq!(cache.len(), ISSUER_CACHE_CAPACITY);
         let next: Instant = start + Duration::from_secs(ISSUER_CACHE_CAPACITY as u64);
-        store_in(&mut cache, "newest", cached(None, Some("x"), next));
+        record_in(&mut cache, "newest", failed(), next);
         assert_eq!(cache.len(), ISSUER_CACHE_CAPACITY);
         assert!(!cache.contains_key("u0"), "the oldest entry went");
         assert!(cache.contains_key("newest"));
 
-        store_in(
-            &mut cache,
-            "later",
-            cached(None, Some("x"), next + ISSUER_CACHE_TTL),
+        record_in(&mut cache, "later", failed(), next + ISSUER_RETRY_AFTER);
+        assert_eq!(
+            cache.len(),
+            1,
+            "entries with nothing left inside its time are dropped"
         );
-        assert_eq!(cache.len(), 1, "entries past the cache time are dropped");
     }
 
     #[test]
@@ -1300,9 +1424,10 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let previous: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let server: Responder = responder(root.der().to_vec()).await;
         let ca_issuers: String = format!("{}/issuer.crt", server.base);
-        cache_store(
+        cache_record(
             &ca_issuers,
-            cached(Some(previous.der()), None, Instant::now()),
+            Downloaded::Issuer(previous.der().to_vec()),
+            Instant::now(),
         );
         let ocsp_url: String = format!("{}/ocsp", server.base);
         let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[&ca_issuers])]);
