@@ -35,6 +35,11 @@ path = "fuzz_targets/fuzz_ocsp_response.rs"
 doc = false
 
 [[bin]]
+name = "fuzz_ocsp_verify"
+path = "fuzz_targets/fuzz_ocsp_verify.rs"
+doc = false
+
+[[bin]]
 name = "fuzz_proxy_protocol"
 path = "fuzz_targets/fuzz_proxy_protocol.rs"
 doc = false
