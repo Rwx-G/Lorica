@@ -809,41 +809,57 @@ pub(crate) async fn next_config_change(
 /// The cert resolver reloads cert bodies only (OCSP fetching was lifted
 /// off the reload critical path, so a slow responder no longer delays a
 /// freshly installed cert from being served). This loop attaches the
-/// staples out-of-band: every 6 hours - or immediately when
-/// [`crate::reload::ocsp_refresh_notify`] fires right after a cert
-/// install / rotation - it re-reads the route-referenced certs from the
-/// store, fetches a fresh staple per cert over the shared
-/// `lorica_tls::ocsp` HTTP client, and arc-swaps them into the resolver
+/// staples out-of-band: it re-reads the route-referenced certs from the
+/// store, fetches and verifies a fresh staple per cert over the shared
+/// `lorica_tls::ocsp` HTTP client, giving it the issuer stored with the
+/// certificate when there is one, and arc-swaps them into the resolver
 /// via [`lorica_tls::cert_resolver::CertResolver::refresh_staples`].
 ///
-/// The `min(nextUpdate - now, 6h)` cadence from the story AC collapses
-/// to a flat 6 h for every real-world CA (public OCSP `nextUpdate` is
-/// days out, so the `6h` cap always wins); the notify path covers the
-/// "staple a freshly installed cert within seconds" requirement. Must be
+/// It runs at start, when [`crate::reload::ocsp_refresh_notify`] fires
+/// right after a cert install or rotation, every 6 hours, and earlier
+/// when a staple it serves is halfway through its validity, or expires
+/// while its responder keeps failing ([`lorica_tls::ocsp::next_wake`]),
+/// but never more than once a minute on its own. A staple that expired
+/// with no fresh one to replace it is withdrawn: a strict client refuses
+/// an expired staple, where it soft-fails on a missing one. Must be
 /// called from within a tokio runtime context; the `JoinHandle` is
 /// detached (the loop lives for the whole process, like the resolver).
 pub(crate) fn spawn_ocsp_refresh_loop(
     cert_resolver: Arc<lorica_tls::cert_resolver::CertResolver>,
     config_store: Arc<Mutex<ConfigStore>>,
 ) {
+    use lorica_tls::cert_resolver::StapleUpdate;
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Instant, SystemTime};
+
     const OCSP_REFRESH_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+    const MIN_WAKE_INTERVAL: Duration = Duration::from_secs(60);
 
     tokio::spawn(async move {
         // Per-domain instant of the last successful staple, feeding the
         // `cert_resolver_pending_ocsp_seconds` gauge.
-        let mut last_ok: std::collections::HashMap<String, std::time::Instant> =
-            std::collections::HashMap::new();
-        let mut interval = tokio::time::interval(OCSP_REFRESH_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_ok: HashMap<String, Instant> = HashMap::new();
+        // The `(refresh_at, expires_at)` of the staple each certificate
+        // was last given.
+        let mut served: HashMap<LeafFingerprint, (SystemTime, SystemTime)> = HashMap::new();
+        let mut first_pass: bool = true;
 
         loop {
-            // First `tick()` fires immediately, so boot certs get stapled
-            // right away; thereafter the timer or a post-reload notify
-            // wakes the loop, whichever comes first.
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = lorica::reload::ocsp_refresh_notify().notified() => {}
+            if !first_pass {
+                let wait: Duration =
+                    lorica_tls::ocsp::next_wake(served.values().copied(), SystemTime::now())
+                        .map(|at: SystemTime| {
+                            at.duration_since(SystemTime::now())
+                                .unwrap_or_default()
+                                .clamp(MIN_WAKE_INTERVAL, OCSP_REFRESH_INTERVAL)
+                        })
+                        .unwrap_or(OCSP_REFRESH_INTERVAL);
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = lorica::reload::ocsp_refresh_notify().notified() => {}
+                }
             }
+            first_pass = false;
 
             // Snapshot the route-referenced certs under the store lock,
             // then drop it before any network I/O.
@@ -856,7 +872,7 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                         continue;
                     }
                 };
-                let active_ids: std::collections::HashSet<String> = match s.list_routes() {
+                let active_ids: HashSet<String> = match s.list_routes() {
                     Ok(routes) => routes
                         .iter()
                         .filter_map(|r| r.certificate_id.clone())
@@ -872,36 +888,45 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                     .collect::<Vec<_>>()
             };
 
+            let leaves: Vec<Option<LeafFingerprint>> = active_certs
+                .iter()
+                .map(|c| LeafFingerprint::of_pem(&c.cert_pem))
+                .collect();
+            let active_leaves: HashSet<LeafFingerprint> =
+                leaves.iter().flatten().copied().collect();
+            served.retain(|leaf: &LeafFingerprint, _| active_leaves.contains(leaf));
+
             if active_certs.is_empty() {
                 continue;
             }
 
-            let fetches = active_certs
-                .iter()
-                .map(|c| lorica_tls::ocsp::try_fetch_ocsp(&c.cert_pem));
+            let fetches = active_certs.iter().map(|c| {
+                lorica_tls::ocsp::try_fetch_ocsp(&c.cert_pem, c.issuer_cert_pem.as_deref())
+            });
             let responses = futures_util::future::join_all(fetches).await;
 
-            let now = std::time::Instant::now();
+            let now = Instant::now();
+            let wall_now: SystemTime = SystemTime::now();
             // By certificate, not by name: two certificates sharing a
             // name must each keep their own response.
-            let mut staples: std::collections::HashMap<LeafFingerprint, Vec<u8>> =
-                std::collections::HashMap::new();
+            let mut staples: HashMap<LeafFingerprint, StapleUpdate> = HashMap::new();
             let mut ok: u64 = 0;
             let mut fail: u64 = 0;
 
-            for (c, resp) in active_certs.iter().zip(responses) {
+            for ((c, leaf), resp) in active_certs.iter().zip(&leaves).zip(responses) {
                 let domains: Vec<String> = std::iter::once(c.domain.to_lowercase())
                     .chain(c.san_domains.iter().map(|s| s.to_lowercase()))
                     .collect();
                 match resp {
-                    Some(bytes) => {
+                    Some(staple) => {
                         ok += 1;
                         for d in domains {
                             lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(&d, 0.0);
                             last_ok.insert(d, now);
                         }
-                        if let Some(leaf) = LeafFingerprint::of_pem(&c.cert_pem) {
-                            staples.insert(leaf, bytes);
+                        if let Some(leaf) = leaf {
+                            served.insert(*leaf, (staple.refresh_at(), staple.expires_at()));
+                            staples.insert(*leaf, StapleUpdate::Staple(staple.der));
                         }
                     }
                     None => {
@@ -915,6 +940,15 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                                 lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(d, age);
                             }
                         }
+                        let expired: bool = leaf.is_some_and(|leaf: LeafFingerprint| {
+                            served
+                                .get(&leaf)
+                                .is_some_and(|(_, expires_at)| *expires_at <= wall_now)
+                        });
+                        if let (true, Some(leaf)) = (expired, leaf) {
+                            served.remove(leaf);
+                            staples.insert(*leaf, StapleUpdate::Withdraw);
+                        }
                     }
                 }
             }
@@ -923,11 +957,18 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                 let stats = cert_resolver.refresh_staples(&staples);
                 info!(
                     refreshed = stats.refreshed,
+                    withdrawn = stats.withdrawn,
                     unchanged = stats.unchanged,
                     ok,
                     fail,
                     "OCSP staples refreshed"
                 );
+                if stats.withdrawn > 0 {
+                    warn!(
+                        withdrawn = stats.withdrawn,
+                        "OCSP: expired staples withdrawn, their responders gave no fresh one"
+                    );
+                }
             }
             lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
             lorica_api::metrics::inc_ocsp_refresh_by("fail", fail);

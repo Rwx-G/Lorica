@@ -572,7 +572,7 @@ fn constructed_children(der: &[u8], class: Class, tag: Tag) -> Result<Vec<&[u8]>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use rcgen::{
@@ -782,6 +782,29 @@ mod tests {
     ) -> Vec<u8> {
         let tbs: Vec<u8> = tbs_response_data(singles, responder_id);
         ocsp_response_of_type(&BASIC_OID, &basic_signed_over(&tbs, &tbs, signer, certs))
+    }
+
+    /// The response an issuer's own responder gives for `leaf_der` at
+    /// `at`, good or revoked, current from an hour before `at` to a day
+    /// after: for the `ocsp` tests, which fetch one over HTTP.
+    pub(crate) fn issuer_signed_response_at(
+        leaf_der: &[u8],
+        issuer_der: &[u8],
+        issuer_key: &KeyPair,
+        at: SystemTime,
+        revoked: bool,
+    ) -> Vec<u8> {
+        let single: Single = Single {
+            this_update: at - HOUR,
+            next_update: Some(at + 24 * HOUR),
+            status: if revoked {
+                tlv(0xA1, &generalized_time(at - 2 * HOUR))
+            } else {
+                GOOD.to_vec()
+            },
+            ..Single::for_leaf(leaf_der, issuer_der, Hash::Sha1)
+        };
+        response(&[single], issuer_key, &[])
     }
 
     fn named(common_name: &str) -> CertificateParams {

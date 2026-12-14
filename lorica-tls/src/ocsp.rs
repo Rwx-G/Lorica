@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use log::{debug, warn};
 use rustls_pki_types::pem::PemObject;
@@ -23,8 +23,16 @@ use rustls_pki_types::CertificateDer;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::oid::Oid;
 
+use crate::ocsp_verify::{verify_response, CertStatus, VerifiedResponse};
+
 /// Per-fetch timeout applied to every OCSP responder request.
 const OCSP_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a staple whose responder gave no nextUpdate is served. RFC
+/// 6960 lets a responder leave it out to say newer information is always
+/// available; a client then judges the staple by its thisUpdate alone,
+/// and a day is what the strictest of them accept.
+const LIFETIME_WITHOUT_NEXT_UPDATE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A CA certificate is a few KiB and an OCSP response a few more; an
 /// answer past this is neither, and is not read to the end.
@@ -171,35 +179,114 @@ fn access_locations<'a>(cert: &'a X509Certificate<'_>, method: &Oid<'_>) -> Vec<
     uris
 }
 
-/// Fetch an OCSP response from the given responder URL for the first
+/// A verified OCSP response for a certificate, ready to staple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staple {
+    /// The DER `OCSPResponse`, as the responder sent it.
+    pub der: Vec<u8>,
+    /// What [`verify_response`] found in it.
+    pub verified: VerifiedResponse,
+}
+
+impl Staple {
+    /// When the staple must no longer be served: its nextUpdate, or
+    /// [`LIFETIME_WITHOUT_NEXT_UPDATE`] after its thisUpdate when the
+    /// responder gave none.
+    pub fn expires_at(&self) -> SystemTime {
+        self.verified.next_update.unwrap_or_else(|| {
+            self.verified
+                .this_update
+                .checked_add(LIFETIME_WITHOUT_NEXT_UPDATE)
+                .unwrap_or(self.verified.this_update)
+        })
+    }
+
+    /// When to fetch a fresher one: halfway through its validity, so a
+    /// responder briefly down has the other half to come back before the
+    /// staple expires.
+    pub fn refresh_at(&self) -> SystemTime {
+        let validity: Duration = self
+            .expires_at()
+            .duration_since(self.verified.this_update)
+            .unwrap_or_default();
+        self.verified
+            .this_update
+            .checked_add(validity / 2)
+            .unwrap_or(self.verified.this_update)
+    }
+}
+
+/// When the refresh loop has something to do for the staples it serves,
+/// given as `(refresh_at, expires_at)`: the earliest refresh still ahead
+/// of `now`, or for a staple whose refresh is behind (its responder
+/// failed), its expiry, when it must be withdrawn. `None` when no staple
+/// needs anything before the loop's own period.
+///
+/// ```
+/// use std::time::{Duration, SystemTime};
+/// use lorica_tls::ocsp::next_wake;
+///
+/// let now: SystemTime = SystemTime::now();
+/// let hour: Duration = Duration::from_secs(3600);
+/// // One staple to refresh in an hour, one whose refresh failed and
+/// // that expires in two.
+/// let wake = next_wake([(now + hour, now + 4 * hour), (now - hour, now + 2 * hour)], now);
+/// assert_eq!(wake, Some(now + hour));
+/// ```
+pub fn next_wake(
+    staples: impl IntoIterator<Item = (SystemTime, SystemTime)>,
+    now: SystemTime,
+) -> Option<SystemTime> {
+    staples
+        .into_iter()
+        .filter_map(|(refresh_at, expires_at): (SystemTime, SystemTime)| {
+            [refresh_at, expires_at]
+                .into_iter()
+                .find(|at: &SystemTime| *at > now)
+        })
+        .min()
+}
+
+/// Fetch and verify an OCSP response from `responder_url` for the first
 /// certificate of `cert_pem`.
 ///
 /// The issuer, whose name and key the request identifies the
-/// certificate by, is the first certificate after the leaf in
-/// `cert_pem` that issued it ([`crate::x509::issued_by`]), or failing
-/// that a certificate from the leaf's AIA caIssuers URLs that issued it
-/// too: the URLs come from the certificate, not from a trusted source.
-/// A chain is rightly served without its root, so a leaf a root signs
-/// directly finds no issuer in its bundle.
+/// certificate by and whose authority the response must carry, is the
+/// first certificate that issued the leaf ([`crate::x509::issued_by`])
+/// among: the rest of `cert_pem`, then `issuer_pem` (the issuer stored
+/// with the certificate, which may hold several certificates), then the
+/// certificates at the leaf's AIA caIssuers URLs, which come from the
+/// certificate, not from a trusted source. A chain is rightly served
+/// without its root, so a leaf a root signs directly finds no issuer in
+/// its bundle.
 ///
-/// Builds a minimal OCSP request containing the certificate serial number,
-/// issuer name hash and issuer key hash, then POSTs it to the responder.
-/// Returns the raw OCSP response bytes on success.
-pub async fn fetch_ocsp_response(cert_pem: &str, responder_url: &str) -> Result<Vec<u8>, String> {
+/// Builds a minimal OCSP request containing the certificate serial
+/// number, issuer name hash and issuer key hash, POSTs it to the
+/// responder, and returns the response once [`verify_response`] accepts
+/// it for the leaf and that issuer.
+pub async fn fetch_ocsp_response(
+    cert_pem: &str,
+    issuer_pem: Option<&str>,
+    responder_url: &str,
+) -> Result<Staple, String> {
     let blocks: Vec<CertificateDer<'static>> = bundle_certificates(cert_pem)?;
-    fetch_for_bundle(&blocks, responder_url).await
+    fetch_for_bundle(&blocks, issuer_pem, responder_url).await
 }
 
 async fn fetch_for_bundle(
     blocks: &[CertificateDer<'static>],
+    issuer_pem: Option<&str>,
     responder_url: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Staple, String> {
     let (leaf_der, rest) = blocks
         .split_first()
         .ok_or_else(|| "no certificate in the PEM bundle".to_string())?;
 
-    let issuer_der: Vec<u8> = match issuer_in_bundle(leaf_der, rest) {
-        Some(der) => der.to_vec(),
+    let issuer_der: Vec<u8> = match issuer_in_bundle(leaf_der, rest)
+        .map(<[u8]>::to_vec)
+        .or_else(|| issuer_pem.and_then(|pem: &str| stored_issuer(leaf_der, pem)))
+    {
+        Some(der) => der,
         None => issuer_from_ca_issuers(leaf_der).await?,
     };
 
@@ -242,7 +329,27 @@ async fn fetch_for_bundle(
 
     let bytes: Vec<u8> = read_capped(resp).await?;
     validate_ocsp_response_bytes(&bytes)?;
-    Ok(bytes)
+    let verified: VerifiedResponse =
+        verify_response(&bytes, leaf_der, &issuer_der, SystemTime::now())
+            .map_err(|reason| format!("OCSP response refused: {reason}"))?;
+    Ok(Staple {
+        der: bytes,
+        verified,
+    })
+}
+
+/// The certificate of `issuer_pem` that issued `leaf_der`. The stored
+/// issuer is not trusted for being stored: it must have signed the leaf,
+/// like any other candidate.
+fn stored_issuer(leaf_der: &[u8], issuer_pem: &str) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = CertificateDer::pem_slice_iter(issuer_pem.as_bytes())
+        .filter_map(Result::ok)
+        .find(|der: &CertificateDer<'static>| signed_leaf(leaf_der, der))
+        .map(|der: CertificateDer<'static>| der.to_vec());
+    if found.is_none() {
+        debug!("OCSP: the issuer stored with the certificate did not issue it");
+    }
+    found
 }
 
 /// The body of `resp`, refused past [`MAX_ANSWER_BYTES`].
@@ -544,12 +651,14 @@ pub fn validate_ocsp_response_bytes(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Fetch OCSP response for a certificate, returning None on any error.
-/// Does not fail - OCSP stapling is best-effort. A failure is a warning
-/// when it is new for the bundle, differs from the bundle's last one, or
-/// has repeated unchanged for [`FAILURE_REWARN_AFTER`], and a debug line
-/// otherwise.
-pub async fn try_fetch_ocsp(cert_pem: &str) -> Option<Vec<u8>> {
+/// Fetch and verify the OCSP response for a certificate, returning None
+/// on any error: OCSP stapling is best-effort, and
+/// [`fetch_ocsp_response`] says where the issuer comes from. A failure
+/// is a warning when it is new for the bundle, differs from the bundle's
+/// last one, or has repeated unchanged for [`FAILURE_REWARN_AFTER`], and
+/// a debug line otherwise. A response saying the certificate is revoked
+/// is returned, to be stapled, and warned about at every fetch.
+pub async fn try_fetch_ocsp(cert_pem: &str, issuer_pem: Option<&str>) -> Option<Staple> {
     let blocks: Vec<CertificateDer<'static>> = match bundle_certificates(cert_pem) {
         Ok(blocks) => blocks,
         Err(e) => {
@@ -561,11 +670,21 @@ pub async fn try_fetch_ocsp(cert_pem: &str) -> Option<Vec<u8>> {
         debug!("OCSP: no staple, the certificate names no OCSP responder");
         return None;
     };
-    match fetch_for_bundle(&blocks, &url).await {
-        Ok(resp) => {
+    match fetch_for_bundle(&blocks, issuer_pem, &url).await {
+        Ok(staple) => {
             forget_failure(cert_pem);
-            log::info!("OCSP response fetched ({} bytes) from {url:?}", resp.len());
-            Some(resp)
+            if staple.verified.status == CertStatus::Revoked {
+                warn!(
+                    "OCSP: the responder at {url:?} says the certificate is revoked; the staple \
+                     tells clients so"
+                );
+            } else {
+                log::info!(
+                    "OCSP response fetched ({} bytes) from {url:?}",
+                    staple.der.len()
+                );
+            }
+            Some(staple)
         }
         Err(e) => {
             if failure_is_news(cert_pem, &e, Instant::now()) {
@@ -803,6 +922,8 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    use crate::ocsp_verify::tests::issuer_signed_response_at;
 
     /// The smallest successful OCSPResponse `validate_ocsp_response_bytes`
     /// accepts.
@@ -1052,13 +1173,14 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     }
 
     /// A local HTTP server: `GET /issuer.crt` answers `issuer_der`,
-    /// `POST /ocsp` keeps the request body and answers
-    /// [`SUCCESSFUL_OCSP_RESPONSE`], anything else a 404. Every request
-    /// line is recorded.
+    /// `POST /ocsp` keeps the request body and answers what
+    /// [`Responder::answer`] last set, [`SUCCESSFUL_OCSP_RESPONSE`] at
+    /// first, anything else a 404. Every request line is recorded.
     struct Responder {
         base: String,
         requests: Arc<Mutex<Vec<String>>>,
         ocsp_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+        ocsp_answer: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Responder {
@@ -1070,6 +1192,26 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                 .filter(|line| line.as_str() == request_line)
                 .count()
         }
+
+        fn answer(&self, response: Vec<u8>) {
+            *self.ocsp_answer.lock().expect("answer") = response;
+        }
+
+        /// Answer what `issuer`'s own responder says of `leaf` now.
+        fn answer_for(
+            &self,
+            leaf: &rcgen::Certificate,
+            issuer: &CertifiedIssuer<'static, KeyPair>,
+            revoked: bool,
+        ) {
+            self.answer(issuer_signed_response_at(
+                leaf.der(),
+                issuer.der(),
+                issuer.key(),
+                SystemTime::now(),
+                revoked,
+            ));
+        }
     }
 
     async fn responder(issuer_der: Vec<u8>) -> Responder {
@@ -1079,7 +1221,9 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let base: String = format!("http://{}", listener.local_addr().expect("address"));
         let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let ocsp_bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-        let (lines, bodies) = (requests.clone(), ocsp_bodies.clone());
+        let ocsp_answer: Arc<Mutex<Vec<u8>>> =
+            Arc::new(Mutex::new(SUCCESSFUL_OCSP_RESPONSE.to_vec()));
+        let (lines, bodies, answer) = (requests.clone(), ocsp_bodies.clone(), ocsp_answer.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request: Vec<u8> = Vec::new();
@@ -1125,7 +1269,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                         (
                             "200 OK",
                             "application/ocsp-response",
-                            SUCCESSFUL_OCSP_RESPONSE.to_vec(),
+                            answer.lock().expect("answer").clone(),
                         )
                     }
                     _ => ("404 Not Found", "text/plain", Vec::new()),
@@ -1142,6 +1286,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             base,
             requests,
             ocsp_bodies,
+            ocsp_answer,
         }
     }
 
@@ -1157,6 +1302,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             &root,
             vec![aia(&ocsp_url, &[&format!("{}/issuer.crt", server.base)])],
         );
+        server.answer_for(&leaf, &root, false);
         let cert_pem: String = leaf.pem();
         assert_eq!(
             extract_ocsp_responder_url(&cert_pem).as_deref(),
@@ -1164,10 +1310,11 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
 
         for _ in 0..2 {
-            let staple: Vec<u8> = fetch_ocsp_response(&cert_pem, &ocsp_url)
+            let staple: Staple = fetch_ocsp_response(&cert_pem, None, &ocsp_url)
                 .await
                 .expect("the issuer resolves through caIssuers");
-            assert_eq!(staple, SUCCESSFUL_OCSP_RESPONSE.to_vec());
+            assert_eq!(staple.der, *server.ocsp_answer.lock().expect("answer"));
+            assert_eq!(staple.verified.status, CertStatus::Good);
         }
         assert_eq!(
             server.count("GET /issuer.crt"),
@@ -1192,6 +1339,75 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         }
     }
 
+    // An AD CS root that signs leaves directly and publishes itself over
+    // LDAP only: the issuer stored with the certificate is the only one
+    // there is, and it must still have signed the leaf.
+    #[tokio::test]
+    async fn the_issuer_stored_with_the_certificate_staples_without_an_http_ca_issuers_url() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let lookalike: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let server: Responder = responder(Vec::new()).await;
+        let ocsp_url: String = format!("{}/ocsp", server.base);
+        let leaf: rcgen::Certificate = leaf_signed_by(
+            &root,
+            vec![aia(&ocsp_url, &["ldap:///CN=Test%20Root%20Only,CN=AIA"])],
+        );
+        server.answer_for(&leaf, &root, false);
+
+        let stored: String = format!("{}{}", lookalike.pem(), root.pem());
+        let staple: Staple = fetch_ocsp_response(&leaf.pem(), Some(&stored), &ocsp_url)
+            .await
+            .expect("the stored issuer is the leaf's");
+        assert_eq!(staple.verified.status, CertStatus::Good);
+        assert_eq!(server.count("GET /issuer.crt"), 0);
+
+        let error: String = fetch_ocsp_response(&leaf.pem(), Some(&lookalike.pem()), &ocsp_url)
+            .await
+            .expect_err("a stored issuer that did not sign the leaf is no issuer");
+        assert!(error.contains("no http caIssuers URL"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_response_that_does_not_verify_is_not_stapled() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let stranger: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let server: Responder = responder(Vec::new()).await;
+        let ocsp_url: String = format!("{}/ocsp", server.base);
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[])]);
+        let stored: String = root.pem();
+
+        let unsigned: String = fetch_ocsp_response(&leaf.pem(), Some(&stored), &ocsp_url)
+            .await
+            .expect_err("a bare successful status is no response");
+        assert!(unsigned.contains("OCSP response refused"), "{unsigned}");
+
+        server.answer(issuer_signed_response_at(
+            leaf.der(),
+            root.der(),
+            stranger.key(),
+            SystemTime::now(),
+            false,
+        ));
+        let forged: String = fetch_ocsp_response(&leaf.pem(), Some(&stored), &ocsp_url)
+            .await
+            .expect_err("a response another key signed is refused");
+        assert!(forged.contains("OCSP response refused"), "{forged}");
+        assert_eq!(try_fetch_ocsp(&leaf.pem(), Some(&stored)).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_revoked_answer_is_stapled_as_revoked() {
+        let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
+        let server: Responder = responder(Vec::new()).await;
+        let ocsp_url: String = format!("{}/ocsp", server.base);
+        let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[])]);
+        server.answer_for(&leaf, &root, true);
+        let staple: Staple = try_fetch_ocsp(&leaf.pem(), Some(&root.pem()))
+            .await
+            .expect("a revoked answer is still a verified one");
+        assert_eq!(staple.verified.status, CertStatus::Revoked);
+    }
+
     // A CA that renewed its key under the same URL: the cached issuer no
     // longer signs the new leaf, and the new one is downloaded at once.
     #[tokio::test]
@@ -1206,8 +1422,9 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
         let ocsp_url: String = format!("{}/ocsp", server.base);
         let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &[&ca_issuers])]);
+        server.answer_for(&leaf, &root, false);
 
-        fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+        fetch_ocsp_response(&leaf.pem(), None, &ocsp_url)
             .await
             .expect("the renewed issuer is downloaded");
         assert_eq!(server.count("GET /issuer.crt"), 1);
@@ -1228,11 +1445,11 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             &root,
             vec![aia(&ocsp_url, &[&format!("{}/issuer.crt", server.base)])],
         );
-        let first: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+        let first: String = fetch_ocsp_response(&leaf.pem(), None, &ocsp_url)
             .await
             .expect_err("a certificate that did not sign the leaf is no issuer");
         assert!(first.contains(NOT_THE_ISSUER), "{first}");
-        let second: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+        let second: String = fetch_ocsp_response(&leaf.pem(), None, &ocsp_url)
             .await
             .expect_err("still no issuer");
         assert!(second.contains("not tried again yet"), "{second}");
@@ -1249,12 +1466,12 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let server: Responder = responder(root.der().to_vec()).await;
         let ocsp_url: String = format!("{}/ocsp", server.base);
-        let missing: Vec<String> = (0..5)
+        let missing: Vec<String> = (0..MAX_CA_ISSUERS_URLS + 3)
             .map(|index| format!("{}/missing{index}.crt", server.base))
             .collect();
         let missing_refs: Vec<&str> = missing.iter().map(String::as_str).collect();
         let leaf: rcgen::Certificate = leaf_signed_by(&root, vec![aia(&ocsp_url, &missing_refs)]);
-        let error: String = fetch_ocsp_response(&leaf.pem(), &ocsp_url)
+        let error: String = fetch_ocsp_response(&leaf.pem(), None, &ocsp_url)
             .await
             .expect_err("no URL serves the issuer");
         assert!(error.contains("returned 404"), "{error}");
@@ -1272,10 +1489,68 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     async fn a_leaf_without_issuer_or_ca_issuers_url_names_both_missing() {
         let root: CertifiedIssuer<'static, KeyPair> = root_ca("Test Root Only");
         let leaf: rcgen::Certificate = leaf_signed_by(&root, Vec::new());
-        let error: String = fetch_ocsp_response(&leaf.pem(), "http://192.0.2.10/ocsp")
+        let error: String = fetch_ocsp_response(&leaf.pem(), None, "http://192.0.2.10/ocsp")
             .await
             .expect_err("nothing to build the request from");
         assert!(error.contains("no issuer certificate in chain"), "{error}");
         assert!(error.contains("no http caIssuers URL"), "{error}");
+    }
+
+    fn staple(this_update: SystemTime, next_update: Option<SystemTime>) -> Staple {
+        Staple {
+            der: Vec::new(),
+            verified: VerifiedResponse {
+                status: CertStatus::Good,
+                this_update,
+                next_update,
+            },
+        }
+    }
+
+    #[test]
+    fn a_staple_is_refreshed_halfway_and_expires_at_its_next_update() {
+        let this_update: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let day: Duration = Duration::from_secs(24 * 60 * 60);
+        let with_next: Staple = staple(this_update, Some(this_update + 4 * day));
+        assert_eq!(with_next.expires_at(), this_update + 4 * day);
+        assert_eq!(with_next.refresh_at(), this_update + 2 * day);
+
+        let without_next: Staple = staple(this_update, None);
+        assert_eq!(
+            without_next.expires_at(),
+            this_update + LIFETIME_WITHOUT_NEXT_UPDATE
+        );
+        assert_eq!(
+            without_next.refresh_at(),
+            this_update + LIFETIME_WITHOUT_NEXT_UPDATE / 2
+        );
+    }
+
+    #[test]
+    fn the_loop_wakes_for_the_earliest_refresh_or_expiry_still_ahead() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let hour: Duration = Duration::from_secs(60 * 60);
+        assert_eq!(next_wake([], now), None);
+        assert_eq!(
+            next_wake([(now + 3 * hour, now + 6 * hour)], now),
+            Some(now + 3 * hour)
+        );
+        assert_eq!(
+            next_wake(
+                [
+                    (now - hour, now + 2 * hour),
+                    (now + 3 * hour, now + 6 * hour)
+                ],
+                now
+            ),
+            Some(now + 2 * hour),
+            "a staple whose refresh failed wakes the loop at its expiry"
+        );
+        assert_eq!(
+            next_wake([(now - 2 * hour, now - hour)], now),
+            None,
+            "an expired staple has nothing left to wake for"
+        );
+        assert_eq!(next_wake([(now, now + hour)], now), Some(now + hour));
     }
 }
