@@ -77,6 +77,11 @@ pub struct Certificate {
     /// directly, which a server never sends. Never served; read to
     /// build OCSP requests, on every node that holds the certificate.
     /// `None` when the bundle carries the issuer, or none is known.
+    ///
+    /// Exactly one certificate, never a chain, and one that signed the
+    /// leaf: what issuance, adoption and the issuer backfill store, and
+    /// the only shape a configuration import accepts
+    /// (`lorica_api::cert_metadata`).
     #[serde(default)]
     pub issuer_cert_pem: Option<String>,
 }

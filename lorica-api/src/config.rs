@@ -229,13 +229,8 @@ fn check_imported_certificate(cert: &lorica_config::models::Certificate) -> Resu
         crate::certificates::validate_certificate_bundle(&cert.cert_pem, &cert.key_pem)?;
     }
     if let Some(issuer) = cert.issuer_cert_pem.as_deref() {
-        if !crate::cert_metadata::issued_the_leaf(&cert.cert_pem, issuer) {
-            return Err(ApiError::BadRequest(
-                "issuer_cert_pem did not issue the leaf of cert_pem; remove the field, or put \
-                 back the cert_pem it was exported with"
-                    .into(),
-            ));
-        }
+        crate::cert_metadata::check_issuer_cert_pem(&cert.cert_pem, issuer)
+            .map_err(ApiError::BadRequest)?;
     }
     let Some(raw) = cert.acme_contact_email.as_deref() else {
         return Ok(());
@@ -817,13 +812,16 @@ mod tests {
         );
     }
 
-    /// An imported issuer certificate is taken only when it issued the
-    /// leaf; a look-alike of the same name, or none at all, is refused.
+    /// An imported issuer certificate is taken only when it is one
+    /// certificate and it issued the leaf; a look-alike of the same name,
+    /// none at all, or the right one with a second certificate on either
+    /// side is refused.
     #[test]
-    fn an_imported_issuer_must_have_issued_the_leaf() {
+    fn an_imported_issuer_must_be_one_certificate_that_issued_the_leaf() {
         use crate::tests::{test_leaf, test_root};
         let (root_pem, root) = test_root("Example Root CA");
         let (lookalike_pem, _) = test_root("Example Root CA");
+        let (other_pem, _) = test_root("Test Root");
         let key =
             rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let imported = |issuer: Option<&str>| {
@@ -842,7 +840,16 @@ mod tests {
         };
         imported(None).expect("no issuer certificate");
         imported(Some(&root_pem)).expect("the root that signed the leaf");
-        for refused in [lookalike_pem.as_str(), "not a certificate"] {
+        let root_then_other = format!("{root_pem}{other_pem}");
+        let other_then_root = format!("{other_pem}{root_pem}");
+        let root_then_key = format!("{root_pem}{}", key.serialize_pem());
+        for refused in [
+            lookalike_pem.as_str(),
+            "not a certificate",
+            &root_then_other,
+            &other_then_root,
+            &root_then_key,
+        ] {
             assert!(
                 matches!(
                     imported(Some(refused)),

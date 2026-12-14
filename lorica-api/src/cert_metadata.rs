@@ -98,6 +98,41 @@ pub(crate) fn issued_the_leaf(cert_pem: &str, issuer_cert_pem: &str) -> bool {
         .is_ok_and(|(_, leaf)| stored_issuer_issued(&leaf, issuer_cert_pem))
 }
 
+/// Refuse an `issuer_cert_pem` given from outside, as an import gives
+/// it, unless it is exactly one PEM block, a certificate, that issued the
+/// leaf of `cert_pem`.
+///
+/// The column holds one certificate: its readers use the first
+/// certificate block, so a second one, or a key or other block beside
+/// it, would be kept and never read.
+///
+/// # Errors
+///
+/// What is wrong with the value, naming the field, for the caller to
+/// answer as a bad request.
+pub(crate) fn check_issuer_cert_pem(cert_pem: &str, issuer_cert_pem: &str) -> Result<(), String> {
+    let blocks: Vec<pem::Pem> = pem::parse_many(issuer_cert_pem)
+        .map_err(|err| format!("issuer_cert_pem is not PEM: {err}"))?;
+    match blocks.as_slice() {
+        [block] if block.tag() == "CERTIFICATE" => {}
+        _ => {
+            return Err(
+                "issuer_cert_pem must hold exactly one PEM block, the certificate that issued \
+                 the leaf"
+                    .to_string(),
+            )
+        }
+    }
+    if !issued_the_leaf(cert_pem, issuer_cert_pem) {
+        return Err(
+            "issuer_cert_pem did not issue the leaf of cert_pem; remove the field, or put back \
+             the cert_pem it was exported with"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Drop `cert.issuer_cert_pem` unless it issued the leaf `cert.cert_pem`
 /// now holds.
 ///
