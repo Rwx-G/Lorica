@@ -490,8 +490,12 @@ async fn issuer_from_ca_issuers(leaf_der: &[u8]) -> Result<Vec<u8>, String> {
     for url in &urls {
         match cache_lookup(url, leaf_der, Instant::now()) {
             CacheLookup::Issuer(der) => return Ok(der),
+            // Reported as when it was tried, so a failure that repeats
+            // reads the same whether this pass downloaded or held off,
+            // and is warned about once.
             CacheLookup::HeldOff(reason) => {
-                failures.push(format!("{url:?}: {reason}, not tried again yet"))
+                debug!("OCSP: caIssuers {url:?} not tried again yet, it last gave: {reason}");
+                failures.push(format!("{url:?}: {reason}"));
             }
             CacheLookup::Miss => to_download.push(url),
         }
@@ -1332,7 +1336,10 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         let second: String = fetch_ocsp_response(&leaf.pem(), None, &ocsp_url)
             .await
             .expect_err("still no issuer");
-        assert!(second.contains("not tried again yet"), "{second}");
+        assert_eq!(
+            second, first,
+            "a held-off URL reads as the failure it gave, so it is not news"
+        );
         assert_eq!(
             server.count("GET /issuer.crt"),
             1,
