@@ -3352,4 +3352,46 @@ mod ocsp_refresh_tests {
         assert_eq!(tally.named.len(), WITHDRAWALS_NAMED);
         assert_eq!(tally.unnamed, certificates.len() - WITHDRAWALS_NAMED);
     }
+
+    // The names a read found for a certificate go when a reload unloads
+    // it: loaded again later, and its staple withdrawn before any read
+    // finds its row, it is named by the resolver, not by the rows of
+    // that earlier read.
+    #[tokio::test]
+    async fn the_names_of_a_certificate_a_reload_unloaded_are_forgotten() {
+        let (data, row, leaf) = certificate("cert-old", "aged.example.com");
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![data.clone()])
+            .expect("test setup: loads");
+        let mut refresh = OcspRefresh::default();
+        let rows: Vec<Certificate> = vec![row];
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, responder_down)
+            .await;
+        assert!(refresh.known.contains_key(&leaf), "test setup: named");
+
+        resolver.reload(Vec::new()).expect("test setup: unloads");
+        refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
+        assert!(!refresh.known.contains_key(&leaf));
+
+        resolver
+            .reload(vec![data])
+            .expect("test setup: loads again");
+        resolver.refresh_staples(&HashMap::from([(leaf, StapleUpdate::Staple(vec![0xAA]))]));
+        let tally: PassTally = refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
+        assert_eq!(
+            tally.named,
+            vec![CertificateNames {
+                certificates: Vec::new(),
+                domains: ["aged.example.com".to_string()].into(),
+            }],
+            "named by the resolver, not by the row of the earlier read"
+        );
+    }
 }
