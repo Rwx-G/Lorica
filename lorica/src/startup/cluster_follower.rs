@@ -280,6 +280,13 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 /// included, until the next generation. The announced row's chain is the
 /// one the key belongs to, so `cert_pem` is not used there.
 ///
+/// Inside a break-glass window (`break_glass`) the operator may have
+/// edited the row since that generation, and key delivery is the one
+/// flow the window does not suspend. The row then takes from the
+/// announced one only the chain, the key and what derives from the
+/// chain (the issuer name, the validity, the SAN names, the fingerprint
+/// and the issuer certificate), and keeps its other columns as stored.
+///
 /// Any other certificate takes the key onto its stored row, whose
 /// metadata is then derived again from `cert_pem`: a key pushed before
 /// the generation describing it, which that generation then keeps.
@@ -295,6 +302,7 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 fn install_key(
     store: &ConfigStore,
     awaiting: &mut HashMap<String, Certificate>,
+    break_glass: bool,
     cert_id: &str,
     cert_pem: String,
     key_pem: String,
@@ -311,9 +319,23 @@ fn install_key(
                         .to_string(),
                 );
             }
-            Certificate {
-                key_pem,
-                ..announced.clone()
+            if break_glass {
+                Certificate {
+                    cert_pem: announced.cert_pem.clone(),
+                    key_pem,
+                    issuer: announced.issuer.clone(),
+                    not_before: announced.not_before,
+                    not_after: announced.not_after,
+                    san_domains: announced.san_domains.clone(),
+                    fingerprint: announced.fingerprint.clone(),
+                    issuer_cert_pem: announced.issuer_cert_pem.clone(),
+                    ..existing
+                }
+            } else {
+                Certificate {
+                    key_pem,
+                    ..announced.clone()
+                }
             }
         }
         None => {
@@ -735,11 +757,13 @@ impl ReplicaHandler {
             }
             let cert_id = bundle.cert_id.clone();
             let awaiting_key = Arc::clone(&self.awaiting_key);
+            let break_glass: bool = self.break_glass_active();
             let installed = db_blocking(&self.store, move |store| {
                 let mut awaiting = awaiting_key.lock().unwrap_or_else(|p| p.into_inner());
                 Ok::<_, ApiError>(install_key(
                     store,
                     &mut awaiting,
+                    break_glass,
                     &bundle.cert_id,
                     bundle.cert_pem,
                     bundle.key_pem,
@@ -1638,6 +1662,7 @@ mod tests {
         let row = install_key(
             &store,
             &mut awaiting,
+            false,
             "c-1",
             "chain in the push".to_string(),
             RENEWED_KEY.to_string(),
@@ -1655,6 +1680,50 @@ mod tests {
         assert!(awaiting.is_empty(), "no longer awaited");
     }
 
+    /// Inside a break-glass window the awaited key brings the announced
+    /// chain, and what derives from it, issuer certificate included, onto
+    /// the row as the operator left it: the other columns keep the local
+    /// edits.
+    #[test]
+    fn an_awaited_key_in_a_break_glass_window_keeps_the_local_edits() {
+        let (store, mut awaiting, announced) = serving_the_previous_pair();
+        let mut edited = store.get_certificate("c-1").expect("reads").expect("row");
+        edited.domain = "edited.example.com".to_string();
+        edited.acme_auto_renew = true;
+        store
+            .update_certificate(&edited)
+            .expect("test setup: the operator edits the row in the window");
+
+        let row = install_key(
+            &store,
+            &mut awaiting,
+            true,
+            "c-1",
+            "chain in the push".to_string(),
+            RENEWED_KEY.to_string(),
+        )
+        .expect("the announced key is installed");
+        assert_eq!(
+            row,
+            Certificate {
+                cert_pem: announced.cert_pem.clone(),
+                key_pem: RENEWED_KEY.to_string(),
+                issuer: announced.issuer.clone(),
+                not_before: announced.not_before,
+                not_after: announced.not_after,
+                san_domains: announced.san_domains.clone(),
+                fingerprint: announced.fingerprint.clone(),
+                issuer_cert_pem: announced.issuer_cert_pem.clone(),
+                ..edited
+            }
+        );
+        assert_eq!(
+            store.get_certificate("c-1").expect("reads").expect("row"),
+            row
+        );
+        assert!(awaiting.is_empty(), "no longer awaited");
+    }
+
     /// A key other than the one the applied generation announced is
     /// refused, and the previous pair keeps serving.
     #[test]
@@ -1665,6 +1734,7 @@ mod tests {
         let refused = install_key(
             &store,
             &mut awaiting,
+            false,
             "c-1",
             "renewed chain".to_string(),
             other.to_string(),
@@ -1687,6 +1757,7 @@ mod tests {
         let row = install_key(
             &store,
             &mut awaiting,
+            false,
             "c-1",
             "pushed chain".to_string(),
             RENEWED_KEY.to_string(),
@@ -1698,6 +1769,7 @@ mod tests {
         assert!(install_key(
             &store,
             &mut awaiting,
+            false,
             "absent",
             String::new(),
             RENEWED_KEY.to_string()
