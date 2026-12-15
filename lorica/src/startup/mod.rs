@@ -946,7 +946,8 @@ impl OcspRefresh {
             Output = lorica_config::Result<Vec<lorica_config::models::Certificate>>,
         >,
         fetch: Fetch,
-    ) where
+    ) -> PassTally
+    where
         Fetch: Fn(Vec<lorica_config::models::Certificate>) -> Fetched,
         Fetched: std::future::Future<Output = lorica_tls::ocsp::FetchOutcome> + Send + 'static,
     {
@@ -958,13 +959,14 @@ impl OcspRefresh {
         use std::collections::{BTreeSet, HashMap, HashSet};
         use std::time::{Instant, SystemTime};
 
+        let mut tally: PassTally = PassTally::default();
         let mut updates: HashMap<LeafFingerprint, StapleUpdate> = self
             .schedule
             .withdraw_expiring(SystemTime::now())
             .into_iter()
             .map(|leaf| (leaf, StapleUpdate::Withdraw))
             .collect();
-        publish_staples(cert_resolver, &mut updates);
+        publish_staples(cert_resolver, &mut updates, &mut tally);
 
         // The wait on the store's lock is not bounded: while it lasts, the
         // pass still withdraws each staple when it falls due.
@@ -983,7 +985,7 @@ impl OcspRefresh {
                             .into_iter()
                             .map(|leaf| (leaf, StapleUpdate::Withdraw)),
                     );
-                    publish_staples(cert_resolver, &mut updates);
+                    publish_staples(cert_resolver, &mut updates, &mut tally);
                 }
             }
         };
@@ -995,12 +997,13 @@ impl OcspRefresh {
                 .into_iter()
                 .map(|leaf| (leaf, StapleUpdate::Withdraw)),
         );
-        publish_staples(cert_resolver, &mut updates);
+        publish_staples(cert_resolver, &mut updates, &mut tally);
         let active_certs: Vec<Certificate> = match listed {
             Ok(certs) => certs,
             Err(e) => {
                 warn!(error = %e, "OCSP refresh: failed to list the served certificates");
-                return;
+                tally.log();
+                return tally;
             }
         };
 
@@ -1066,7 +1069,7 @@ impl OcspRefresh {
                 .iter()
                 .map(|leaf| (*leaf, StapleUpdate::Withdraw)),
         );
-        publish_staples(cert_resolver, &mut updates);
+        publish_staples(cert_resolver, &mut updates, &mut tally);
 
         // Owned: each fetch runs as a task of its own. Every row of a
         // leaf goes to the fetch, which looks for an issuer across all
@@ -1165,32 +1168,61 @@ impl OcspRefresh {
                     .into_iter()
                     .map(|leaf| (leaf, StapleUpdate::Withdraw)),
             );
-            publish_staples(cert_resolver, &mut updates);
+            publish_staples(cert_resolver, &mut updates, &mut tally);
         }
         lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
         lorica_api::metrics::inc_ocsp_refresh_by("revoked", revoked);
         lorica_api::metrics::inc_ocsp_refresh_by("fail", fail);
+        tally.log();
+        tally
     }
 }
 
-/// Apply and clear `updates`, logging what changed.
+/// What one OCSP refresh pass changed in the resolver, logged once at
+/// the end of the pass: a pass publishes each staple as it is fetched,
+/// and one line per publication would be one per certificate.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassTally {
+    /// Certificates whose staple was replaced.
+    refreshed: usize,
+    /// Certificates whose staple was withdrawn.
+    withdrawn: usize,
+}
+
+impl PassTally {
+    /// Log the pass, when it changed anything.
+    fn log(&self) {
+        if self.refreshed > 0 || self.withdrawn > 0 {
+            info!(
+                refreshed = self.refreshed,
+                withdrawn = self.withdrawn,
+                "OCSP refresh pass: staples published"
+            );
+        }
+    }
+}
+
+/// Apply and clear `updates`, counting in `tally` what changed.
 fn publish_staples(
     cert_resolver: &lorica_tls::cert_resolver::CertResolver,
     updates: &mut std::collections::HashMap<
         LeafFingerprint,
         lorica_tls::cert_resolver::StapleUpdate,
     >,
+    tally: &mut PassTally,
 ) {
     if updates.is_empty() {
         return;
     }
     let stats = cert_resolver.refresh_staples(updates);
-    info!(
+    tracing::debug!(
         refreshed = stats.refreshed,
         withdrawn = stats.withdrawn,
         unchanged = stats.unchanged,
-        "OCSP staples refreshed"
+        "OCSP staples published"
     );
+    tally.refreshed += stats.refreshed;
+    tally.withdrawn += stats.withdrawn;
     if stats.withdrawn > 0 {
         warn!(
             withdrawn = stats.withdrawn,
@@ -2579,7 +2611,7 @@ mod tests {
 
 #[cfg(test)]
 mod ocsp_refresh_tests {
-    use super::{failed_fetch_task, OcspRefresh};
+    use super::{failed_fetch_task, OcspRefresh, PassTally};
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
@@ -2771,9 +2803,17 @@ mod ocsp_refresh_tests {
             valid_an_hour_from(SystemTime::now())
         };
         let mut refresh = OcspRefresh::default();
-        refresh
+        let tally: PassTally = refresh
             .pass(&resolver, async { Ok(rows.clone()) }, fetch)
             .await;
+        assert_eq!(
+            tally,
+            PassTally {
+                refreshed: 1,
+                withdrawn: 0
+            },
+            "one line for the pass, counting the staple"
+        );
         let loaded: HashMap<LeafFingerprint, bool> = resolver.loaded_leaves();
         assert_eq!(loaded.get(&fine), Some(&true), "the other fetch is stapled");
         assert_eq!(loaded.get(&panics), Some(&false));
@@ -2852,7 +2892,7 @@ mod ocsp_refresh_tests {
             }),
             now,
         );
-        refresh
+        let tally: PassTally = refresh
             .pass(
                 &resolver,
                 async {
@@ -2872,6 +2912,13 @@ mod ocsp_refresh_tests {
                 responder_down,
             )
             .await;
+        assert_eq!(
+            tally,
+            PassTally {
+                refreshed: 0,
+                withdrawn: 1
+            }
+        );
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 
