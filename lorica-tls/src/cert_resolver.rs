@@ -368,16 +368,19 @@ impl CertResolver {
         // each gets the leaf's staple.
         let mut restapled: HashMap<*const CertifiedKey, Arc<CertifiedKey>> = HashMap::new();
         let mut stapled: HashSet<LeafFingerprint> = HashSet::new();
-        let mut withdrawn: HashSet<LeafFingerprint> = HashSet::new();
+        let mut withdrawn: HashMap<LeafFingerprint, BTreeSet<String>> = HashMap::new();
         let mut unchanged: HashSet<LeafFingerprint> = HashSet::new();
-        let mut restaple = |entry: &CertEntry| -> CertEntry {
+        let mut restaple = |name: &dyn std::fmt::Display, entry: &CertEntry| -> CertEntry {
             let ocsp: Option<&Vec<u8>> = match staples.get(&entry.leaf) {
                 Some(StapleUpdate::Staple(ocsp)) => {
                     stapled.insert(entry.leaf);
                     Some(ocsp)
                 }
                 Some(StapleUpdate::Withdraw) if entry.key.ocsp.is_some() => {
-                    withdrawn.insert(entry.leaf);
+                    withdrawn
+                        .entry(entry.leaf)
+                        .or_default()
+                        .insert(name.to_string());
                     None
                 }
                 Some(StapleUpdate::Withdraw) | None => {
@@ -402,12 +405,22 @@ impl CertResolver {
         let certs: HashMap<String, Vec<CertEntry>> = current
             .certs
             .iter()
-            .map(|(domain, entries)| (domain.clone(), entries.iter().map(&mut restaple).collect()))
+            .map(|(domain, entries)| {
+                let restapled: Vec<CertEntry> = entries
+                    .iter()
+                    .map(|entry| restaple(domain, entry))
+                    .collect();
+                (domain.clone(), restapled)
+            })
             .collect();
         let certs_by_ip: HashMap<IpAddr, Vec<CertEntry>> = current
             .certs_by_ip
             .iter()
-            .map(|(ip, entries)| (*ip, entries.iter().map(&mut restaple).collect()))
+            .map(|(ip, entries)| {
+                let restapled: Vec<CertEntry> =
+                    entries.iter().map(|entry| restaple(ip, entry)).collect();
+                (*ip, restapled)
+            })
             .collect();
 
         self.inner
@@ -417,28 +430,6 @@ impl CertResolver {
             withdrawn,
             unchanged: unchanged.len(),
         }
-    }
-
-    /// The names and addresses each loaded certificate is served under,
-    /// by leaf: what the OCSP refresh loop names a certificate by when it
-    /// has no stored row to name it from.
-    pub fn served_names(&self) -> HashMap<LeafFingerprint, BTreeSet<String>> {
-        let current = self.inner.load();
-        let mut names: HashMap<LeafFingerprint, BTreeSet<String>> = HashMap::new();
-        for (domain, entries) in &current.certs {
-            for entry in entries {
-                names.entry(entry.leaf).or_default().insert(domain.clone());
-            }
-        }
-        for (address, entries) in &current.certs_by_ip {
-            for entry in entries {
-                names
-                    .entry(entry.leaf)
-                    .or_default()
-                    .insert(address.to_string());
-            }
-        }
-        names
     }
 
     /// Each loaded certificate, by leaf, with whether it is served with
@@ -736,11 +727,14 @@ impl ResolvesServerCert for LocalIpResolver {
 pub struct RefreshStats {
     /// Certificates whose staple was replaced.
     pub refreshed: usize,
-    /// The certificates whose staple this call withdrew, read under the
-    /// same turn as the table it changed: a certificate a reload removed
-    /// or reloaded without a staple just before is not in it, whatever
-    /// the caller saw earlier.
-    pub withdrawn: HashSet<LeafFingerprint>,
+    /// The certificates whose staple this call withdrew, each with the
+    /// names and addresses it is served under, read under the same turn
+    /// as the table it changed: a certificate a reload removed or
+    /// reloaded without a staple just before is not in it, whatever the
+    /// caller saw earlier, and a reload that follows cannot take its
+    /// names away. The OCSP refresh loop names a certificate by them
+    /// when it has no stored row to name it from.
+    pub withdrawn: HashMap<LeafFingerprint, BTreeSet<String>>,
     /// Certificates absent from the staple map, whose existing staple,
     /// if any, is kept, and certificates without a staple to withdraw.
     pub unchanged: usize,
@@ -1434,7 +1428,13 @@ mod tests {
             stats,
             RefreshStats {
                 refreshed: 0,
-                withdrawn: HashSet::from([withdraw(&expired).0]),
+                withdrawn: HashMap::from([(
+                    withdraw(&expired).0,
+                    ["alt.example.com", "expired.example.com", "192.0.2.10"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                )]),
                 unchanged: 2,
             },
             "only the staple that was there is withdrawn, not a bare or unloaded certificate's"
@@ -1545,10 +1545,8 @@ mod tests {
         }
     }
 
-    /// One leaf in two rows, with and without its intermediate, under
-    /// names of their own: a staple refresh gives both the staple and
-    /// leaves each row its own chain, whichever row the table visits
-    /// first.
+    /// A withdrawal names the certificate by every name and address it
+    /// is served under.
     #[test]
     fn a_certificate_is_named_by_every_name_and_address_it_is_served_under() {
         let named: IpCert = ip_cert(
@@ -1559,17 +1557,24 @@ mod tests {
         );
         let resolver = CertResolver::new();
         resolver.reload(vec![named.data.clone()]).unwrap();
+        let leaf: LeafFingerprint = LeafFingerprint::of_der(&named.der);
+        resolver.refresh_staples(&HashMap::from([(leaf, StapleUpdate::Staple(vec![0xAA]))]));
         let expected: BTreeSet<String> = ["names.example.com", "www.example.com", "192.0.2.10"]
             .into_iter()
             .map(str::to_string)
             .collect();
         assert_eq!(
             resolver
-                .served_names()
-                .get(&LeafFingerprint::of_der(&named.der)),
-            Some(&expected)
+                .refresh_staples(&HashMap::from([(leaf, StapleUpdate::Withdraw)]))
+                .withdrawn,
+            HashMap::from([(leaf, expected)])
         );
     }
+
+    /// One leaf in two rows, with and without its intermediate, under
+    /// names of their own: a staple refresh gives both the staple and
+    /// leaves each row its own chain, whichever row the table visits
+    /// first.
 
     #[test]
     fn two_rows_of_one_leaf_keep_their_own_chain_when_stapled() {

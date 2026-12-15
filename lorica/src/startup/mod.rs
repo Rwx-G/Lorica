@@ -1325,7 +1325,7 @@ const WITHDRAWALS_NAMED: usize = 16;
 /// staple withdrawn is a warning naming its certificate: past it, a
 /// client that requires a staple refuses the handshake. The names are
 /// those of `known`, or, for a certificate the loop never found a row
-/// of, those the resolver serves it under.
+/// of, those the resolver served it under as it withdrew the staple.
 fn publish_staples(
     cert_resolver: &lorica_tls::cert_resolver::CertResolver,
     updates: &mut std::collections::HashMap<
@@ -1338,7 +1338,7 @@ fn publish_staples(
     if updates.is_empty() {
         return;
     }
-    let stats = cert_resolver.refresh_staples(updates);
+    let mut stats = cert_resolver.refresh_staples(updates);
     tracing::debug!(
         refreshed = stats.refreshed,
         withdrawn = stats.withdrawn.len(),
@@ -1347,35 +1347,23 @@ fn publish_staples(
     );
     tally.refreshed += stats.refreshed;
     tally.withdrawn += stats.withdrawn.len();
-    let withdrawn = stats.withdrawn;
-    if !withdrawn.is_empty() {
-        let served_names = if withdrawn.iter().all(|leaf| known.contains_key(leaf)) {
-            std::collections::HashMap::new()
-        } else {
-            cert_resolver.served_names()
-        };
-        for leaf in &withdrawn {
-            if tally.named.len() == WITHDRAWALS_NAMED {
-                tally.unnamed += 1;
-                continue;
-            }
-            let names: CertificateNames =
-                known
-                    .get(leaf)
-                    .cloned()
-                    .unwrap_or_else(|| CertificateNames {
-                        certificates: Vec::new(),
-                        domains: served_names.get(leaf).cloned().unwrap_or_default(),
-                    });
-            warn!(
-                certificates = ?names.certificates,
-                domains = ?names.domains,
-                "OCSP: staple withdrawn, about to expire with no fresh one, or of an age the \
-                 loop does not know; a client that requires a staple refuses the handshake \
-                 until one is fetched"
-            );
-            tally.named.push(names);
+    for (leaf, served_under) in stats.withdrawn.drain() {
+        if tally.named.len() == WITHDRAWALS_NAMED {
+            tally.unnamed += 1;
+            continue;
         }
+        let names: CertificateNames = known.get(&leaf).cloned().unwrap_or(CertificateNames {
+            certificates: Vec::new(),
+            domains: served_under,
+        });
+        warn!(
+            certificates = ?names.certificates,
+            domains = ?names.domains,
+            "OCSP: staple withdrawn, about to expire with no fresh one, or of an age the \
+             loop does not know; a client that requires a staple refuses the handshake \
+             until one is fetched"
+        );
+        tally.named.push(names);
     }
     updates.clear();
 }
