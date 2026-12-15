@@ -81,12 +81,14 @@
 > merge-back cannot make it run twice or never. No such step exists
 > yet; the first one to need it adds that table, beside `REPLAYED`.
 >
-> `schema_version` still reports the highest version recorded. A
-> follower offers a control plane `handshake_schema_version` instead,
-> the recorded version capped at the last one its build lists, so a
-> follower rolled back onto a database a newer build migrated is refused
-> at the handshake (see `docs/cluster.md`, running a mixed-version
-> fleet).
+> `schema_version` still reports the highest version recorded. Both
+> sides of the cluster handshake offer `handshake_schema_version`
+> instead, the recorded version capped at the last one their build
+> lists, so the gate compares two builds: a follower rolled back onto a
+> database a newer build migrated is refused under a control plane whose
+> build is ahead of it, and a control plane rolled back the same way
+> still admits the followers on its own build (see `docs/cluster.md`,
+> running a mixed-version fleet).
 >
 > ## The rest of the current sources
 >

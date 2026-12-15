@@ -51,13 +51,14 @@ pub struct HandshakeConfig {
     pub protocol_min: u32,
     /// Highest protocol version this node speaks.
     pub protocol_max: u32,
-    /// This node's schema version, read at boot. A follower offers what
-    /// its build understands (`ConfigStore::handshake_schema_version()`,
+    /// This node's schema version, read at boot. Both sides offer what
+    /// their build understands (`ConfigStore::handshake_schema_version()`,
     /// the recorded version capped at the last one the build lists), so
-    /// a binary rolled back onto a database a newer build migrated is
-    /// refused with [`ClusterStatus::SchemaTooOld`] under a control plane
-    /// ahead of it. The control plane offers what its database records
-    /// (`ConfigStore::schema_version()`).
+    /// the gate compares two builds: a follower rolled back onto a
+    /// database a newer build migrated is refused with
+    /// [`ClusterStatus::SchemaTooOld`] under a control plane whose build
+    /// is ahead of it, and a control plane rolled back the same way still
+    /// admits the followers on its own build.
     pub schema_version: u32,
     /// This build's version string, sent in the Hello for display
     /// (Story 9.3 AC #9). Default empty.
@@ -335,23 +336,6 @@ mod tests {
         // Rolling upgrade order: followers upgrade first, so a
         // follower one schema AHEAD must be admitted.
         assert!(evaluate_hello(&local(), 0, &nothing_applied(), &hello(1, 1, 50)).is_ok());
-    }
-
-    /// A follower rolled back to a build that lists fewer migrations than
-    /// its database recorded offers its build's head, so a control plane
-    /// still on the newer schema refuses it at the handshake rather than
-    /// admitting a node whose decoder refuses every configuration it
-    /// would send.
-    #[test]
-    fn a_follower_rolled_back_below_the_control_plane_is_refused() {
-        let control_plane = HandshakeConfig::new(50);
-        let recorded_by_the_newer_build: u32 = 50;
-        let rolled_back_build_head: u32 = 49;
-        let offered = recorded_by_the_newer_build.min(rolled_back_build_head);
-        assert_eq!(
-            evaluate_hello(&control_plane, 0, &nothing_applied(), &hello(1, 1, offered)),
-            Err(ClusterStatus::SchemaTooOld)
-        );
     }
 
     #[test]

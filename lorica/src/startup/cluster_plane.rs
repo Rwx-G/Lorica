@@ -1902,8 +1902,12 @@ pub(crate) async fn spawn_cluster_plane(
         let leaf = store
             .get_control_plane_leaf()
             .map_err(|e| format!("cluster plane: failed to read the control-plane leaf: {e}"))?;
+        // What this build understands, not what the database records,
+        // as a follower offers: this build encodes configurations in its
+        // own format whatever a later build recorded before a rollback,
+        // so a follower on the same build must not be refused.
         let schema = store
-            .schema_version()
+            .handshake_schema_version()
             .map_err(|e| format!("cluster plane: failed to read the schema version: {e}"))?;
         let epoch = store
             .cluster_takeover_epoch()

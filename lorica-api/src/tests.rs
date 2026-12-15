@@ -12282,3 +12282,77 @@ async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
     assert_eq!(status, StatusCode::OK);
     assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
 }
+
+/// The schema version each side offers at the cluster handshake,
+/// read the way the control plane and the follower read it at boot.
+fn offered_schema_version(store: &lorica_config::ConfigStore) -> u32 {
+    u32::try_from(store.handshake_schema_version().expect("schema version"))
+        .expect("schema version fits the wire")
+}
+
+fn hello_offering(schema_version: u32) -> lorica_cluster::Hello {
+    lorica_cluster::Hello {
+        protocol_min: lorica_cluster::PROTOCOL_VERSION,
+        protocol_max: lorica_cluster::PROTOCOL_VERSION,
+        schema_version,
+        ..Default::default()
+    }
+}
+
+/// Both sides offer the schema version their build understands, so a
+/// control plane whose database records a version a later build added
+/// (a rollback, or an upgrade that ran its migrations and failed) still
+/// admits a follower on its own build, and still refuses a follower
+/// whose build is behind its own.
+#[test]
+fn the_handshake_schema_gate_compares_what_each_build_understands() {
+    let head = lorica_config::ConfigStore::open_in_memory()
+        .expect("test setup")
+        .schema_version()
+        .expect("schema version");
+    let dir = tempfile::tempdir().expect("test tempdir");
+
+    let control_plane_db = dir.path().join("control-plane.db");
+    let control_plane =
+        lorica_config::ConfigStore::open(&control_plane_db, None).expect("test setup");
+    rusqlite::Connection::open(&control_plane_db)
+        .expect("test setup")
+        .execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [head + 1],
+        )
+        .expect("a later build records its migration");
+    assert_eq!(
+        control_plane.schema_version().expect("schema version"),
+        head + 1
+    );
+    let gate = lorica_cluster::HandshakeConfig::new(offered_schema_version(&control_plane));
+    let nothing_applied = lorica_cluster::ConfigVersion::default();
+
+    let same_build = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    assert!(lorica_cluster::evaluate_hello(
+        &gate,
+        0,
+        &nothing_applied,
+        &hello_offering(offered_schema_version(&same_build)),
+    )
+    .is_ok());
+
+    // A build one migration behind records, and so offers, at most the
+    // version before this build's head.
+    let behind_db = dir.path().join("behind.db");
+    let behind = lorica_config::ConfigStore::open(&behind_db, None).expect("test setup");
+    rusqlite::Connection::open(&behind_db)
+        .expect("test setup")
+        .execute("DELETE FROM schema_migrations WHERE version = ?1", [head])
+        .expect("an older build never recorded the head");
+    assert_eq!(
+        lorica_cluster::evaluate_hello(
+            &gate,
+            0,
+            &nothing_applied,
+            &hello_offering(offered_schema_version(&behind)),
+        ),
+        Err(lorica_cluster::ClusterStatus::SchemaTooOld)
+    );
+}

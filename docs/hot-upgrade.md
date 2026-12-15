@@ -460,7 +460,10 @@ last applied. Roll the control plane back first, or take the follower
 out of the fleet before rolling it back. From 1.11.3 on, a follower
 reports the schema version its build understands, so rolling a later
 release back on one follower below its control plane gets that
-follower refused at the handshake, and stalls it alone.
+follower refused at the handshake, and stalls it alone. A 1.11.3 or
+later control plane reports what its build understands too, so rolling
+a later release back on the whole fleet, the control plane first, ends
+with every node admitted again once each runs the same build.
 
 ## Metrics to watch
 

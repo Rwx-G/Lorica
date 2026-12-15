@@ -1563,7 +1563,11 @@ configuration replication to every node** until it runs 1.11.3 again
 or leaves the fleet. From 1.11.3, a follower reports the lower of the
 recorded version and the last one its build lists, so a follower rolled
 back below its control plane is refused at the handshake
-(`SCHEMA_TOO_OLD`) instead, and stalls alone.
+(`SCHEMA_TOO_OLD`) instead, and stalls alone. The control plane offers
+the same capped version, so the gate compares the two builds: a control
+plane rolled back onto a database a later build migrated, or left on
+its build after an upgrade that ran its migrations and failed, still
+admits every follower on its own build.
 
 Per-recipient payloads do not change that order, because they change no
 message. A 1.7.x follower under a 1.8.0 control plane receives its own
