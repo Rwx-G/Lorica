@@ -1069,7 +1069,8 @@ impl OcspRefresh {
                         "OCSP refresh: failed to list the served certificates, again"
                     );
                 }
-                self.schedule.rows_unreadable(SystemTime::now());
+                self.schedule
+                    .rows_unreadable(cert_resolver.loaded_leaves().into_keys(), SystemTime::now());
                 tally.log();
                 return tally;
             }
@@ -3264,5 +3265,34 @@ mod ocsp_refresh_tests {
             .await;
         assert_eq!(tally.withdrawn, certificates.len());
         assert_eq!(tally.named.len(), WITHDRAWALS_NAMED);
+    }
+
+    // A store read that fails at boot, before the schedule knows any
+    // certificate: the loop comes back UNFETCHABLE_RECHECK later, not
+    // REFRESH_PERIOD, and the next read that succeeds fetches.
+    #[tokio::test]
+    async fn a_store_read_failing_at_boot_is_retried_shortly() {
+        let (data, row, leaf) = certificate("boot", "boot.example.com");
+        let resolver = CertResolver::new();
+        resolver.reload(vec![data]).expect("test setup: loads");
+        let mut refresh = OcspRefresh::default();
+        refresh
+            .pass(&resolver, async { unreadable() }, responder_down)
+            .await;
+        let wait: Duration = refresh.schedule.wait(SystemTime::now());
+        assert!(
+            wait <= lorica_tls::ocsp::UNFETCHABLE_RECHECK
+                && wait > lorica_tls::ocsp::UNFETCHABLE_RECHECK - MIN_WAKE_INTERVAL,
+            "{wait:?}"
+        );
+        let rows: Vec<Certificate> = vec![row];
+        refresh
+            .pass(
+                &resolver,
+                async { Ok(rows.clone()) },
+                |_copies: Vec<Certificate>| async { valid_an_hour_from(SystemTime::now()) },
+            )
+            .await;
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&true));
     }
 }

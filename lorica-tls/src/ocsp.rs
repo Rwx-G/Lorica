@@ -399,6 +399,9 @@ struct Scheduled {
     /// again, [`UNFETCHABLE_RECHECK`] later, while its staple is still
     /// withdrawn on time.
     unfetchable: Option<SystemTime>,
+    /// A read of the store found no row naming it, and the loop was told
+    /// so; a read that failed tells nothing.
+    row_missing_reported: bool,
 }
 
 impl Scheduled {
@@ -646,9 +649,10 @@ impl StapleSchedule {
         let mut lost: Vec<LeafFingerprint> = Vec::new();
         for (leaf, scheduled) in &mut self.certificates {
             let rowless: bool = unfetchable.contains(leaf);
-            if rowless && scheduled.unfetchable.is_none() {
+            if rowless && !scheduled.row_missing_reported {
                 lost.push(*leaf);
             }
+            scheduled.row_missing_reported = rowless;
             if !rowless && scheduled.unfetchable.is_some() {
                 scheduled.retry_at = Some(now);
                 scheduled.failures_unserved = 0;
@@ -661,8 +665,22 @@ impl StapleSchedule {
     /// The store could not be read at `now`, so no row was looked for: a
     /// certificate without a row is looked for again
     /// [`UNFETCHABLE_RECHECK`] later, as after a read that found none,
-    /// not at every wake while the store keeps failing.
-    pub fn rows_unreadable(&mut self, now: SystemTime) {
+    /// not at every wake while the store keeps failing. So is each of
+    /// `loaded`, the certificates the resolver serves, that the schedule
+    /// does not know yet (the first pass at boot, a certificate a reload
+    /// just installed): nothing else would wake the loop for it before a
+    /// read finds its row, and it would go unstapled until then.
+    pub fn rows_unreadable(
+        &mut self,
+        loaded: impl IntoIterator<Item = LeafFingerprint>,
+        now: SystemTime,
+    ) {
+        for leaf in loaded {
+            self.certificates.entry(leaf).or_insert_with(|| Scheduled {
+                unfetchable: Some(now),
+                ..Scheduled::default()
+            });
+        }
         for scheduled in self.certificates.values_mut() {
             if scheduled.unfetchable.is_some() {
                 scheduled.unfetchable = Some(now);
@@ -2072,6 +2090,26 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
+    // A certificate the schedule first meets on a failed store read (the
+    // first pass at boot) is looked for again UNFETCHABLE_RECHECK later:
+    // fetched once a read finds its row, reported once a read finds none.
+    #[test]
+    fn a_certificate_first_met_on_a_failed_read_is_looked_for_shortly() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (found, missing) = (leaf_named("found"), leaf_named("missing"));
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.rows_unreadable([found, missing], now);
+        assert_eq!(schedule.wait(now), UNFETCHABLE_RECHECK);
+        let later: SystemTime = now + UNFETCHABLE_RECHECK;
+        assert_eq!(schedule.set_unfetchable([missing], later), vec![missing]);
+        assert_eq!(
+            schedule
+                .plan([(found, false), (missing, false)], later)
+                .fetch,
+            vec![found]
+        );
+    }
+
     // A store read that fails is a look for the row too: the next one
     // comes UNFETCHABLE_RECHECK later, not at the loop's floor.
     #[test]
@@ -2088,7 +2126,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             MIN_WAKE_INTERVAL,
             "test setup: the look is due"
         );
-        schedule.rows_unreadable(due);
+        schedule.rows_unreadable(std::iter::empty(), due);
         assert_eq!(schedule.wait(due), UNFETCHABLE_RECHECK);
         assert!(
             schedule.set_unfetchable([rowless], due).is_empty(),
