@@ -1704,6 +1704,20 @@ pub fn served_certificates(
         .collect())
 }
 
+/// The certificates the resolver serves ([`served_certificate_ids`]),
+/// with `key_pem` left empty: what the OCSP refresh loop reads, which
+/// needs no key and must not decrypt one under the config lock.
+pub fn served_certificates_without_private_keys(
+    store: &ConfigStore,
+) -> lorica_config::Result<Vec<lorica_config::models::Certificate>> {
+    let served: std::collections::HashSet<String> = served_certificate_ids(store)?;
+    Ok(store
+        .list_certificates_without_private_keys()?
+        .into_iter()
+        .filter(|certificate| served.contains(&certificate.id))
+        .collect())
+}
+
 /// Reload the TLS certificate resolver from the database, with the
 /// certificates it serves ([`served_certificates`]).
 /// Called alongside `reload_proxy_config` when certificates change.
@@ -2424,7 +2438,9 @@ mod served_certificate_tests {
     use lorica_config::ConfigStore;
 
     use super::environment_certificate_tests::{certificate, route};
-    use super::{served_certificate_ids, served_certificates};
+    use super::{
+        served_certificate_ids, served_certificates, served_certificates_without_private_keys,
+    };
 
     /// The resolver serves what a route or a terminating stream names,
     /// and nothing else: not a stream's upstream client certificate, not
@@ -2484,6 +2500,12 @@ mod served_certificate_tests {
             .collect();
         served.sort();
         assert_eq!(served, ids, "the certificates of those ids");
+        let keyless: Vec<lorica_config::models::Certificate> =
+            served_certificates_without_private_keys(&store).expect("listed");
+        let mut keyless_ids: Vec<String> = keyless.iter().map(|c| c.id.clone()).collect();
+        keyless_ids.sort();
+        assert_eq!(keyless_ids, ids, "the same certificates");
+        assert!(keyless.iter().all(|c| c.key_pem.is_empty()), "no key read");
     }
 }
 

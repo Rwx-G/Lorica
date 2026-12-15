@@ -810,12 +810,8 @@ pub(crate) async fn next_config_change(
 /// off the reload critical path, so a slow responder no longer delays a
 /// freshly installed cert from being served), keeping the staple of a
 /// certificate it loads again. This loop attaches the staples
-/// out-of-band: it re-reads the certs the resolver serves
-/// ([`lorica::reload::served_certificate_ids`]) from the store, and for
-/// those its schedule says are due ([`lorica_tls::ocsp::StapleSchedule`]),
-/// fetches and verifies a staple over the shared `lorica_tls::ocsp` HTTP
-/// client, a few at a time, giving it the issuer stored with the
-/// certificate when there is one. It swaps them into the resolver via
+/// out-of-band, one [`OcspRefresh::pass`] at a time, over the shared
+/// `lorica_tls::ocsp` HTTP client, and swaps them into the resolver via
 /// [`lorica_tls::cert_resolver::CertResolver::refresh_staples`].
 ///
 /// It runs at start, when [`lorica::reload::ocsp_refresh_notify`] fires
@@ -832,215 +828,258 @@ pub(crate) fn spawn_ocsp_refresh_loop(
     cert_resolver: Arc<lorica_tls::cert_resolver::CertResolver>,
     config_store: Arc<Mutex<ConfigStore>>,
 ) {
-    use futures_util::stream::StreamExt;
-    use lorica_tls::cert_resolver::{CertResolver, StapleUpdate};
-    use lorica_tls::ocsp::{FetchOutcome, Recorded, StapleSchedule, StoredCertificate};
-    use lorica_tls::ocsp_verify::CertStatus;
-    use std::collections::{BTreeSet, HashMap, HashSet};
-    use std::time::{Instant, SystemTime};
-
-    /// How many fetches a pass runs at once: a pass over many
-    /// certificates must not open a connection per certificate at once,
-    /// nor wait for each slow responder in turn.
-    const CONCURRENT_FETCHES: usize = 8;
-
-    fn publish(cert_resolver: &CertResolver, updates: &mut HashMap<LeafFingerprint, StapleUpdate>) {
-        if updates.is_empty() {
-            return;
-        }
-        let stats = cert_resolver.refresh_staples(updates);
-        info!(
-            refreshed = stats.refreshed,
-            withdrawn = stats.withdrawn,
-            unchanged = stats.unchanged,
-            "OCSP staples refreshed"
-        );
-        if stats.withdrawn > 0 {
-            warn!(
-                withdrawn = stats.withdrawn,
-                "OCSP: staples about to expire withdrawn, their responders gave no fresh one"
-            );
-        }
-        updates.clear();
-    }
-
     tokio::spawn(async move {
-        // Per-domain instant of the last successful staple, feeding the
-        // `cert_resolver_pending_ocsp_seconds` gauge.
-        let mut last_ok: HashMap<String, Instant> = HashMap::new();
-        let mut schedule: StapleSchedule = StapleSchedule::new();
+        let mut refresh: OcspRefresh = OcspRefresh::default();
         let mut first_pass: bool = true;
-
         loop {
             if !first_pass {
-                let wait: Duration = schedule.wait(SystemTime::now());
+                let wait: Duration = refresh.schedule.wait(std::time::SystemTime::now());
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     _ = lorica::reload::ocsp_refresh_notify().notified() => {}
                 }
             }
             first_pass = false;
-
-            // Snapshot the served certs under the store lock, then drop
-            // it before any network I/O. The loop needs no private key.
-            let active_certs = {
+            let served = async {
                 let s = config_store.lock().await;
-                let served: HashSet<String> = match lorica::reload::served_certificate_ids(&s) {
-                    Ok(ids) => ids,
-                    Err(e) => {
-                        warn!(error = %e, "OCSP refresh: failed to list the served certificates");
-                        continue;
-                    }
-                };
-                match s.list_certificates_without_private_keys() {
-                    Ok(certs) => certs
-                        .into_iter()
-                        .filter(|c| served.contains(&c.id))
-                        .collect::<Vec<_>>(),
-                    Err(e) => {
-                        warn!(error = %e, "OCSP refresh: failed to list certificates");
-                        continue;
-                    }
-                }
+                lorica::reload::served_certificates_without_private_keys(&s)
             };
+            refresh.pass(&cert_resolver, served).await;
+        }
+    });
+}
 
-            // By certificate, not by row or name: two rows of one leaf
-            // are fetched once, and two certificates sharing a name each
-            // keep their own response. Only what the resolver loaded is
-            // looked at; a row it skipped has nothing to staple.
-            let loaded: HashMap<LeafFingerprint, bool> = cert_resolver.loaded_leaves();
-            let mut rows: HashMap<LeafFingerprint, Vec<&lorica_config::models::Certificate>> =
-                HashMap::new();
-            for c in &active_certs {
-                if let Some(leaf) = LeafFingerprint::of_pem(&c.cert_pem) {
-                    if loaded.contains_key(&leaf) {
-                        rows.entry(leaf).or_default().push(c);
-                    }
+/// How many fetches an OCSP refresh pass runs at once: a pass over many
+/// certificates must not open a connection per certificate at once, nor
+/// wait for each slow responder in turn.
+const CONCURRENT_OCSP_FETCHES: usize = 8;
+
+/// What the OCSP refresh loop keeps from one pass to the next.
+#[derive(Default)]
+pub(crate) struct OcspRefresh {
+    /// When each certificate the resolver serves needs a fetch or a
+    /// withdrawal ([`lorica_tls::ocsp::StapleSchedule`]).
+    schedule: lorica_tls::ocsp::StapleSchedule,
+    /// Per-domain instant of the last successful staple, feeding the
+    /// `cert_resolver_pending_ocsp_seconds` gauge.
+    last_ok: std::collections::HashMap<String, std::time::Instant>,
+}
+
+impl OcspRefresh {
+    /// One pass of the loop. It:
+    ///
+    /// 1. withdraws each staple due to be, before anything else: the
+    ///    decision rests on the schedule and the clock alone, so a store
+    ///    slow to answer, or failing, never keeps an expiring staple
+    ///    served;
+    /// 2. reads `served`, the certificates the resolver serves
+    ///    ([`lorica::reload::served_certificate_ids`]) without their
+    ///    private keys, and stops there if that fails;
+    /// 3. plans over the certificates of those the resolver has loaded;
+    /// 4. fetches what is due, a few at a time, giving each fetch every
+    ///    stored row of the leaf, and staples, logs and counts each
+    ///    outcome with the certificate ids and domains it concerns;
+    ///    between two fetches it withdraws what has come due meanwhile.
+    pub(crate) async fn pass(
+        &mut self,
+        cert_resolver: &lorica_tls::cert_resolver::CertResolver,
+        served: impl std::future::Future<
+            Output = lorica_config::Result<Vec<lorica_config::models::Certificate>>,
+        >,
+    ) {
+        use futures_util::stream::StreamExt;
+        use lorica_config::models::Certificate;
+        use lorica_tls::cert_resolver::StapleUpdate;
+        use lorica_tls::ocsp::{FetchOutcome, Recorded, StoredCertificate};
+        use lorica_tls::ocsp_verify::CertStatus;
+        use std::collections::{BTreeSet, HashMap};
+        use std::time::{Instant, SystemTime};
+
+        let mut updates: HashMap<LeafFingerprint, StapleUpdate> = self
+            .schedule
+            .withdraw_expiring(SystemTime::now())
+            .into_iter()
+            .map(|leaf| (leaf, StapleUpdate::Withdraw))
+            .collect();
+        publish_staples(cert_resolver, &mut updates);
+
+        let active_certs: Vec<Certificate> = match served.await {
+            Ok(certs) => certs,
+            Err(e) => {
+                warn!(error = %e, "OCSP refresh: failed to list the served certificates");
+                return;
+            }
+        };
+
+        // By certificate, not by row or name: two rows of one leaf are
+        // fetched once, and two certificates sharing a name each keep
+        // their own response. A row the resolver did not load has
+        // nothing to staple.
+        let loaded: HashMap<LeafFingerprint, bool> = cert_resolver.loaded_leaves();
+        let mut rows: HashMap<LeafFingerprint, Vec<&Certificate>> = HashMap::new();
+        for c in &active_certs {
+            if let Some(leaf) = LeafFingerprint::of_pem(&c.cert_pem) {
+                if loaded.contains_key(&leaf) {
+                    rows.entry(leaf).or_default().push(c);
                 }
             }
-            // The order the fetch reads the copies of a leaf in, the same
-            // at every pass.
-            for copies in rows.values_mut() {
-                copies.sort_by(|a, b| a.id.cmp(&b.id));
-            }
-            let pass = schedule.plan(
-                rows.keys().map(|leaf| (*leaf, loaded[leaf])),
-                SystemTime::now(),
-            );
-            let mut updates: HashMap<LeafFingerprint, StapleUpdate> = pass
-                .withdraw
+        }
+        // The order the fetch reads the copies of a leaf in, the same at
+        // every pass.
+        for copies in rows.values_mut() {
+            copies.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        let domains_of = |certs: &[&Certificate]| -> BTreeSet<String> {
+            certs
                 .iter()
-                .map(|leaf| (*leaf, StapleUpdate::Withdraw))
-                .collect();
-            publish(&cert_resolver, &mut updates);
-
-            // Owned: a stream of fetches borrowing `rows` asks the
-            // spawned task for a higher-ranked lifetime it cannot prove.
-            // Every row of a leaf goes to the fetch, which looks for an
-            // issuer across all of them.
-            let fetches: Vec<(LeafFingerprint, Vec<lorica_config::models::Certificate>)> = pass
-                .fetch
+                .flat_map(|c| std::iter::once(&c.domain).chain(&c.san_domains))
+                .map(|d| d.to_lowercase())
+                .collect()
+        };
+        let now: SystemTime = SystemTime::now();
+        let pass = self
+            .schedule
+            .plan(rows.keys().map(|leaf| (*leaf, loaded[leaf])), now);
+        updates.extend(
+            pass.withdraw
                 .iter()
-                .filter_map(|leaf| {
-                    let copies = rows.get(leaf)?.iter().map(|c| (*c).clone()).collect();
-                    Some((*leaf, copies))
-                })
-                .collect();
-            let mut outcomes = futures_util::stream::iter(fetches)
-                .map(|(leaf, copies)| async move {
-                    let copies: Vec<StoredCertificate<'_>> = copies
-                        .iter()
-                        .map(|c| StoredCertificate {
-                            cert_pem: &c.cert_pem,
-                            issuer_pem: c.issuer_cert_pem.as_deref(),
-                        })
-                        .collect();
-                    let outcome: FetchOutcome = lorica_tls::ocsp::fetch_staple(&copies).await;
-                    (leaf, outcome)
-                })
-                .buffer_unordered(CONCURRENT_FETCHES);
+                .map(|leaf| (*leaf, StapleUpdate::Withdraw)),
+        );
+        publish_staples(cert_resolver, &mut updates);
 
-            let (mut ok, mut revoked, mut fail): (u64, u64, u64) = (0, 0, 0);
-            while let Some((leaf, outcome)) = outcomes.next().await {
-                let certs: &[&lorica_config::models::Certificate] =
-                    rows.get(&leaf).map(Vec::as_slice).unwrap_or_default();
-                let certificates: Vec<&str> = certs.iter().map(|c| c.id.as_str()).collect();
-                let domains: BTreeSet<String> = certs
+        // Owned: a stream of fetches borrowing `rows` asks the spawned
+        // task for a higher-ranked lifetime it cannot prove. Every row
+        // of a leaf goes to the fetch, which looks for an issuer across
+        // all of them.
+        let fetches: Vec<(LeafFingerprint, Vec<Certificate>)> = pass
+            .fetch
+            .iter()
+            .filter_map(|leaf| {
+                let copies = rows.get(leaf)?.iter().map(|c| (*c).clone()).collect();
+                Some((*leaf, copies))
+            })
+            .collect();
+        let mut outcomes = futures_util::stream::iter(fetches)
+            .map(|(leaf, copies)| async move {
+                let copies: Vec<StoredCertificate<'_>> = copies
                     .iter()
-                    .flat_map(|c| std::iter::once(&c.domain).chain(&c.san_domains))
-                    .map(|d| d.to_lowercase())
+                    .map(|c| StoredCertificate {
+                        cert_pem: &c.cert_pem,
+                        issuer_pem: c.issuer_cert_pem.as_deref(),
+                    })
                     .collect();
-                match schedule.record(leaf, outcome, SystemTime::now()) {
-                    Recorded::Staple { der, status } => {
-                        if status == CertStatus::Revoked {
-                            revoked += 1;
-                            warn!(
-                                ?certificates,
-                                ?domains,
-                                "OCSP: the responder says the certificate is revoked; the \
-                                 staple tells clients so"
-                            );
-                        } else {
-                            ok += 1;
-                            tracing::debug!(?certificates, ?domains, "OCSP: staple fetched");
-                        }
-                        for d in &domains {
-                            lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(d, 0.0);
-                            last_ok.insert(d.clone(), Instant::now());
-                        }
-                        updates.insert(leaf, StapleUpdate::Staple(der));
+                let outcome: FetchOutcome = lorica_tls::ocsp::fetch_staple(&copies).await;
+                (leaf, outcome)
+            })
+            .buffer_unordered(CONCURRENT_OCSP_FETCHES);
+
+        let (mut ok, mut revoked, mut fail): (u64, u64, u64) = (0, 0, 0);
+        while let Some((leaf, outcome)) = outcomes.next().await {
+            let certs: &[&Certificate] = rows.get(&leaf).map(Vec::as_slice).unwrap_or_default();
+            let certificates: Vec<&str> = certs.iter().map(|c| c.id.as_str()).collect();
+            let domains: BTreeSet<String> = domains_of(certs);
+            match self.schedule.record(leaf, outcome, SystemTime::now()) {
+                Recorded::Staple { der, status } => {
+                    if status == CertStatus::Revoked {
+                        revoked += 1;
+                        warn!(
+                            ?certificates,
+                            ?domains,
+                            "OCSP: the responder says the certificate is revoked; the staple \
+                             tells clients so"
+                        );
+                    } else {
+                        ok += 1;
+                        tracing::debug!(?certificates, ?domains, "OCSP: staple fetched");
                     }
-                    Recorded::Failed { reason, warn } => {
-                        fail += 1;
-                        for d in &domains {
-                            // Age the gauge only for domains that were
-                            // stapled before; a never-stapled domain is
-                            // "no staple yet", not "aging".
-                            if let Some(t) = last_ok.get(d) {
-                                lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(
-                                    d,
-                                    t.elapsed().as_secs_f64(),
-                                );
-                            }
-                        }
-                        if warn {
-                            warn!(
-                                ?certificates,
-                                ?domains,
-                                %reason,
-                                "OCSP: no fresh staple (logged at debug level while it repeats \
-                                 unchanged)"
+                    for d in &domains {
+                        lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(d, 0.0);
+                        self.last_ok.insert(d.clone(), Instant::now());
+                    }
+                    updates.insert(leaf, StapleUpdate::Staple(der));
+                }
+                Recorded::Failed { reason, warn } => {
+                    fail += 1;
+                    for d in &domains {
+                        // Age the gauge only for domains that were
+                        // stapled before; a never-stapled domain is "no
+                        // staple yet", not "aging".
+                        if let Some(t) = self.last_ok.get(d) {
+                            lorica_api::metrics::set_cert_resolver_pending_ocsp_seconds(
+                                d,
+                                t.elapsed().as_secs_f64(),
                             );
-                        } else {
-                            tracing::debug!(?certificates, ?domains, %reason, "OCSP: no fresh staple, again");
                         }
                     }
-                    Recorded::NoResponder => {
+                    if warn {
+                        warn!(
+                            ?certificates,
+                            ?domains,
+                            %reason,
+                            "OCSP: no fresh staple (logged at debug level while it repeats \
+                             unchanged)"
+                        );
+                    } else {
                         tracing::debug!(
                             ?certificates,
-                            "OCSP: the certificate names no OCSP responder, nothing to staple"
+                            ?domains,
+                            %reason,
+                            "OCSP: no fresh staple, again"
                         );
                     }
                 }
-                // A pass over many slow responders lasts: a staple that
-                // comes within its withdrawal lead meanwhile goes now.
-                let expiring: Vec<LeafFingerprint> = schedule.withdraw_expiring(SystemTime::now());
-                if !expiring.is_empty() {
-                    updates.extend(
-                        expiring
-                            .into_iter()
-                            .map(|leaf| (leaf, StapleUpdate::Withdraw)),
+                Recorded::NoResponder => {
+                    tracing::debug!(
+                        ?certificates,
+                        "OCSP: the certificate names no OCSP responder, nothing to staple"
                     );
-                    publish(&cert_resolver, &mut updates);
                 }
             }
-            drop(outcomes);
-            publish(&cert_resolver, &mut updates);
-            lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
-            lorica_api::metrics::inc_ocsp_refresh_by("revoked", revoked);
-            lorica_api::metrics::inc_ocsp_refresh_by("fail", fail);
+            // A pass over many slow responders lasts: a staple that comes
+            // within its withdrawal lead meanwhile goes now.
+            let expiring: Vec<LeafFingerprint> = self.schedule.withdraw_expiring(SystemTime::now());
+            if !expiring.is_empty() {
+                updates.extend(
+                    expiring
+                        .into_iter()
+                        .map(|leaf| (leaf, StapleUpdate::Withdraw)),
+                );
+                publish_staples(cert_resolver, &mut updates);
+            }
         }
-    });
+        drop(outcomes);
+        publish_staples(cert_resolver, &mut updates);
+        lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
+        lorica_api::metrics::inc_ocsp_refresh_by("revoked", revoked);
+        lorica_api::metrics::inc_ocsp_refresh_by("fail", fail);
+    }
+}
+
+/// Apply and clear `updates`, logging what changed.
+fn publish_staples(
+    cert_resolver: &lorica_tls::cert_resolver::CertResolver,
+    updates: &mut std::collections::HashMap<
+        LeafFingerprint,
+        lorica_tls::cert_resolver::StapleUpdate,
+    >,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let stats = cert_resolver.refresh_staples(updates);
+    info!(
+        refreshed = stats.refreshed,
+        withdrawn = stats.withdrawn,
+        unchanged = stats.unchanged,
+        "OCSP staples refreshed"
+    );
+    if stats.withdrawn > 0 {
+        warn!(
+            withdrawn = stats.withdrawn,
+            "OCSP: staples about to expire withdrawn, their responders gave no fresh one"
+        );
+    }
+    updates.clear();
 }
 
 /// Spawn the backend health-check loop (audit H-9 dedup).
@@ -2416,5 +2455,91 @@ mod tests {
                 .count();
             assert_eq!(calls, expected, "{file}: exit paths calling drain_for_exit");
         }
+    }
+}
+
+#[cfg(test)]
+mod ocsp_refresh_tests {
+    use super::OcspRefresh;
+    use lorica_config::error::ConfigError;
+    use lorica_config::models::Certificate;
+    use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
+    use lorica_tls::ocsp::{FetchOutcome, Staple};
+    use lorica_tls::ocsp_verify::{CertStatus, VerifiedResponse};
+    use std::collections::HashMap;
+    use std::time::{Duration, SystemTime};
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    /// A resolver serving a self-signed certificate for `domain`,
+    /// stapled.
+    fn stapled_resolver(domain: &str) -> (CertResolver, LeafFingerprint) {
+        let key =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+        let cert = rcgen::CertificateParams::new(vec![domain.to_string()])
+            .expect("test setup: params")
+            .self_signed(&key)
+            .expect("test setup: certificate");
+        let leaf = LeafFingerprint::of_pem(&cert.pem()).expect("test setup: a leaf");
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![CertData {
+                domain: domain.to_string(),
+                san_domains: Vec::new(),
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+                not_after_epoch: 4_102_444_800,
+                ocsp_response: None,
+            }])
+            .expect("test setup: loads");
+        resolver.refresh_staples(&HashMap::from([(leaf, StapleUpdate::Staple(vec![0xAA]))]));
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&true));
+        (resolver, leaf)
+    }
+
+    /// A good staple fetched at `at`, valid an hour from then.
+    fn valid_an_hour_from(at: SystemTime) -> FetchOutcome {
+        FetchOutcome::Good(Staple {
+            der: vec![0xAA],
+            verified: VerifiedResponse {
+                status: CertStatus::Good,
+                this_update: at,
+                next_update: Some(at + HOUR),
+                signer_not_after: None,
+            },
+        })
+    }
+
+    /// `refresh`, as it stands after stapling `leaf` at `fetched_at`.
+    fn stapled_at(refresh: &mut OcspRefresh, leaf: LeafFingerprint, fetched_at: SystemTime) {
+        refresh.schedule.plan([(leaf, false)], fetched_at);
+        refresh
+            .schedule
+            .record(leaf, valid_an_hour_from(fetched_at), fetched_at);
+    }
+
+    fn unreadable() -> lorica_config::Result<Vec<Certificate>> {
+        Err(ConfigError::Malformed("test: a corrupt row".to_string()))
+    }
+
+    // The withdrawal rests on the schedule and the clock alone: a store
+    // that fails to list, or holds its lock long, keeps no expiring
+    // staple served.
+    #[tokio::test]
+    async fn a_staple_due_for_withdrawal_goes_before_the_store_is_read() {
+        let (resolver, leaf) = stapled_resolver("stapled.example.com");
+        let mut refresh = OcspRefresh::default();
+        stapled_at(&mut refresh, leaf, SystemTime::now() - 2 * HOUR);
+        refresh
+            .pass(&resolver, async {
+                assert_eq!(
+                    resolver.loaded_leaves().get(&leaf),
+                    Some(&false),
+                    "withdrawn before the store is read"
+                );
+                unreadable()
+            })
+            .await;
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 }
