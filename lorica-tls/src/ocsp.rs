@@ -269,9 +269,12 @@ pub const UNFETCHABLE_RECHECK: Duration = Duration::from_secs(5 * 60);
 
 /// How long before its expiry a staple nothing replaced is withdrawn.
 /// The loop looks at the staples it serves at the start of each pass,
-/// which comes at most [`MIN_WAKE_INTERVAL`] after one was due, and after
-/// each fetch, which ends within [`LONGEST_FETCH`]; withdrawn this early,
-/// a staple is never served past its expiry for want of a look.
+/// which comes at most [`MIN_WAKE_INTERVAL`] after one was due, after
+/// each fetch, which ends within [`LONGEST_FETCH`], and at each
+/// withdrawal time while it waits on the store
+/// ([`StapleSchedule::next_withdrawal`]), however long that wait;
+/// withdrawn this early, a staple is never served past its expiry for
+/// want of a look.
 pub const WITHDRAW_LEAD: Duration =
     Duration::from_secs(MIN_WAKE_INTERVAL.as_secs() + LONGEST_FETCH.as_secs());
 
@@ -678,6 +681,17 @@ impl StapleSchedule {
             }
         };
         scheduled.fail(reason, now)
+    }
+
+    /// When the next staple served is due to be withdrawn, if any: for
+    /// the loop to wake at, while it waits on something it does not
+    /// bound, the store's lock in particular.
+    pub fn next_withdrawal(&self) -> Option<SystemTime> {
+        self.certificates
+            .values()
+            .filter_map(|scheduled: &Scheduled| scheduled.served)
+            .map(|served: Served| served.withdraw_at)
+            .min()
     }
 
     /// The certificates whose staple must be withdrawn at `now`, taken
@@ -2104,6 +2118,28 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert!(schedule.set_unfetchable([leaf], looked_again).is_empty());
         assert!(schedule.plan([(leaf, true)], looked_again).fetch.is_empty());
         assert_eq!(schedule.plan([(leaf, true)], expiry).withdraw, vec![leaf]);
+    }
+
+    #[test]
+    fn the_next_withdrawal_is_that_of_the_earliest_staple_served() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (early, late) = (leaf_named("early"), leaf_named("late"));
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        assert_eq!(schedule.next_withdrawal(), None);
+        schedule.plan([(early, false), (late, false)], now);
+        schedule.record(early, fresh(now), now);
+        schedule.record(
+            late,
+            FetchOutcome::Good(staple(now, Some(now + 47 * HOUR))),
+            now,
+        );
+        let early_withdrawal: SystemTime = now + 23 * HOUR - WITHDRAW_LEAD;
+        assert_eq!(schedule.next_withdrawal(), Some(early_withdrawal));
+        assert_eq!(schedule.withdraw_expiring(early_withdrawal), vec![early]);
+        assert_eq!(
+            schedule.next_withdrawal(),
+            Some(now + 47 * HOUR - WITHDRAW_LEAD)
+        );
     }
 
     // Withdrawn between two fetches of a pass, which no plan saw: the

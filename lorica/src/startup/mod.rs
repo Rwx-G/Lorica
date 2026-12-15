@@ -867,6 +867,14 @@ async fn fetch_stored_copies(
     lorica_tls::ocsp::fetch_staple(&copies).await
 }
 
+/// Sleep for `duration`, or forever when there is none.
+async fn sleep_or_never(duration: Option<Duration>) {
+    match duration {
+        Some(duration) => tokio::time::sleep(duration).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The outcome of an OCSP fetch task that did not return: a failed
 /// fetch, which the pass logs with the certificate's ids like any other.
 /// The reason is the same at every retry of a fetch that panics the same
@@ -915,8 +923,9 @@ impl OcspRefresh {
     ///    served;
     /// 2. reads `served`, the certificates the resolver serves
     ///    ([`lorica::reload::served_certificate_ids`]) without their
-    ///    private keys, withdraws what came due while it waited on the
-    ///    store, and stops there if the read failed;
+    ///    private keys, withdrawing each staple when it falls due while
+    ///    it waits on the store, however long, and stops there if the
+    ///    read failed;
     /// 3. plans over every certificate the resolver has loaded, so a
     ///    staple whose row is gone is still withdrawn in time, and one
     ///    the schedule does not know the age of is withdrawn at once;
@@ -957,9 +966,29 @@ impl OcspRefresh {
             .collect();
         publish_staples(cert_resolver, &mut updates);
 
-        let listed: lorica_config::Result<Vec<Certificate>> = served.await;
-        // The store lock may have kept the pass waiting: what came due
-        // meanwhile goes now, whether the read succeeded or not.
+        // The wait on the store's lock is not bounded: while it lasts, the
+        // pass still withdraws each staple when it falls due.
+        let mut served = std::pin::pin!(served);
+        let listed: lorica_config::Result<Vec<Certificate>> = loop {
+            let until_withdrawal: Option<Duration> = self
+                .schedule
+                .next_withdrawal()
+                .map(|at: SystemTime| at.duration_since(SystemTime::now()).unwrap_or_default());
+            tokio::select! {
+                listed = &mut served => break listed,
+                () = sleep_or_never(until_withdrawal) => {
+                    updates.extend(
+                        self.schedule
+                            .withdraw_expiring(SystemTime::now())
+                            .into_iter()
+                            .map(|leaf| (leaf, StapleUpdate::Withdraw)),
+                    );
+                    publish_staples(cert_resolver, &mut updates);
+                }
+            }
+        };
+        // And what came due as the read returned goes now, whether it
+        // succeeded or not.
         updates.extend(
             self.schedule
                 .withdraw_expiring(SystemTime::now())
@@ -2801,9 +2830,10 @@ mod ocsp_refresh_tests {
     }
 
     // A staple that falls due while the pass waits on the store lock is
-    // withdrawn as soon as the wait ends, even when the read then fails.
+    // withdrawn when it falls due, before the wait ends, however long the
+    // wait; and the pass ends cleanly when the read then fails.
     #[tokio::test]
-    async fn a_staple_due_while_the_store_is_awaited_goes_after_the_wait() {
+    async fn a_staple_due_while_the_store_is_awaited_goes_on_time() {
         let (resolver, leaf) = stapled_resolver("waited.example.com");
         let mut refresh = OcspRefresh::default();
         let now: SystemTime = SystemTime::now();
@@ -2832,6 +2862,11 @@ mod ocsp_refresh_tests {
                         "test setup: not due when the pass starts"
                     );
                     tokio::time::sleep(wait_for_the_store).await;
+                    assert_eq!(
+                        resolver.loaded_leaves().get(&leaf),
+                        Some(&false),
+                        "withdrawn while the store is awaited"
+                    );
                     unreadable()
                 },
                 responder_down,
