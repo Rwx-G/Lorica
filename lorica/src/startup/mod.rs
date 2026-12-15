@@ -875,26 +875,44 @@ async fn sleep_or_never(duration: Option<Duration>) {
     }
 }
 
+/// How much of a panic message the reason of a failed fetch keeps.
+const PANIC_MESSAGE_KEPT: usize = 200;
+
 /// The outcome of an OCSP fetch task that did not return: a failed
 /// fetch, which the pass logs with the certificate's ids like any other.
 /// The reason is the same at every retry of a fetch that panics the same
 /// way, so the schedule warns about it once rather than at each retry;
-/// the `JoinError` text is not, since it carries the id of the task.
+/// the `JoinError` text is not, since it carries the id of the task. Of
+/// the panic message only the start of its first line is kept, at most
+/// [`PANIC_MESSAGE_KEPT`] bytes: a message that goes on to quote what
+/// the responder sent would otherwise differ at each retry, and has no
+/// bound.
 fn failed_fetch_task(error: tokio::task::JoinError) -> lorica_tls::ocsp::FetchOutcome {
     let reason: String = if error.is_panic() {
         let payload = error.into_panic();
-        match payload
+        let message: Option<&str> = payload
             .downcast_ref::<&str>()
-            .map(|message: &&str| (*message).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-        {
-            Some(message) => format!("the fetch panicked: {message}"),
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        match message {
+            Some(message) => format!("the fetch panicked: {}", start_of(message)),
             None => "the fetch panicked".to_string(),
         }
     } else {
         "the fetch was cancelled".to_string()
     };
     lorica_tls::ocsp::FetchOutcome::Failed(reason)
+}
+
+/// The start of the first line of `message`, at most
+/// [`PANIC_MESSAGE_KEPT`] bytes, cut on a character boundary.
+fn start_of(message: &str) -> &str {
+    let line: &str = message.lines().next().unwrap_or_default();
+    let mut end: usize = line.len().min(PANIC_MESSAGE_KEPT);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
 }
 
 /// How many fetches an OCSP refresh pass runs at once: a pass over many
@@ -938,7 +956,8 @@ impl OcspRefresh {
     ///
     /// Each fetch runs as a task of its own, and one that panics counts
     /// as a failed fetch: the loop, which alone withdraws expiring
-    /// staples, outlives it.
+    /// staples, outlives it. The panic itself still reaches stderr at
+    /// each retry, from Rust's panic hook, which Lorica leaves alone.
     pub(crate) async fn pass<Fetch, Fetched>(
         &mut self,
         cert_resolver: &lorica_tls::cert_resolver::CertResolver,
@@ -2611,7 +2630,7 @@ mod tests {
 
 #[cfg(test)]
 mod ocsp_refresh_tests {
-    use super::{failed_fetch_task, OcspRefresh, PassTally};
+    use super::{failed_fetch_task, OcspRefresh, PassTally, PANIC_MESSAGE_KEPT};
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
@@ -2959,5 +2978,35 @@ mod ocsp_refresh_tests {
         assert!(
             matches!(&cancelled, FetchOutcome::Failed(reason) if reason.contains("cancelled") && !reason.contains("panicked"))
         );
+    }
+
+    async fn a_long_panic() -> FetchOutcome {
+        let message: String = format!(
+            "{}\u{e9} and what the responder sent\nand a second line",
+            "x".repeat(PANIC_MESSAGE_KEPT - 1)
+        );
+        panic!("{message}")
+    }
+
+    // A panic message that goes on, over lines, to quote what the
+    // responder sent: the reason keeps only the start of the first line,
+    // bounded, cut on a character boundary.
+    #[tokio::test]
+    async fn the_reason_of_a_fetch_that_panics_is_bounded() {
+        let outcome: FetchOutcome =
+            failed_fetch_task(tokio::spawn(a_long_panic()).await.expect_err("it panics"));
+        let FetchOutcome::Failed(reason) = outcome else {
+            panic!("a failed fetch, not {outcome:?}");
+        };
+        let kept: &str = reason
+            .strip_prefix("the fetch panicked: ")
+            .expect("the reason says the fetch panicked");
+        assert!(kept.len() <= PANIC_MESSAGE_KEPT);
+        assert_eq!(
+            kept,
+            "x".repeat(PANIC_MESSAGE_KEPT - 1),
+            "cut before the split character"
+        );
+        assert!(!reason.contains("second line"));
     }
 }
