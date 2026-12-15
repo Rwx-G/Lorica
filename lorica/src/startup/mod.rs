@@ -861,7 +861,8 @@ pub(crate) struct OcspRefresh {
     /// withdrawal ([`lorica_tls::ocsp::StapleSchedule`]).
     schedule: lorica_tls::ocsp::StapleSchedule,
     /// Per-domain instant of the last successful staple, feeding the
-    /// `cert_resolver_pending_ocsp_seconds` gauge.
+    /// `cert_resolver_pending_ocsp_seconds` gauge; only domains of
+    /// certificates still served.
     last_ok: std::collections::HashMap<String, std::time::Instant>,
 }
 
@@ -894,7 +895,7 @@ impl OcspRefresh {
         use lorica_tls::cert_resolver::StapleUpdate;
         use lorica_tls::ocsp::{FetchOutcome, Recorded, StoredCertificate};
         use lorica_tls::ocsp_verify::CertStatus;
-        use std::collections::{BTreeSet, HashMap};
+        use std::collections::{BTreeSet, HashMap, HashSet};
         use std::time::{Instant, SystemTime};
 
         let mut updates: HashMap<LeafFingerprint, StapleUpdate> = self
@@ -938,6 +939,16 @@ impl OcspRefresh {
                 .map(|d| d.to_lowercase())
                 .collect()
         };
+        let served_domains: HashSet<String> =
+            rows.values().flat_map(|certs| domains_of(certs)).collect();
+        self.last_ok.retain(|domain, _| {
+            let served: bool = served_domains.contains(domain);
+            if !served {
+                lorica_api::metrics::remove_cert_resolver_pending_ocsp_seconds(domain);
+            }
+            served
+        });
+
         let now: SystemTime = SystemTime::now();
         let pass = self
             .schedule
@@ -2602,5 +2613,18 @@ mod ocsp_refresh_tests {
         let mut refresh = OcspRefresh::default();
         refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
+    }
+
+    // A domain whose certificate is no longer served leaves the
+    // freshness map, and so the gauge.
+    #[tokio::test]
+    async fn the_freshness_of_a_domain_no_longer_served_is_forgotten() {
+        let resolver = CertResolver::new();
+        let mut refresh = OcspRefresh::default();
+        refresh
+            .last_ok
+            .insert("gone.example.com".to_string(), std::time::Instant::now());
+        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
+        assert!(refresh.last_ok.is_empty());
     }
 }

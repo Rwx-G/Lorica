@@ -2387,6 +2387,12 @@ pub fn set_cert_resolver_pending_ocsp_seconds(domain: &str, seconds: f64) {
         .set(seconds);
 }
 
+/// Drop the pending-OCSP-seconds series of `domain`, which no served
+/// certificate names any more.
+pub fn remove_cert_resolver_pending_ocsp_seconds(domain: &str) {
+    let _ = CERT_RESOLVER_PENDING_OCSP_SECONDS.remove_label_values(&[domain]);
+}
+
 /// Counter: two-phase config reload rounds where the Commit phase
 /// partially succeeded - some workers committed, others failed
 /// (timeout / error). The supervisor coordinator falls back to the
@@ -3924,6 +3930,22 @@ mod tests {
         for (_, _, v) in &snap {
             assert!(*v > 0, "snapshot must not emit zero entries");
         }
+    }
+
+    #[test]
+    fn a_removed_pending_ocsp_series_leaves_the_scrape() {
+        let scrape = || -> String {
+            let mut buf = Vec::new();
+            TextEncoder::new()
+                .encode(&REGISTRY.gather(), &mut buf)
+                .expect("test setup: encode metrics");
+            String::from_utf8(buf).expect("test setup: metrics output is UTF-8")
+        };
+        set_cert_resolver_pending_ocsp_seconds("pruned.example.com", 5.0);
+        assert!(scrape().contains("domain=\"pruned.example.com\""));
+        remove_cert_resolver_pending_ocsp_seconds("pruned.example.com");
+        assert!(!scrape().contains("domain=\"pruned.example.com\""));
+        remove_cert_resolver_pending_ocsp_seconds("never-set.example.com");
     }
 
     #[test]
