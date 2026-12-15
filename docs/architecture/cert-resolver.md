@@ -94,7 +94,10 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    and it is fetched at the next pass once its row is back. A staple
    the resolver serves that the schedule gave nothing for (carried over a
    reload after the schedule let the certificate go) is one whose age
-   it does not know, and is withdrawn at once.
+   it does not know, and is withdrawn at once. A certificate a reload
+   installed while the store was being read, which that read may not
+   list, is left to the pass the reload's notice starts rather than
+   taken for one whose row is gone.
 5. Fetches only what is due, a few at a time: a certificate never
    fetched, one whose staple is halfway through its validity, one the
    resolver serves without the staple the schedule gave it (a reload

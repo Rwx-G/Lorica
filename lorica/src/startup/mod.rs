@@ -1030,6 +1030,9 @@ impl OcspRefresh {
             .collect();
         publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
 
+        // What the resolver served before the store was read: see below.
+        let loaded_before_read: HashSet<LeafFingerprint> =
+            cert_resolver.loaded_leaves().into_keys().collect();
         // The wait on the store's lock is not bounded: while it lasts, the
         // pass still withdraws each staple when it falls due.
         let mut served = std::pin::pin!(served);
@@ -1088,7 +1091,7 @@ impl OcspRefresh {
         // fetched once, and two certificates sharing a name each keep
         // their own response. A row the resolver did not load has
         // nothing to staple.
-        let loaded: HashMap<LeafFingerprint, bool> = cert_resolver.loaded_leaves();
+        let mut loaded: HashMap<LeafFingerprint, bool> = cert_resolver.loaded_leaves();
         let mut rows: HashMap<LeafFingerprint, Vec<&Certificate>> = HashMap::new();
         for c in &active_certs {
             if let Some(leaf) = LeafFingerprint::of_pem(&c.cert_pem) {
@@ -1097,6 +1100,10 @@ impl OcspRefresh {
                 }
             }
         }
+        // A certificate a reload installed while the store was read can be
+        // missing from what the read listed: it is left to the pass that
+        // reload's notice starts, not taken for one whose row is gone.
+        loaded.retain(|leaf, _| loaded_before_read.contains(leaf) || rows.contains_key(leaf));
         // The order the fetch reads the copies of a leaf in, the same at
         // every pass.
         for copies in rows.values_mut() {
@@ -3442,6 +3449,38 @@ mod ocsp_refresh_tests {
                 domains: ["kept.example.com".to_string()].into(),
             }],
             "named by the row the first read found"
+        );
+    }
+
+    // A reload landing while the store is read installs a certificate
+    // the listing, taken before it, does not hold: the pass leaves it to
+    // the next one rather than report it as served with no stored row.
+    #[tokio::test]
+    async fn a_certificate_a_reload_installs_during_the_read_is_not_taken_for_rowless() {
+        let (old_data, old_row, _) = certificate("cert-old", "old.example.com");
+        let (new_data, _, new) = certificate("cert-new", "new.example.com");
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![old_data.clone()])
+            .expect("test setup: loads");
+        let mut refresh = OcspRefresh::default();
+        let listed: Vec<Certificate> = vec![old_row];
+        refresh
+            .pass(
+                &resolver,
+                async {
+                    resolver
+                        .reload(vec![old_data, new_data])
+                        .expect("test setup: the reload");
+                    Ok(listed)
+                },
+                responder_down,
+            )
+            .await;
+        assert_eq!(
+            refresh.schedule.set_unfetchable([new], SystemTime::now()),
+            vec![new],
+            "not reported as without a row by the pass"
         );
     }
 }
