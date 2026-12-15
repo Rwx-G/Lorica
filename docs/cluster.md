@@ -859,7 +859,9 @@ Each key travels with its digest, and the receiving node recomputes it
 before writing anything; that catches a key damaged in transit. A
 certificate whose key the follower's applied configuration announced,
 and which it lacks, takes only the announced key, onto the row that
-configuration carried; any other key is refused. A key pushed before
+configuration carried outside a break-glass window, and with the chain
+that configuration carried inside one ("Break-glass does not stop
+keys"); any other key is refused. A key pushed before
 the configuration that describes it, for a certificate the applied
 configuration does not await, lands on the stored row with the
 metadata derived from its chain, and the configuration reconciles the
@@ -906,11 +908,16 @@ certificate until the key lands.
 ### Break-glass does not stop keys
 
 Break-glass suspends configuration replication, but not key delivery.
-A private key overwrites no operator edit, so the reason the window
-exists does not apply to it, and freezing delivery for a window of up
-to a day could expire a certificate in the middle of the incident the
-window was opened for. This is the one control-plane-originated flow
-that a break-glass window does not suspend.
+A key delivered inside a window replaces the certificate's chain and
+key, and what derives from the chain, and keeps the row's other
+columns, so the edits the window exists to protect stay. The pair
+itself is the exception: an operator who replaces, inside the window,
+the pair of a certificate whose new key the follower still awaits gets
+the announced pair back when that key arrives, which is the valid
+renewed one. Freezing delivery for a window of up to a day could expire
+a certificate in the middle of the incident the window was opened for.
+This is the one control-plane-originated flow that a break-glass window
+does not suspend.
 
 ### HTTP-01 across a fleet
 

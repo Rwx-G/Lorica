@@ -23,11 +23,16 @@
 //! a key no applied generation announced. None of them depends on an
 //! HTTP handler module for it. Two writers take the control plane's row
 //! as it is instead, derived fields and issuer certificate included: the
-//! replica apply, and a follower installing a key the applied generation
-//! announced, onto the row that generation carried. The rule lives in
-//! `lorica-api` rather than beside the model in `lorica-config` because
-//! telling who issued a leaf takes an X.509 parser and a signature check
-//! (`lorica_tls::x509`), which `lorica-config` does not depend on.
+//! replica apply, and, outside a break-glass window, a follower
+//! installing a key the applied generation announced, onto the row that
+//! generation carried. Inside a window that install takes the chain, the
+//! key, what derives from the chain and the issuer certificate from the
+//! announced row, and keeps the stored row's other columns.
+//!
+//! The rule lives in `lorica-api` rather than beside the model in
+//! `lorica-config` because telling who issued a leaf takes an X.509
+//! parser and a signature check (`lorica_tls::x509`), which
+//! `lorica-config` does not depend on.
 
 use lorica_config::models::Certificate;
 use lorica_tls::x509::{first_certificate_in_pem, issuer_among};

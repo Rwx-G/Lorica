@@ -838,7 +838,11 @@ impl ReplicaHandler {
     ///
     /// # Why break-glass does not gate this
     ///
-    /// A key overwrites no operator edit (D9). Gating it was the same
+    /// A key delivered inside a window replaces the certificate's chain
+    /// and key, and what derives from the chain, and keeps the row's
+    /// other columns, so the operator's edits stay (D9). An operator who
+    /// replaced an awaited certificate's pair locally gets the announced
+    /// pair back, the valid renewed one. Gating delivery was the same
     /// mistake in a second place: it would let a certificate expire in
     /// the middle of the incident the window was opened for, which is
     /// exactly what D9 exists to prevent.
@@ -1219,8 +1223,10 @@ impl FollowerHandler for ReplicaHandler {
     }
 
     fn on_cert_push(&self, bundles: Vec<CertBundle>) -> BoxFuture<'_, CertInstallReport> {
-        // No break-glass check, deliberately (Story 9.5 D9): a private
-        // key overwrites no operator edit, and freezing delivery for a
+        // No break-glass check, deliberately (Story 9.5 D9): a key
+        // delivered inside a window replaces the chain and key and keeps
+        // the row's other columns (`reconcile_keys` says what that means
+        // for a pair the operator replaced), and freezing delivery for a
         // window of up to a day could expire a certificate during the
         // very incident the window was opened for.
         Box::pin(async move { self.install_certs(bundles).await })
@@ -1683,13 +1689,16 @@ mod tests {
     /// Inside a break-glass window the awaited key brings the announced
     /// chain, and what derives from it, issuer certificate included, onto
     /// the row as the operator left it: the other columns keep the local
-    /// edits.
+    /// edits, and a pair the operator put there gives way to the
+    /// announced one.
     #[test]
     fn an_awaited_key_in_a_break_glass_window_keeps_the_local_edits() {
         let (store, mut awaiting, announced) = serving_the_previous_pair();
         let mut edited = store.get_certificate("c-1").expect("reads").expect("row");
         edited.domain = "edited.example.com".to_string();
         edited.acme_auto_renew = true;
+        edited.cert_pem = "operator's emergency chain".to_string();
+        edited.key_pem = "operator's emergency key".to_string();
         store
             .update_certificate(&edited)
             .expect("test setup: the operator edits the row in the window");
