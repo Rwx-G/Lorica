@@ -893,7 +893,8 @@ impl OcspRefresh {
     ///    served;
     /// 2. reads `served`, the certificates the resolver serves
     ///    ([`lorica::reload::served_certificate_ids`]) without their
-    ///    private keys, and stops there if that fails;
+    ///    private keys, withdraws what came due while it waited on the
+    ///    store, and stops there if the read failed;
     /// 3. plans over every certificate the resolver has loaded, so a
     ///    staple whose row is gone is still withdrawn in time, and one
     ///    the schedule does not know the age of is withdrawn at once;
@@ -934,7 +935,17 @@ impl OcspRefresh {
             .collect();
         publish_staples(cert_resolver, &mut updates);
 
-        let active_certs: Vec<Certificate> = match served.await {
+        let listed: lorica_config::Result<Vec<Certificate>> = served.await;
+        // The store lock may have kept the pass waiting: what came due
+        // meanwhile goes now, whether the read succeeded or not.
+        updates.extend(
+            self.schedule
+                .withdraw_expiring(SystemTime::now())
+                .into_iter()
+                .map(|leaf| (leaf, StapleUpdate::Withdraw)),
+        );
+        publish_staples(cert_resolver, &mut updates);
+        let active_certs: Vec<Certificate> = match listed {
             Ok(certs) => certs,
             Err(e) => {
                 warn!(error = %e, "OCSP refresh: failed to list the served certificates");
@@ -2524,7 +2535,7 @@ mod ocsp_refresh_tests {
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
-    use lorica_tls::ocsp::{FetchOutcome, Staple, MIN_WAKE_INTERVAL};
+    use lorica_tls::ocsp::{FetchOutcome, Staple, MIN_WAKE_INTERVAL, WITHDRAW_LEAD};
     use lorica_tls::ocsp_verify::{CertStatus, VerifiedResponse};
     use std::collections::HashMap;
     use std::time::{Duration, SystemTime};
@@ -2768,5 +2779,45 @@ mod ocsp_refresh_tests {
             .pass(&resolver, async { Ok(rows.clone()) }, fetch)
             .await;
         assert!(served_mid_pass.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A staple that falls due while the pass waits on the store lock is
+    // withdrawn as soon as the wait ends, even when the read then fails.
+    #[tokio::test]
+    async fn a_staple_due_while_the_store_is_awaited_goes_after_the_wait() {
+        let (resolver, leaf) = stapled_resolver("waited.example.com");
+        let mut refresh = OcspRefresh::default();
+        let now: SystemTime = SystemTime::now();
+        let wait_for_the_store: Duration = Duration::from_millis(600);
+        refresh.schedule.plan([(leaf, false)], now);
+        refresh.schedule.record(
+            leaf,
+            FetchOutcome::Good(Staple {
+                der: vec![0xAA],
+                verified: VerifiedResponse {
+                    status: CertStatus::Good,
+                    this_update: now,
+                    next_update: Some(now + WITHDRAW_LEAD + wait_for_the_store / 2),
+                    signer_not_after: None,
+                },
+            }),
+            now,
+        );
+        refresh
+            .pass(
+                &resolver,
+                async {
+                    assert_eq!(
+                        resolver.loaded_leaves().get(&leaf),
+                        Some(&true),
+                        "test setup: not due when the pass starts"
+                    );
+                    tokio::time::sleep(wait_for_the_store).await;
+                    unreadable()
+                },
+                responder_down,
+            )
+            .await;
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 }

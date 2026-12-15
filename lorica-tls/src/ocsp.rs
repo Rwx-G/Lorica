@@ -266,7 +266,7 @@ pub const LONGEST_FETCH: Duration =
 /// which comes at most [`MIN_WAKE_INTERVAL`] after one was due, and after
 /// each fetch, which ends within [`LONGEST_FETCH`]; withdrawn this early,
 /// a staple is never served past its expiry for want of a look.
-const WITHDRAW_LEAD: Duration =
+pub const WITHDRAW_LEAD: Duration =
     Duration::from_secs(MIN_WAKE_INTERVAL.as_secs() + LONGEST_FETCH.as_secs());
 
 /// What fetching the staple of one certificate gave.
