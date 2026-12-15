@@ -878,30 +878,35 @@ async fn sleep_or_never(duration: Option<Duration>) {
 /// How much of a panic message the reason of a failed fetch keeps.
 const PANIC_MESSAGE_KEPT: usize = 200;
 
-/// The outcome of an OCSP fetch task that did not return: a failed
-/// fetch, which the pass logs with the certificate's ids like any other.
-/// The reason is the same at every retry of a fetch that panics the same
-/// way, so the schedule warns about it once rather than at each retry;
-/// the `JoinError` text is not, since it carries the id of the task. Of
-/// the panic message only the start of its first line is kept, at most
-/// [`PANIC_MESSAGE_KEPT`] bytes: a message that goes on to quote what
-/// the responder sent would otherwise differ at each retry, and has no
-/// bound.
-fn failed_fetch_task(error: tokio::task::JoinError) -> lorica_tls::ocsp::FetchOutcome {
-    let reason: String = if error.is_panic() {
-        let payload = error.into_panic();
-        let message: Option<&str> = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-        match message {
-            Some(message) => format!("the fetch panicked: {}", start_of(message)),
-            None => "the fetch panicked".to_string(),
-        }
-    } else {
-        "the fetch was cancelled".to_string()
-    };
-    lorica_tls::ocsp::FetchOutcome::Failed(reason)
+/// The outcome of an OCSP fetch task that did not return, and the panic
+/// message, if any, for the log. The outcome is a failed fetch whose
+/// reason, what the schedule compares to warn about a repeated failure
+/// once, is only what happened: "the fetch panicked" or "the fetch was
+/// cancelled". The message is logged beside it and never compared: it
+/// may quote what the responder sent, which differs at each retry, and
+/// two different panics that share their first words must not pass for
+/// one. Of the message only the start of its first line is kept, at most
+/// [`PANIC_MESSAGE_KEPT`] bytes. The `JoinError` text is used for
+/// neither: it carries the id of the task.
+fn failed_fetch_task(
+    error: tokio::task::JoinError,
+) -> (lorica_tls::ocsp::FetchOutcome, Option<String>) {
+    if !error.is_panic() {
+        return (
+            lorica_tls::ocsp::FetchOutcome::Failed("the fetch was cancelled".to_string()),
+            None,
+        );
+    }
+    let payload = error.into_panic();
+    let message: Option<String> = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .map(|message: &str| start_of(message).to_string());
+    (
+        lorica_tls::ocsp::FetchOutcome::Failed("the fetch panicked".to_string()),
+        message,
+    )
 }
 
 /// The start of the first line of `message`, at most
@@ -1168,14 +1173,18 @@ impl OcspRefresh {
             .map(|(leaf, copies)| {
                 let task = tokio::spawn(fetch(copies));
                 async move {
-                    let outcome: FetchOutcome = task.await.unwrap_or_else(failed_fetch_task);
-                    (leaf, outcome)
+                    let (outcome, panic_message): (FetchOutcome, Option<String>) = match task.await
+                    {
+                        Ok(outcome) => (outcome, None),
+                        Err(error) => failed_fetch_task(error),
+                    };
+                    (leaf, outcome, panic_message)
                 }
             })
             .buffer_unordered(CONCURRENT_OCSP_FETCHES);
 
         let (mut ok, mut revoked, mut fail): (u64, u64, u64) = (0, 0, 0);
-        while let Some((leaf, outcome)) = outcomes.next().await {
+        while let Some((leaf, outcome, panic_message)) = outcomes.next().await {
             let certs: &[&Certificate] = rows.get(&leaf).map(Vec::as_slice).unwrap_or_default();
             let certificates: Vec<&str> = certs.iter().map(|c| c.id.as_str()).collect();
             let domains: BTreeSet<String> = domains_of(certs);
@@ -1217,6 +1226,7 @@ impl OcspRefresh {
                             ?certificates,
                             ?domains,
                             %reason,
+                            ?panic_message,
                             "OCSP: no fresh staple (logged at debug level while it repeats \
                              unchanged)"
                         );
@@ -1225,6 +1235,7 @@ impl OcspRefresh {
                             ?certificates,
                             ?domains,
                             %reason,
+                            ?panic_message,
                             "OCSP: no fresh staple, again"
                         );
                     }
@@ -3070,23 +3081,39 @@ mod ocsp_refresh_tests {
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 
-    async fn the_same_bug() -> FetchOutcome {
-        panic!("test: the same bug")
+    async fn out_of_bounds_at(index: usize) -> FetchOutcome {
+        let bytes: [u8; 3] = [0; 3];
+        let index: usize = std::hint::black_box(index);
+        FetchOutcome::Failed(format!("test: {}", bytes[index]))
     }
 
-    // A fetch that panics the same way at every retry fails for the same
-    // reason each time, so the schedule warns once; and a cancelled
+    // Two panics whose messages differ in their first bytes, as an index
+    // out of bounds does with the index it names: the same reason, so the
+    // schedule warns once; each message is kept for the log. A cancelled
     // fetch is not reported as a panic.
     #[tokio::test]
-    async fn a_fetch_task_that_does_not_return_fails_for_the_same_reason_each_time() {
-        let first: FetchOutcome =
-            failed_fetch_task(tokio::spawn(the_same_bug()).await.expect_err("it panics"));
-        let second: FetchOutcome =
-            failed_fetch_task(tokio::spawn(the_same_bug()).await.expect_err("it panics"));
-        assert_eq!(first, second);
-        assert!(
-            matches!(&first, FetchOutcome::Failed(reason) if reason.contains("panicked") && reason.contains("test: the same bug"))
+    async fn a_fetch_that_panics_at_every_retry_is_one_repeated_failure() {
+        let (first, first_message) = failed_fetch_task(
+            tokio::spawn(out_of_bounds_at(5))
+                .await
+                .expect_err("it panics"),
         );
+        let (second, second_message) = failed_fetch_task(
+            tokio::spawn(out_of_bounds_at(7))
+                .await
+                .expect_err("it panics"),
+        );
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            FetchOutcome::Failed("the fetch panicked".to_string())
+        );
+        let (first_message, second_message) = (
+            first_message.expect("a message"),
+            second_message.expect("a message"),
+        );
+        assert_ne!(first_message, second_message, "logged as they are");
+        assert!(first_message.contains("index is 5"), "{first_message}");
 
         let leaf: LeafFingerprint = LeafFingerprint::of_der(b"a leaf");
         let mut schedule = lorica_tls::ocsp::StapleSchedule::new();
@@ -3103,10 +3130,12 @@ mod ocsp_refresh_tests {
 
         let pending = tokio::spawn(std::future::pending::<FetchOutcome>());
         pending.abort();
-        let cancelled: FetchOutcome = failed_fetch_task(pending.await.expect_err("aborted"));
-        assert!(
-            matches!(&cancelled, FetchOutcome::Failed(reason) if reason.contains("cancelled") && !reason.contains("panicked"))
+        let (cancelled, message) = failed_fetch_task(pending.await.expect_err("aborted"));
+        assert_eq!(
+            cancelled,
+            FetchOutcome::Failed("the fetch was cancelled".to_string())
         );
+        assert_eq!(message, None);
     }
 
     async fn a_long_panic() -> FetchOutcome {
@@ -3118,25 +3147,19 @@ mod ocsp_refresh_tests {
     }
 
     // A panic message that goes on, over lines, to quote what the
-    // responder sent: the reason keeps only the start of the first line,
+    // responder sent: the log keeps only the start of the first line,
     // bounded, cut on a character boundary.
     #[tokio::test]
-    async fn the_reason_of_a_fetch_that_panics_is_bounded() {
-        let outcome: FetchOutcome =
+    async fn the_message_of_a_fetch_that_panics_is_bounded() {
+        let (_, message) =
             failed_fetch_task(tokio::spawn(a_long_panic()).await.expect_err("it panics"));
-        let FetchOutcome::Failed(reason) = outcome else {
-            panic!("a failed fetch, not {outcome:?}");
-        };
-        let kept: &str = reason
-            .strip_prefix("the fetch panicked: ")
-            .expect("the reason says the fetch panicked");
-        assert!(kept.len() <= PANIC_MESSAGE_KEPT);
+        let message: String = message.expect("a message");
+        assert!(message.len() <= PANIC_MESSAGE_KEPT);
         assert_eq!(
-            kept,
+            message,
             "x".repeat(PANIC_MESSAGE_KEPT - 1),
             "cut before the split character"
         );
-        assert!(!reason.contains("second line"));
     }
 
     // A store that keeps failing the same way warns once, then again when
