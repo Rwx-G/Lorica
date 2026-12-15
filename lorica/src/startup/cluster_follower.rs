@@ -1221,8 +1221,11 @@ pub(crate) async fn spawn_follower(
         let identity = store
             .get_cluster_identity()
             .map_err(|e| format!("follower: failed to read the fleet identity: {e}"))?;
+        // What this build understands, not what the database records: a
+        // binary rolled back below its control plane is then refused at
+        // the handshake instead of admitted to refuse every round.
         let schema = store
-            .schema_version()
+            .handshake_schema_version()
             .map_err(|e| format!("follower: failed to read the schema version: {e}"))?;
         let (generation, hash) = store
             .cluster_applied_config()

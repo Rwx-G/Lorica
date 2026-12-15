@@ -2695,9 +2695,16 @@ mod tests {
     /// 1.11.3 moved it, on the same argument: `Certificate` gained
     /// `issuer_cert_pem`, an `Option` with a serde default. A 1.11.3
     /// follower decodes its 1.11.2 control plane's blob to no issuer
-    /// certificate, which is what 1.11.2 stapled with; a 1.11.2 follower
-    /// is behind on schema (migration 85) and refused at the handshake
-    /// before it meets the field. Pinned by
+    /// certificate, which is what 1.11.2 stapled with. A 1.11.2 follower
+    /// whose database 1.11.3 never opened is behind on schema (migration
+    /// 85) and refused at the handshake before it meets the field. One
+    /// rolled back from 1.11.3 is not: 1.11.2 reports the version its
+    /// database records, 85, so it is admitted, refuses every blob on the
+    /// field it does not know, and each refusal aborts the round for the
+    /// whole fleet until it runs 1.11.3 again or leaves. From 1.11.3 a
+    /// follower reports the version its build understands
+    /// (`ConfigStore::handshake_schema_version`), so a later rollback is
+    /// refused at the handshake and stalls that node alone. Pinned by
     /// `a_1_11_2_blob_without_the_issuer_certificate_decodes_to_none`.
     const CANONICAL_SHAPE_DIGEST: &str =
         "008dfc940b041c3b63513f03f3f08c0dd43b7e087ba627fe58be226c6f0d2ecc";

@@ -1539,6 +1539,19 @@ caIssuers URL serving that root, until a 1.11.3 control plane sends it
 a configuration again ([Hot upgrade](hot-upgrade.md), from 1.11.3 back
 to 1.11.2).
 
+The schema gate is only as good as the version a follower reports. A
+follower rolled back to an older build, onto a database a newer build
+migrated, is ahead on what its database records and behind on what it
+can decode. Builds up to 1.11.2 report the recorded version, so such a
+follower is admitted, then refuses every configuration on the fields it
+does not know, and each refusal aborts the round for the whole fleet:
+**one 1.11.2 follower rolled back under a 1.11.3 control plane stops
+configuration replication to every node** until it runs 1.11.3 again
+or leaves the fleet. From 1.11.3, a follower reports the lower of the
+recorded version and the last one its build lists, so a follower rolled
+back below its control plane is refused at the handshake
+(`SCHEMA_TOO_OLD`) instead, and stalls alone.
+
 Per-recipient payloads do not change that order, because they change no
 message. A 1.7.x follower under a 1.8.0 control plane receives its own
 cut, applies it, and reports the hash of what it applied, which is

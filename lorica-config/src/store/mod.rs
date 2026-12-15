@@ -362,7 +362,6 @@ const REPLAYED: &[(i64, Replayed)] = &[
 
 /// The newest schema version this build knows, the last entry of
 /// [`REPLAYED`].
-#[cfg(test)]
 pub(crate) const SCHEMA_HEAD: i64 = REPLAYED[REPLAYED.len() - 1].0;
 
 // The two lists meet at the floor: a function listed above it would run
@@ -2688,6 +2687,23 @@ impl ConfigStore {
         Ok(v)
     }
 
+    /// The schema version this node offers a control plane at the
+    /// cluster handshake: the highest version recorded, but never above
+    /// the last one this build lists.
+    ///
+    /// A binary rolled back onto a database a newer build migrated
+    /// records versions it does not know, and its decoder refuses the
+    /// fields they added. Reporting what the build understands lets a
+    /// control plane ahead of it refuse it at the handshake, which stalls
+    /// that node alone, rather than admit it to refuse every round.
+    ///
+    /// # Errors
+    ///
+    /// The database's error reading `schema_migrations`.
+    pub fn handshake_schema_version(&self) -> Result<i64> {
+        Ok(self.schema_version()?.min(SCHEMA_HEAD))
+    }
+
     // ---- Key Rotation ----
 
     /// Re-encrypt every encrypted-at-rest value from the current
@@ -3074,6 +3090,29 @@ mod migration_tests {
                 index + 1
             );
         }
+    }
+
+    /// The schema version a follower offers is what its build lists, not
+    /// a version a newer build recorded in its database.
+    #[test]
+    fn the_handshake_offers_no_version_this_build_does_not_list() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        assert_eq!(
+            store.handshake_schema_version().expect("reads"),
+            SCHEMA_HEAD
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                params![SCHEMA_HEAD + 1],
+            )
+            .expect("test setup: a newer build migrated this database");
+        assert_eq!(store.schema_version().expect("reads"), SCHEMA_HEAD + 1);
+        assert_eq!(
+            store.handshake_schema_version().expect("reads"),
+            SCHEMA_HEAD
+        );
     }
 
     /// A replayed step runs one statement: a field that appends a second

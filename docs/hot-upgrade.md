@@ -424,8 +424,9 @@ upgrading again starts with none.
 nullable `issuer_cert_pem` column on `certificates`, the certificate
 that issued a leaf its served bundle stops before (an AD CS root that
 signs leaves directly), kept for OCSP stapling and never served.
-1.11.2 opens a database at schema 85 and runs as before, for the
-reason 1.11.1 opens one at schema 84. Every statement 1.11.2 runs on
+A standalone node or a control plane on 1.11.2 opens a database at
+schema 85 and runs as before, for the reason 1.11.1 opens one at
+schema 84; a follower does not, see below. Every statement 1.11.2 runs on
 `certificates` names its columns, so it neither reads nor writes this
 one: a certificate it renews, or whose PEM is replaced under it, keeps
 the issuer stored for the previous leaf. Back on 1.11.3, the start of
@@ -444,6 +445,22 @@ for an AD CS certificate its root signs directly only when the
 certificate names an `http` or `https` caIssuers URL that serves the
 root. It gets the issuer back with the first configuration a 1.11.3
 control plane sends it.
+
+**Do not roll back one follower to 1.11.2 while its control plane stays
+on 1.11.3: it stalls configuration replication for the whole fleet.**
+1.11.2 reports the schema version its database records, 85, so the
+control plane admits it at the handshake. Its decoder then refuses
+every configuration on the `issuer_cert_pem` field it does not know,
+and one node refusing a configuration aborts that round for every node
+([Cluster](cluster.md), "The two phases, and what the guarantee
+actually is"). From then on no configuration
+change reaches any node until that follower runs 1.11.3 again or
+leaves the fleet; traffic keeps flowing everywhere on what each node
+last applied. Roll the control plane back first, or take the follower
+out of the fleet before rolling it back. From 1.11.3 on, a follower
+reports the schema version its build understands, so rolling a later
+release back on one follower below its control plane gets that
+follower refused at the handshake, and stalls it alone.
 
 ## Metrics to watch
 
