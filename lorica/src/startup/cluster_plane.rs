@@ -3021,7 +3021,7 @@ mod tests {
             ),
             ("cli_cluster.rs", include_str!("../cli_cluster.rs")),
         ] {
-            let code = without_line_comments(source);
+            let code = without_comments(source);
             assert!(!code.trim().is_empty(), "{file} holds no code");
             assert!(
                 !code.contains(recorded_read),
@@ -3034,38 +3034,121 @@ mod tests {
         }
     }
 
-    /// `source` without its `//` comments: line, trailing and doc
-    /// comments. A `//` inside a string literal (a URL) is code, a string
-    /// literal may span lines, and the character literal `'"'` opens no
-    /// string.
-    fn without_line_comments(source: &str) -> String {
+    /// `source` without its comments: line, doc and block comments,
+    /// nested block comments included. String literals, raw ones
+    /// included, and character literals are code: a `//` or `/*` inside
+    /// one stays, and a quote inside one opens no string. A newline
+    /// inside a comment is kept, so the code keeps its lines.
+    fn without_comments(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
         let mut code = String::with_capacity(source.len());
-        let mut in_string = false;
-        for line in source.lines() {
-            let mut escaped = false;
-            let mut end = line.len();
-            let mut chars = line.char_indices().peekable();
-            while let Some((at, c)) = chars.next() {
-                if in_string {
-                    match c {
-                        _ if escaped => escaped = false,
-                        '\\' => escaped = true,
-                        '"' => in_string = false,
-                        _ => {}
+        let mut at = 0;
+        while at < chars.len() {
+            let token_end = match chars[at] {
+                '/' if chars.get(at + 1) == Some(&'/') => {
+                    while at < chars.len() && chars[at] != '\n' {
+                        at += 1;
                     }
-                } else if line[at..].starts_with("'\"'") {
-                    chars.nth(1);
-                } else if c == '"' {
-                    in_string = true;
-                } else if c == '/' && chars.peek().is_some_and(|&(_, next)| next == '/') {
-                    end = at;
-                    break;
+                    continue;
                 }
-            }
-            code.push_str(&line[..end]);
-            code.push('\n');
+                '/' if chars.get(at + 1) == Some(&'*') => {
+                    at = past_block_comment(&chars, at, &mut code);
+                    continue;
+                }
+                '"' => past_string(&chars, at + 1),
+                'r' => past_raw_string(&chars, at).unwrap_or(at + 1),
+                '\'' => past_char_literal(&chars, at),
+                _ => at + 1,
+            };
+            code.extend(&chars[at..token_end]);
+            at = token_end;
         }
         code
+    }
+
+    /// Past the block comment opening at `start`, nested ones included,
+    /// pushing its newlines onto `code`.
+    fn past_block_comment(chars: &[char], start: usize, code: &mut String) -> usize {
+        let mut depth = 0usize;
+        let mut at = start;
+        while at < chars.len() {
+            match (chars[at], chars.get(at + 1).copied()) {
+                ('/', Some('*')) => {
+                    depth += 1;
+                    at += 2;
+                }
+                ('*', Some('/')) => {
+                    depth -= 1;
+                    at += 2;
+                    if depth == 0 {
+                        return at;
+                    }
+                }
+                ('\n', _) => {
+                    code.push('\n');
+                    at += 1;
+                }
+                _ => at += 1,
+            }
+        }
+        at
+    }
+
+    /// Past the closing quote of the string whose content starts at
+    /// `from`.
+    fn past_string(chars: &[char], from: usize) -> usize {
+        let mut at = from;
+        while at < chars.len() {
+            match chars[at] {
+                '\\' => at += 2,
+                '"' => return at + 1,
+                _ => at += 1,
+            }
+        }
+        chars.len()
+    }
+
+    /// Past the raw string (`r"..."`, `r#"..."#`, with a `b` or `c`
+    /// prefix or none) whose `r` is at `start`, or `None` when that `r`
+    /// opens none.
+    fn past_raw_string(chars: &[char], start: usize) -> Option<usize> {
+        let in_identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let opens = match start.checked_sub(1).map(|before| chars[before]) {
+            None => true,
+            Some('b' | 'c') => start < 2 || !in_identifier(chars[start - 2]),
+            Some(before) => !in_identifier(before),
+        };
+        let hashes = chars[start + 1..].iter().take_while(|c| **c == '#').count();
+        if !opens || chars.get(start + 1 + hashes) != Some(&'"') {
+            return None;
+        }
+        let mut at = start + 2 + hashes;
+        while at < chars.len() {
+            let closes = chars[at] == '"'
+                && chars
+                    .get(at + 1..at + 1 + hashes)
+                    .is_some_and(|tail| tail.iter().all(|c| *c == '#'));
+            if closes {
+                return Some(at + 1 + hashes);
+            }
+            at += 1;
+        }
+        Some(chars.len())
+    }
+
+    /// Past the character literal whose opening quote is at `start`, or
+    /// just past that quote when it starts a lifetime or a label.
+    fn past_char_literal(chars: &[char], start: usize) -> usize {
+        match (chars.get(start + 1).copied(), chars.get(start + 2).copied()) {
+            (Some('\\'), _) => chars
+                .get(start + 3..)
+                .unwrap_or_default()
+                .iter()
+                .position(|c| *c == '\'')
+                .map_or(chars.len(), |offset| start + 4 + offset),
+            (Some(_), Some('\'')) => start + 3,
+            _ => start + 1,
+        }
     }
 
     #[test]
@@ -3081,9 +3164,17 @@ mod tests {
             "let s = \"a \\\" quote // inside\n",
             "still the string\"; // gone\n",
             "if c == '\"' { x } // gone\n",
+            "if c == '\\\"' || c == '\\'' { x } // gone\n",
+            "let p = r\"C:\\\"; // gone\n",
+            "let q = br#\"a \"quoted\" // kept\"#; // gone\n",
+            "let a = 1; /* outer /* inner .",
+            "handshake_schema_version() */ still */ let b = 2;\n",
+            "/* spans\n",
+            "two lines */ let c = 3;\n",
+            "fn f<'a>(x: &'a str) -> &'a str { x } // gone\n",
         );
         assert_eq!(
-            without_line_comments(source),
+            without_comments(source),
             concat!(
                 "\n",
                 "let v = store.",
@@ -3093,6 +3184,13 @@ mod tests {
                 "let s = \"a \\\" quote // inside\n",
                 "still the string\"; \n",
                 "if c == '\"' { x } \n",
+                "if c == '\\\"' || c == '\\'' { x } \n",
+                "let p = r\"C:\\\"; \n",
+                "let q = br#\"a \"quoted\" // kept\"#; \n",
+                "let a = 1;  let b = 2;\n",
+                "\n",
+                " let c = 3;\n",
+                "fn f<'a>(x: &'a str) -> &'a str { x } \n",
             )
         );
     }
