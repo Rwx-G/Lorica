@@ -3396,4 +3396,52 @@ mod ocsp_refresh_tests {
             "named by the resolver, not by the row of the earlier read"
         );
     }
+
+    // A read that succeeds without the row of a certificate still loaded
+    // keeps the names an earlier read found for it: its withdrawal is
+    // named by that row's id, not only by the names the resolver serves.
+    #[tokio::test]
+    async fn a_read_without_its_row_keeps_the_names_of_a_loaded_certificate() {
+        let (data, row, leaf) = certificate("cert-kept", "kept.example.com");
+        let resolver = CertResolver::new();
+        resolver.reload(vec![data]).expect("test setup: loads");
+        let mut refresh = OcspRefresh::default();
+        let short_lived = |_copies: Vec<Certificate>| async {
+            let now: SystemTime = SystemTime::now();
+            FetchOutcome::Good(Staple {
+                der: vec![0xAA],
+                verified: VerifiedResponse {
+                    status: CertStatus::Good,
+                    this_update: now,
+                    next_update: Some(now + WITHDRAW_LEAD + Duration::from_millis(400)),
+                    signer_not_after: None,
+                },
+            })
+        };
+        let rows: Vec<Certificate> = vec![row];
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, short_lived)
+            .await;
+        let tally: PassTally = refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
+        assert_eq!(
+            (tally.withdrawn, resolver.loaded_leaves().get(&leaf)),
+            (0, Some(&true)),
+            "test setup: the staple is not due yet"
+        );
+
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let tally: PassTally = refresh
+            .pass(&resolver, async { unreadable() }, responder_down)
+            .await;
+        assert_eq!(
+            tally.named,
+            vec![CertificateNames {
+                certificates: vec!["cert-kept".to_string()],
+                domains: ["kept.example.com".to_string()].into(),
+            }],
+            "named by the row the first read found"
+        );
+    }
 }
