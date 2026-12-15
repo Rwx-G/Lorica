@@ -933,6 +933,19 @@ pub(crate) struct OcspRefresh {
     /// The failed store read last warned about, and when; `None` once a
     /// read succeeds.
     listing_warned: Option<(String, std::time::SystemTime)>,
+    /// What each loaded certificate was named by at the last read that
+    /// found its rows: what a withdrawal names it by, the store unread.
+    known: std::collections::HashMap<LeafFingerprint, CertificateNames>,
+}
+
+/// What the OCSP refresh loop names a certificate by in its log.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CertificateNames {
+    /// The ids of the stored rows holding it, by id; none for one the
+    /// loop never found a row of.
+    certificates: Vec<String>,
+    /// The names it is served under.
+    domains: std::collections::BTreeSet<String>,
 }
 
 impl OcspRefresh {
@@ -1008,7 +1021,7 @@ impl OcspRefresh {
             .into_iter()
             .map(|leaf| (leaf, StapleUpdate::Withdraw))
             .collect();
-        publish_staples(cert_resolver, &mut updates, &mut tally);
+        publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
 
         // The wait on the store's lock is not bounded: while it lasts, the
         // pass still withdraws each staple when it falls due.
@@ -1027,7 +1040,7 @@ impl OcspRefresh {
                             .into_iter()
                             .map(|leaf| (leaf, StapleUpdate::Withdraw)),
                     );
-                    publish_staples(cert_resolver, &mut updates, &mut tally);
+                    publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
                 }
             }
         };
@@ -1039,7 +1052,7 @@ impl OcspRefresh {
                 .into_iter()
                 .map(|leaf| (leaf, StapleUpdate::Withdraw)),
         );
-        publish_staples(cert_resolver, &mut updates, &mut tally);
+        publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
         let active_certs: Vec<Certificate> = match listed {
             Ok(certs) => certs,
             Err(e) => {
@@ -1088,6 +1101,16 @@ impl OcspRefresh {
                 .map(|d| d.to_lowercase())
                 .collect()
         };
+        for (leaf, certs) in &rows {
+            self.known.insert(
+                *leaf,
+                CertificateNames {
+                    certificates: certs.iter().map(|c| c.id.clone()).collect(),
+                    domains: domains_of(certs),
+                },
+            );
+        }
+        self.known.retain(|leaf, _| loaded.contains_key(leaf));
         let served_domains: HashSet<String> =
             rows.values().flat_map(|certs| domains_of(certs)).collect();
         self.last_ok.retain(|domain, _| {
@@ -1125,7 +1148,7 @@ impl OcspRefresh {
                 .iter()
                 .map(|leaf| (*leaf, StapleUpdate::Withdraw)),
         );
-        publish_staples(cert_resolver, &mut updates, &mut tally);
+        publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
 
         // Owned: each fetch runs as a task of its own. Every row of a
         // leaf goes to the fetch, which looks for an issuer across all
@@ -1224,7 +1247,7 @@ impl OcspRefresh {
                     .into_iter()
                     .map(|leaf| (leaf, StapleUpdate::Withdraw)),
             );
-            publish_staples(cert_resolver, &mut updates, &mut tally);
+            publish_staples(cert_resolver, &mut updates, &mut tally, &self.known);
         }
         lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
         lorica_api::metrics::inc_ocsp_refresh_by("revoked", revoked);
@@ -1237,12 +1260,15 @@ impl OcspRefresh {
 /// What one OCSP refresh pass changed in the resolver, logged once at
 /// the end of the pass: a pass publishes each staple as it is fetched,
 /// and one line per publication would be one per certificate.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PassTally {
     /// Certificates whose staple was replaced.
     refreshed: usize,
     /// Certificates whose staple was withdrawn.
     withdrawn: usize,
+    /// The withdrawn certificates the log named, at most
+    /// [`WITHDRAWALS_NAMED`] a publication.
+    named: Vec<CertificateNames>,
 }
 
 impl PassTally {
@@ -1258,7 +1284,16 @@ impl PassTally {
     }
 }
 
-/// Apply and clear `updates`, counting in `tally` what changed.
+/// How many withdrawn certificates one publication names, a warning
+/// each; beyond, one warning counts the rest, so a mass withdrawal does
+/// not flood the journal.
+const WITHDRAWALS_NAMED: usize = 16;
+
+/// Apply and clear `updates`, counting in `tally` what changed. Each
+/// staple withdrawn is a warning naming its certificate: past it, a
+/// client that requires a staple refuses the handshake. The names are
+/// those of `known`, or, for a certificate the loop never found a row
+/// of, those the resolver serves it under.
 fn publish_staples(
     cert_resolver: &lorica_tls::cert_resolver::CertResolver,
     updates: &mut std::collections::HashMap<
@@ -1266,10 +1301,25 @@ fn publish_staples(
         lorica_tls::cert_resolver::StapleUpdate,
     >,
     tally: &mut PassTally,
+    known: &std::collections::HashMap<LeafFingerprint, CertificateNames>,
 ) {
     if updates.is_empty() {
         return;
     }
+    let withdrawing: Vec<LeafFingerprint> = updates
+        .iter()
+        .filter(|(_, update)| matches!(update, lorica_tls::cert_resolver::StapleUpdate::Withdraw))
+        .map(|(leaf, _)| *leaf)
+        .collect();
+    let withdrawn: Vec<LeafFingerprint> = if withdrawing.is_empty() {
+        Vec::new()
+    } else {
+        let stapled = cert_resolver.loaded_leaves();
+        withdrawing
+            .into_iter()
+            .filter(|leaf| stapled.get(leaf) == Some(&true))
+            .collect()
+    };
     let stats = cert_resolver.refresh_staples(updates);
     tracing::debug!(
         refreshed = stats.refreshed,
@@ -1279,12 +1329,36 @@ fn publish_staples(
     );
     tally.refreshed += stats.refreshed;
     tally.withdrawn += stats.withdrawn;
-    if stats.withdrawn > 0 {
-        warn!(
-            withdrawn = stats.withdrawn,
-            "OCSP: staples withdrawn, about to expire with no fresh one, or of an age the \
-             loop does not know"
-        );
+    if !withdrawn.is_empty() {
+        let served_names = if withdrawn.iter().all(|leaf| known.contains_key(leaf)) {
+            std::collections::HashMap::new()
+        } else {
+            cert_resolver.served_names()
+        };
+        for leaf in withdrawn.iter().take(WITHDRAWALS_NAMED) {
+            let names: CertificateNames =
+                known
+                    .get(leaf)
+                    .cloned()
+                    .unwrap_or_else(|| CertificateNames {
+                        certificates: Vec::new(),
+                        domains: served_names.get(leaf).cloned().unwrap_or_default(),
+                    });
+            warn!(
+                certificates = ?names.certificates,
+                domains = ?names.domains,
+                "OCSP: staple withdrawn, about to expire with no fresh one, or of an age the \
+                 loop does not know; a client that requires a staple refuses the handshake \
+                 until one is fetched"
+            );
+            tally.named.push(names);
+        }
+        if withdrawn.len() > WITHDRAWALS_NAMED {
+            warn!(
+                more = withdrawn.len() - WITHDRAWALS_NAMED,
+                "OCSP: more staples withdrawn than named above"
+            );
+        }
     }
     updates.clear();
 }
@@ -2667,7 +2741,10 @@ mod tests {
 
 #[cfg(test)]
 mod ocsp_refresh_tests {
-    use super::{failed_fetch_task, OcspRefresh, PassTally, PANIC_MESSAGE_KEPT};
+    use super::{
+        failed_fetch_task, CertificateNames, OcspRefresh, PassTally, PANIC_MESSAGE_KEPT,
+        WITHDRAWALS_NAMED,
+    };
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
@@ -2820,10 +2897,18 @@ mod ocsp_refresh_tests {
     async fn a_staple_the_schedule_does_not_know_is_withdrawn() {
         let (resolver, leaf) = stapled_resolver("carried.example.com");
         let mut refresh = OcspRefresh::default();
-        refresh
+        let tally: PassTally = refresh
             .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
             .await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
+        assert_eq!(
+            tally.named,
+            vec![CertificateNames {
+                certificates: Vec::new(),
+                domains: ["carried.example.com".to_string()].into(),
+            }],
+            "named by the names the resolver serves it under"
+        );
     }
 
     // A domain whose certificate is no longer served leaves the
@@ -2866,7 +2951,8 @@ mod ocsp_refresh_tests {
             tally,
             PassTally {
                 refreshed: 1,
-                withdrawn: 0
+                withdrawn: 0,
+                named: Vec::new()
             },
             "one line for the pass, counting the staple"
         );
@@ -2972,8 +3058,13 @@ mod ocsp_refresh_tests {
             tally,
             PassTally {
                 refreshed: 0,
-                withdrawn: 1
-            }
+                withdrawn: 1,
+                named: vec![CertificateNames {
+                    certificates: Vec::new(),
+                    domains: ["waited.example.com".to_string()].into(),
+                }],
+            },
+            "named by the resolver: no read ever found its row"
         );
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
@@ -3093,5 +3184,85 @@ mod ocsp_refresh_tests {
             refresh.listing_warned.is_none(),
             "a read that succeeds ends it"
         );
+    }
+
+    // A staple withdrawn while the pass waits on the store is named by
+    // the ids and domains the last read that found its row gave: the
+    // store, unread then, cannot name it.
+    #[tokio::test]
+    async fn a_staple_withdrawn_during_the_store_wait_names_its_certificate() {
+        let (data, row, leaf) = certificate("cert-7", "named.example.com");
+        let resolver = CertResolver::new();
+        resolver.reload(vec![data]).expect("test setup: loads");
+        let mut refresh = OcspRefresh::default();
+        let short_lived = |_copies: Vec<Certificate>| async {
+            let now: SystemTime = SystemTime::now();
+            FetchOutcome::Good(Staple {
+                der: vec![0xAA],
+                verified: VerifiedResponse {
+                    status: CertStatus::Good,
+                    this_update: now,
+                    next_update: Some(now + WITHDRAW_LEAD + Duration::from_millis(400)),
+                    signer_not_after: None,
+                },
+            })
+        };
+        let rows: Vec<Certificate> = vec![row];
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, short_lived)
+            .await;
+        assert_eq!(
+            resolver.loaded_leaves().get(&leaf),
+            Some(&true),
+            "test setup"
+        );
+
+        let tally: PassTally = refresh
+            .pass(
+                &resolver,
+                async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    unreadable()
+                },
+                responder_down,
+            )
+            .await;
+        assert_eq!(
+            tally.named,
+            vec![CertificateNames {
+                certificates: vec!["cert-7".to_string()],
+                domains: ["named.example.com".to_string()].into(),
+            }]
+        );
+    }
+
+    // A mass withdrawal names a bounded number of certificates, then
+    // counts the rest.
+    #[tokio::test]
+    async fn a_mass_withdrawal_names_a_bounded_number_of_certificates() {
+        let certificates: Vec<(CertData, Certificate, LeafFingerprint)> = (0..=WITHDRAWALS_NAMED)
+            .map(|n| certificate(&format!("cert-{n}"), &format!("host{n}.example.com")))
+            .collect();
+        let resolver = CertResolver::new();
+        resolver
+            .reload(
+                certificates
+                    .iter()
+                    .map(|(data, _, _)| data.clone())
+                    .collect(),
+            )
+            .expect("test setup: loads");
+        resolver.refresh_staples(
+            &certificates
+                .iter()
+                .map(|(_, _, leaf)| (*leaf, StapleUpdate::Staple(vec![0xAA])))
+                .collect(),
+        );
+        let mut refresh = OcspRefresh::default();
+        let tally: PassTally = refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
+        assert_eq!(tally.withdrawn, certificates.len());
+        assert_eq!(tally.named.len(), WITHDRAWALS_NAMED);
     }
 }

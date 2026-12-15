@@ -24,7 +24,7 @@
 //! - A ClientHello without SNI, answered by the `iPAddress` SAN matching the
 //!   local address the connection arrived on (see [`ResolvesServerCertByLocalIp`])
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -417,6 +417,28 @@ impl CertResolver {
             withdrawn: withdrawn.len(),
             unchanged: unchanged.len(),
         }
+    }
+
+    /// The names and addresses each loaded certificate is served under,
+    /// by leaf: what the OCSP refresh loop names a certificate by when it
+    /// has no stored row to name it from.
+    pub fn served_names(&self) -> HashMap<LeafFingerprint, BTreeSet<String>> {
+        let current = self.inner.load();
+        let mut names: HashMap<LeafFingerprint, BTreeSet<String>> = HashMap::new();
+        for (domain, entries) in &current.certs {
+            for entry in entries {
+                names.entry(entry.leaf).or_default().insert(domain.clone());
+            }
+        }
+        for (address, entries) in &current.certs_by_ip {
+            for entry in entries {
+                names
+                    .entry(entry.leaf)
+                    .or_default()
+                    .insert(address.to_string());
+            }
+        }
+        names
     }
 
     /// Each loaded certificate, by leaf, with whether it is served with
@@ -1516,6 +1538,28 @@ mod tests {
     /// names of their own: a staple refresh gives both the staple and
     /// leaves each row its own chain, whichever row the table visits
     /// first.
+    #[test]
+    fn a_certificate_is_named_by_every_name_and_address_it_is_served_under() {
+        let named: IpCert = ip_cert(
+            "names.example.com",
+            &["names.example.com", "www.example.com"],
+            &[ip("192.0.2.10")],
+            9_999_999_999,
+        );
+        let resolver = CertResolver::new();
+        resolver.reload(vec![named.data.clone()]).unwrap();
+        let expected: BTreeSet<String> = ["names.example.com", "www.example.com", "192.0.2.10"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            resolver
+                .served_names()
+                .get(&LeafFingerprint::of_der(&named.der)),
+            Some(&expected)
+        );
+    }
+
     #[test]
     fn two_rows_of_one_leaf_keep_their_own_chain_when_stapled() {
         let leaf: IpCert = ip_cert("with-chain.example.com", &[], &[], 9_999_999_999);
