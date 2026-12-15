@@ -17,10 +17,14 @@
 //! keeps its stored issuer certificate true: it issued the row's leaf,
 //! signature checked, or the row holds none.
 //!
-//! Every writer of `cert_pem` reaches both here: the certificate
-//! handlers, AD CS issuance, adoption and the issuer backfill, the
-//! configuration import, and a follower installing a key. None of them
-//! depends on an HTTP handler module for it. The rule lives in
+//! Every writer of `cert_pem` that derives the row from the PEM reaches
+//! both here: the certificate handlers, AD CS issuance, adoption and the
+//! issuer backfill, the configuration import, and a follower installing
+//! a key no applied generation announced. None of them depends on an
+//! HTTP handler module for it. Two writers take the control plane's row
+//! as it is instead, derived fields and issuer certificate included: the
+//! replica apply, and a follower installing a key the applied generation
+//! announced, onto the row that generation carried. The rule lives in
 //! `lorica-api` rather than beside the model in `lorica-config` because
 //! telling who issued a leaf takes an X.509 parser and a signature check
 //! (`lorica_tls::x509`), which `lorica-config` does not depend on.
