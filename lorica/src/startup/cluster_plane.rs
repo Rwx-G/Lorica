@@ -3007,6 +3007,8 @@ mod tests {
     /// refusing every follower on its own build after a rollback. What
     /// the capped value admits is tested in `lorica-api`
     /// (`the_handshake_schema_gate_compares_what_each_build_understands`).
+    /// Comments are left out of the match, so one quoting either call
+    /// neither fails the scan nor stands in for a read that is gone.
     #[test]
     fn every_cluster_call_site_offers_the_capped_schema_version() {
         let recorded_read = concat!(".", "schema_version()");
@@ -3019,14 +3021,79 @@ mod tests {
             ),
             ("cli_cluster.rs", include_str!("../cli_cluster.rs")),
         ] {
+            let code = without_line_comments(source);
+            assert!(!code.trim().is_empty(), "{file} holds no code");
             assert!(
-                !source.contains(recorded_read),
+                !code.contains(recorded_read),
                 "{file} reads the recorded schema version"
             );
             assert!(
-                source.contains(capped_read),
+                code.contains(capped_read),
                 "{file} offers no schema version"
             );
         }
+    }
+
+    /// `source` without its `//` comments: line, trailing and doc
+    /// comments. A `//` inside a string literal (a URL) is code, a string
+    /// literal may span lines, and the character literal `'"'` opens no
+    /// string.
+    fn without_line_comments(source: &str) -> String {
+        let mut code = String::with_capacity(source.len());
+        let mut in_string = false;
+        for line in source.lines() {
+            let mut escaped = false;
+            let mut end = line.len();
+            let mut chars = line.char_indices().peekable();
+            while let Some((at, c)) = chars.next() {
+                if in_string {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\\' => escaped = true,
+                        '"' => in_string = false,
+                        _ => {}
+                    }
+                } else if line[at..].starts_with("'\"'") {
+                    chars.nth(1);
+                } else if c == '"' {
+                    in_string = true;
+                } else if c == '/' && chars.peek().is_some_and(|&(_, next)| next == '/') {
+                    end = at;
+                    break;
+                }
+            }
+            code.push_str(&line[..end]);
+            code.push('\n');
+        }
+        code
+    }
+
+    #[test]
+    fn a_comment_is_not_code_to_the_call_site_scan() {
+        let source = concat!(
+            "/// Reads `store.",
+            "handshake_schema_version()`.\n",
+            "let v = store.",
+            "schema_version()?; // not .",
+            "handshake_schema_version()\n",
+            "let url = \"https://example.com/\"; let w = store.",
+            "count()?;\n",
+            "let s = \"a \\\" quote // inside\n",
+            "still the string\"; // gone\n",
+            "if c == '\"' { x } // gone\n",
+        );
+        assert_eq!(
+            without_line_comments(source),
+            concat!(
+                "\n",
+                "let v = store.",
+                "schema_version()?; \n",
+                "let url = \"https://example.com/\"; let w = store.",
+                "count()?;\n",
+                "let s = \"a \\\" quote // inside\n",
+                "still the string\"; \n",
+                "if c == '\"' { x } \n",
+            )
+        );
     }
 }
