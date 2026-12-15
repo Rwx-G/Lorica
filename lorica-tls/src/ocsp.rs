@@ -261,6 +261,12 @@ pub const REFRESH_PERIOD: Duration = Duration::from_secs(6 * 60 * 60);
 pub const LONGEST_FETCH: Duration =
     Duration::from_secs(OCSP_FETCH_TIMEOUT.as_secs() * (1 + MAX_CA_ISSUERS_URLS as u64));
 
+/// How soon the loop looks at the store again while the resolver serves
+/// a certificate no stored row names: a reload that keeps failing sends
+/// no notice when the row comes back, so the loop looks for it itself.
+/// A look is a store read, with no fetch unless the row is back.
+pub const UNFETCHABLE_RECHECK: Duration = Duration::from_secs(5 * 60);
+
 /// How long before its expiry a staple nothing replaced is withdrawn.
 /// The loop looks at the staples it serves at the start of each pass,
 /// which comes at most [`MIN_WAKE_INTERVAL`] after one was due, and after
@@ -384,10 +390,12 @@ struct Scheduled {
     failures_unserved: u32,
     /// The failure last warned about, and when.
     warned: Option<(String, SystemTime)>,
-    /// The resolver serves it but no stored row names it: there is
-    /// nothing to fetch with, so no pass fetches or wakes for it, while
-    /// its staple is still withdrawn on time.
-    unfetchable: bool,
+    /// When the resolver serves it but no stored row names it, the pass
+    /// that last saw it so: there is nothing to fetch with, so no pass
+    /// fetches it and the loop wakes for it only to look for its row
+    /// again, [`UNFETCHABLE_RECHECK`] later, while its staple is still
+    /// withdrawn on time.
+    unfetchable: Option<SystemTime>,
 }
 
 impl Scheduled {
@@ -405,8 +413,8 @@ impl Scheduled {
     /// When this certificate next needs a pass: its fetch, or the
     /// withdrawal of its staple, whichever comes first.
     fn next_due(&self) -> Option<SystemTime> {
-        let fetch: Option<SystemTime> = if self.unfetchable {
-            None
+        let fetch: Option<SystemTime> = if let Some(seen_at) = self.unfetchable {
+            Some(seen_at + UNFETCHABLE_RECHECK)
         } else {
             self.retry_at
                 .or(self.served.map(|served: Served| served.refresh_at))
@@ -607,7 +615,7 @@ impl StapleSchedule {
             if untracked || scheduled.withdraw_if_due(now) {
                 pass.withdraw.push(leaf);
             }
-            if !scheduled.unfetchable && scheduled.due(now) {
+            if scheduled.unfetchable.is_none() && scheduled.due(now) {
                 pass.fetch.push(leaf);
             }
         }
@@ -617,9 +625,10 @@ impl StapleSchedule {
     /// Mark, for a pass at `now`, the certificates the resolver serves
     /// that no stored row names (a route removed with its reload pending,
     /// or a reload failing): [`Self::plan`] fetches none of them and
-    /// [`Self::wait`] does not wake for them, while their staples are
-    /// still withdrawn on time. One whose row comes back is fetched at
-    /// the next pass, whatever backoff it was on. Returns the
+    /// [`Self::wait`] wakes for them only to look for their rows again,
+    /// [`UNFETCHABLE_RECHECK`] later, while their staples are still
+    /// withdrawn on time. One whose row comes back is fetched at the
+    /// next pass, whatever backoff it was on. Returns the
     /// certificates that just lost their row, for the loop to warn
     /// about once.
     pub fn set_unfetchable(
@@ -634,14 +643,14 @@ impl StapleSchedule {
         let mut lost: Vec<LeafFingerprint> = Vec::new();
         for (leaf, scheduled) in &mut self.certificates {
             let rowless: bool = unfetchable.contains(leaf);
-            if rowless && !scheduled.unfetchable {
+            if rowless && scheduled.unfetchable.is_none() {
                 lost.push(*leaf);
             }
-            if !rowless && scheduled.unfetchable {
+            if !rowless && scheduled.unfetchable.is_some() {
                 scheduled.retry_at = Some(now);
                 scheduled.failures_unserved = 0;
             }
-            scheduled.unfetchable = rowless;
+            scheduled.unfetchable = rowless.then_some(now);
         }
         lost
     }
@@ -2061,8 +2070,8 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert!(schedule.plan([(leaf, false)], hours_later).fetch.is_empty());
         assert_eq!(
             schedule.wait(hours_later),
-            REFRESH_PERIOD,
-            "nothing to wake for"
+            UNFETCHABLE_RECHECK,
+            "a look at the store for its row, not the backoff"
         );
 
         let back: SystemTime = hours_later + MIN_WAKE_INTERVAL;
@@ -2088,9 +2097,12 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         assert!(pass.fetch.is_empty() && pass.withdraw.is_empty());
         assert_eq!(
             schedule.wait(past_refresh),
-            2 * HOUR - WITHDRAW_LEAD,
-            "the withdrawal, not the refresh due already"
+            UNFETCHABLE_RECHECK,
+            "a look at the store for its row, not the refresh due already"
         );
+        let looked_again: SystemTime = past_refresh + UNFETCHABLE_RECHECK;
+        assert!(schedule.set_unfetchable([leaf], looked_again).is_empty());
+        assert!(schedule.plan([(leaf, true)], looked_again).fetch.is_empty());
         assert_eq!(schedule.plan([(leaf, true)], expiry).withdraw, vec![leaf]);
     }
 

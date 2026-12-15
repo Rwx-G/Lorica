@@ -1013,8 +1013,9 @@ impl OcspRefresh {
         let now: SystemTime = SystemTime::now();
         // A certificate the resolver serves that no stored row names (a
         // reload pending, or failing) cannot be fetched for: the schedule
-        // neither fetches nor wakes for it, still withdraws its staple in
-        // time, and fetches it at the next pass once its row is back.
+        // does not fetch it, has the loop look for its row again shortly,
+        // still withdraws its staple in time, and fetches it at the next
+        // pass once its row is back.
         let rowless = loaded
             .keys()
             .filter(|leaf| !rows.contains_key(*leaf))
