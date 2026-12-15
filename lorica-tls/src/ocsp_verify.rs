@@ -28,7 +28,13 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::der_parser::asn1_rs::{
     Any, BitString, Class, Enumerated, FromDer, GeneralizedTime, Oid, Tag,
 };
-use x509_parser::oid_registry::{OID_HASH_SHA1, OID_NIST_HASH_SHA256};
+use x509_parser::oid_registry::{
+    OID_HASH_SHA1, OID_NIST_HASH_SHA256, OID_NIST_HASH_SHA384, OID_NIST_HASH_SHA512,
+    OID_PKCS1_RSASSAPSS, OID_PKCS1_SHA1WITHRSA, OID_PKCS1_SHA256WITHRSA, OID_PKCS1_SHA384WITHRSA,
+    OID_PKCS1_SHA512WITHRSA, OID_SHA1_WITH_RSA, OID_SIG_ECDSA_WITH_SHA256,
+    OID_SIG_ECDSA_WITH_SHA384, OID_SIG_ED25519,
+};
+use x509_parser::signature_algorithm::RsaSsaPssParams;
 use x509_parser::time::ASN1Time;
 use x509_parser::verify::verify_signature;
 use x509_parser::x509::AlgorithmIdentifier;
@@ -41,6 +47,9 @@ use crate::x509::issued_by;
 
 /// id-pkix-ocsp-basic, the only response type RFC 6960 makes mandatory.
 const OCSP_BASIC: Oid<'static> = oid!(1.3.6 .1 .5 .5 .7 .48 .1 .1);
+
+/// id-mgf1 (RFC 8017), the mask generation function of RSASSA-PSS.
+const MGF1: Oid<'static> = oid!(1.2.840 .113549 .1 .1 .8);
 
 /// How far ahead of the local clock a thisUpdate may be: the responder's
 /// clock and ours are never exactly in step.
@@ -104,8 +113,10 @@ pub struct VerifiedResponse {
 ///
 /// The staple returned is not `response` as received: it is rebuilt
 /// from the parts checked above ([`rebuilt_response`]), so what the
-/// signature does not cover, the envelope and any certificate in `certs`
-/// but the delegated responder's, never reaches a client.
+/// signature does not cover never reaches a client as received: the
+/// envelope, `signatureAlgorithm` and `signature` are written anew in
+/// DER from what was verified, and no certificate of `certs` but the
+/// delegated responder's is kept.
 ///
 /// ```
 /// # fn demo(response: &[u8], leaf_der: &[u8], issuer_der: &[u8]) {
@@ -169,17 +180,18 @@ pub fn verify_response(
 
 /// The OCSPResponse to staple, rebuilt from what [`verify_response`]
 /// checked: a successful status, the id-pkix-ocsp-basic type, the
-/// `tbsResponseData`, `signatureAlgorithm` and `signature` as received
-/// (the signature covers `tbsResponseData`, so it still verifies), and in
+/// `tbsResponseData` as received (it is what the signature covers), the
+/// `signatureAlgorithm` and `signature` re-encoded from what was verified
+/// ([`canonical_signature_algorithm`], [`canonical_signature`]), and in
 /// `certs` the delegated responder that signed, or nothing when the
-/// issuer signed. The envelope is written in DER whatever the responder
-/// sent, and certificates nobody signed for are dropped: a client whose
-/// parser balks at something Lorica's accepts is never handed it.
+/// issuer signed. Nothing unsigned is forwarded as the responder wrote
+/// it: a client whose parser balks at something Lorica's accepts is
+/// never handed it.
 fn rebuilt_response(basic: &BasicResponse<'_>, delegate: Option<&[u8]>) -> Vec<u8> {
     let mut fields: Vec<u8> = [
         basic.tbs_response_data,
-        basic.signature_algorithm_der,
-        basic.signature_der,
+        &basic.canonical_signature_algorithm,
+        &basic.canonical_signature,
     ]
     .concat();
     if let Some(delegate) = delegate {
@@ -195,6 +207,93 @@ fn rebuilt_response(basic: &BasicResponse<'_>, delegate: Option<&[u8]>) -> Vec<u
     );
     let successful: Vec<u8> = tlv(0x0A, &[0x00]);
     tlv(0x30, &[successful, tlv(0xA0, &response_bytes)].concat())
+}
+
+/// The DER `signatureAlgorithm` to staple for `algorithm`, written from
+/// what x509-parser's `verify_signature` reads of it, which is all that
+/// was verified: the OID, and for RSASSA-PSS the hash, with which it
+/// verifies MGF1 over that hash and a salt as long as the digest. Any
+/// other parameter the responder sent is not read by the verifier, so
+/// it is not passed on: PKCS #1 v1.5 carries NULL parameters, ECDSA and
+/// Ed25519 none, RSASSA-PSS the three parameters it was verified with.
+/// An algorithm the verifier does not support is refused here, before
+/// any signature check.
+fn canonical_signature_algorithm(algorithm: &AlgorithmIdentifier<'_>) -> Result<Vec<u8>, String> {
+    const NULL: [u8; 2] = [0x05, 0x00];
+    let oid: &Oid<'_> = &algorithm.algorithm;
+    let identifier = |oid: &Oid<'_>, parameters: &[u8]| -> Vec<u8> {
+        tlv(
+            0x30,
+            &[tlv(0x06, oid.as_bytes()).as_slice(), parameters].concat(),
+        )
+    };
+    let pkcs1: [Oid<'static>; 5] = [
+        OID_PKCS1_SHA1WITHRSA,
+        OID_SHA1_WITH_RSA,
+        OID_PKCS1_SHA256WITHRSA,
+        OID_PKCS1_SHA384WITHRSA,
+        OID_PKCS1_SHA512WITHRSA,
+    ];
+    let without_parameters: [Oid<'static>; 3] = [
+        OID_SIG_ECDSA_WITH_SHA256,
+        OID_SIG_ECDSA_WITH_SHA384,
+        OID_SIG_ED25519,
+    ];
+    if pkcs1.iter().any(|known: &Oid<'static>| known == oid) {
+        return Ok(identifier(oid, &NULL));
+    }
+    if without_parameters
+        .iter()
+        .any(|known: &Oid<'static>| known == oid)
+    {
+        return Ok(identifier(oid, &[]));
+    }
+    if *oid == OID_PKCS1_RSASSAPSS {
+        let parameters: RsaSsaPssParams<'_> = algorithm
+            .parameters
+            .as_ref()
+            .and_then(|parameters: &Any<'_>| RsaSsaPssParams::try_from(parameters).ok())
+            .ok_or_else(|| "the RSASSA-PSS parameters are malformed".to_owned())?;
+        let hash: &Oid<'_> = parameters.hash_algorithm_oid();
+        let salt_length: u8 = if *hash == OID_NIST_HASH_SHA256 {
+            32
+        } else if *hash == OID_NIST_HASH_SHA384 {
+            48
+        } else if *hash == OID_NIST_HASH_SHA512 {
+            64
+        } else {
+            return Err(format!(
+                "RSASSA-PSS over {} is not an algorithm Lorica verifies",
+                hash.to_id_string()
+            ));
+        };
+        let hash_identifier: Vec<u8> = identifier(hash, &NULL);
+        let pss_parameters: Vec<u8> = tlv(
+            0x30,
+            &[
+                tlv(0xA0, &hash_identifier),
+                tlv(0xA1, &identifier(&MGF1, &hash_identifier)),
+                tlv(0xA2, &tlv(0x02, &[salt_length])),
+            ]
+            .concat(),
+        );
+        return Ok(identifier(oid, &pss_parameters));
+    }
+    Err(format!(
+        "the signature algorithm {} is not one Lorica verifies",
+        oid.to_id_string()
+    ))
+}
+
+/// The DER `signature` to staple: the BIT STRING of the signature's
+/// bytes, which are all the verifier reads. A signature that is not a
+/// whole number of octets is no RSA, ECDSA or Ed25519 signature, and is
+/// refused.
+fn canonical_signature(signature: &BitString<'_>) -> Result<Vec<u8>, String> {
+    if signature.unused_bits != 0 {
+        return Err("the signature is not a whole number of octets".to_owned());
+    }
+    Ok(tlv(0x03, &[&[0x00][..], &signature.data].concat()))
 }
 
 /// The DER BasicOCSPResponse inside a successful, basic `OCSPResponse`.
@@ -243,11 +342,11 @@ struct BasicResponse<'a> {
     /// The raw `tbsResponseData`, header included: what is signed.
     tbs_response_data: &'a [u8],
     signature_algorithm: AlgorithmIdentifier<'a>,
-    /// The raw `signatureAlgorithm`, as received.
-    signature_algorithm_der: &'a [u8],
+    /// [`canonical_signature_algorithm`] of `signature_algorithm`.
+    canonical_signature_algorithm: Vec<u8>,
     signature: BitString<'a>,
-    /// The raw `signature`, as received.
-    signature_der: &'a [u8],
+    /// [`canonical_signature`] of `signature`.
+    canonical_signature: Vec<u8>,
     /// Each certificate of `certs`, raw and parsed.
     certs: Vec<(&'a [u8], X509Certificate<'a>)>,
     responder_id: ResponderId<'a>,
@@ -323,6 +422,9 @@ impl<'a> BasicResponse<'a> {
                 .map_err(|err| format!("the signatureAlgorithm is malformed: {err}"))?;
         let (_, signature): (&[u8], BitString<'_>) = BitString::from_der(signature_der)
             .map_err(|err| format!("the signature is not a BIT STRING: {err}"))?;
+        let canonical_signature_algorithm: Vec<u8> =
+            canonical_signature_algorithm(&signature_algorithm)?;
+        let canonical_signature: Vec<u8> = canonical_signature(&signature)?;
         let certs: Vec<(&[u8], X509Certificate<'_>)> = match certs {
             Some(certs) => parse_certs(certs)?,
             None => Vec::new(),
@@ -331,9 +433,9 @@ impl<'a> BasicResponse<'a> {
         Ok(Self {
             tbs_response_data,
             signature_algorithm,
-            signature_algorithm_der,
+            canonical_signature_algorithm,
             signature,
-            signature_der,
+            canonical_signature,
             certs,
             responder_id,
             responses,
@@ -1060,6 +1162,23 @@ pub(crate) mod tests {
             fixture.verify(&pss_response(&pss_over(b"other bytes"))),
             BAD_SIGNER,
         );
+
+        // A trailerField written out, which the verifier does not read,
+        // is not stapled: the parameters it was verified with are.
+        let with_trailer: Vec<u8> = seq(&[
+            &tlv(0x06, &rsassa_pss),
+            &seq(&[
+                &tlv(0xA0, &sha256),
+                &tlv(0xA1, &seq(&[&tlv(0x06, &mgf1), &sha256])),
+                &tlv(0xA2, &tlv(0x02, &[32])),
+                &tlv(0xA3, &tlv(0x02, &[1])),
+            ]),
+        ]);
+        let received: Vec<u8> =
+            with_signature_fields(&pss_response(&pss_over(&tbs)), &with_trailer, None);
+        let staple: Staple = fixture.staple(&received).expect("the trailer is not read");
+        assert_eq!(basic_fields(&staple.der)[1], algorithm);
+        assert_eq!(fixture.staple(&staple.der), Ok(staple));
     }
 
     #[test]
@@ -1478,6 +1597,110 @@ pub(crate) mod tests {
                 .staple(&staple.der)
                 .map(|again: Staple| again.verified),
             Ok(staple.verified)
+        );
+    }
+
+    /// The fields of the BasicOCSPResponse of `response`.
+    fn basic_fields(response: &[u8]) -> Vec<Vec<u8>> {
+        let basic: &[u8] = basic_response_bytes(response).expect("a basic response");
+        constructed_children(basic, Class::Universal, Tag::Sequence)
+            .expect("a SEQUENCE")
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// `response` with its signatureAlgorithm, and its signature when
+    /// given, replaced: what an on-path rewrite of the unsigned fields
+    /// looks like.
+    fn with_signature_fields(
+        response: &[u8],
+        algorithm: &[u8],
+        signature: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut fields: Vec<Vec<u8>> = basic_fields(response);
+        fields[1] = algorithm.to_vec();
+        if let Some(signature) = signature {
+            fields[2] = signature.to_vec();
+        }
+        let fields: Vec<&[u8]> = fields.iter().map(Vec::as_slice).collect();
+        ocsp_response_of_type(&BASIC_OID, &seq(&fields))
+    }
+
+    // x509-parser reads the OID of a PKCS #1 or ECDSA signatureAlgorithm
+    // and not its parameters, so a rewrite of them verifies; what is
+    // stapled is the one encoding clients expect, which verifies again.
+    #[test]
+    fn the_signature_fields_are_stapled_in_their_canonical_encoding() {
+        const ECDSA_SHA256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+        let ecdsa: Fixture = Fixture::ecdsa();
+        let received: Vec<u8> = with_signature_fields(
+            &ecdsa.signed_with(&ecdsa.ca.key, &[]),
+            &seq(&[&tlv(0x06, &ECDSA_SHA256), &[0x05, 0x00]]),
+            None,
+        );
+        let staple: Staple = ecdsa.staple(&received).expect("parameters are not read");
+        assert_eq!(
+            basic_fields(&staple.der)[1],
+            seq(&[&tlv(0x06, &ECDSA_SHA256)]),
+            "ECDSA carries no parameters"
+        );
+        assert_eq!(ecdsa.staple(&staple.der), Ok(staple.clone()));
+
+        const SHA256_WITH_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+        let rsa: Fixture = Fixture::new(&PKCS_RSA_SHA256);
+        let staple: Staple = rsa
+            .staple(&with_signature_fields(
+                &rsa.signed_with(&rsa.ca.key, &[]),
+                &seq(&[&tlv(0x06, &SHA256_WITH_RSA)]),
+                None,
+            ))
+            .expect("parameters are not read");
+        assert_eq!(
+            basic_fields(&staple.der)[1],
+            seq(&[&tlv(0x06, &SHA256_WITH_RSA), &[0x05, 0x00]]),
+            "PKCS #1 v1.5 carries NULL parameters"
+        );
+        assert_eq!(rsa.staple(&staple.der), Ok(staple));
+    }
+
+    #[test]
+    fn a_signature_that_is_not_whole_octets_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let received: Vec<u8> = fixture.signed_with(&fixture.ca.key, &[]);
+        let fields: Vec<Vec<u8>> = basic_fields(&received);
+        let mut signature: Vec<u8> = fields[2].clone();
+        assert!(signature[1] < 0x80, "test setup: a one-octet length");
+        // The first content octet of a BIT STRING counts its unused bits,
+        // which DER wants zero in the last octet.
+        signature[2] = 1;
+        let last: usize = signature.len() - 1;
+        signature[last] &= 0xFE;
+        refused(
+            fixture.verify(&with_signature_fields(
+                &received,
+                &fields[1],
+                Some(&signature),
+            )),
+            "not a whole number of octets",
+        );
+    }
+
+    #[test]
+    fn a_signature_algorithm_lorica_does_not_verify_is_refused() {
+        let fixture: Fixture = Fixture::ecdsa();
+        // ecdsa-with-SHA512, which x509-parser does not verify.
+        let unsupported: Vec<u8> = seq(&[&tlv(
+            0x06,
+            &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04],
+        )]);
+        refused(
+            fixture.verify(&with_signature_fields(
+                &fixture.signed_with(&fixture.ca.key, &[]),
+                &unsupported,
+                None,
+            )),
+            "is not one Lorica verifies",
         );
     }
 
