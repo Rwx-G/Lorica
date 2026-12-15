@@ -2997,4 +2997,36 @@ mod tests {
         });
         (guard, follower_endpoint)
     }
+
+    /// Every place that puts this node's schema version on the cluster
+    /// wire (the control plane's handshake, the follower's dialer and
+    /// `lorica cluster join`) reads it through
+    /// `ConfigStore::handshake_schema_version()`, never through the
+    /// recorded version. No runtime test reaches those call sites, and a
+    /// merge that kept a recorded read would bring back a control plane
+    /// refusing every follower on its own build after a rollback. What
+    /// the capped value admits is tested in `lorica-api`
+    /// (`the_handshake_schema_gate_compares_what_each_build_understands`).
+    #[test]
+    fn every_cluster_call_site_offers_the_capped_schema_version() {
+        let recorded_read = concat!(".", "schema_version()");
+        let capped_read = concat!(".", "handshake_schema_version()");
+        for (file, source) in [
+            ("startup/cluster_plane.rs", include_str!("cluster_plane.rs")),
+            (
+                "startup/cluster_follower.rs",
+                include_str!("cluster_follower.rs"),
+            ),
+            ("cli_cluster.rs", include_str!("../cli_cluster.rs")),
+        ] {
+            assert!(
+                !source.contains(recorded_read),
+                "{file} reads the recorded schema version"
+            );
+            assert!(
+                source.contains(capped_read),
+                "{file} offers no schema version"
+            );
+        }
+    }
 }

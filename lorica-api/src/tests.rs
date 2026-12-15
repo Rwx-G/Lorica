@@ -12283,8 +12283,7 @@ async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
     assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
 }
 
-/// The schema version each side offers at the cluster handshake,
-/// read the way the control plane and the follower read it at boot.
+/// `ConfigStore::handshake_schema_version()` in the wire's type.
 fn offered_schema_version(store: &lorica_config::ConfigStore) -> u32 {
     u32::try_from(store.handshake_schema_version().expect("schema version"))
         .expect("schema version fits the wire")
@@ -12299,11 +12298,14 @@ fn hello_offering(schema_version: u32) -> lorica_cluster::Hello {
     }
 }
 
-/// Both sides offer the schema version their build understands, so a
-/// control plane whose database records a version a later build added
-/// (a rollback, or an upgrade that ran its migrations and failed) still
-/// admits a follower on its own build, and still refuses a follower
-/// whose build is behind its own.
+/// The handshake gate fed with `handshake_schema_version()` on both
+/// sides: a control plane whose database records a version a later
+/// build added (a rollback, or an upgrade that ran its migrations and
+/// failed) admits a follower on its own build, and refuses a follower
+/// whose database an older build left, one version short of this
+/// build's head. That every call site offers this value is held by
+/// `every_cluster_call_site_offers_the_capped_schema_version` in the
+/// `lorica` crate.
 #[test]
 fn the_handshake_schema_gate_compares_what_each_build_understands() {
     let head = lorica_config::ConfigStore::open_in_memory()
