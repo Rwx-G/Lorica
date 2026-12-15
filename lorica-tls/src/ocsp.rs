@@ -398,13 +398,16 @@ impl Scheduled {
         fetch.into_iter().chain(withdraw).min()
     }
 
-    /// Take the staple back if it is due to be withdrawn at `now`.
+    /// Take the staple back if it is due to be withdrawn at `now`, and
+    /// then fetch at once unless a retry is already set: a certificate
+    /// with neither a staple nor a retry is one no pass would wake for.
     fn withdraw_if_due(&mut self, now: SystemTime) -> bool {
         let due: bool = self
             .served
             .is_some_and(|served: Served| served.withdraw_at <= now);
         if due {
             self.served = None;
+            self.retry_at.get_or_insert(now);
         }
         due
     }
@@ -1922,6 +1925,26 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             schedule.wait(refresh_at - 2 * MIN_WAKE_INTERVAL),
             2 * MIN_WAKE_INTERVAL,
             "the loop wakes for it"
+        );
+    }
+
+    // Withdrawn between two fetches of a pass, which no plan saw: the
+    // next pass comes as soon as the loop may wake, and fetches it.
+    #[test]
+    fn a_staple_withdrawn_between_passes_is_fetched_at_the_next_wake() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        schedule.record(leaf, fresh(now), now);
+        let expiry: SystemTime = now + 23 * HOUR;
+        assert_eq!(schedule.withdraw_expiring(expiry), vec![leaf]);
+        assert_eq!(schedule.wait(expiry), MIN_WAKE_INTERVAL);
+        assert_eq!(
+            schedule
+                .plan([(leaf, false)], expiry + MIN_WAKE_INTERVAL)
+                .fetch,
+            vec![leaf]
         );
     }
 
