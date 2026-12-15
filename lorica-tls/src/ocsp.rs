@@ -2060,9 +2060,10 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
         );
     }
 
-    // A certificate whose row is gone for hours (a reload failing) is
-    // neither fetched nor woken for, and when its row comes back it is
-    // fetched at the next pass, not at the end of a backoff it built up.
+    // A certificate whose row is gone for hours (a reload failing) is not
+    // fetched, and woken for only to look for its row; when its row comes
+    // back it is fetched at the next pass, not at the end of a backoff it
+    // built up.
     #[test]
     fn a_certificate_whose_row_comes_back_is_fetched_at_the_next_pass() {
         let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
