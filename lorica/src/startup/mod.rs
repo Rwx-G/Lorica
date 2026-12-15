@@ -867,6 +867,28 @@ async fn fetch_stored_copies(
     lorica_tls::ocsp::fetch_staple(&copies).await
 }
 
+/// The outcome of an OCSP fetch task that did not return: a failed
+/// fetch, which the pass logs with the certificate's ids like any other.
+/// The reason is the same at every retry of a fetch that panics the same
+/// way, so the schedule warns about it once rather than at each retry;
+/// the `JoinError` text is not, since it carries the id of the task.
+fn failed_fetch_task(error: tokio::task::JoinError) -> lorica_tls::ocsp::FetchOutcome {
+    let reason: String = if error.is_panic() {
+        let payload = error.into_panic();
+        match payload
+            .downcast_ref::<&str>()
+            .map(|message: &&str| (*message).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+        {
+            Some(message) => format!("the fetch panicked: {message}"),
+            None => "the fetch panicked".to_string(),
+        }
+    } else {
+        "the fetch was cancelled".to_string()
+    };
+    lorica_tls::ocsp::FetchOutcome::Failed(reason)
+}
+
 /// How many fetches an OCSP refresh pass runs at once: a pass over many
 /// certificates must not open a connection per certificate at once, nor
 /// wait for each slow responder in turn.
@@ -1033,11 +1055,7 @@ impl OcspRefresh {
             .map(|(leaf, copies)| {
                 let task = tokio::spawn(fetch(copies));
                 async move {
-                    let outcome: FetchOutcome =
-                        task.await.unwrap_or_else(|e: tokio::task::JoinError| {
-                            error!(error = %e, "OCSP: a fetch panicked; counted as a failed fetch");
-                            FetchOutcome::Failed(format!("the fetch ended abnormally: {e}"))
-                        });
+                    let outcome: FetchOutcome = task.await.unwrap_or_else(failed_fetch_task);
                     (leaf, outcome)
                 }
             })
@@ -2531,7 +2549,7 @@ mod tests {
 
 #[cfg(test)]
 mod ocsp_refresh_tests {
-    use super::OcspRefresh;
+    use super::{failed_fetch_task, OcspRefresh};
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
@@ -2819,5 +2837,44 @@ mod ocsp_refresh_tests {
             )
             .await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
+    }
+
+    async fn the_same_bug() -> FetchOutcome {
+        panic!("test: the same bug")
+    }
+
+    // A fetch that panics the same way at every retry fails for the same
+    // reason each time, so the schedule warns once; and a cancelled
+    // fetch is not reported as a panic.
+    #[tokio::test]
+    async fn a_fetch_task_that_does_not_return_fails_for_the_same_reason_each_time() {
+        let first: FetchOutcome =
+            failed_fetch_task(tokio::spawn(the_same_bug()).await.expect_err("it panics"));
+        let second: FetchOutcome =
+            failed_fetch_task(tokio::spawn(the_same_bug()).await.expect_err("it panics"));
+        assert_eq!(first, second);
+        assert!(
+            matches!(&first, FetchOutcome::Failed(reason) if reason.contains("panicked") && reason.contains("test: the same bug"))
+        );
+
+        let leaf: LeafFingerprint = LeafFingerprint::of_der(b"a leaf");
+        let mut schedule = lorica_tls::ocsp::StapleSchedule::new();
+        let now: SystemTime = SystemTime::now();
+        schedule.plan([(leaf, false)], now);
+        assert!(matches!(
+            schedule.record(leaf, first, now),
+            lorica_tls::ocsp::Recorded::Failed { warn: true, .. }
+        ));
+        assert!(matches!(
+            schedule.record(leaf, second, now + MIN_WAKE_INTERVAL),
+            lorica_tls::ocsp::Recorded::Failed { warn: false, .. }
+        ));
+
+        let pending = tokio::spawn(std::future::pending::<FetchOutcome>());
+        pending.abort();
+        let cancelled: FetchOutcome = failed_fetch_task(pending.await.expect_err("aborted"));
+        assert!(
+            matches!(&cancelled, FetchOutcome::Failed(reason) if reason.contains("cancelled") && !reason.contains("panicked"))
+        );
     }
 }
