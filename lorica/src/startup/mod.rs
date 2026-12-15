@@ -844,9 +844,27 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                 let s = config_store.lock().await;
                 lorica::reload::served_certificates_without_private_keys(&s)
             };
-            refresh.pass(&cert_resolver, served).await;
+            refresh
+                .pass(&cert_resolver, served, fetch_stored_copies)
+                .await;
         }
     });
+}
+
+/// Fetch the staple of the leaf every one of `copies`, its stored rows,
+/// holds ([`lorica_tls::ocsp::fetch_staple`]). Owned, so the fetch runs
+/// as a task of its own.
+async fn fetch_stored_copies(
+    copies: Vec<lorica_config::models::Certificate>,
+) -> lorica_tls::ocsp::FetchOutcome {
+    let copies: Vec<lorica_tls::ocsp::StoredCertificate<'_>> = copies
+        .iter()
+        .map(|c| lorica_tls::ocsp::StoredCertificate {
+            cert_pem: &c.cert_pem,
+            issuer_pem: c.issuer_cert_pem.as_deref(),
+        })
+        .collect();
+    lorica_tls::ocsp::fetch_staple(&copies).await
 }
 
 /// How many fetches an OCSP refresh pass runs at once: a pass over many
@@ -879,21 +897,30 @@ impl OcspRefresh {
     /// 3. plans over every certificate the resolver has loaded, so a
     ///    staple whose row is gone is still withdrawn in time, and one
     ///    the schedule does not know the age of is withdrawn at once;
-    /// 4. fetches what is due, a few at a time, giving each fetch every
-    ///    stored row of the leaf, and staples, logs and counts each
-    ///    outcome with the certificate ids and domains it concerns;
-    ///    between two fetches it withdraws what has come due meanwhile.
-    pub(crate) async fn pass(
+    /// 4. fetches what is due with `fetch`, a few at a time, giving each
+    ///    fetch every stored row of the leaf, and staples, logs and
+    ///    counts each outcome with the certificate ids and domains it
+    ///    concerns; between two fetches it withdraws what has come due
+    ///    meanwhile.
+    ///
+    /// Each fetch runs as a task of its own, and one that panics counts
+    /// as a failed fetch: the loop, which alone withdraws expiring
+    /// staples, outlives it.
+    pub(crate) async fn pass<Fetch, Fetched>(
         &mut self,
         cert_resolver: &lorica_tls::cert_resolver::CertResolver,
         served: impl std::future::Future<
             Output = lorica_config::Result<Vec<lorica_config::models::Certificate>>,
         >,
-    ) {
+        fetch: Fetch,
+    ) where
+        Fetch: Fn(Vec<lorica_config::models::Certificate>) -> Fetched,
+        Fetched: std::future::Future<Output = lorica_tls::ocsp::FetchOutcome> + Send + 'static,
+    {
         use futures_util::stream::StreamExt;
         use lorica_config::models::Certificate;
         use lorica_tls::cert_resolver::StapleUpdate;
-        use lorica_tls::ocsp::{FetchOutcome, Recorded, StoredCertificate};
+        use lorica_tls::ocsp::{FetchOutcome, Recorded};
         use lorica_tls::ocsp_verify::CertStatus;
         use std::collections::{BTreeSet, HashMap, HashSet};
         use std::time::{Instant, SystemTime};
@@ -977,10 +1004,9 @@ impl OcspRefresh {
         );
         publish_staples(cert_resolver, &mut updates);
 
-        // Owned: a stream of fetches borrowing `rows` asks the spawned
-        // task for a higher-ranked lifetime it cannot prove. Every row
-        // of a leaf goes to the fetch, which looks for an issuer across
-        // all of them.
+        // Owned: each fetch runs as a task of its own. Every row of a
+        // leaf goes to the fetch, which looks for an issuer across all
+        // of them.
         let fetches: Vec<(LeafFingerprint, Vec<Certificate>)> = pass
             .fetch
             .iter()
@@ -989,17 +1015,19 @@ impl OcspRefresh {
                 Some((*leaf, copies))
             })
             .collect();
+        // `buffer_unordered` pulls the next fetch only once one ends, so
+        // no more than CONCURRENT_OCSP_FETCHES tasks run at once.
         let mut outcomes = futures_util::stream::iter(fetches)
-            .map(|(leaf, copies)| async move {
-                let copies: Vec<StoredCertificate<'_>> = copies
-                    .iter()
-                    .map(|c| StoredCertificate {
-                        cert_pem: &c.cert_pem,
-                        issuer_pem: c.issuer_cert_pem.as_deref(),
-                    })
-                    .collect();
-                let outcome: FetchOutcome = lorica_tls::ocsp::fetch_staple(&copies).await;
-                (leaf, outcome)
+            .map(|(leaf, copies)| {
+                let task = tokio::spawn(fetch(copies));
+                async move {
+                    let outcome: FetchOutcome =
+                        task.await.unwrap_or_else(|e: tokio::task::JoinError| {
+                            error!(error = %e, "OCSP: a fetch panicked; counted as a failed fetch");
+                            FetchOutcome::Failed(format!("the fetch ended abnormally: {e}"))
+                        });
+                    (leaf, outcome)
+                }
             })
             .buffer_unordered(CONCURRENT_OCSP_FETCHES);
 
@@ -2495,16 +2523,16 @@ mod ocsp_refresh_tests {
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
     use lorica_tls::cert_resolver::{CertData, CertResolver, LeafFingerprint, StapleUpdate};
-    use lorica_tls::ocsp::{FetchOutcome, Staple};
+    use lorica_tls::ocsp::{FetchOutcome, Staple, MIN_WAKE_INTERVAL};
     use lorica_tls::ocsp_verify::{CertStatus, VerifiedResponse};
     use std::collections::HashMap;
     use std::time::{Duration, SystemTime};
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
 
-    /// A resolver serving a self-signed certificate for `domain`,
-    /// stapled.
-    fn stapled_resolver(domain: &str) -> (CertResolver, LeafFingerprint) {
+    /// A self-signed certificate for `domain`: what the resolver loads,
+    /// and the stored row `id` that names it.
+    fn certificate(id: &str, domain: &str) -> (CertData, Certificate, LeafFingerprint) {
         let key =
             rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
         let cert = rcgen::CertificateParams::new(vec![domain.to_string()])
@@ -2512,17 +2540,46 @@ mod ocsp_refresh_tests {
             .self_signed(&key)
             .expect("test setup: certificate");
         let leaf = LeafFingerprint::of_pem(&cert.pem()).expect("test setup: a leaf");
+        let data = CertData {
+            domain: domain.to_string(),
+            san_domains: Vec::new(),
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            not_after_epoch: 4_102_444_800,
+            ocsp_response: None,
+        };
+        let at = chrono::Utc::now();
+        let row = Certificate {
+            id: id.to_string(),
+            domain: domain.to_string(),
+            san_domains: Vec::new(),
+            fingerprint: String::new(),
+            cert_pem: cert.pem(),
+            key_pem: String::new(),
+            issuer: String::new(),
+            not_before: at,
+            not_after: at,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: at,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: None,
+            issuer_cert_pem: None,
+        };
+        (data, row, leaf)
+    }
+
+    /// A resolver serving a self-signed certificate for `domain`,
+    /// stapled.
+    fn stapled_resolver(domain: &str) -> (CertResolver, LeafFingerprint) {
+        let (data, _, leaf) = certificate("stapled", domain);
         let resolver = CertResolver::new();
-        resolver
-            .reload(vec![CertData {
-                domain: domain.to_string(),
-                san_domains: Vec::new(),
-                cert_pem: cert.pem(),
-                key_pem: key.serialize_pem(),
-                not_after_epoch: 4_102_444_800,
-                ocsp_response: None,
-            }])
-            .expect("test setup: loads");
+        resolver.reload(vec![data]).expect("test setup: loads");
         resolver.refresh_staples(&HashMap::from([(leaf, StapleUpdate::Staple(vec![0xAA]))]));
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&true));
         (resolver, leaf)
@@ -2539,6 +2596,11 @@ mod ocsp_refresh_tests {
                 signer_not_after: None,
             },
         })
+    }
+
+    /// A fetch whose responder is down.
+    async fn responder_down(_copies: Vec<Certificate>) -> FetchOutcome {
+        FetchOutcome::Failed("test: the responder is down".to_string())
     }
 
     /// `refresh`, as it stands after stapling `leaf` at `fetched_at`.
@@ -2562,14 +2624,18 @@ mod ocsp_refresh_tests {
         let mut refresh = OcspRefresh::default();
         stapled_at(&mut refresh, leaf, SystemTime::now() - 2 * HOUR);
         refresh
-            .pass(&resolver, async {
-                assert_eq!(
-                    resolver.loaded_leaves().get(&leaf),
-                    Some(&false),
-                    "withdrawn before the store is read"
-                );
-                unreadable()
-            })
+            .pass(
+                &resolver,
+                async {
+                    assert_eq!(
+                        resolver.loaded_leaves().get(&leaf),
+                        Some(&false),
+                        "withdrawn before the store is read"
+                    );
+                    unreadable()
+                },
+                responder_down,
+            )
             .await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
@@ -2584,7 +2650,9 @@ mod ocsp_refresh_tests {
         let mut refresh = OcspRefresh::default();
         let fetched_at: SystemTime = SystemTime::now() - Duration::from_secs(40 * 60);
         stapled_at(&mut refresh, leaf, fetched_at);
-        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
+        refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
         assert_eq!(
             resolver.loaded_leaves().get(&leaf),
             Some(&true),
@@ -2604,7 +2672,9 @@ mod ocsp_refresh_tests {
     async fn a_staple_the_schedule_does_not_know_is_withdrawn() {
         let (resolver, leaf) = stapled_resolver("carried.example.com");
         let mut refresh = OcspRefresh::default();
-        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
+        refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 
@@ -2617,7 +2687,43 @@ mod ocsp_refresh_tests {
         refresh
             .last_ok
             .insert("gone.example.com".to_string(), std::time::Instant::now());
-        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
+        refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
         assert!(refresh.last_ok.is_empty());
+    }
+
+    // A fetch that panics is a failed fetch, retried: the pass goes on
+    // with the other fetches, and the loop outlives it.
+    #[tokio::test]
+    async fn a_fetch_that_panics_is_a_failed_fetch() {
+        let (panics_data, panics_row, panics) = certificate("a", "panics.example.com");
+        let (fine_data, fine_row, fine) = certificate("b", "fine.example.com");
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![panics_data, fine_data])
+            .expect("test setup: loads");
+        let rows: Vec<Certificate> = vec![panics_row, fine_row];
+        let fetch = |copies: Vec<Certificate>| async move {
+            if copies.iter().any(|c| c.domain == "panics.example.com") {
+                panic!("test: a fetch that panics");
+            }
+            valid_an_hour_from(SystemTime::now())
+        };
+        let mut refresh = OcspRefresh::default();
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, fetch)
+            .await;
+        let loaded: HashMap<LeafFingerprint, bool> = resolver.loaded_leaves();
+        assert_eq!(loaded.get(&fine), Some(&true), "the other fetch is stapled");
+        assert_eq!(loaded.get(&panics), Some(&false));
+        assert_eq!(
+            refresh.schedule.wait(SystemTime::now()),
+            MIN_WAKE_INTERVAL,
+            "retried like any failed fetch"
+        );
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, fetch)
+            .await;
     }
 }
