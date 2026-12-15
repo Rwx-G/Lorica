@@ -855,10 +855,23 @@ the node to protect hardest, and it is why need-to-know exists at all:
 it bounds what a compromised *follower* yields, which is the far more
 likely event.
 
-Each key travels with the same digest the configuration blob carries
-for it. The receiving node recomputes that digest before writing
-anything, so a key that does not match the configuration announcing it
-is refused rather than installed.
+Each key travels with its digest, and the receiving node recomputes it
+before writing anything; that catches a key damaged in transit. A
+certificate whose key the follower's applied configuration announced,
+and which it lacks, takes only the announced key, onto the row that
+configuration carried; any other key is refused. A key pushed before
+the configuration that describes it, for a certificate the applied
+configuration does not await, lands on the stored row with the
+metadata derived from its chain, and the configuration reconciles the
+row when it applies.
+
+One window follows. When the control plane replaces a key again while
+a follower still awaits the previous one, each push and pull of the
+newer key is refused on that follower, with a warning and
+`lorica_cluster_cert_push_total{outcome="refused"}`, until it applies
+the configuration announcing the newer key; the pull after that apply
+installs it. An alert on that counter can fire for the length of the
+window.
 
 ### Two channels, on purpose
 
