@@ -130,9 +130,10 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    message's first line, bounded. Each staple withdrawn is a warning
    naming its certificate by the ids and domains of the last read that
    found its rows, or by the names the resolver serves it under when no
-   read did; one publication names a bounded number and counts the
-   rest. The pass ends with one info line counting the staples it
-   refreshed and withdrew.
+   read did; one pass names a bounded number, however many
+   publications they were withdrawn in, and its end counts the rest in
+   one warning. The pass ends with one info line counting the staples
+   it refreshed and withdrew.
 8. Calls `CertResolver::refresh_staples` as soon as a fetch ends, so a
    new staple, or a revoked status, is served without waiting for the
    rest of the pass, with the staples keyed by

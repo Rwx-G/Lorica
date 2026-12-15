@@ -1279,8 +1279,12 @@ pub(crate) struct PassTally {
     /// Certificates whose staple was withdrawn.
     withdrawn: usize,
     /// The withdrawn certificates the log named, at most
-    /// [`WITHDRAWALS_NAMED`] a publication.
+    /// [`WITHDRAWALS_NAMED`] over the pass, whatever the number of
+    /// publications they were withdrawn in.
     named: Vec<CertificateNames>,
+    /// The withdrawn certificates past that bound, counted at the end of
+    /// the pass rather than named.
+    unnamed: usize,
 }
 
 impl PassTally {
@@ -1293,12 +1297,19 @@ impl PassTally {
                 "OCSP refresh pass: staples published"
             );
         }
+        if self.unnamed > 0 {
+            warn!(
+                more = self.unnamed,
+                "OCSP: more staples withdrawn this pass than named above"
+            );
+        }
     }
 }
 
-/// How many withdrawn certificates one publication names, a warning
-/// each; beyond, one warning counts the rest, so a mass withdrawal does
-/// not flood the journal.
+/// How many withdrawn certificates one pass names, a warning each;
+/// beyond, the end of the pass counts the rest in one warning, so a
+/// mass withdrawal does not flood the journal, whether it comes in one
+/// publication or in one per fetch.
 const WITHDRAWALS_NAMED: usize = 16;
 
 /// Apply and clear `updates`, counting in `tally` what changed. Each
@@ -1334,7 +1345,11 @@ fn publish_staples(
         } else {
             cert_resolver.served_names()
         };
-        for leaf in withdrawn.iter().take(WITHDRAWALS_NAMED) {
+        for leaf in &withdrawn {
+            if tally.named.len() == WITHDRAWALS_NAMED {
+                tally.unnamed += 1;
+                continue;
+            }
             let names: CertificateNames =
                 known
                     .get(leaf)
@@ -1351,12 +1366,6 @@ fn publish_staples(
                  until one is fetched"
             );
             tally.named.push(names);
-        }
-        if withdrawn.len() > WITHDRAWALS_NAMED {
-            warn!(
-                more = withdrawn.len() - WITHDRAWALS_NAMED,
-                "OCSP: more staples withdrawn than named above"
-            );
         }
     }
     updates.clear();
@@ -2741,8 +2750,8 @@ mod tests {
 #[cfg(test)]
 mod ocsp_refresh_tests {
     use super::{
-        failed_fetch_task, CertificateNames, OcspRefresh, PassTally, PANIC_MESSAGE_KEPT,
-        WITHDRAWALS_NAMED,
+        failed_fetch_task, publish_staples, CertificateNames, OcspRefresh, PassTally,
+        PANIC_MESSAGE_KEPT, WITHDRAWALS_NAMED,
     };
     use lorica_config::error::ConfigError;
     use lorica_config::models::Certificate;
@@ -2951,7 +2960,8 @@ mod ocsp_refresh_tests {
             PassTally {
                 refreshed: 1,
                 withdrawn: 0,
-                named: Vec::new()
+                named: Vec::new(),
+                unnamed: 0,
             },
             "one line for the pass, counting the staple"
         );
@@ -3062,6 +3072,7 @@ mod ocsp_refresh_tests {
                     certificates: Vec::new(),
                     domains: ["waited.example.com".to_string()].into(),
                 }],
+                unnamed: 0,
             },
             "named by the resolver: no read ever found its row"
         );
@@ -3275,6 +3286,7 @@ mod ocsp_refresh_tests {
             .await;
         assert_eq!(tally.withdrawn, certificates.len());
         assert_eq!(tally.named.len(), WITHDRAWALS_NAMED);
+        assert_eq!(tally.unnamed, certificates.len() - WITHDRAWALS_NAMED);
     }
 
     // A store read that fails at boot, before the schedule knows any
@@ -3304,5 +3316,40 @@ mod ocsp_refresh_tests {
             )
             .await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&true));
+    }
+
+    // Withdrawals spread over the publications of one pass, one per
+    // fetch for instance, share the bound: the pass names no more than
+    // WITHDRAWALS_NAMED of them and counts the rest.
+    #[tokio::test]
+    async fn withdrawals_over_many_publications_of_a_pass_share_the_bound() {
+        let certificates: Vec<(CertData, Certificate, LeafFingerprint)> = (0..=WITHDRAWALS_NAMED)
+            .map(|n| certificate(&format!("cert-{n}"), &format!("host{n}.example.com")))
+            .collect();
+        let resolver = CertResolver::new();
+        resolver
+            .reload(
+                certificates
+                    .iter()
+                    .map(|(data, _, _)| data.clone())
+                    .collect(),
+            )
+            .expect("test setup: loads");
+        resolver.refresh_staples(
+            &certificates
+                .iter()
+                .map(|(_, _, leaf)| (*leaf, StapleUpdate::Staple(vec![0xAA])))
+                .collect(),
+        );
+        let mut tally = PassTally::default();
+        let known: HashMap<LeafFingerprint, CertificateNames> = HashMap::new();
+        for (_, _, leaf) in &certificates {
+            let mut updates: HashMap<LeafFingerprint, StapleUpdate> =
+                HashMap::from([(*leaf, StapleUpdate::Withdraw)]);
+            publish_staples(&resolver, &mut updates, &mut tally, &known);
+        }
+        assert_eq!(tally.withdrawn, certificates.len());
+        assert_eq!(tally.named.len(), WITHDRAWALS_NAMED);
+        assert_eq!(tally.unnamed, certificates.len() - WITHDRAWALS_NAMED);
     }
 }
