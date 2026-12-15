@@ -35,12 +35,14 @@
 >
 > Each version applied is recorded in a row of its own in
 > `schema_migrations`, a fresh database included. The runner then
-> follows two rules, either side of the `REPLAYED_AFTER` constant beside
-> `MIGRATIONS`, the last migration v1.11.0 shipped:
+> follows two rules, either side of the `REPLAYED_AFTER` constant, the
+> last migration v1.11.0 shipped:
 >
-> - Up to it, a version is applied when it is above the highest one
->   recorded, the rule every release has used.
-> - Above it, every migration runs on every open, whatever is recorded,
+> - Up to it (`MIGRATIONS`, a list of functions), a version is applied
+>   when it is above the highest one recorded, the rule every release
+>   has used.
+> - Above it (`REPLAYED`), every migration runs on every open, whatever
+>   is recorded,
 >   and a version not recorded yet is recorded. From v1.11.0 on, a patch
 >   line and the next minor add migrations at the same time, and the
 >   minor renumbers its own after each patch it takes in, so a recorded
@@ -52,21 +54,34 @@
 >   time a build carrying this runner opens it.
 >
 > So a migration above the floor runs on its own output at every start,
-> and must be:
+> and must never write data: a backfill or a default written there would
+> rewrite operator data at every start, undoing every edit made since.
+> That is enforced by the type, not by review. A migration above the
+> floor is not a function but a `Replayed` step, data the runner turns
+> into one DDL statement: `AddColumn` (a column added when absent) or
+> `CreateTable` (`CREATE TABLE IF NOT EXISTS`). No step can hold an
+> `UPDATE`, `INSERT` or `DELETE`, and a field that tries to append a
+> second statement is refused when the step runs
+> (`a_replayed_step_cannot_carry_a_second_statement`). A compile-time
+> assertion holds the two lists to meeting at the floor. The
+> `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
+> replays every step on a store holding rows and compares the schema and
+> every row of every table before and after. A new kind of DDL (an
+> index, say) is a new `Replayed` variant, idempotent by construction.
 >
-> - **DDL only**: `CREATE ... IF NOT EXISTS` and `add_column_if_absent`,
->   never an `UPDATE`, `INSERT` or `DELETE`. A backfill or a default
->   written by a migration here would rewrite operator data at every
->   start, undoing every edit made since. Data a new column needs is
->   written by application code, as the AD CS issuer backfill does for
->   `issuer_cert_pem`, not by its migration.
-> - **Idempotent**, and **cheap**.
+> Data a new column needs is written by application code, and code that
+> runs at every start must be idempotent by nature, as the AD CS issuer
+> backfill for `issuer_cert_pem` is. A data step that must run exactly
+> once (a rewrite of stored values like migrations 68 and 70, a
+> subscription to a new alert type like 74 and 80, a table rebuilt like
+> 55) has no migration number to hang on above the floor, because those
+> numbers are not identities there. It gets a table of its own that
+> records each step done under a stable name, a text key chosen once and
+> never reused, and runs when its name is absent, so renumbering at
+> merge-back cannot make it run twice or never. No such step exists
+> yet; the first one to need it adds that table, beside `REPLAYED`.
 >
-> The `every_migration_above_the_floor_is_a_no_op_on_its_own_output`
-> test holds each one to the first two: it replays every migration
-> above the floor on a store holding rows, and compares the schema and
-> every row of every table before and after. `schema_version` still
-> reports the highest version recorded.
+> `schema_version` still reports the highest version recorded.
 >
 > ## The rest of the current sources
 >
