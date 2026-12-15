@@ -16,7 +16,7 @@ Author: Rwx-G
 ### Changed
 
 - **The OCSP refresh loop fetches only the certificates whose staple is due, a few at a time**, instead of every certificate at every wake, so one responder answering with a short validity no longer sets the fetch rate of every other CA's responder. A staple is refreshed halfway through its validity; a failed refresh is retried within what is left of it; a certificate never stapled is retried on a backoff that doubles up to the loop period.
-- **OCSP logs name the certificate.** A failure, a revoked status and a withdrawn staple are logged with the certificate's id and domains, where they named only the responder URL, which every certificate of one PKI shares. A failure warns when it is new or changes, then once a day while it repeats, with the repeats in between at debug level.
+- **OCSP logs name the certificate.** A failure, a revoked status and a withdrawn staple are logged with the certificate's id and domains, where they named only the responder URL, which every certificate of one PKI shares. A failure warns when it is new or changes, then once a day while it repeats, with the repeats in between at debug level. A fetch that crashes the same way at every retry is one repeated failure. The loop logs one info line per pass, counting the staples it refreshed and withdrew, where it logged one per staple.
 - **Boot loads only the certificates the TLS resolver serves**, those a route or a terminating stream names, as every reload already did.
 
 ### Fixed
@@ -36,7 +36,7 @@ Author: Rwx-G
 - **Both sides of the cluster handshake offer the schema version their build understands**, the highest recorded capped at the last migration the build knows, and `lorica cluster join` reports the same value. A follower rolled back below its control plane is now refused there and stalls alone, where it was admitted and then refused every configuration, which stopped replication for the whole fleet. A control plane whose database a newer build had migrated (a whole-fleet rollback, an upgrade whose readiness failed) no longer refuses every follower on its own build. A 1.11.2 binary still reports the recorded version: `docs/hot-upgrade.md` says to roll the control plane back first, or take the follower out of the fleet first.
 - **Inside a break-glass window, a certificate key delivered to a follower keeps the operator's local edits** to that certificate's other columns: the chain, the key and what derives from them come from the configuration, so a pair the operator replaced locally gets the announced pair back.
 - **When the same certificate is stored twice with different chains, each copy keeps serving its own chain** after a staple refresh, and the OCSP fetch finds an issuer stored with either copy and passes over a copy whose bundle does not decode.
-- **An OCSP fetch that crashes is a failed fetch, retried**, where it would have ended the refresh loop and with it the withdrawal of expiring staples. A staple is served as soon as it is fetched rather than at the end of the refresh pass, and a certificate whose stored row disappears and comes back is fetched at the next pass rather than after a backoff.
+- **An OCSP fetch that crashes is a failed fetch, retried**, where it would have ended the refresh loop and with it the withdrawal of expiring staples. A staple is served as soon as it is fetched rather than at the end of the refresh pass, and a certificate whose stored row disappears and comes back is fetched within minutes rather than after a backoff, even while the resolver reload keeps failing.
 - **`lorica_cert_resolver_pending_ocsp_seconds` drops the series of a domain no served certificate names any more**, instead of keeping it forever.
 - **A database savepoint is rolled back and released however the code inside it ends**, a panic included, so the store's connection is never left inside an open transaction.
 
@@ -51,7 +51,7 @@ Author: Rwx-G
   - What is stapled is rebuilt from the parts that were verified, in canonical DER, with only the delegated responder's certificate beside them, so nothing added or re-encoded on the way to Lorica reaches a client. A response signed with an algorithm Lorica does not verify is refused.
   - A staple signed by a delegated responder expires with that responder's certificate when it ends before the response's nextUpdate.
   - A revoked status is stapled and logged as a warning.
-  - A staple that nothing replaced is withdrawn shortly before it expires instead of being served stale, before and again right after the loop reads the configuration store, so a slow or failing store cannot keep it served, and so is a staple the loop no longer tracks.
+  - A staple that nothing replaced is withdrawn shortly before it expires instead of being served stale, on time while the loop waits on the configuration store, so a slow, locked or failing store cannot keep it served, and so is a staple the loop no longer tracks.
 
 ## [1.11.2] - 2026-12-12
 
