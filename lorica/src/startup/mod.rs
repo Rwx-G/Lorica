@@ -950,6 +950,23 @@ impl OcspRefresh {
         });
 
         let now: SystemTime = SystemTime::now();
+        // A certificate the resolver serves that no stored row names (a
+        // reload pending, or failing) cannot be fetched for: the schedule
+        // neither fetches nor wakes for it, still withdraws its staple in
+        // time, and fetches it at the next pass once its row is back.
+        let rowless = loaded
+            .keys()
+            .filter(|leaf| !rows.contains_key(*leaf))
+            .copied();
+        let lost: Vec<LeafFingerprint> = self.schedule.set_unfetchable(rowless, now);
+        if !lost.is_empty() {
+            warn!(
+                certificates = lost.len(),
+                "OCSP: the resolver serves certificates no stored row serves (a reload is \
+                 pending or failing); their staples are not refreshed, and are withdrawn \
+                 before they expire"
+            );
+        }
         let pass = self
             .schedule
             .plan(loaded.iter().map(|(leaf, stapled)| (*leaf, *stapled)), now);
@@ -959,30 +976,6 @@ impl OcspRefresh {
                 .map(|leaf| (*leaf, StapleUpdate::Withdraw)),
         );
         publish_staples(cert_resolver, &mut updates);
-
-        // A certificate the resolver serves that no stored row names
-        // (a reload pending, or failing) cannot be fetched for: it goes
-        // on the failure backoff, so its staple is still withdrawn in
-        // time and the loop does not wake for it every minute.
-        let mut unfetchable: usize = 0;
-        for leaf in pass.fetch.iter().filter(|leaf| !rows.contains_key(*leaf)) {
-            let recorded: Recorded = self.schedule.record(
-                *leaf,
-                FetchOutcome::Failed("no stored row serves it".to_string()),
-                now,
-            );
-            if matches!(recorded, Recorded::Failed { warn: true, .. }) {
-                unfetchable += 1;
-            }
-        }
-        if unfetchable > 0 {
-            warn!(
-                certificates = unfetchable,
-                "OCSP: the resolver serves certificates no stored row serves (a reload is \
-                 pending or failing); their staples are not refreshed, and are withdrawn \
-                 before they expire"
-            );
-        }
 
         // Owned: a stream of fetches borrowing `rows` asks the spawned
         // task for a higher-ranked lifetime it cannot prove. Every row

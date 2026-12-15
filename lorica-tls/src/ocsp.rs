@@ -13,7 +13,7 @@
 //! This avoids clients having to contact the CA themselves, reducing latency
 //! and improving privacy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -384,6 +384,10 @@ struct Scheduled {
     failures_unserved: u32,
     /// The failure last warned about, and when.
     warned: Option<(String, SystemTime)>,
+    /// The resolver serves it but no stored row names it: there is
+    /// nothing to fetch with, so no pass fetches or wakes for it, while
+    /// its staple is still withdrawn on time.
+    unfetchable: bool,
 }
 
 impl Scheduled {
@@ -401,9 +405,12 @@ impl Scheduled {
     /// When this certificate next needs a pass: its fetch, or the
     /// withdrawal of its staple, whichever comes first.
     fn next_due(&self) -> Option<SystemTime> {
-        let fetch: Option<SystemTime> = self
-            .retry_at
-            .or(self.served.map(|served: Served| served.refresh_at));
+        let fetch: Option<SystemTime> = if self.unfetchable {
+            None
+        } else {
+            self.retry_at
+                .or(self.served.map(|served: Served| served.refresh_at))
+        };
         let withdraw: Option<SystemTime> = self.served.map(|served: Served| served.withdraw_at);
         fetch.into_iter().chain(withdraw).min()
     }
@@ -600,11 +607,43 @@ impl StapleSchedule {
             if untracked || scheduled.withdraw_if_due(now) {
                 pass.withdraw.push(leaf);
             }
-            if scheduled.due(now) {
+            if !scheduled.unfetchable && scheduled.due(now) {
                 pass.fetch.push(leaf);
             }
         }
         pass
+    }
+
+    /// Mark, for a pass at `now`, the certificates the resolver serves
+    /// that no stored row names (a route removed with its reload pending,
+    /// or a reload failing): [`Self::plan`] fetches none of them and
+    /// [`Self::wait`] does not wake for them, while their staples are
+    /// still withdrawn on time. One whose row comes back is fetched at
+    /// the next pass, whatever backoff it was on. Returns the
+    /// certificates that just lost their row, for the loop to warn
+    /// about once.
+    pub fn set_unfetchable(
+        &mut self,
+        unfetchable: impl IntoIterator<Item = LeafFingerprint>,
+        now: SystemTime,
+    ) -> Vec<LeafFingerprint> {
+        let unfetchable: HashSet<LeafFingerprint> = unfetchable.into_iter().collect();
+        for leaf in &unfetchable {
+            self.certificates.entry(*leaf).or_default();
+        }
+        let mut lost: Vec<LeafFingerprint> = Vec::new();
+        for (leaf, scheduled) in &mut self.certificates {
+            let rowless: bool = unfetchable.contains(leaf);
+            if rowless && !scheduled.unfetchable {
+                lost.push(*leaf);
+            }
+            if !rowless && scheduled.unfetchable {
+                scheduled.retry_at = Some(now);
+                scheduled.failures_unserved = 0;
+            }
+            scheduled.unfetchable = rowless;
+        }
+        lost
     }
 
     /// What the fetch for `leaf` that ended at `now` leads to, recorded
@@ -1996,6 +2035,63 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             Pass::default(),
             "withdrawn, the retry not due yet"
         );
+    }
+
+    // A certificate whose row is gone for hours (a reload failing) is
+    // neither fetched nor woken for, and when its row comes back it is
+    // fetched at the next pass, not at the end of a backoff it built up.
+    #[test]
+    fn a_certificate_whose_row_comes_back_is_fetched_at_the_next_pass() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        for _ in 0..8 {
+            schedule.plan([(leaf, false)], now);
+            schedule.record(leaf, FetchOutcome::Failed("timed out".to_string()), now);
+        }
+        assert!(schedule.wait(now) > 2 * HOUR, "test setup: a long backoff");
+
+        assert_eq!(schedule.set_unfetchable([leaf], now), vec![leaf]);
+        assert!(schedule.plan([(leaf, false)], now).fetch.is_empty());
+        let hours_later: SystemTime = now + 5 * HOUR;
+        assert!(
+            schedule.set_unfetchable([leaf], hours_later).is_empty(),
+            "lost once, warned once"
+        );
+        assert!(schedule.plan([(leaf, false)], hours_later).fetch.is_empty());
+        assert_eq!(
+            schedule.wait(hours_later),
+            REFRESH_PERIOD,
+            "nothing to wake for"
+        );
+
+        let back: SystemTime = hours_later + MIN_WAKE_INTERVAL;
+        assert!(schedule
+            .set_unfetchable(std::iter::empty(), back)
+            .is_empty());
+        assert_eq!(schedule.plan([(leaf, false)], back).fetch, vec![leaf]);
+    }
+
+    // A stapled certificate that loses its row keeps its withdrawal time,
+    // and the loop wakes for that alone.
+    #[test]
+    fn a_staple_without_a_row_is_withdrawn_on_time() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        schedule.record(leaf, fresh(now), now);
+        let expiry: SystemTime = now + 23 * HOUR;
+        let past_refresh: SystemTime = expiry - 2 * HOUR;
+        schedule.set_unfetchable([leaf], past_refresh);
+        let pass: Pass = schedule.plan([(leaf, true)], past_refresh);
+        assert!(pass.fetch.is_empty() && pass.withdraw.is_empty());
+        assert_eq!(
+            schedule.wait(past_refresh),
+            2 * HOUR - WITHDRAW_LEAD,
+            "the withdrawal, not the refresh due already"
+        );
+        assert_eq!(schedule.plan([(leaf, true)], expiry).withdraw, vec![leaf]);
     }
 
     // Withdrawn between two fetches of a pass, which no plan saw: the
