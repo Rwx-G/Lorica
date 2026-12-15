@@ -930,9 +930,32 @@ pub(crate) struct OcspRefresh {
     /// `cert_resolver_pending_ocsp_seconds` gauge; only domains of
     /// certificates still served.
     last_ok: std::collections::HashMap<String, std::time::Instant>,
+    /// The failed store read last warned about, and when; `None` once a
+    /// read succeeds.
+    listing_warned: Option<(String, std::time::SystemTime)>,
 }
 
 impl OcspRefresh {
+    /// Whether a failed read of the store for `reason`, at `now`,
+    /// deserves a warning, as a failed fetch does: the last read did not
+    /// fail, failed otherwise, or this failure was warned about
+    /// [`lorica_tls::ocsp::FAILURE_REWARN_AFTER`] ago. A store that keeps
+    /// failing the same way does not warn at every wake.
+    fn listing_failed(&mut self, reason: &str, now: std::time::SystemTime) -> bool {
+        let warn: bool = match &self.listing_warned {
+            None => true,
+            Some((last, warned_at)) => {
+                last != reason
+                    || now.duration_since(*warned_at).unwrap_or_default()
+                        >= lorica_tls::ocsp::FAILURE_REWARN_AFTER
+            }
+        };
+        if warn {
+            self.listing_warned = Some((reason.to_string(), now));
+        }
+        warn
+    }
+
     /// One pass of the loop. It:
     ///
     /// 1. withdraws each staple due to be, before anything else: the
@@ -1020,11 +1043,25 @@ impl OcspRefresh {
         let active_certs: Vec<Certificate> = match listed {
             Ok(certs) => certs,
             Err(e) => {
-                warn!(error = %e, "OCSP refresh: failed to list the served certificates");
+                let reason: String = e.to_string();
+                if self.listing_failed(&reason, SystemTime::now()) {
+                    warn!(
+                        error = %reason,
+                        "OCSP refresh: failed to list the served certificates (logged at \
+                         debug level while it repeats unchanged)"
+                    );
+                } else {
+                    tracing::debug!(
+                        error = %reason,
+                        "OCSP refresh: failed to list the served certificates, again"
+                    );
+                }
+                self.schedule.rows_unreadable(SystemTime::now());
                 tally.log();
                 return tally;
             }
         };
+        self.listing_warned = None;
 
         // By certificate, not by row or name: two rows of one leaf are
         // fetched once, and two certificates sharing a name each keep
@@ -3008,5 +3045,53 @@ mod ocsp_refresh_tests {
             "cut before the split character"
         );
         assert!(!reason.contains("second line"));
+    }
+
+    // A store that keeps failing the same way warns once, then again when
+    // the failure changes or a day has passed, and warns anew after a
+    // read that succeeds.
+    #[test]
+    fn a_failed_store_read_is_warned_about_once_while_it_repeats() {
+        let mut refresh = OcspRefresh::default();
+        let now: SystemTime = SystemTime::now();
+        assert!(refresh.listing_failed("a corrupt row", now));
+        assert!(!refresh.listing_failed("a corrupt row", now + MIN_WAKE_INTERVAL));
+        assert!(refresh.listing_failed("the disk is full", now + MIN_WAKE_INTERVAL));
+        assert!(refresh.listing_failed(
+            "the disk is full",
+            now + MIN_WAKE_INTERVAL + lorica_tls::ocsp::FAILURE_REWARN_AFTER
+        ));
+        refresh.listing_warned = None;
+        assert!(refresh.listing_failed("the disk is full", now));
+    }
+
+    // While the store keeps failing, a certificate without a row brings
+    // the loop back UNFETCHABLE_RECHECK after each failed read, not every
+    // minute; and a failed pass keeps the warning it gave.
+    #[tokio::test]
+    async fn a_failing_store_does_not_wake_the_loop_every_minute_for_a_rowless_certificate() {
+        let (resolver, leaf) = stapled_resolver("rowless.example.com");
+        let mut refresh = OcspRefresh::default();
+        let long_ago: SystemTime = SystemTime::now() - 2 * lorica_tls::ocsp::UNFETCHABLE_RECHECK;
+        refresh.schedule.set_unfetchable([leaf], long_ago);
+        assert_eq!(
+            refresh.schedule.wait(SystemTime::now()),
+            MIN_WAKE_INTERVAL,
+            "test setup: the look for its row is due"
+        );
+        for _ in 0..2 {
+            refresh
+                .pass(&resolver, async { unreadable() }, responder_down)
+                .await;
+        }
+        assert!(refresh.schedule.wait(SystemTime::now()) > MIN_WAKE_INTERVAL);
+        assert!(refresh.listing_warned.is_some());
+        refresh
+            .pass(&resolver, async { Ok(Vec::new()) }, responder_down)
+            .await;
+        assert!(
+            refresh.listing_warned.is_none(),
+            "a read that succeeds ends it"
+        );
     }
 }

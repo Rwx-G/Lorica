@@ -66,7 +66,7 @@ const ISSUER_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// How long a failure that keeps repeating unchanged stays at debug level
 /// before it is warned about again.
-const FAILURE_REWARN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+pub const FAILURE_REWARN_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a caIssuers URL gave, each part with when it was learned.
 #[derive(Default)]
@@ -656,6 +656,18 @@ impl StapleSchedule {
             scheduled.unfetchable = rowless.then_some(now);
         }
         lost
+    }
+
+    /// The store could not be read at `now`, so no row was looked for: a
+    /// certificate without a row is looked for again
+    /// [`UNFETCHABLE_RECHECK`] later, as after a read that found none,
+    /// not at every wake while the store keeps failing.
+    pub fn rows_unreadable(&mut self, now: SystemTime) {
+        for scheduled in self.certificates.values_mut() {
+            if scheduled.unfetchable.is_some() {
+                scheduled.unfetchable = Some(now);
+            }
+        }
     }
 
     /// What the fetch for `leaf` that ended at `now` leads to, recorded
@@ -2064,6 +2076,30 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
     // fetched, and woken for only to look for its row; when its row comes
     // back it is fetched at the next pass, not at the end of a backoff it
     // built up.
+    // A store read that fails is a look for the row too: the next one
+    // comes UNFETCHABLE_RECHECK later, not at the loop's floor.
+    #[test]
+    fn a_failed_store_read_puts_off_the_next_look_for_a_row() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (rowless, fetched) = (leaf_named("rowless"), leaf_named("fetched"));
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(fetched, false)], now);
+        schedule.record(fetched, fresh(now), now);
+        schedule.set_unfetchable([rowless], now);
+        let due: SystemTime = now + UNFETCHABLE_RECHECK;
+        assert_eq!(
+            schedule.wait(due),
+            MIN_WAKE_INTERVAL,
+            "test setup: the look is due"
+        );
+        schedule.rows_unreadable(due);
+        assert_eq!(schedule.wait(due), UNFETCHABLE_RECHECK);
+        assert!(
+            schedule.set_unfetchable([rowless], due).is_empty(),
+            "still the same loss, not a new one"
+        );
+    }
+
     #[test]
     fn a_certificate_whose_row_comes_back_is_fetched_at_the_next_pass() {
         let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
