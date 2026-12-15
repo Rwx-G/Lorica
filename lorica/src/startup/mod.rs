@@ -834,7 +834,7 @@ pub(crate) fn spawn_ocsp_refresh_loop(
 ) {
     use futures_util::stream::StreamExt;
     use lorica_tls::cert_resolver::{CertResolver, StapleUpdate};
-    use lorica_tls::ocsp::{FetchOutcome, Recorded, StapleSchedule};
+    use lorica_tls::ocsp::{FetchOutcome, Recorded, StapleSchedule, StoredCertificate};
     use lorica_tls::ocsp_verify::CertStatus;
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::time::{Instant, SystemTime};
@@ -918,6 +918,11 @@ pub(crate) fn spawn_ocsp_refresh_loop(
                     }
                 }
             }
+            // The order the fetch reads the copies of a leaf in, the same
+            // at every pass.
+            for copies in rows.values_mut() {
+                copies.sort_by(|a, b| a.id.cmp(&b.id));
+            }
             let pass = schedule.plan(
                 rows.keys().map(|leaf| (*leaf, loaded[leaf])),
                 SystemTime::now(),
@@ -931,18 +936,26 @@ pub(crate) fn spawn_ocsp_refresh_loop(
 
             // Owned: a stream of fetches borrowing `rows` asks the
             // spawned task for a higher-ranked lifetime it cannot prove.
-            let fetches: Vec<(LeafFingerprint, String, Option<String>)> = pass
+            // Every row of a leaf goes to the fetch, which looks for an
+            // issuer across all of them.
+            let fetches: Vec<(LeafFingerprint, Vec<lorica_config::models::Certificate>)> = pass
                 .fetch
                 .iter()
                 .filter_map(|leaf| {
-                    let c = rows.get(leaf)?.first()?;
-                    Some((*leaf, c.cert_pem.clone(), c.issuer_cert_pem.clone()))
+                    let copies = rows.get(leaf)?.iter().map(|c| (*c).clone()).collect();
+                    Some((*leaf, copies))
                 })
                 .collect();
             let mut outcomes = futures_util::stream::iter(fetches)
-                .map(|(leaf, cert_pem, issuer_pem)| async move {
-                    let outcome: FetchOutcome =
-                        lorica_tls::ocsp::fetch_staple(&cert_pem, issuer_pem.as_deref()).await;
+                .map(|(leaf, copies)| async move {
+                    let copies: Vec<StoredCertificate<'_>> = copies
+                        .iter()
+                        .map(|c| StoredCertificate {
+                            cert_pem: &c.cert_pem,
+                            issuer_pem: c.issuer_cert_pem.as_deref(),
+                        })
+                        .collect();
+                    let outcome: FetchOutcome = lorica_tls::ocsp::fetch_staple(&copies).await;
                     (leaf, outcome)
                 })
                 .buffer_unordered(CONCURRENT_FETCHES);

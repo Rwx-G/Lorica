@@ -363,12 +363,19 @@ impl CertResolver {
     ) -> RefreshStats {
         let _writing = self.write_turn();
         let current = self.inner.load();
-        let mut restapled: HashMap<LeafFingerprint, Arc<CertifiedKey>> = HashMap::new();
+        // By the key a row was loaded as, not by leaf: two rows holding
+        // one leaf each keep their own chain under their own names, and
+        // each gets the leaf's staple.
+        let mut restapled: HashMap<*const CertifiedKey, Arc<CertifiedKey>> = HashMap::new();
+        let mut stapled: HashSet<LeafFingerprint> = HashSet::new();
         let mut withdrawn: HashSet<LeafFingerprint> = HashSet::new();
         let mut unchanged: HashSet<LeafFingerprint> = HashSet::new();
         let mut restaple = |entry: &CertEntry| -> CertEntry {
             let ocsp: Option<&Vec<u8>> = match staples.get(&entry.leaf) {
-                Some(StapleUpdate::Staple(ocsp)) => Some(ocsp),
+                Some(StapleUpdate::Staple(ocsp)) => {
+                    stapled.insert(entry.leaf);
+                    Some(ocsp)
+                }
                 Some(StapleUpdate::Withdraw) if entry.key.ocsp.is_some() => {
                     withdrawn.insert(entry.leaf);
                     None
@@ -378,11 +385,13 @@ impl CertResolver {
                     return entry.clone();
                 }
             };
-            let key: &Arc<CertifiedKey> = restapled.entry(entry.leaf).or_insert_with(|| {
-                let mut ck = CertifiedKey::new(entry.key.cert.clone(), Arc::clone(&entry.key.key));
-                ck.ocsp = ocsp.cloned();
-                Arc::new(ck)
-            });
+            let key: &Arc<CertifiedKey> =
+                restapled.entry(Arc::as_ptr(&entry.key)).or_insert_with(|| {
+                    let mut ck =
+                        CertifiedKey::new(entry.key.cert.clone(), Arc::clone(&entry.key.key));
+                    ck.ocsp = ocsp.cloned();
+                    Arc::new(ck)
+                });
             CertEntry {
                 key: Arc::clone(key),
                 not_after_epoch: entry.not_after_epoch,
@@ -404,7 +413,7 @@ impl CertResolver {
         self.inner
             .store(Arc::new(CertResolverInner { certs, certs_by_ip }));
         RefreshStats {
-            refreshed: restapled.len() - withdrawn.len(),
+            refreshed: stapled.len(),
             withdrawn: withdrawn.len(),
             unchanged: unchanged.len(),
         }
@@ -1500,6 +1509,38 @@ mod tests {
                 "a refresh brought a removed certificate back"
             );
             assert_eq!(resolver.staple_for("stays.example.com"), Some(vec![0xBB]));
+        }
+    }
+
+    /// One leaf in two rows, with and without its intermediate, under
+    /// names of their own: a staple refresh gives both the staple and
+    /// leaves each row its own chain, whichever row the table visits
+    /// first.
+    #[test]
+    fn two_rows_of_one_leaf_keep_their_own_chain_when_stapled() {
+        let leaf: IpCert = ip_cert("with-chain.example.com", &[], &[], 9_999_999_999);
+        let intermediate: IpCert = ip_cert("intermediate.example.com", &[], &[], 9_999_999_999);
+        let mut with_chain: CertData = leaf.data.clone();
+        with_chain.cert_pem = format!("{}{}", leaf.data.cert_pem, intermediate.data.cert_pem);
+        let mut bare: CertData = leaf.data.clone();
+        bare.domain = "bare.example.com".to_string();
+        let chain_length = |resolver: &CertResolver, domain: &str| -> usize {
+            resolver.keys_for(domain)[0].cert.len()
+        };
+        for _ in 0..16 {
+            let resolver = CertResolver::new();
+            resolver
+                .reload(vec![with_chain.clone(), bare.clone()])
+                .unwrap();
+            let stats: RefreshStats = resolver.refresh_staples(&staples_of(&[(&leaf, vec![0xAA])]));
+            assert_eq!(stats.refreshed, 1, "one certificate");
+            assert_eq!(chain_length(&resolver, "with-chain.example.com"), 2);
+            assert_eq!(chain_length(&resolver, "bare.example.com"), 1);
+            assert_eq!(
+                resolver.staple_for("with-chain.example.com"),
+                Some(vec![0xAA])
+            );
+            assert_eq!(resolver.staple_for("bare.example.com"), Some(vec![0xAA]));
         }
     }
 
