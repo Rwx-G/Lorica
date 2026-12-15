@@ -562,12 +562,15 @@ impl StapleSchedule {
         StapleSchedule::default()
     }
 
-    /// Start a pass at `now` over the certificates the resolver serves,
-    /// each with whether the resolver staples it: forget the others,
-    /// take back each staple that expires before a later look could
-    /// replace it, and pick what to fetch. A certificate the resolver
-    /// serves without the staple the schedule gave it (a reload removed
-    /// it and loaded it again) is fetched at once.
+    /// Start a pass at `now` over every certificate the resolver has
+    /// loaded, each with whether the resolver staples it: forget the
+    /// others, take back each staple that expires before a later look
+    /// could replace it, and pick what to fetch. A certificate the
+    /// resolver serves without the staple the schedule gave it (a reload
+    /// removed it and loaded it again) is fetched at once. A staple the
+    /// resolver serves that the schedule gave nothing for is one whose
+    /// age it does not know (carried over a reload after the schedule
+    /// let the certificate go): it is taken back at once.
     pub fn plan(
         &mut self,
         loaded: impl IntoIterator<Item = (LeafFingerprint, bool)>,
@@ -583,7 +586,8 @@ impl StapleSchedule {
                 scheduled.served = None;
                 scheduled.retry_at = None;
             }
-            if scheduled.withdraw_if_due(now) {
+            let untracked: bool = stapled && scheduled.served.is_none();
+            if untracked || scheduled.withdraw_if_due(now) {
                 pass.withdraw.push(leaf);
             }
             if scheduled.due(now) {
@@ -1925,6 +1929,31 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
             schedule.wait(refresh_at - 2 * MIN_WAKE_INTERVAL),
             2 * MIN_WAKE_INTERVAL,
             "the loop wakes for it"
+        );
+    }
+
+    // The audit's race: a pass forgets a stapled certificate whose route
+    // was removed, the route comes back before the reload, which carries
+    // the staple over. The schedule no longer knows how old it is, so it
+    // goes at once, whatever the fetch then gives.
+    #[test]
+    fn a_staple_the_schedule_let_go_is_withdrawn_when_seen_again() {
+        let now: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let leaf: LeafFingerprint = leaf_named("leaf");
+        let mut schedule: StapleSchedule = StapleSchedule::new();
+        schedule.plan([(leaf, false)], now);
+        schedule.record(leaf, fresh(now), now);
+        assert_eq!(schedule.plan(std::iter::empty(), now), Pass::default());
+
+        let later: SystemTime = now + MIN_WAKE_INTERVAL;
+        let pass: Pass = schedule.plan([(leaf, true)], later);
+        assert_eq!(pass.withdraw, vec![leaf]);
+        assert_eq!(pass.fetch, vec![leaf]);
+        schedule.record(leaf, FetchOutcome::Failed("timed out".to_string()), later);
+        assert_eq!(
+            schedule.plan([(leaf, false)], later),
+            Pass::default(),
+            "withdrawn, the retry not due yet"
         );
     }
 

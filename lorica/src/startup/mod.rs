@@ -875,7 +875,9 @@ impl OcspRefresh {
     /// 2. reads `served`, the certificates the resolver serves
     ///    ([`lorica::reload::served_certificate_ids`]) without their
     ///    private keys, and stops there if that fails;
-    /// 3. plans over the certificates of those the resolver has loaded;
+    /// 3. plans over every certificate the resolver has loaded, so a
+    ///    staple whose row is gone is still withdrawn in time, and one
+    ///    the schedule does not know the age of is withdrawn at once;
     /// 4. fetches what is due, a few at a time, giving each fetch every
     ///    stored row of the leaf, and staples, logs and counts each
     ///    outcome with the certificate ids and domains it concerns;
@@ -939,13 +941,37 @@ impl OcspRefresh {
         let now: SystemTime = SystemTime::now();
         let pass = self
             .schedule
-            .plan(rows.keys().map(|leaf| (*leaf, loaded[leaf])), now);
+            .plan(loaded.iter().map(|(leaf, stapled)| (*leaf, *stapled)), now);
         updates.extend(
             pass.withdraw
                 .iter()
                 .map(|leaf| (*leaf, StapleUpdate::Withdraw)),
         );
         publish_staples(cert_resolver, &mut updates);
+
+        // A certificate the resolver serves that no stored row names
+        // (a reload pending, or failing) cannot be fetched for: it goes
+        // on the failure backoff, so its staple is still withdrawn in
+        // time and the loop does not wake for it every minute.
+        let mut unfetchable: usize = 0;
+        for leaf in pass.fetch.iter().filter(|leaf| !rows.contains_key(*leaf)) {
+            let recorded: Recorded = self.schedule.record(
+                *leaf,
+                FetchOutcome::Failed("no stored row serves it".to_string()),
+                now,
+            );
+            if matches!(recorded, Recorded::Failed { warn: true, .. }) {
+                unfetchable += 1;
+            }
+        }
+        if unfetchable > 0 {
+            warn!(
+                certificates = unfetchable,
+                "OCSP: the resolver serves certificates no stored row serves (a reload is \
+                 pending or failing); their staples are not refreshed, and are withdrawn \
+                 before they expire"
+            );
+        }
 
         // Owned: a stream of fetches borrowing `rows` asks the spawned
         // task for a higher-ranked lifetime it cannot prove. Every row
@@ -1076,7 +1102,8 @@ fn publish_staples(
     if stats.withdrawn > 0 {
         warn!(
             withdrawn = stats.withdrawn,
-            "OCSP: staples about to expire withdrawn, their responders gave no fresh one"
+            "OCSP: staples withdrawn, about to expire with no fresh one, or of an age the \
+             loop does not know"
         );
     }
     updates.clear();
@@ -2540,6 +2567,40 @@ mod ocsp_refresh_tests {
                 unreadable()
             })
             .await;
+        assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
+    }
+
+    // A certificate the resolver still serves, stapled, that no served
+    // row names any more (a route removed, the reload pending or
+    // failing): its staple stays until it is due to go, and goes then;
+    // the loop does not retry it every minute meanwhile.
+    #[tokio::test]
+    async fn a_staple_whose_row_is_gone_is_still_withdrawn_in_time() {
+        let (resolver, leaf) = stapled_resolver("unlisted.example.com");
+        let mut refresh = OcspRefresh::default();
+        let fetched_at: SystemTime = SystemTime::now() - Duration::from_secs(40 * 60);
+        stapled_at(&mut refresh, leaf, fetched_at);
+        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
+        assert_eq!(
+            resolver.loaded_leaves().get(&leaf),
+            Some(&true),
+            "still current"
+        );
+        assert!(refresh.schedule.wait(SystemTime::now()) > lorica_tls::ocsp::MIN_WAKE_INTERVAL);
+        assert_eq!(
+            refresh.schedule.withdraw_expiring(fetched_at + HOUR),
+            vec![leaf]
+        );
+    }
+
+    // A staple the resolver serves that the schedule does not know the
+    // age of: one carried over a reload after the schedule had let it
+    // go. It is withdrawn at once.
+    #[tokio::test]
+    async fn a_staple_the_schedule_does_not_know_is_withdrawn() {
+        let (resolver, leaf) = stapled_resolver("carried.example.com");
+        let mut refresh = OcspRefresh::default();
+        refresh.pass(&resolver, async { Ok(Vec::new()) }).await;
         assert_eq!(resolver.loaded_leaves().get(&leaf), Some(&false));
     }
 }
