@@ -333,6 +333,54 @@ mod tests {
         assert_eq!(in_use.len(), 2);
     }
 
+    /// A closure that panics inside a savepoint leaves its writes undone
+    /// and the connection outside any transaction, ready for the next.
+    #[test]
+    fn a_panic_inside_a_savepoint_leaves_nothing_open() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let now = chrono::Utc::now();
+        store
+            .create_certificate(&crate::models::Certificate {
+                id: "c-1".to_string(),
+                domain: "web.example.com".to_string(),
+                san_domains: vec!["web.example.com".to_string()],
+                fingerprint: "fp".to_string(),
+                cert_pem: "leaf".to_string(),
+                key_pem: "key".to_string(),
+                issuer: "Test Root".to_string(),
+                not_before: now,
+                not_after: now,
+                is_acme: false,
+                acme_auto_renew: false,
+                created_at: now,
+                acme_method: None,
+                acme_dns_provider_id: None,
+                adcs_authority_id: None,
+                adcs_template: None,
+                adcs_template_oid: None,
+                adcs_request_id: None,
+                acme_contact_email: None,
+                issuer_cert_pem: None,
+            })
+            .expect("test setup: certificate");
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: crate::Result<()> = store.in_savepoint(|store: &ConfigStore| {
+                store.set_certificate_issuer("c-1", Some("written then undone"))?;
+                panic!("a closure that panics");
+            });
+        }));
+        assert!(unwound.is_err(), "test setup: the closure panicked");
+        assert!(store.conn.is_autocommit(), "no transaction left open");
+        let stored = store.get_certificate("c-1").expect("reads").expect("row");
+        assert_eq!(stored.issuer_cert_pem, None, "the write was undone");
+        store
+            .in_transaction(|store: &ConfigStore| store.set_certificate_issuer("c-1", Some("kept")))
+            .expect("a transaction opens after it");
+        let stored = store.get_certificate("c-1").expect("reads").expect("row");
+        assert_eq!(stored.issuer_cert_pem.as_deref(), Some("kept"));
+    }
+
     /// The issuer writer changes what a whole-row update making the same
     /// change does, so the canonical blob the followers receive, and the
     /// generation a notified change moves, come out the same; and it

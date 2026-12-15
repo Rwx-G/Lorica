@@ -2985,6 +2985,10 @@ impl ConfigStore {
     /// keeps whatever else it did, runs here. The error type is the
     /// caller's, as in [`ConfigStore::in_transaction`].
     ///
+    /// The savepoint is rolled back and released on every way out but a
+    /// successful release, a panic in `f` included, so the connection is
+    /// never left inside it.
+    ///
     /// # Errors
     ///
     /// Whatever `f` returns, plus a database error when the savepoint
@@ -3007,24 +3011,16 @@ impl ConfigStore {
         self.conn
             .execute_batch("SAVEPOINT lorica_savepoint")
             .map_err(ConfigError::from)?;
-        match f(self) {
-            Ok(value) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT lorica_savepoint")
-                    .map_err(ConfigError::from)?;
-                Ok(value)
-            }
-            Err(e) => {
-                // The rollback's own failure would hide the refusal the
-                // caller needs to see, and the savepoint is released
-                // either way.
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT lorica_savepoint; \
-                     RELEASE SAVEPOINT lorica_savepoint",
-                );
-                Err(e)
-            }
-        }
+        let mut open = OpenSavepoint {
+            conn: &self.conn,
+            released: false,
+        };
+        let value: T = f(self)?;
+        self.conn
+            .execute_batch("RELEASE SAVEPOINT lorica_savepoint")
+            .map_err(ConfigError::from)?;
+        open.released = true;
+        Ok(value)
     }
 
     /// [`ConfigStore::in_savepoint`] for a write of this crate: a checked
@@ -3032,6 +3028,27 @@ impl ConfigStore {
     /// rows) is also called from inside [`ConfigStore::in_transaction`].
     pub(crate) fn within_savepoint<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.in_savepoint(|_| f())
+    }
+}
+
+/// The savepoint [`ConfigStore::in_savepoint`] opened, rolled back and
+/// released when dropped before it was released: on an error, a failed
+/// release, or a panic unwinding through the closure.
+struct OpenSavepoint<'a> {
+    conn: &'a Connection,
+    released: bool,
+}
+
+impl Drop for OpenSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            // Nothing to report it to: the caller sees the error or the
+            // panic that brought it here, and the release runs either way.
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT lorica_savepoint; \
+                 RELEASE SAVEPOINT lorica_savepoint",
+            );
+        }
     }
 }
 
