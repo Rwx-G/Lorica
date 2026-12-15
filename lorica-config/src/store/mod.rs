@@ -2687,15 +2687,19 @@ impl ConfigStore {
         Ok(v)
     }
 
-    /// The schema version this node offers a control plane at the
-    /// cluster handshake: the highest version recorded, but never above
-    /// the last one this build lists.
+    /// The schema version this node offers at the cluster handshake,
+    /// whichever side of it the node is on: the highest version
+    /// recorded, but never above the last one this build lists.
     ///
     /// A binary rolled back onto a database a newer build migrated
-    /// records versions it does not know, and its decoder refuses the
-    /// fields they added. Reporting what the build understands lets a
-    /// control plane ahead of it refuse it at the handshake, which stalls
-    /// that node alone, rather than admit it to refuse every round.
+    /// records versions it does not know. On a follower, its decoder
+    /// refuses the fields they added: reporting what the build
+    /// understands lets a control plane ahead of it refuse it at the
+    /// handshake, which stalls that node alone, rather than admit it to
+    /// refuse every round. On a control plane, it still encodes
+    /// configurations in its own build's format: reporting what the
+    /// build understands keeps it admitting the followers on that build,
+    /// where the recorded version would refuse every one of them.
     ///
     /// # Errors
     ///
@@ -3109,8 +3113,8 @@ mod migration_tests {
         }
     }
 
-    /// The schema version a follower offers is what its build lists, not
-    /// a version a newer build recorded in its database.
+    /// The schema version a node offers is what its build lists, not a
+    /// version a newer build recorded in its database.
     #[test]
     fn the_handshake_offers_no_version_this_build_does_not_list() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
