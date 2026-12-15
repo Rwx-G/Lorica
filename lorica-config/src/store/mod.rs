@@ -3648,8 +3648,9 @@ mod migration_tests {
     }
 
     /// A certificate stored by 1.11.2, before migration 85, reads back
-    /// once it has run (twice) with no issuer certificate, version 85 is
-    /// recorded, and the column then takes one.
+    /// once that step has run (twice) with no issuer certificate, and the
+    /// column then takes one. That the runner records the version is
+    /// `a_version_above_the_floor_runs_whether_or_not_its_number_is_recorded`.
     #[test]
     fn a_certificate_stored_before_migration_85_reads_with_no_issuer() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
@@ -3672,7 +3673,6 @@ mod migration_tests {
             replay(&store.conn, 85);
         }
         assert!(column_exists(&store.conn, "certificates", "issuer_cert_pem").expect("pragma"));
-        assert_eq!(store.schema_version().expect("version reads"), SCHEMA_HEAD);
 
         let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
         assert_eq!(read.issuer_cert_pem, None);
