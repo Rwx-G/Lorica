@@ -77,11 +77,13 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    (refused outright when that is already past), and never later than
    the notAfter of the delegated responder that signed it.
 3. Re-reads the certificates the resolver serves from the store,
-   without their private keys, and ends the pass there if that fails.
+   without their private keys, withdraws what came due while it waited
+   on the store, and ends the pass there if the read failed.
 4. Plans over every certificate the resolver has loaded, whether or not
    a stored row still names it: one whose row is gone keeps its
-   schedule and its staple is withdrawn on time, and it goes on the
-   failure backoff since it cannot be fetched for. A staple the
+   schedule and its staple is withdrawn on time; it is neither fetched
+   nor woken for, and it is fetched at the next pass once its row is
+   back. A staple the
    resolver serves that the schedule gave nothing for (carried over a
    reload after the schedule let the certificate go) is one whose age
    it does not know, and is withdrawn at once.
@@ -98,8 +100,10 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    responder is looked at again after `REFRESH_PERIOD`.
 6. Each fetch goes over the shared `OCSP_CLIENT` connection pool
    (redirects disabled - the responder URL comes from the
-   attacker-influenced AIA extension). It is given every stored row of
-   the leaf, by certificate id. The request names the certificate by
+   attacker-influenced AIA extension), as a task of its own: one that
+   panics counts as a failed fetch, and the loop goes on. It is given
+   every stored row of the leaf, by certificate id, passing over a row
+   whose bundle does not decode. The request names the certificate by
    its issuer: the first certificate that signed the leaf among the
    rest of the rows' bundles, the issuers stored with them
    (`issuer_cert_pem`, one certificate per row, filled for an AD CS
@@ -117,7 +121,9 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    a revoked status as a warning, a failure as a warning when it is new
    for that certificate, differs from its last one, or was warned about
    `FAILURE_REWARN_AFTER` ago, and at debug level in between.
-8. Calls `CertResolver::refresh_staples` with the staples keyed by
+8. Calls `CertResolver::refresh_staples` as soon as a fetch ends, so a
+   new staple, or a revoked status, is served without waiting for the
+   rest of the pass, with the staples keyed by
    certificate (`LeafFingerprint`), never by name, so two certificates
    sharing a name each keep their own response. It builds one new
    `CertifiedKey` per key the reload loaded, so two rows holding the
