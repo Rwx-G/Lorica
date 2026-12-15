@@ -78,8 +78,11 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    the notAfter of the delegated responder that signed it.
 3. Re-reads the certificates the resolver serves from the store,
    without their private keys, and ends the pass there if the read
-   failed. The wait on the store's lock is not bounded, so while it
-   lasts the pass still withdraws each staple when it falls due.
+   failed: a failed read is warned about like a failed fetch (when new
+   or changed, then once per `FAILURE_REWARN_AFTER`), and counts as a
+   look for the rows of point 4. The wait on the store's lock is not
+   bounded, so while it lasts the pass still withdraws each staple when
+   it falls due.
 4. Plans over every certificate the resolver has loaded, whether or not
    a stored row still names it: one whose row is gone keeps its
    schedule and its staple is withdrawn on time; it is not fetched, the
@@ -123,9 +126,13 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    a revoked status as a warning, a failure as a warning when it is new
    for that certificate, differs from its last one, or was warned about
    `FAILURE_REWARN_AFTER` ago, and at debug level in between. A fetch
-   that panics is such a failure, with a reason that does not change
-   between retries. The pass ends with one info line counting the
-   staples it refreshed and withdrew.
+   that panics is such a failure, its reason the start of the panic
+   message's first line, bounded. Each staple withdrawn is a warning
+   naming its certificate by the ids and domains of the last read that
+   found its rows, or by the names the resolver serves it under when no
+   read did; one publication names a bounded number and counts the
+   rest. The pass ends with one info line counting the staples it
+   refreshed and withdrew.
 8. Calls `CertResolver::refresh_staples` as soon as a fetch ends, so a
    new staple, or a revoked status, is served without waiting for the
    rest of the pass, with the staples keyed by
