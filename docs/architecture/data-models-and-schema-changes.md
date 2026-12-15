@@ -9,26 +9,28 @@
 > banner ; it was refreshed during the v1.8.0 cycle.
 >
 > **What is true today.** The configuration database's schema version
-> is the last entry of `MIGRATIONS` (below); this banner no longer
-> quotes it or a table count, which it used to do and which drifted
-> with every cycle that added a migration. Captured traffic is not in
+> is `SCHEMA_HEAD`, the last entry of `REPLAYED` (below); this banner
+> no longer quotes it or a table count, which it used to do and which
+> drifted with every cycle that added a migration. Captured traffic is not in
 > it: a capture rule is a row, the captured bodies are files on disk.
 >
 > ## Where the migrations actually live
 >
-> The authoritative list is the `MIGRATIONS` constant in
-> `lorica-config/src/store/mod.rs`: a slice of `(version, fn)` pairs,
-> from 1 in ascending order, applied by
-> `ConfigStore::run_migrations`. Start there. It is the only place that
-> enumerates the whole history.
+> The authoritative history is two constants in
+> `lorica-config/src/store/mod.rs`, read in order: `MIGRATIONS`, a slice
+> of `(version, fn)` pairs from 1 in ascending order up to
+> `REPLAYED_AFTER`, followed by `REPLAYED`, the versions above it as
+> `Replayed` steps. `ConfigStore::run_migrations` applies both, and the
+> test helper `every_migration()` iterates both, in that order. Start
+> there. Together they are the only place that enumerates the whole
+> history; `MIGRATIONS` alone stops at the floor.
 >
 > **`lorica-config/src/migrations/` is not that list.** The directory
-> holds 18 `.sql` batch files and they cover schema versions 1-16, 19
-> and 21 only. Every other version (17, 18, 20, and 22 onwards) is a
-> Rust function in `store/mod.rs` carrying its DDL inline. A reader who
-> follows the directory alone sees 18 migrations and misses every table
-> added since v1.6.0. The filenames also drift from the
-> version numbers past 16: `017_acme_method.sql` is version 19 and
+> holds `.sql` batch files for some of the earliest versions only. Every
+> other version is a Rust function in `store/mod.rs` or a `Replayed`
+> step, carrying its DDL inline. A reader who follows the directory
+> alone misses every table added since v1.6.0. The filenames also
+> drift from the version numbers past 16: `017_acme_method.sql` is version 19 and
 > `019_sessions.sql` is version 21, and no `018_*.sql` exists.
 >
 > ## How the runner applies them
