@@ -87,6 +87,11 @@ pub struct VerifiedResponse {
     pub this_update: SystemTime,
     /// When newer information will be available, if the responder said.
     pub next_update: Option<SystemTime>,
+    /// When the certificate of the delegated responder that signed stops
+    /// being valid; `None` when the issuer signed. A strict client checks
+    /// the signer at the time it sees the staple, so the staple is worth
+    /// nothing past this.
+    pub signer_not_after: Option<SystemTime>,
 }
 
 /// Verify the DER `OCSPResponse` `response` for `leaf_der`, whose issuer
@@ -141,7 +146,7 @@ pub fn verify_response(
         .map_err(|err| format!("the issuer certificate does not parse: {err}"))?;
 
     let basic: BasicResponse<'_> = BasicResponse::parse(basic_response_bytes(response)?)?;
-    let delegate: Option<&[u8]> = check_signer(&basic, &issuer, now)?;
+    let delegate: Option<(&[u8], SystemTime)> = check_signer(&basic, &issuer, now)?;
 
     let single: SingleResponse<'_> = basic
         .responses
@@ -169,11 +174,12 @@ pub fn verify_response(
         }
     }
     Ok(Staple {
-        der: rebuilt_response(&basic, delegate),
+        der: rebuilt_response(&basic, delegate.map(|(der, _)| der)),
         verified: VerifiedResponse {
             status,
             this_update,
             next_update,
+            signer_not_after: delegate.map(|(_, not_after)| not_after),
         },
     })
 }
@@ -514,25 +520,27 @@ fn responder_and_responses_of(
 
 /// The response must be signed by the issuer itself, or by a responder
 /// the issuer delegated to (RFC 6960 4.2.2.2). The delegated responder's
-/// certificate, raw, when one signed; `None` when the issuer did.
+/// certificate, raw, and its notAfter, when one signed; `None` when the
+/// issuer did.
 fn check_signer<'a>(
     basic: &BasicResponse<'a>,
     issuer: &X509Certificate<'_>,
     now: SystemTime,
-) -> Result<Option<&'a [u8]>, String> {
+) -> Result<Option<(&'a [u8], SystemTime)>, String> {
     let signs = |signer: &X509Certificate<'_>| -> bool {
         basic.responder_id.names(signer) && basic.signed_by(signer.public_key())
     };
     if signs(issuer) {
         return Ok(None);
     }
-    let delegate: Option<&'a [u8]> = basic
-        .certs
-        .iter()
-        .find(|(_, responder): &&(&[u8], X509Certificate<'_>)| {
-            is_delegated_responder(responder, issuer, now) && signs(responder)
-        })
-        .map(|(der, _)| *der);
+    let delegate: Option<(&'a [u8], SystemTime)> =
+        basic
+            .certs
+            .iter()
+            .find_map(|(der, responder): &(&'a [u8], X509Certificate<'_>)| {
+                let not_after: SystemTime = delegated_responder_until(responder, issuer, now)?;
+                signs(responder).then_some((*der, not_after))
+            });
     if delegate.is_some() {
         Ok(delegate)
     } else {
@@ -544,26 +552,23 @@ fn check_signer<'a>(
     }
 }
 
-/// Whether `responder` may sign responses for certificates `issuer`
-/// issued: the issuer signed it, for OCSP signing, and it is current.
-fn is_delegated_responder(
+/// Until when `responder` may sign responses for certificates `issuer`
+/// issued, its notAfter, when it may at `now`: the issuer signed it, for
+/// OCSP signing, and it is current.
+fn delegated_responder_until(
     responder: &X509Certificate<'_>,
     issuer: &X509Certificate<'_>,
     now: SystemTime,
-) -> bool {
+) -> Option<SystemTime> {
     let for_ocsp_signing: bool = matches!(
         responder.extended_key_usage(),
         Ok(Some(eku)) if eku.value.ocsp_signing
     );
     let validity = responder.validity();
-    let current: bool = matches!(
-        (
-            asn1_time_to_system(validity.not_before),
-            asn1_time_to_system(validity.not_after),
-        ),
-        (Some(not_before), Some(not_after)) if not_before <= now && now <= not_after
-    );
-    for_ocsp_signing && current && issued_by(responder, issuer)
+    let not_before: SystemTime = asn1_time_to_system(validity.not_before)?;
+    let not_after: SystemTime = asn1_time_to_system(validity.not_after)?;
+    let current: bool = not_before <= now && now <= not_after;
+    (for_ocsp_signing && current && issued_by(responder, issuer)).then_some(not_after)
 }
 
 /// The fields of a SingleResponse.
@@ -1101,6 +1106,7 @@ pub(crate) mod tests {
                 status: CertStatus::Good,
                 this_update: now() - HOUR,
                 next_update: Some(now() + 24 * HOUR),
+                signer_not_after: None,
             })
         );
     }
@@ -1252,6 +1258,36 @@ pub(crate) mod tests {
                 .map(|v| v.status),
             Ok(CertStatus::Good)
         );
+    }
+
+    // A delegated responder certificate expiring before the response's
+    // nextUpdate: past it, a strict client refuses the staple, so the
+    // staple expires with it, and is refreshed halfway to it.
+    #[test]
+    fn a_staple_a_delegate_signed_expires_with_the_delegate() {
+        let fixture: Fixture = Fixture::ecdsa();
+        let mut params: CertificateParams = named("OCSP Responder");
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::OcspSigning];
+        params.not_after = (now() + 2 * HOUR).into();
+        let (responder_key, responder) = fixture.ca.responder_from(&params);
+
+        let staple: Staple = fixture
+            .staple(&fixture.signed_with(&responder_key, &[&responder]))
+            .expect("the delegate is current");
+        assert_eq!(staple.verified.next_update, Some(now() + 24 * HOUR));
+        assert_eq!(staple.verified.signer_not_after, Some(now() + 2 * HOUR));
+        assert_eq!(staple.expires_at(), now() + 2 * HOUR);
+        assert_eq!(
+            staple.refresh_at(),
+            now() + HOUR / 2,
+            "halfway from thisUpdate to the delegate's notAfter"
+        );
+
+        let by_issuer: Staple = fixture
+            .staple(&fixture.signed_with(&fixture.ca.key, &[]))
+            .expect("issuer-signed");
+        assert_eq!(by_issuer.verified.signer_not_after, None);
+        assert_eq!(by_issuer.expires_at(), now() + 24 * HOUR);
     }
 
     #[test]

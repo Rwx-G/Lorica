@@ -215,14 +215,20 @@ pub struct Staple {
 impl Staple {
     /// When the staple must no longer be served: its nextUpdate, or
     /// [`LIFETIME_WITHOUT_NEXT_UPDATE`] after its thisUpdate when the
-    /// responder gave none.
+    /// responder gave none, and never past the notAfter of the delegated
+    /// responder that signed it.
     pub fn expires_at(&self) -> SystemTime {
-        self.verified.next_update.unwrap_or_else(|| {
+        let by_the_response: SystemTime = self.verified.next_update.unwrap_or_else(|| {
             self.verified
                 .this_update
                 .checked_add(LIFETIME_WITHOUT_NEXT_UPDATE)
                 .unwrap_or(self.verified.this_update)
-        })
+        });
+        self.verified
+            .signer_not_after
+            .map_or(by_the_response, |signer_not_after: SystemTime| {
+                by_the_response.min(signer_not_after)
+            })
     }
 
     /// When to fetch a fresher one: halfway through its validity. A
@@ -1738,6 +1744,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                 status: CertStatus::Good,
                 this_update,
                 next_update,
+                signer_not_after: None,
             },
         }
     }
@@ -1886,6 +1893,7 @@ LJagjH4BgO+sTf0qoGih6SSTt0rBLHmSrtYxHOFGNwPDR1WxKaHmg0c3w==
                 status: CertStatus::Revoked,
                 this_update: now - HOUR,
                 next_update: Some(now + 23 * HOUR),
+                signer_not_after: None,
             },
         };
         assert_eq!(
