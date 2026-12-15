@@ -33,6 +33,11 @@ Author: Rwx-G
 - **A cluster follower installs a renewed certificate's key onto the row its configuration generation announced**, and refuses a key that does not match the digest that generation announced. It used to install the key onto the row describing the previous certificate, losing what the generation carried for the new one, its stored issuer included, until the next generation.
 - **Saving the AD CS authority no longer fails because of an unrelated certificate row.** The issuer backfill read every certificate with its decrypted private key and rewrote whole rows; one row it could not read failed the save. It now reads no key, writes only the issuer column, logs a failure instead of failing the write that ran it, and a backfill that fails partway leaves no row written. After an issuance it looks only at what that issuance can change.
 - **Replacing a certificate's PEM through the API refreshes every field derived from it**, through the same code a follower uses when it installs a key.
+- **A cluster follower offers the schema version its build understands at the handshake**, the highest recorded capped at the last migration it knows. A follower rolled back below its control plane is now refused there and stalls alone, where it was admitted and then refused every configuration, which stopped replication for the whole fleet. A 1.11.2 binary still reports the recorded version: `docs/hot-upgrade.md` says to roll the control plane back first, or take the follower out of the fleet first.
+- **Inside a break-glass window, a certificate key delivered to a follower keeps the operator's local edits** to that certificate: only the chain, the key and what derives from them come from the configuration.
+- **When the same certificate is stored twice with different chains, each copy keeps serving its own chain** after a staple refresh, and the OCSP fetch finds an issuer stored with either copy.
+- **`lorica_cert_resolver_pending_ocsp_seconds` drops the series of a domain no served certificate names any more**, instead of keeping it forever.
+- **A database savepoint is rolled back and released however the code inside it ends**, a panic included, so the store's connection is never left inside an open transaction.
 
 ### Removed
 
@@ -42,9 +47,10 @@ Author: Rwx-G
 
 - **An OCSP response is verified before it is stapled, and an expired staple is withdrawn.** Lorica stapled whatever its responder answered once the first bytes read as a successful status, often fetched over plain HTTP: anyone on that path could have it serve a response for another certificate, an unsigned one or a stale one, which a strict client answers by refusing the handshake.
   - A response is now stapled only when it is signed by the certificate's issuer or by a responder that issuer delegated to, names that signer as its responder, names the certificate's serial and issuer, says good or revoked, and is current. A response without nextUpdate counts as current for a day after its thisUpdate, and a response older than the staple already served is not stapled.
-  - What is stapled is rebuilt from the parts that were verified, with only the delegated responder's certificate beside them, so certificates added on the way to Lorica never reach a client.
+  - What is stapled is rebuilt from the parts that were verified, in canonical DER, with only the delegated responder's certificate beside them, so nothing added or re-encoded on the way to Lorica reaches a client. A response signed with an algorithm Lorica does not verify is refused.
+  - A staple signed by a delegated responder expires with that responder's certificate when it ends before the response's nextUpdate.
   - A revoked status is stapled and logged as a warning.
-  - A staple that nothing replaced is withdrawn shortly before it expires instead of being served stale.
+  - A staple that nothing replaced is withdrawn shortly before it expires instead of being served stale, before the loop reads the configuration store, so a slow or failing store cannot keep it served, and so is a staple the loop no longer tracks.
 
 ## [1.11.2] - 2026-12-12
 
