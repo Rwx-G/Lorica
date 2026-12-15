@@ -1318,29 +1318,16 @@ fn publish_staples(
     if updates.is_empty() {
         return;
     }
-    let withdrawing: Vec<LeafFingerprint> = updates
-        .iter()
-        .filter(|(_, update)| matches!(update, lorica_tls::cert_resolver::StapleUpdate::Withdraw))
-        .map(|(leaf, _)| *leaf)
-        .collect();
-    let withdrawn: Vec<LeafFingerprint> = if withdrawing.is_empty() {
-        Vec::new()
-    } else {
-        let stapled = cert_resolver.loaded_leaves();
-        withdrawing
-            .into_iter()
-            .filter(|leaf| stapled.get(leaf) == Some(&true))
-            .collect()
-    };
     let stats = cert_resolver.refresh_staples(updates);
     tracing::debug!(
         refreshed = stats.refreshed,
-        withdrawn = stats.withdrawn,
+        withdrawn = stats.withdrawn.len(),
         unchanged = stats.unchanged,
         "OCSP staples published"
     );
     tally.refreshed += stats.refreshed;
-    tally.withdrawn += stats.withdrawn;
+    tally.withdrawn += stats.withdrawn.len();
+    let withdrawn = stats.withdrawn;
     if !withdrawn.is_empty() {
         let served_names = if withdrawn.iter().all(|leaf| known.contains_key(leaf)) {
             std::collections::HashMap::new()

@@ -414,7 +414,7 @@ impl CertResolver {
             .store(Arc::new(CertResolverInner { certs, certs_by_ip }));
         RefreshStats {
             refreshed: stapled.len(),
-            withdrawn: withdrawn.len(),
+            withdrawn,
             unchanged: unchanged.len(),
         }
     }
@@ -727,17 +727,20 @@ impl ResolvesServerCert for LocalIpResolver {
     }
 }
 
-/// Outcome counts for one [`CertResolver::refresh_staples`] call, in
-/// loaded certificates (distinct [`LeafFingerprint`]s), not in the names
-/// or addresses they are registered under. The OCSP refresh loop in
-/// `lorica` logs them; its `lorica_ocsp_refresh_total` counter counts
+/// The outcome of one [`CertResolver::refresh_staples`] call, in loaded
+/// certificates (distinct [`LeafFingerprint`]s), not in the names or
+/// addresses they are registered under. The OCSP refresh loop in
+/// `lorica` logs it; its `lorica_ocsp_refresh_total` counter counts
 /// responder fetches instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshStats {
     /// Certificates whose staple was replaced.
     pub refreshed: usize,
-    /// Certificates whose staple was withdrawn.
-    pub withdrawn: usize,
+    /// The certificates whose staple this call withdrew, read under the
+    /// same turn as the table it changed: a certificate a reload removed
+    /// or reloaded without a staple just before is not in it, whatever
+    /// the caller saw earlier.
+    pub withdrawn: HashSet<LeafFingerprint>,
     /// Certificates absent from the staple map, whose existing staple,
     /// if any, is kept, and certificates without a staple to withdraw.
     pub unchanged: usize,
@@ -1417,16 +1420,24 @@ mod tests {
                 StapleUpdate::Withdraw,
             )
         };
-        let stats: RefreshStats =
-            resolver.refresh_staples(&HashMap::from([withdraw(&expired), withdraw(&bare)]));
+        let not_loaded: (LeafFingerprint, StapleUpdate) = (
+            LeafFingerprint::of_der(b"not loaded"),
+            StapleUpdate::Withdraw,
+        );
+        let stats: RefreshStats = resolver.refresh_staples(&HashMap::from([
+            withdraw(&expired),
+            withdraw(&bare),
+            not_loaded,
+        ]));
 
         assert_eq!(
             stats,
             RefreshStats {
                 refreshed: 0,
-                withdrawn: 1,
+                withdrawn: HashSet::from([withdraw(&expired).0]),
                 unchanged: 2,
-            }
+            },
+            "only the staple that was there is withdrawn, not a bare or unloaded certificate's"
         );
         assert_eq!(resolver.staple_for("expired.example.com"), None);
         assert_eq!(resolver.staple_for("alt.example.com"), None);
