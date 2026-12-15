@@ -900,7 +900,8 @@ impl OcspRefresh {
     /// 4. fetches what is due with `fetch`, a few at a time, giving each
     ///    fetch every stored row of the leaf, and staples, logs and
     ///    counts each outcome with the certificate ids and domains it
-    ///    concerns; between two fetches it withdraws what has come due
+    ///    concerns. A new staple is served as soon as it is fetched, and
+    ///    between two fetches the pass withdraws what has come due
     ///    meanwhile.
     ///
     /// Each fetch runs as a task of its own, and one that panics counts
@@ -1093,20 +1094,20 @@ impl OcspRefresh {
                     );
                 }
             }
-            // A pass over many slow responders lasts: a staple that comes
-            // within its withdrawal lead meanwhile goes now.
-            let expiring: Vec<LeafFingerprint> = self.schedule.withdraw_expiring(SystemTime::now());
-            if !expiring.is_empty() {
-                updates.extend(
-                    expiring
-                        .into_iter()
-                        .map(|leaf| (leaf, StapleUpdate::Withdraw)),
-                );
-                publish_staples(cert_resolver, &mut updates);
-            }
+            // A new staple is served at once: from the moment it is
+            // recorded the schedule times the withdrawal by it, not by the
+            // staple it replaces, which must not stay served past its own
+            // expiry while the pass goes on. And a pass over many slow
+            // responders lasts: a staple that comes within its withdrawal
+            // lead meanwhile goes now.
+            updates.extend(
+                self.schedule
+                    .withdraw_expiring(SystemTime::now())
+                    .into_iter()
+                    .map(|leaf| (leaf, StapleUpdate::Withdraw)),
+            );
+            publish_staples(cert_resolver, &mut updates);
         }
-        drop(outcomes);
-        publish_staples(cert_resolver, &mut updates);
         lorica_api::metrics::inc_ocsp_refresh_by("ok", ok);
         lorica_api::metrics::inc_ocsp_refresh_by("revoked", revoked);
         lorica_api::metrics::inc_ocsp_refresh_by("fail", fail);
@@ -2725,5 +2726,47 @@ mod ocsp_refresh_tests {
         refresh
             .pass(&resolver, async { Ok(rows.clone()) }, fetch)
             .await;
+    }
+
+    // A staple fetched early in a long pass is served at once, not at
+    // the end of the pass: the staple it replaces is no longer timed by
+    // the schedule, and a revoked status must not wait either. The other
+    // fetch, still running, sees it served.
+    #[tokio::test]
+    async fn a_fetched_staple_is_served_before_the_pass_ends() {
+        let (quick_data, quick_row, quick) = certificate("a", "quick.example.com");
+        let (slow_data, slow_row, _) = certificate("b", "slow.example.com");
+        let resolver = std::sync::Arc::new(CertResolver::new());
+        resolver
+            .reload(vec![quick_data, slow_data])
+            .expect("test setup: loads");
+        let rows: Vec<Certificate> = vec![quick_row, slow_row];
+        let served_mid_pass = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fetch = {
+            let resolver = std::sync::Arc::clone(&resolver);
+            let served_mid_pass = std::sync::Arc::clone(&served_mid_pass);
+            move |copies: Vec<Certificate>| {
+                let resolver = std::sync::Arc::clone(&resolver);
+                let served_mid_pass = std::sync::Arc::clone(&served_mid_pass);
+                async move {
+                    if copies.iter().any(|c| c.domain == "quick.example.com") {
+                        return valid_an_hour_from(SystemTime::now());
+                    }
+                    for _ in 0..200 {
+                        if resolver.loaded_leaves().get(&quick) == Some(&true) {
+                            served_mid_pass.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    FetchOutcome::Failed("test: the slow responder timed out".to_string())
+                }
+            }
+        };
+        let mut refresh = OcspRefresh::default();
+        refresh
+            .pass(&resolver, async { Ok(rows.clone()) }, fetch)
+            .await;
+        assert!(served_mid_pass.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
