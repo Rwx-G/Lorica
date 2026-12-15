@@ -219,8 +219,10 @@ pub(crate) fn run_cluster_join(
         Ok(None) => {}
         Err(e) => fail(format!("failed to read the fleet identity: {e}")),
     }
+    // The version the handshake will offer, so the roster shows one
+    // meaning from enrollment to the first session.
     let schema_version = store
-        .schema_version()
+        .handshake_schema_version()
         .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .unwrap_or_else(|e| fail(format!("failed to read the schema version: {e}")));
     let (spki_der, key_pem) = lorica_cluster::ca::generate_node_keypair()
