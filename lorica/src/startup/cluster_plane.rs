@@ -3007,8 +3007,9 @@ mod tests {
     /// refusing every follower on its own build after a rollback. What
     /// the capped value admits is tested in `lorica-api`
     /// (`the_handshake_schema_gate_compares_what_each_build_understands`).
-    /// Comments are left out of the match, so one quoting either call
-    /// neither fails the scan nor stands in for a read that is gone.
+    /// Comments and the contents of string literals are left out of the
+    /// match, so one quoting either call neither fails the scan nor
+    /// stands in for a read that is gone.
     #[test]
     fn every_cluster_call_site_offers_the_capped_schema_version() {
         let recorded_read = concat!(".", "schema_version()");
@@ -3021,7 +3022,7 @@ mod tests {
             ),
             ("cli_cluster.rs", include_str!("../cli_cluster.rs")),
         ] {
-            let code = without_comments(source);
+            let code = code_of(source);
             assert!(!code.trim().is_empty(), "{file} holds no code");
             assert!(
                 !code.contains(recorded_read),
@@ -3034,12 +3035,13 @@ mod tests {
         }
     }
 
-    /// `source` without its comments: line, doc and block comments,
-    /// nested block comments included. String literals, raw ones
-    /// included, and character literals are code: a `//` or `/*` inside
-    /// one stays, and a quote inside one opens no string. A newline
-    /// inside a comment is kept, so the code keeps its lines.
-    fn without_comments(source: &str) -> String {
+    /// `source` with only its code: line, doc and block comments,
+    /// nested block comments included, are left out, and so are the
+    /// contents of string literals (plain, raw, byte and C), whose
+    /// delimiters stay. Character literals are code, and a quote inside
+    /// one opens no string. A newline inside a comment or a string is
+    /// kept, so the code keeps its lines.
+    fn code_of(source: &str) -> String {
         let chars: Vec<char> = source.chars().collect();
         let mut code = String::with_capacity(source.len());
         let mut at = 0;
@@ -3055,8 +3057,20 @@ mod tests {
                     at = past_block_comment(&chars, at, &mut code);
                     continue;
                 }
-                '"' => past_string(&chars, at + 1),
-                'r' => past_raw_string(&chars, at).unwrap_or(at + 1),
+                '"' => {
+                    let end = past_string(&chars, at + 1);
+                    push_blanked(&mut code, &chars[at..end], 1, 1);
+                    at = end;
+                    continue;
+                }
+                'r' => match past_raw_string(&chars, at) {
+                    Some((end, hashes)) => {
+                        push_blanked(&mut code, &chars[at..end], hashes + 2, hashes + 1);
+                        at = end;
+                        continue;
+                    }
+                    None => at + 1,
+                },
                 '\'' => past_char_literal(&chars, at),
                 _ => at + 1,
             };
@@ -3064,6 +3078,16 @@ mod tests {
             at = token_end;
         }
         code
+    }
+
+    /// `literal` onto `code` with its `open` and `close` delimiters and,
+    /// of what lies between them, only the newlines.
+    fn push_blanked(code: &mut String, literal: &[char], open: usize, close: usize) {
+        let close = close.min(literal.len() - open);
+        let contents_end = literal.len() - close;
+        code.extend(&literal[..open]);
+        code.extend(literal[open..contents_end].iter().filter(|c| **c == '\n'));
+        code.extend(&literal[contents_end..]);
     }
 
     /// Past the block comment opening at `start`, nested ones included,
@@ -3109,9 +3133,9 @@ mod tests {
     }
 
     /// Past the raw string (`r"..."`, `r#"..."#`, with a `b` or `c`
-    /// prefix or none) whose `r` is at `start`, or `None` when that `r`
-    /// opens none.
-    fn past_raw_string(chars: &[char], start: usize) -> Option<usize> {
+    /// prefix or none) whose `r` is at `start`, with the number of `#`
+    /// around it, or `None` when that `r` opens none.
+    fn past_raw_string(chars: &[char], start: usize) -> Option<(usize, usize)> {
         let in_identifier = |c: char| c.is_alphanumeric() || c == '_';
         let opens = match start.checked_sub(1).map(|before| chars[before]) {
             None => true,
@@ -3129,11 +3153,11 @@ mod tests {
                     .get(at + 1..at + 1 + hashes)
                     .is_some_and(|tail| tail.iter().all(|c| *c == '#'));
             if closes {
-                return Some(at + 1 + hashes);
+                return Some((at + 1 + hashes, hashes));
             }
             at += 1;
         }
-        Some(chars.len())
+        Some((chars.len(), hashes))
     }
 
     /// Past the character literal whose opening quote is at `start`, or
@@ -3152,17 +3176,22 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_is_not_code_to_the_call_site_scan() {
+    fn strings_and_comments_are_not_code_to_the_call_site_scan() {
         let source = concat!(
             "/// Reads `store.",
             "handshake_schema_version()`.\n",
             "let v = store.",
             "schema_version()?; // not .",
             "handshake_schema_version()\n",
+            "let m = \"store.",
+            "handshake_schema_version()\"; // gone\n",
+            "#[doc = \".",
+            "handshake_schema_version()\"]\n",
             "let url = \"https://example.com/\"; let w = store.",
             "count()?;\n",
             "let s = \"a \\\" quote // inside\n",
             "still the string\"; // gone\n",
+            "let bytes = (b\"x // y\", c\"z\"); // gone\n",
             "if c == '\"' { x } // gone\n",
             "if c == '\\\"' || c == '\\'' { x } // gone\n",
             "let p = r\"C:\\\"; // gone\n",
@@ -3174,19 +3203,22 @@ mod tests {
             "fn f<'a>(x: &'a str) -> &'a str { x } // gone\n",
         );
         assert_eq!(
-            without_comments(source),
+            code_of(source),
             concat!(
                 "\n",
                 "let v = store.",
                 "schema_version()?; \n",
-                "let url = \"https://example.com/\"; let w = store.",
+                "let m = \"\"; \n",
+                "#[doc = \"\"]\n",
+                "let url = \"\"; let w = store.",
                 "count()?;\n",
-                "let s = \"a \\\" quote // inside\n",
-                "still the string\"; \n",
+                "let s = \"\n",
+                "\"; \n",
+                "let bytes = (b\"\", c\"\"); \n",
                 "if c == '\"' { x } \n",
                 "if c == '\\\"' || c == '\\'' { x } \n",
-                "let p = r\"C:\\\"; \n",
-                "let q = br#\"a \"quoted\" // kept\"#; \n",
+                "let p = r\"\"; \n",
+                "let q = br#\"\"#; \n",
                 "let a = 1;  let b = 2;\n",
                 "\n",
                 " let c = 3;\n",
