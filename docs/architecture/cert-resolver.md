@@ -80,9 +80,12 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    without their private keys, and ends the pass there if the read
    failed: a failed read is warned about like a failed fetch (when new
    or changed, then once per `FAILURE_REWARN_AFTER`), and counts as a
-   look for the rows of point 4. The wait on the store's lock is not
-   bounded, so while it lasts the pass still withdraws each staple when
-   it falls due.
+   look for the rows of point 4, for a certificate the schedule has not
+   met yet too (the first pass at boot, the first after a reload
+   installed it): it is looked for again `UNFETCHABLE_RECHECK` later,
+   not `REFRESH_PERIOD`. The wait on the store's lock is not bounded,
+   so while it lasts the pass still withdraws each staple when it falls
+   due.
 4. Plans over every certificate the resolver has loaded, whether or not
    a stored row still names it: one whose row is gone keeps its
    schedule and its staple is withdrawn on time; it is not fetched, the
@@ -126,11 +129,13 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    a revoked status as a warning, a failure as a warning when it is new
    for that certificate, differs from its last one, or was warned about
    `FAILURE_REWARN_AFTER` ago, and at debug level in between. A fetch
-   that panics is such a failure, its reason the start of the panic
-   message's first line, bounded. Each staple withdrawn is a warning
-   naming its certificate by the ids and domains of the last read that
-   found its rows, or by the names the resolver serves it under when no
-   read did; one pass names a bounded number, however many
+   that panics is such a failure, its reason only that the fetch
+   panicked: the start of the panic message's first line, bounded, is
+   logged beside it but not compared, so a message that varies from one
+   retry to the next is still one repeated failure. Each staple
+   withdrawn is a warning naming its certificate by the ids and domains
+   of the last read that found its rows, or by the names the resolver
+   serves it under when no read did; one pass names a bounded number, however many
    publications they were withdrawn in, and its end counts the rest in
    one warning. The pass ends with one info line counting the staples
    it refreshed and withdrew.
