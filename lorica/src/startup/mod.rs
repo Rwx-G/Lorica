@@ -948,8 +948,8 @@ pub(crate) struct OcspRefresh {
 /// What the OCSP refresh loop names a certificate by in its log.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct CertificateNames {
-    /// The ids of the stored rows holding it, by id; none for one the
-    /// loop never found a row of.
+    /// The ids of the stored rows holding it, by id; none for one no
+    /// read has found a row of since it was last loaded.
     certificates: Vec<String>,
     /// The names it is served under.
     domains: std::collections::BTreeSet<String>,
@@ -990,6 +990,8 @@ impl OcspRefresh {
     /// 3. plans over every certificate the resolver has loaded, so a
     ///    staple whose row is gone is still withdrawn in time, and one
     ///    the schedule does not know the age of is withdrawn at once;
+    ///    except one a reload installed while the store was read and the
+    ///    read did not list, which the pass that reload starts takes up;
     /// 4. fetches what is due with `fetch`, a few at a time, giving each
     ///    fetch every stored row of the leaf, and staples, logs and
     ///    counts each outcome with the certificate ids and domains it
@@ -1150,9 +1152,9 @@ impl OcspRefresh {
         if !lost.is_empty() {
             warn!(
                 certificates = lost.len(),
-                "OCSP: the resolver serves certificates no stored row serves (a reload is \
-                 pending or failing); their staples are not refreshed, and are withdrawn \
-                 before they expire"
+                "OCSP: the resolver serves certificates the store read did not list (a \
+                 reload pending or failing, or rows changed during the read); their \
+                 staples are not refreshed, and are withdrawn before they expire"
             );
         }
         let pass = self
@@ -1324,8 +1326,9 @@ const WITHDRAWALS_NAMED: usize = 16;
 /// Apply and clear `updates`, counting in `tally` what changed. Each
 /// staple withdrawn is a warning naming its certificate: past it, a
 /// client that requires a staple refuses the handshake. The names are
-/// those of `known`, or, for a certificate the loop never found a row
-/// of, those the resolver served it under as it withdrew the staple.
+/// those of `known`, or, for a certificate no read has found a row of
+/// since it was last loaded, those the resolver served it under as it
+/// withdrew the staple, with no certificate id.
 fn publish_staples(
     cert_resolver: &lorica_tls::cert_resolver::CertResolver,
     updates: &mut std::collections::HashMap<

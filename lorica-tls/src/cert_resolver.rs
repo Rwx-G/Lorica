@@ -1575,7 +1575,6 @@ mod tests {
     /// names of their own: a staple refresh gives both the staple and
     /// leaves each row its own chain, whichever row the table visits
     /// first.
-
     #[test]
     fn two_rows_of_one_leaf_keep_their_own_chain_when_stapled() {
         let leaf: IpCert = ip_cert("with-chain.example.com", &[], &[], 9_999_999_999);
