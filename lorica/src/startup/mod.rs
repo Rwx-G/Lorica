@@ -882,12 +882,14 @@ const PANIC_MESSAGE_KEPT: usize = 200;
 /// message, if any, for the log. The outcome is a failed fetch whose
 /// reason, what the schedule compares to warn about a repeated failure
 /// once, is only what happened: "the fetch panicked" or "the fetch was
-/// cancelled". The message is logged beside it and never compared: it
-/// may quote what the responder sent, which differs at each retry, and
-/// two different panics that share their first words must not pass for
-/// one. Of the message only the start of its first line is kept, at most
-/// [`PANIC_MESSAGE_KEPT`] bytes. The `JoinError` text is used for
-/// neither: it carries the id of the task.
+/// cancelled". A panic is a bug in the fetch whatever its message, so
+/// every panic of one certificate's fetch is one repeated failure: it is
+/// warned about once, then at debug level until the schedule warns
+/// again, a panic with another message included. The message, which may
+/// quote what the responder sent, is logged beside the reason at every
+/// outcome and never compared. Of it only the start of its first line
+/// is kept, at most [`PANIC_MESSAGE_KEPT`] bytes. The `JoinError` text
+/// is used for neither: it carries the id of the task.
 fn failed_fetch_task(
     error: tokio::task::JoinError,
 ) -> (lorica_tls::ocsp::FetchOutcome, Option<String>) {

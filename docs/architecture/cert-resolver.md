@@ -131,8 +131,9 @@ without a clock or a network. Each pass (`OcspRefresh::pass`):
    `FAILURE_REWARN_AFTER` ago, and at debug level in between. A fetch
    that panics is such a failure, its reason only that the fetch
    panicked: the start of the panic message's first line, bounded, is
-   logged beside it but not compared, so a message that varies from one
-   retry to the next is still one repeated failure. Each staple
+   logged beside it but not compared: a panic is a bug whatever its
+   message, so every panic of one certificate's fetch is one repeated
+   failure, a panic with another message included. Each staple
    withdrawn is a warning naming its certificate by the ids and domains
    of the last read that found its rows, or by the names the resolver
    serves it under when no read did; one pass names a bounded number, however many
