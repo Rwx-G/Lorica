@@ -256,7 +256,7 @@ dashboard, on the control plane. One authority per installation.
 | Service principal | `svc-lorica` or `svc-lorica@CORP.EXAMPLE.ORG`, in the realm above |
 | Service account password | Write-only (see below) |
 | Endpoint CA bundle | Optional PEM. When set, these certificates alone are trusted for the CES endpoint's TLS certificate, instead of the system and webpki roots |
-| Issuing CA certificate | Optional PEM: the CA that signs Lorica's certificates. Learned from the first issuance when left empty; needed for adoption. A save that leaves the field out keeps the stored certificate, so a form loaded before the first issuance does not erase what it learned; a blank value clears it |
+| Issuing CA certificate | Optional PEM: the CA that signs Lorica's certificates. Learned from the first issuance when left empty, the root itself when it signs Lorica's certificates directly; needed for adoption. A root that signs a certificate directly is also stored with that certificate, verified by signature and never served, so that every node holding the certificate can staple OCSP for it. Saving this field, an issuance that learns it, and each start of a node that issues for itself (one that is not a follower, or a follower leaving its fleet) fill it in for the certificates issued before; an adoption fills it in for the certificate it adopts. A save that leaves the field out keeps the stored certificate, so a form loaded before the first issuance does not erase what it learned; a blank value clears it |
 | Default template | The template's common name |
 | Allowed templates | Other template common names an issuance may request; the default template is always allowed. An authority saved before v1.10.0 final starts with its default template alone |
 | Default key type | RSA 2048 (default), RSA 3072, ECDSA P-256 |
@@ -561,7 +561,9 @@ stays manual. Lorica offers to take over the ones your authority issued.
 **Candidates** are manual certificates whose leaf is signed by the
 authority's **issuing CA certificate**, checked by signature and
 authority key identifier, never by issuer name and never against a root
-(every issuing CA under the same root would match), and whose names all
+above the issuing CA (every issuing CA under the same root would match;
+a root that signs leaves directly is itself the issuing CA), and whose
+names all
 satisfy the allowlist. When the authority's issuing CA field holds more
 than one certificate, only the first is used, so paste the issuing CA
 first. Detection needs that issuing CA certificate:
@@ -705,7 +707,9 @@ AD CS runs on the **control plane only**, which is already where
 certificate renewal runs.
 
 - **Followers never hold the authority, its password, its failed state
-  or its issuing CA certificate.** The authority is not part of the
+  or its issuing CA certificate.** A root that signed a certificate
+  directly reaches them only as that certificate's issuer, stored with
+  it for OCSP stapling. The authority is not part of the
   replicated configuration: replicating it would hand every follower the
   endpoint, realm, KDCs, principal and suffixes in clear and an
   offline-crackable digest of a password a person chose, for no drift

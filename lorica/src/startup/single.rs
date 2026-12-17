@@ -935,7 +935,7 @@ async fn load_certs_into_resolver(
     cert_resolver: &Arc<lorica_tls::cert_resolver::CertResolver>,
 ) {
     let s = store.lock().await;
-    let db_certs = s.list_certificates().unwrap_or_default();
+    let db_certs = lorica::reload::served_certificates(&s).unwrap_or_default();
     if db_certs.is_empty() {
         return;
     }

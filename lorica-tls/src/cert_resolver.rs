@@ -24,10 +24,10 @@
 //! - A ClientHello without SNI, answered by the `iPAddress` SAN matching the
 //!   local address the connection arrived on (see [`ResolvesServerCertByLocalIp`])
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use arc_swap::ArcSwap;
 use log::warn;
@@ -121,10 +121,16 @@ struct CertResolverInner {
 
 /// SNI-based certificate resolver with atomic hot-swap.
 ///
-/// Thread-safe and lock-free on the read path (TLS handshake).
-/// Writes (reload) use `arc-swap` for atomic pointer swap.
+/// Thread-safe and lock-free on the read path (TLS handshake). The two
+/// writers, [`Self::reload`] and [`Self::refresh_staples`], each build a
+/// table from the current one and publish it with one `arc-swap`; they
+/// take turns on a mutex, so neither publishes a table built from one
+/// the other has replaced in the meantime.
 pub struct CertResolver {
     inner: ArcSwap<CertResolverInner>,
+    /// Held by a writer from the moment it reads the current table to
+    /// the moment it publishes the next. Readers never take it.
+    writing: Mutex<()>,
 }
 
 impl fmt::Debug for CertResolver {
@@ -172,7 +178,27 @@ impl CertResolver {
                 certs: HashMap::new(),
                 certs_by_ip: HashMap::new(),
             }),
+            writing: Mutex::new(()),
         }
+    }
+
+    /// The writers' turn. A writer that panicked left no half-built
+    /// table behind (it publishes in one swap or not at all), so a
+    /// poisoned lock is taken as is.
+    fn write_turn(&self) -> MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The staple each loaded certificate is served with, by leaf.
+    fn served_staples(&self) -> HashMap<LeafFingerprint, Vec<u8>> {
+        let current = self.inner.load();
+        current
+            .certs
+            .values()
+            .chain(current.certs_by_ip.values())
+            .flatten()
+            .filter_map(|entry: &CertEntry| Some((entry.leaf, entry.key.ocsp.clone()?)))
+            .collect()
     }
 
     /// Atomically reload all certificates.
@@ -194,14 +220,23 @@ impl CertResolver {
     /// entries, never from [`CertData::san_domains`], so a certificate
     /// stored before the index existed is served by IP without a
     /// re-upload.
+    ///
+    /// A certificate whose [`CertData::ocsp_response`] is `None` keeps
+    /// the staple it is served with, when the same leaf
+    /// ([`LeafFingerprint`]) is loaded already: a reload for an unrelated
+    /// change must not strip every staple until the OCSP refresh loop
+    /// fetches them again. Withdrawing a staple is that loop's call
+    /// ([`Self::refresh_staples`]).
     pub fn reload(&self, certs: Vec<CertData>) -> Result<ReloadStats> {
+        let _writing = self.write_turn();
+        let carried: HashMap<LeafFingerprint, Vec<u8>> = self.served_staples();
         let mut map: HashMap<String, Vec<CertEntry>> = HashMap::new();
         let mut by_ip: HashMap<IpAddr, Vec<CertEntry>> = HashMap::new();
         let total = certs.len();
         let mut skipped_domains: Vec<String> = Vec::new();
 
         for cert_data in certs {
-            let certified_key = match build_certified_key(
+            let mut certified_key = match build_certified_key(
                 &cert_data.cert_pem,
                 &cert_data.key_pem,
                 cert_data.ocsp_response.clone(),
@@ -222,6 +257,9 @@ impl CertResolver {
             let domain = cert_data.domain.to_lowercase();
             // `build_certified_key` refuses a PEM without a certificate.
             let leaf = LeafFingerprint::of_der(certified_key.cert[0].as_ref());
+            if certified_key.ocsp.is_none() {
+                certified_key.ocsp = carried.get(&leaf).cloned();
+            }
             let entry = CertEntry {
                 key: Arc::new(certified_key),
                 not_after_epoch: cert_data.not_after_epoch,
@@ -299,37 +337,64 @@ impl CertResolver {
         !self.inner.load().certs_by_ip.is_empty()
     }
 
-    /// Atomically replace the OCSP staple bytes on already-loaded
+    /// Atomically replace or withdraw the OCSP staple on already-loaded
     /// certificates without re-parsing PEM or re-deriving signing keys.
     ///
-    /// `staples` maps a certificate, by [`LeafFingerprint`], to a fresh
-    /// DER-encoded OCSP response. Each loaded certificate present in the
-    /// map gets one new `CertifiedKey` carrying its staple (the parsed
-    /// chain is cloned once, the signing key is `Arc`-shared), and every
-    /// name and address that certificate is registered under shares that
-    /// one key. A certificate is therefore served with its own staple
+    /// `staples` maps a certificate, by [`LeafFingerprint`], to a
+    /// [`StapleUpdate`]. Each loaded certificate present in the map gets
+    /// one new `CertifiedKey` carrying its new staple, or none (the
+    /// parsed chain is cloned once, the signing key is `Arc`-shared), and
+    /// every name and address that certificate is registered under shares
+    /// that one key. A certificate is therefore served with its own staple
     /// whatever name or address it is reached by, even when another
     /// certificate shares one of its names. Certificates absent from the
-    /// map keep their current key untouched. The whole rebuilt table is
+    /// map, and a withdrawal for a certificate that has no staple, keep
+    /// their current key untouched. The whole rebuilt table is
     /// published with a single `arc-swap`, so in-flight TLS handshakes
     /// keep serving their already-negotiated `CertifiedKey` (Story 8.5
     /// AC #2 / AC #6). This is the OCSP-only counterpart to
-    /// [`Self::reload`]: reload swaps cert bodies, this swaps staples,
-    /// and the two never block each other on the network.
-    pub fn refresh_staples(&self, staples: &HashMap<LeafFingerprint, Vec<u8>>) -> RefreshStats {
+    /// [`Self::reload`]: reload swaps cert bodies, this swaps staples.
+    /// The two take turns (see [`CertResolver`]), so a staple refresh
+    /// never brings back a certificate a reload removed; neither does
+    /// network work while it holds the turn.
+    pub fn refresh_staples(
+        &self,
+        staples: &HashMap<LeafFingerprint, StapleUpdate>,
+    ) -> RefreshStats {
+        let _writing = self.write_turn();
         let current = self.inner.load();
-        let mut restapled: HashMap<LeafFingerprint, Arc<CertifiedKey>> = HashMap::new();
+        // By the key a row was loaded as, not by leaf: two rows holding
+        // one leaf each keep their own chain under their own names, and
+        // each gets the leaf's staple.
+        let mut restapled: HashMap<*const CertifiedKey, Arc<CertifiedKey>> = HashMap::new();
+        let mut stapled: HashSet<LeafFingerprint> = HashSet::new();
+        let mut withdrawn: HashMap<LeafFingerprint, BTreeSet<String>> = HashMap::new();
         let mut unchanged: HashSet<LeafFingerprint> = HashSet::new();
-        let mut restaple = |entry: &CertEntry| -> CertEntry {
-            let Some(ocsp) = staples.get(&entry.leaf) else {
-                unchanged.insert(entry.leaf);
-                return entry.clone();
+        let mut restaple = |name: &dyn std::fmt::Display, entry: &CertEntry| -> CertEntry {
+            let ocsp: Option<&Vec<u8>> = match staples.get(&entry.leaf) {
+                Some(StapleUpdate::Staple(ocsp)) => {
+                    stapled.insert(entry.leaf);
+                    Some(ocsp)
+                }
+                Some(StapleUpdate::Withdraw) if entry.key.ocsp.is_some() => {
+                    withdrawn
+                        .entry(entry.leaf)
+                        .or_default()
+                        .insert(name.to_string());
+                    None
+                }
+                Some(StapleUpdate::Withdraw) | None => {
+                    unchanged.insert(entry.leaf);
+                    return entry.clone();
+                }
             };
-            let key: &Arc<CertifiedKey> = restapled.entry(entry.leaf).or_insert_with(|| {
-                let mut ck = CertifiedKey::new(entry.key.cert.clone(), Arc::clone(&entry.key.key));
-                ck.ocsp = Some(ocsp.clone());
-                Arc::new(ck)
-            });
+            let key: &Arc<CertifiedKey> =
+                restapled.entry(Arc::as_ptr(&entry.key)).or_insert_with(|| {
+                    let mut ck =
+                        CertifiedKey::new(entry.key.cert.clone(), Arc::clone(&entry.key.key));
+                    ck.ocsp = ocsp.cloned();
+                    Arc::new(ck)
+                });
             CertEntry {
                 key: Arc::clone(key),
                 not_after_epoch: entry.not_after_epoch,
@@ -340,20 +405,45 @@ impl CertResolver {
         let certs: HashMap<String, Vec<CertEntry>> = current
             .certs
             .iter()
-            .map(|(domain, entries)| (domain.clone(), entries.iter().map(&mut restaple).collect()))
+            .map(|(domain, entries)| {
+                let restapled: Vec<CertEntry> = entries
+                    .iter()
+                    .map(|entry| restaple(domain, entry))
+                    .collect();
+                (domain.clone(), restapled)
+            })
             .collect();
         let certs_by_ip: HashMap<IpAddr, Vec<CertEntry>> = current
             .certs_by_ip
             .iter()
-            .map(|(ip, entries)| (*ip, entries.iter().map(&mut restaple).collect()))
+            .map(|(ip, entries)| {
+                let restapled: Vec<CertEntry> =
+                    entries.iter().map(|entry| restaple(ip, entry)).collect();
+                (*ip, restapled)
+            })
             .collect();
 
         self.inner
             .store(Arc::new(CertResolverInner { certs, certs_by_ip }));
         RefreshStats {
-            refreshed: restapled.len(),
+            refreshed: stapled.len(),
+            withdrawn,
             unchanged: unchanged.len(),
         }
+    }
+
+    /// Each loaded certificate, by leaf, with whether it is served with
+    /// an OCSP staple: what the OCSP refresh loop plans its passes over
+    /// ([`crate::ocsp::StapleSchedule::plan`]).
+    pub fn loaded_leaves(&self) -> HashMap<LeafFingerprint, bool> {
+        let current = self.inner.load();
+        current
+            .certs
+            .values()
+            .chain(current.certs_by_ip.values())
+            .flatten()
+            .map(|entry: &CertEntry| (entry.leaf, entry.key.ocsp.is_some()))
+            .collect()
     }
 
     /// Snapshot of every registered domain key, lowercased, in no
@@ -628,18 +718,38 @@ impl ResolvesServerCert for LocalIpResolver {
     }
 }
 
-/// Outcome counts for one [`CertResolver::refresh_staples`] call, in
-/// loaded certificates (distinct [`LeafFingerprint`]s), not in the names
-/// or addresses they are registered under. The OCSP refresh loop in
-/// `lorica` logs them; its `lorica_ocsp_refresh_total` counter counts
+/// The outcome of one [`CertResolver::refresh_staples`] call, in loaded
+/// certificates (distinct [`LeafFingerprint`]s), not in the names or
+/// addresses they are registered under. The OCSP refresh loop in
+/// `lorica` logs it; its `lorica_ocsp_refresh_total` counter counts
 /// responder fetches instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshStats {
     /// Certificates whose staple was replaced.
     pub refreshed: usize,
+    /// The certificates whose staple this call withdrew, each with the
+    /// names and addresses it is served under, read under the same turn
+    /// as the table it changed: a certificate a reload removed or
+    /// reloaded without a staple just before is not in it, whatever the
+    /// caller saw earlier, and a reload that follows cannot take its
+    /// names away. The OCSP refresh loop names a certificate by them
+    /// when it has no stored row to name it from.
+    pub withdrawn: HashMap<LeafFingerprint, BTreeSet<String>>,
     /// Certificates absent from the staple map, whose existing staple,
-    /// if any, is kept.
+    /// if any, is kept, and certificates without a staple to withdraw.
     pub unchanged: usize,
+}
+
+/// What [`CertResolver::refresh_staples`] does to one certificate's
+/// OCSP staple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StapleUpdate {
+    /// Serve this DER-encoded OCSP response from now on.
+    Staple(Vec<u8>),
+    /// Serve none: the one served has expired and no fresh one came. A
+    /// client that sees an expired staple may refuse the connection,
+    /// where one that sees none asks the responder itself or carries on.
+    Withdraw,
 }
 
 impl ResolvesServerCert for CertResolver {
@@ -1108,8 +1218,9 @@ mod tests {
     /// `refresh_staples` must replace the OCSP bytes on a loaded cert
     /// without changing the served domain set, and report the count of
     /// refreshed vs untouched domains. This is the background-loop swap
-    /// (Story 8.5) : reload puts the cert body in with no staple, the
-    /// loop attaches the staple later without a PEM re-parse.
+    /// (Story 8.5) : the first reload of a certificate puts its body in
+    /// with no staple, the loop attaches the staple later without a PEM
+    /// re-parse.
     #[test]
     fn refresh_staples_replaces_ocsp_bytes_and_counts() {
         let cert: IpCert = ip_cert(
@@ -1264,16 +1375,232 @@ mod tests {
 
     /// A staple map as the OCSP loop builds it, from each certificate's
     /// stored PEM.
-    fn staples_of(staples: &[(&IpCert, Vec<u8>)]) -> HashMap<LeafFingerprint, Vec<u8>> {
+    fn staples_of(staples: &[(&IpCert, Vec<u8>)]) -> HashMap<LeafFingerprint, StapleUpdate> {
         staples
             .iter()
             .map(|(cert, ocsp): &(&IpCert, Vec<u8>)| {
                 (
                     LeafFingerprint::of_pem(&cert.data.cert_pem).expect("test setup: PEM"),
-                    ocsp.clone(),
+                    StapleUpdate::Staple(ocsp.clone()),
                 )
             })
             .collect()
+    }
+
+    /// An expired staple is withdrawn from every name and address of its
+    /// certificate; a withdrawal for a certificate without a staple
+    /// changes nothing, and an unlisted certificate keeps its own.
+    #[test]
+    fn refresh_staples_withdraws_an_expired_staple() {
+        let expired: IpCert = ip_cert(
+            "expired.example.com",
+            &["alt.example.com"],
+            &[ip("192.0.2.10")],
+            9_999_999_999,
+        );
+        let mut kept: IpCert = ip_cert("kept.example.com", &[], &[], 9_999_999_999);
+        kept.data.ocsp_response = Some(vec![0xBB]);
+        let bare: IpCert = ip_cert("bare.example.com", &[], &[], 9_999_999_999);
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![expired.data.clone(), kept.data, bare.data.clone()])
+            .unwrap();
+        resolver.refresh_staples(&staples_of(&[(&expired, vec![0xAA])]));
+        assert_eq!(resolver.staple_for("alt.example.com"), Some(vec![0xAA]));
+
+        let withdraw = |cert: &IpCert| -> (LeafFingerprint, StapleUpdate) {
+            (
+                LeafFingerprint::of_pem(&cert.data.cert_pem).expect("test setup: PEM"),
+                StapleUpdate::Withdraw,
+            )
+        };
+        let not_loaded: (LeafFingerprint, StapleUpdate) = (
+            LeafFingerprint::of_der(b"not loaded"),
+            StapleUpdate::Withdraw,
+        );
+        let stats: RefreshStats = resolver.refresh_staples(&HashMap::from([
+            withdraw(&expired),
+            withdraw(&bare),
+            not_loaded,
+        ]));
+
+        assert_eq!(
+            stats,
+            RefreshStats {
+                refreshed: 0,
+                withdrawn: HashMap::from([(
+                    withdraw(&expired).0,
+                    ["alt.example.com", "expired.example.com", "192.0.2.10"]
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                )]),
+                unchanged: 2,
+            },
+            "only the staple that was there is withdrawn, not a bare or unloaded certificate's"
+        );
+        assert_eq!(resolver.staple_for("expired.example.com"), None);
+        assert_eq!(resolver.staple_for("alt.example.com"), None);
+        assert_eq!(resolver.ip_staple_for(ip("192.0.2.10")), None);
+        assert_eq!(resolver.staple_for("bare.example.com"), None);
+        assert_eq!(resolver.staple_for("kept.example.com"), Some(vec![0xBB]));
+        assert_eq!(resolver.domain_count(), 4, "no certificate is dropped");
+    }
+
+    /// A reload keeps the staple of every certificate it loads again,
+    /// on every name and address; a certificate it loads for the first
+    /// time, a renewal included, has none until the loop fetches one.
+    #[test]
+    fn a_reload_keeps_the_staple_of_a_certificate_it_loads_again() {
+        let kept: IpCert = ip_cert(
+            "kept.example.com",
+            &["alt.example.com"],
+            &[ip("192.0.2.10")],
+            9_999_999_999,
+        );
+        let renewed: IpCert = ip_cert("renewed.example.com", &[], &[], 9_999_999_999);
+        let resolver = CertResolver::new();
+        resolver
+            .reload(vec![kept.data.clone(), renewed.data.clone()])
+            .unwrap();
+        resolver.refresh_staples(&staples_of(&[(&kept, vec![0xAA]), (&renewed, vec![0xBB])]));
+
+        let renewal: IpCert = ip_cert("renewed.example.com", &[], &[], 9_999_999_999);
+        let added: IpCert = ip_cert("added.example.com", &[], &[], 9_999_999_999);
+        resolver
+            .reload(vec![kept.data.clone(), renewal.data, added.data])
+            .unwrap();
+
+        assert_eq!(resolver.staple_for("kept.example.com"), Some(vec![0xAA]));
+        assert_eq!(resolver.staple_for("alt.example.com"), Some(vec![0xAA]));
+        assert_eq!(resolver.ip_staple_for(ip("192.0.2.10")), Some(vec![0xAA]));
+        assert_eq!(
+            resolver.staple_for("renewed.example.com"),
+            None,
+            "a new leaf under a known name gets no staple of the old one"
+        );
+        assert_eq!(resolver.staple_for("added.example.com"), None);
+        let leaf_of = |cert: &IpCert| LeafFingerprint::of_der(&cert.der);
+        let loaded: HashMap<LeafFingerprint, bool> = resolver.loaded_leaves();
+        assert_eq!(loaded.len(), 3, "the three certificates of the last reload");
+        assert_eq!(loaded.get(&leaf_of(&kept)), Some(&true));
+        assert_eq!(
+            loaded.get(&leaf_of(&renewed)),
+            None,
+            "the renewed one is gone"
+        );
+
+        let mut given: CertData = kept.data.clone();
+        given.ocsp_response = Some(vec![0xCC]);
+        resolver.reload(vec![given]).unwrap();
+        assert_eq!(
+            resolver.staple_for("kept.example.com"),
+            Some(vec![0xCC]),
+            "a staple given to the reload is the one served"
+        );
+    }
+
+    /// A refresh built from the table a reload is replacing must not be
+    /// published after it: it would serve again the certificate the
+    /// reload removed. Without the writers' turn the refresh thread
+    /// loads the old table, the reload publishes, and the refresh
+    /// publishes the old table back.
+    #[test]
+    fn a_staple_refresh_never_restores_a_certificate_a_reload_removed() {
+        let removed: IpCert = ip_cert("removed.example.com", &[], &[], 9_999_999_999);
+        let stays: IpCert = ip_cert("stays.example.com", &[], &[], 9_999_999_999);
+        let resolver: Arc<CertResolver> = Arc::new(CertResolver::new());
+        let staples: HashMap<LeafFingerprint, StapleUpdate> =
+            staples_of(&[(&removed, vec![0xAA]), (&stays, vec![0xBB])]);
+        resolver
+            .reload(vec![removed.data.clone(), stays.data.clone()])
+            .unwrap();
+        resolver.refresh_staples(&staples);
+        for _ in 0..200 {
+            resolver
+                .reload(vec![removed.data.clone(), stays.data.clone()])
+                .unwrap();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let refresher = {
+                let resolver: Arc<CertResolver> = Arc::clone(&resolver);
+                let done = Arc::clone(&done);
+                let staples: HashMap<LeafFingerprint, StapleUpdate> = staples.clone();
+                std::thread::spawn(move || {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        resolver.refresh_staples(&staples);
+                    }
+                })
+            };
+            resolver.reload(vec![stays.data.clone()]).unwrap();
+            let removed_now: bool = resolver.staple_for("removed.example.com").is_none()
+                && resolver.keys_for("removed.example.com").is_empty();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            refresher.join().expect("the refresh thread");
+            assert!(removed_now);
+            assert!(
+                resolver.keys_for("removed.example.com").is_empty(),
+                "a refresh brought a removed certificate back"
+            );
+            assert_eq!(resolver.staple_for("stays.example.com"), Some(vec![0xBB]));
+        }
+    }
+
+    /// A withdrawal names the certificate by every name and address it
+    /// is served under.
+    #[test]
+    fn a_certificate_is_named_by_every_name_and_address_it_is_served_under() {
+        let named: IpCert = ip_cert(
+            "names.example.com",
+            &["names.example.com", "www.example.com"],
+            &[ip("192.0.2.10")],
+            9_999_999_999,
+        );
+        let resolver = CertResolver::new();
+        resolver.reload(vec![named.data.clone()]).unwrap();
+        let leaf: LeafFingerprint = LeafFingerprint::of_der(&named.der);
+        resolver.refresh_staples(&HashMap::from([(leaf, StapleUpdate::Staple(vec![0xAA]))]));
+        let expected: BTreeSet<String> = ["names.example.com", "www.example.com", "192.0.2.10"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            resolver
+                .refresh_staples(&HashMap::from([(leaf, StapleUpdate::Withdraw)]))
+                .withdrawn,
+            HashMap::from([(leaf, expected)])
+        );
+    }
+
+    /// One leaf in two rows, with and without its intermediate, under
+    /// names of their own: a staple refresh gives both the staple and
+    /// leaves each row its own chain, whichever row the table visits
+    /// first.
+    #[test]
+    fn two_rows_of_one_leaf_keep_their_own_chain_when_stapled() {
+        let leaf: IpCert = ip_cert("with-chain.example.com", &[], &[], 9_999_999_999);
+        let intermediate: IpCert = ip_cert("intermediate.example.com", &[], &[], 9_999_999_999);
+        let mut with_chain: CertData = leaf.data.clone();
+        with_chain.cert_pem = format!("{}{}", leaf.data.cert_pem, intermediate.data.cert_pem);
+        let mut bare: CertData = leaf.data.clone();
+        bare.domain = "bare.example.com".to_string();
+        let chain_length = |resolver: &CertResolver, domain: &str| -> usize {
+            resolver.keys_for(domain)[0].cert.len()
+        };
+        for _ in 0..16 {
+            let resolver = CertResolver::new();
+            resolver
+                .reload(vec![with_chain.clone(), bare.clone()])
+                .unwrap();
+            let stats: RefreshStats = resolver.refresh_staples(&staples_of(&[(&leaf, vec![0xAA])]));
+            assert_eq!(stats.refreshed, 1, "one certificate");
+            assert_eq!(chain_length(&resolver, "with-chain.example.com"), 2);
+            assert_eq!(chain_length(&resolver, "bare.example.com"), 1);
+            assert_eq!(
+                resolver.staple_for("with-chain.example.com"),
+                Some(vec![0xAA])
+            );
+            assert_eq!(resolver.staple_for("bare.example.com"), Some(vec![0xAA]));
+        }
     }
 
     fn served_der(resolver: &CertResolver, local_ip: IpAddr) -> Option<Vec<u8>> {

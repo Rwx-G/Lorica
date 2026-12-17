@@ -1902,8 +1902,12 @@ pub(crate) async fn spawn_cluster_plane(
         let leaf = store
             .get_control_plane_leaf()
             .map_err(|e| format!("cluster plane: failed to read the control-plane leaf: {e}"))?;
+        // What this build understands, not what the database records,
+        // as a follower offers: this build encodes configurations in its
+        // own format whatever a later build recorded before a rollback,
+        // so a follower on the same build must not be refused.
         let schema = store
-            .schema_version()
+            .handshake_schema_version()
             .map_err(|e| format!("cluster plane: failed to read the schema version: {e}"))?;
         let epoch = store
             .cluster_takeover_epoch()
@@ -2992,5 +2996,234 @@ mod tests {
             }
         });
         (guard, follower_endpoint)
+    }
+
+    /// Every place that puts this node's schema version on the cluster
+    /// wire (the control plane's handshake, the follower's dialer and
+    /// `lorica cluster join`) reads it through
+    /// `ConfigStore::handshake_schema_version()`, never through the
+    /// recorded version. No runtime test reaches those call sites, and a
+    /// merge that kept a recorded read would bring back a control plane
+    /// refusing every follower on its own build after a rollback. What
+    /// the capped value admits is tested in `lorica-api`
+    /// (`the_handshake_schema_gate_compares_what_each_build_understands`).
+    /// Comments and the contents of string literals are left out of the
+    /// match, so one quoting either call neither fails the scan nor
+    /// stands in for a read that is gone.
+    #[test]
+    fn every_cluster_call_site_offers_the_capped_schema_version() {
+        let recorded_read = concat!(".", "schema_version()");
+        let capped_read = concat!(".", "handshake_schema_version()");
+        for (file, source) in [
+            ("startup/cluster_plane.rs", include_str!("cluster_plane.rs")),
+            (
+                "startup/cluster_follower.rs",
+                include_str!("cluster_follower.rs"),
+            ),
+            ("cli_cluster.rs", include_str!("../cli_cluster.rs")),
+        ] {
+            let code = code_of(source);
+            assert!(!code.trim().is_empty(), "{file} holds no code");
+            assert!(
+                !code.contains(recorded_read),
+                "{file} reads the recorded schema version"
+            );
+            assert!(
+                code.contains(capped_read),
+                "{file} offers no schema version"
+            );
+        }
+    }
+
+    /// `source` with only its code: line, doc and block comments,
+    /// nested block comments included, are left out, and so are the
+    /// contents of string literals (plain, raw, byte and C), whose
+    /// delimiters stay. Character literals are code, and a quote inside
+    /// one opens no string. A newline inside a comment or a string is
+    /// kept, so the code keeps its lines.
+    fn code_of(source: &str) -> String {
+        let chars: Vec<char> = source.chars().collect();
+        let mut code = String::with_capacity(source.len());
+        let mut at = 0;
+        while at < chars.len() {
+            let token_end = match chars[at] {
+                '/' if chars.get(at + 1) == Some(&'/') => {
+                    while at < chars.len() && chars[at] != '\n' {
+                        at += 1;
+                    }
+                    continue;
+                }
+                '/' if chars.get(at + 1) == Some(&'*') => {
+                    at = past_block_comment(&chars, at, &mut code);
+                    continue;
+                }
+                '"' => {
+                    let end = past_string(&chars, at + 1);
+                    push_blanked(&mut code, &chars[at..end], 1, 1);
+                    at = end;
+                    continue;
+                }
+                'r' => match past_raw_string(&chars, at) {
+                    Some((end, hashes)) => {
+                        push_blanked(&mut code, &chars[at..end], hashes + 2, hashes + 1);
+                        at = end;
+                        continue;
+                    }
+                    None => at + 1,
+                },
+                '\'' => past_char_literal(&chars, at),
+                _ => at + 1,
+            };
+            code.extend(&chars[at..token_end]);
+            at = token_end;
+        }
+        code
+    }
+
+    /// `literal` onto `code` with its `open` and `close` delimiters and,
+    /// of what lies between them, only the newlines.
+    fn push_blanked(code: &mut String, literal: &[char], open: usize, close: usize) {
+        let close = close.min(literal.len() - open);
+        let contents_end = literal.len() - close;
+        code.extend(&literal[..open]);
+        code.extend(literal[open..contents_end].iter().filter(|c| **c == '\n'));
+        code.extend(&literal[contents_end..]);
+    }
+
+    /// Past the block comment opening at `start`, nested ones included,
+    /// pushing its newlines onto `code`.
+    fn past_block_comment(chars: &[char], start: usize, code: &mut String) -> usize {
+        let mut depth = 0usize;
+        let mut at = start;
+        while at < chars.len() {
+            match (chars[at], chars.get(at + 1).copied()) {
+                ('/', Some('*')) => {
+                    depth += 1;
+                    at += 2;
+                }
+                ('*', Some('/')) => {
+                    depth -= 1;
+                    at += 2;
+                    if depth == 0 {
+                        return at;
+                    }
+                }
+                ('\n', _) => {
+                    code.push('\n');
+                    at += 1;
+                }
+                _ => at += 1,
+            }
+        }
+        at
+    }
+
+    /// Past the closing quote of the string whose content starts at
+    /// `from`.
+    fn past_string(chars: &[char], from: usize) -> usize {
+        let mut at = from;
+        while at < chars.len() {
+            match chars[at] {
+                '\\' => at += 2,
+                '"' => return at + 1,
+                _ => at += 1,
+            }
+        }
+        chars.len()
+    }
+
+    /// Past the raw string (`r"..."`, `r#"..."#`, with a `b` or `c`
+    /// prefix or none) whose `r` is at `start`, with the number of `#`
+    /// around it, or `None` when that `r` opens none.
+    fn past_raw_string(chars: &[char], start: usize) -> Option<(usize, usize)> {
+        let in_identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let opens = match start.checked_sub(1).map(|before| chars[before]) {
+            None => true,
+            Some('b' | 'c') => start < 2 || !in_identifier(chars[start - 2]),
+            Some(before) => !in_identifier(before),
+        };
+        let hashes = chars[start + 1..].iter().take_while(|c| **c == '#').count();
+        if !opens || chars.get(start + 1 + hashes) != Some(&'"') {
+            return None;
+        }
+        let mut at = start + 2 + hashes;
+        while at < chars.len() {
+            let closes = chars[at] == '"'
+                && chars
+                    .get(at + 1..at + 1 + hashes)
+                    .is_some_and(|tail| tail.iter().all(|c| *c == '#'));
+            if closes {
+                return Some((at + 1 + hashes, hashes));
+            }
+            at += 1;
+        }
+        Some((chars.len(), hashes))
+    }
+
+    /// Past the character literal whose opening quote is at `start`, or
+    /// just past that quote when it starts a lifetime or a label.
+    fn past_char_literal(chars: &[char], start: usize) -> usize {
+        match (chars.get(start + 1).copied(), chars.get(start + 2).copied()) {
+            (Some('\\'), _) => chars
+                .get(start + 3..)
+                .unwrap_or_default()
+                .iter()
+                .position(|c| *c == '\'')
+                .map_or(chars.len(), |offset| start + 4 + offset),
+            (Some(_), Some('\'')) => start + 3,
+            _ => start + 1,
+        }
+    }
+
+    #[test]
+    fn strings_and_comments_are_not_code_to_the_call_site_scan() {
+        let source = concat!(
+            "/// Reads `store.",
+            "handshake_schema_version()`.\n",
+            "let v = store.",
+            "schema_version()?; // not .",
+            "handshake_schema_version()\n",
+            "let m = \"store.",
+            "handshake_schema_version()\"; // gone\n",
+            "#[doc = \".",
+            "handshake_schema_version()\"]\n",
+            "let url = \"https://example.com/\"; let w = store.",
+            "count()?;\n",
+            "let s = \"a \\\" quote // inside\n",
+            "still the string\"; // gone\n",
+            "let bytes = (b\"x // y\", c\"z\"); // gone\n",
+            "if c == '\"' { x } // gone\n",
+            "if c == '\\\"' || c == '\\'' { x } // gone\n",
+            "let p = r\"C:\\\"; // gone\n",
+            "let q = br#\"a \"quoted\" // kept\"#; // gone\n",
+            "let a = 1; /* outer /* inner .",
+            "handshake_schema_version() */ still */ let b = 2;\n",
+            "/* spans\n",
+            "two lines */ let c = 3;\n",
+            "fn f<'a>(x: &'a str) -> &'a str { x } // gone\n",
+        );
+        assert_eq!(
+            code_of(source),
+            concat!(
+                "\n",
+                "let v = store.",
+                "schema_version()?; \n",
+                "let m = \"\"; \n",
+                "#[doc = \"\"]\n",
+                "let url = \"\"; let w = store.",
+                "count()?;\n",
+                "let s = \"\n",
+                "\"; \n",
+                "let bytes = (b\"\", c\"\"); \n",
+                "if c == '\"' { x } \n",
+                "if c == '\\\"' || c == '\\'' { x } \n",
+                "let p = r\"\"; \n",
+                "let q = br#\"\"#; \n",
+                "let a = 1;  let b = 2;\n",
+                "\n",
+                " let c = 3;\n",
+                "fn f<'a>(x: &'a str) -> &'a str { x } \n",
+            )
+        );
     }
 }

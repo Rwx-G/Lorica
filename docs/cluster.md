@@ -855,10 +855,25 @@ the node to protect hardest, and it is why need-to-know exists at all:
 it bounds what a compromised *follower* yields, which is the far more
 likely event.
 
-Each key travels with the same digest the configuration blob carries
-for it. The receiving node recomputes that digest before writing
-anything, so a key that does not match the configuration announcing it
-is refused rather than installed.
+Each key travels with its digest, and the receiving node recomputes it
+before writing anything; that catches a key damaged in transit. A
+certificate whose key the follower's applied configuration announced,
+and which it lacks, takes only the announced key, onto the row that
+configuration carried outside a break-glass window, and with the chain
+that configuration carried inside one ("Break-glass does not stop
+keys"); any other key is refused. A key pushed before
+the configuration that describes it, for a certificate the applied
+configuration does not await, lands on the stored row with the
+metadata derived from its chain, and the configuration reconciles the
+row when it applies.
+
+One window follows. When the control plane replaces a key again while
+a follower still awaits the previous one, each push and pull of the
+newer key is refused on that follower, with a warning and
+`lorica_cluster_cert_push_total{outcome="refused"}`, until it applies
+the configuration announcing the newer key; the pull after that apply
+installs it. An alert on that counter can fire for the length of the
+window.
 
 ### Two channels, on purpose
 
@@ -893,11 +908,16 @@ certificate until the key lands.
 ### Break-glass does not stop keys
 
 Break-glass suspends configuration replication, but not key delivery.
-A private key overwrites no operator edit, so the reason the window
-exists does not apply to it, and freezing delivery for a window of up
-to a day could expire a certificate in the middle of the incident the
-window was opened for. This is the one control-plane-originated flow
-that a break-glass window does not suspend.
+A key delivered inside a window replaces the certificate's chain and
+key, and what derives from the chain, and keeps the row's other
+columns, so the edits the window exists to protect stay. The pair
+itself is the exception: an operator who replaces, inside the window,
+the pair of a certificate whose new key the follower still awaits gets
+the announced pair back when that key arrives, which is the valid
+renewed one. Freezing delivery for a window of up to a day could expire
+a certificate in the middle of the incident the window was opened for.
+This is the one control-plane-originated flow that a break-glass window
+does not suspend.
 
 ### HTTP-01 across a fleet
 
@@ -1528,6 +1548,33 @@ follower at once, and from outside that is indistinguishable from a
 control-plane outage. Already-configured traffic keeps flowing on the
 refused followers; they simply stop receiving changes until they are
 upgraded.
+
+Followers ahead are admitted, but a field the control plane's build
+does not know reaches them as absent. A 1.11.3 follower under a control
+plane rolled back to 1.11.2 reads every certificate as having no issuer
+certificate, and each row it writes from those configurations loses the
+one it stored: it staples OCSP for an AD CS certificate its root signs
+directly only when the certificate names an `http` or `https`
+caIssuers URL serving that root, until a 1.11.3 control plane sends it
+a configuration again ([Hot upgrade](hot-upgrade.md), from 1.11.3 back
+to 1.11.2).
+
+The schema gate is only as good as the version a follower reports. A
+follower rolled back to an older build, onto a database a newer build
+migrated, is ahead on what its database records and behind on what it
+can decode. Builds up to 1.11.2 report the recorded version, so such a
+follower is admitted, then refuses every configuration on the fields it
+does not know, and each refusal aborts the round for the whole fleet:
+**one 1.11.2 follower rolled back under a 1.11.3 control plane stops
+configuration replication to every node** until it runs 1.11.3 again
+or leaves the fleet. From 1.11.3, a follower reports the lower of the
+recorded version and the last one its build lists, so a follower rolled
+back below its control plane is refused at the handshake
+(`SCHEMA_TOO_OLD`) instead, and stalls alone. The control plane offers
+the same capped version, so the gate compares the two builds: a control
+plane rolled back onto a database a later build migrated, or left on
+its build after an upgrade that ran its migrations and failed, still
+admits every follower on its own build.
 
 Per-recipient payloads do not change that order, because they change no
 message. A 1.7.x follower under a 1.8.0 control plane receives its own

@@ -16,7 +16,9 @@
 //! D3, D11, D13, D15): read it, write it, delete it, and test that
 //! Lorica can authenticate to it. Issuing a certificate from it (Story
 //! 13.3) lives in the `issue` submodule, renewing one (Story 13.4) in
-//! `renew`, and adopting or reverting one (Story 13.5) in `adopt`.
+//! `renew`, and adopting or reverting one (Story 13.5) in `adopt`. The
+//! issuer certificate stored beside a certificate whose bundle stops
+//! before it, for OCSP stapling on every node, is filled in `backfill`.
 //!
 //! # Who may do what
 //!
@@ -82,6 +84,7 @@ use crate::middleware::auth::Session;
 use crate::server::AppState;
 
 mod adopt;
+mod backfill;
 mod error;
 mod issue;
 mod leaf;
@@ -93,6 +96,9 @@ pub(crate) use adopt::AdoptionVerdicts;
 pub use adopt::{
     adopt_certificate, list_adoption_candidates, revert_certificate, AdcsAdoptRequest,
     AdoptionCandidate, AdoptionCandidates, AdoptionUnavailable,
+};
+pub use backfill::{
+    backfill_certificate_issuers, backfill_certificate_issuers_at_startup, IssuerBackfill,
 };
 pub(crate) use error::{
     refuse_on_follower, AdcsUnavailable, CERTIFICATE_MANAGED, KEY_NOT_EXPORTABLE,
@@ -443,6 +449,7 @@ struct WriteOutcome {
     created: bool,
     changed: Vec<String>,
     left_failed_state: bool,
+    issuers: IssuerBackfill,
 }
 
 /// PUT /api/v1/adcs/authority - create or update the authority
@@ -480,6 +487,10 @@ pub async fn put_adcs_authority(
         format!("adcs.authority.update:{}", outcome.changed.join(","))
     };
     crate::audit::record(&state, &ctx, &action, target, None, None).await;
+    // The authority never replicates; the certificate rows it filled do.
+    if outcome.issuers.written > 0 {
+        state.notify_config_changed();
+    }
     if outcome.left_failed_state {
         crate::audit::record(
             &state,
@@ -578,6 +589,13 @@ fn write_authority(
     // Inside the transaction: a file that cannot be written rolls the
     // row back, so the stored authority and the file never disagree.
     write_krb5_conf(data_dir, &krb5_config_of(&authority)?)?;
+    // An issuing CA certificate given now is the issuer of the
+    // certificates it signed whose bundle stops before it. The authority
+    // is saved whatever the other certificate rows hold.
+    let issuers: IssuerBackfill = backfill::or_logged(
+        backfill_certificate_issuers(store),
+        "after the AD CS authority was saved",
+    );
 
     let stored: AdcsAuthority = store.get_adcs_authority()?.ok_or_else(|| {
         ApiError::Internal("the AD CS authority vanished inside its own write".to_string())
@@ -590,6 +608,7 @@ fn write_authority(
         created: existing.is_none(),
         changed,
         left_failed_state,
+        issuers,
     })
 }
 

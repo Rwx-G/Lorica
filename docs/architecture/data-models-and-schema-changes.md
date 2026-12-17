@@ -9,27 +9,88 @@
 > banner ; it was refreshed during the v1.8.0 cycle.
 >
 > **What is true today.** The configuration database's schema version
-> is the last entry of `MIGRATIONS` (below); this banner no longer
-> quotes it or a table count, which it used to do and which drifted
-> with every cycle that added a migration. Captured traffic is not in
+> is `SCHEMA_HEAD`, the last entry of `REPLAYED` (below); this banner
+> no longer quotes it or a table count, which it used to do and which
+> drifted with every cycle that added a migration. Captured traffic is not in
 > it: a capture rule is a row, the captured bodies are files on disk.
 >
 > ## Where the migrations actually live
 >
-> The authoritative list is the `MIGRATIONS` constant in
-> `lorica-config/src/store/mod.rs`: a slice of `(version, fn)` pairs,
-> from 1 in ascending order, applied by
-> `ConfigStore::run_migrations`. Start there. It is the only place that
-> enumerates the whole history.
+> The authoritative history is two constants in
+> `lorica-config/src/store/mod.rs`, read in order: `MIGRATIONS`, a slice
+> of `(version, fn)` pairs from 1 in ascending order up to
+> `REPLAYED_AFTER`, followed by `REPLAYED`, the versions above it as
+> `Replayed` steps. `ConfigStore::run_migrations` applies both, and the
+> test helper `every_migration()` iterates both, in that order. Start
+> there. Together they are the only place that enumerates the whole
+> history; `MIGRATIONS` alone stops at the floor.
 >
 > **`lorica-config/src/migrations/` is not that list.** The directory
-> holds 18 `.sql` batch files and they cover schema versions 1-16, 19
-> and 21 only. Every other version (17, 18, 20, and 22 onwards) is a
-> Rust function in `store/mod.rs` carrying its DDL inline. A reader who
-> follows the directory alone sees 18 migrations and misses every table
-> added since v1.6.0. The filenames also drift from the
-> version numbers past 16: `017_acme_method.sql` is version 19 and
+> holds `.sql` batch files for some of the earliest versions only. Every
+> other version is a Rust function in `store/mod.rs` or a `Replayed`
+> step, carrying its DDL inline. A reader who follows the directory
+> alone misses every table added since v1.6.0. The filenames also
+> drift from the version numbers past 16: `017_acme_method.sql` is version 19 and
 > `019_sessions.sql` is version 21, and no `018_*.sql` exists.
+>
+> ## How the runner applies them
+>
+> Each version applied is recorded in a row of its own in
+> `schema_migrations`, a fresh database included. The runner then
+> follows two rules, either side of the `REPLAYED_AFTER` constant, the
+> last migration v1.11.0 shipped:
+>
+> - Up to it (`MIGRATIONS`, a list of functions), a version is applied
+>   when it is above the highest one recorded, the rule every release
+>   has used.
+> - Above it (`REPLAYED`), every migration runs on every open, whatever
+>   is recorded,
+>   and a version not recorded yet is recorded. From v1.11.0 on, a patch
+>   line and the next minor add migrations at the same time, and the
+>   minor renumbers its own after each patch it takes in, so a recorded
+>   number no longer proves that this build's body ran: a database opened
+>   by a pre-merge build of the minor records the minor's migration under
+>   the number the patch's now holds, and a pre-merge build of the minor
+>   opening a patch's database skips its own migration of that number
+>   the same way. Running the whole tail heals either database the first
+>   time a build carrying this runner opens it.
+>
+> So a migration above the floor runs on its own output at every start,
+> and must never write data: a backfill or a default written there would
+> rewrite operator data at every start, undoing every edit made since.
+> That is enforced by the type, not by review. A migration above the
+> floor is not a function but a `Replayed` step, data the runner turns
+> into one DDL statement: `AddColumn` (a column added when absent) or
+> `CreateTable` (`CREATE TABLE IF NOT EXISTS`). No step can hold an
+> `UPDATE`, `INSERT` or `DELETE`, and a field that tries to append a
+> second statement is refused when the step runs
+> (`a_replayed_step_cannot_carry_a_second_statement`). A compile-time
+> assertion holds the two lists to meeting at the floor. The
+> `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
+> replays every step on a store holding rows and compares the schema and
+> every row of every table before and after. A new kind of DDL (an
+> index, say) is a new `Replayed` variant, idempotent by construction.
+>
+> Data a new column needs is written by application code, and code that
+> runs at every start must be idempotent by nature, as the AD CS issuer
+> backfill for `issuer_cert_pem` is. A data step that must run exactly
+> once (a rewrite of stored values like migrations 68 and 70, a
+> subscription to a new alert type like 74 and 80, a table rebuilt like
+> 55) has no migration number to hang on above the floor, because those
+> numbers are not identities there. It gets a table of its own that
+> records each step done under a stable name, a text key chosen once and
+> never reused, and runs when its name is absent, so renumbering at
+> merge-back cannot make it run twice or never. No such step exists
+> yet; the first one to need it adds that table, beside `REPLAYED`.
+>
+> `schema_version` still reports the highest version recorded. Both
+> sides of the cluster handshake offer `handshake_schema_version`
+> instead, the recorded version capped at the last one their build
+> lists, so the gate compares two builds: a follower rolled back onto a
+> database a newer build migrated is refused under a control plane whose
+> build is ahead of it, and a control plane rolled back the same way
+> still admits the followers on its own build (see `docs/cluster.md`,
+> running a mixed-version fleet).
 >
 > ## The rest of the current sources
 >

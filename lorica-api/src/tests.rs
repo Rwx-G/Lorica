@@ -766,6 +766,111 @@ pub(crate) async fn create_user_and_login(
     )
 }
 
+/// A self-signed root named `name`: its PEM and its signer.
+pub(crate) fn test_root(name: &str) -> (String, rcgen::Issuer<'static, rcgen::KeyPair>) {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("test setup: params");
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+    let pem = params.self_signed(&key).expect("test setup: root").pem();
+    (pem, rcgen::Issuer::new(params, key))
+}
+
+/// A leaf for `web.example.com` and `key`, signed by `issuer`.
+pub(crate) fn test_leaf(
+    issuer: &rcgen::Issuer<'_, rcgen::KeyPair>,
+    key: &rcgen::KeyPair,
+) -> String {
+    rcgen::CertificateParams::new(vec!["web.example.com".to_string()])
+        .expect("test setup: params")
+        .signed_by(key, issuer)
+        .expect("test setup: leaf")
+        .pem()
+}
+
+/// `PUT /certificates/{id}` keeps the stored issuer certificate when the
+/// new PEM's leaf was issued by it, and drops it otherwise, so a manual
+/// certificate that used to be AD CS never staples with the previous
+/// leaf's issuer.
+#[tokio::test]
+async fn a_replaced_pem_keeps_the_issuer_only_while_it_issued_the_leaf() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let (root_pem, root) = test_root("Example Root CA");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
+    let id = {
+        let store = state.store.lock().await;
+        let now = chrono::Utc::now();
+        let cert = lorica_config::models::Certificate {
+            id: "c-1".to_string(),
+            domain: "web.example.com".to_string(),
+            san_domains: vec!["web.example.com".to_string()],
+            fingerprint: "fp".to_string(),
+            cert_pem: test_leaf(&root, &key),
+            key_pem: key.serialize_pem(),
+            issuer: "Example Root CA".to_string(),
+            not_before: now,
+            not_after: now,
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: now,
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: None,
+            issuer_cert_pem: Some(root_pem.clone()),
+        };
+        store.create_certificate(&cert).expect("test setup: row");
+        cert.id
+    };
+    let stored_issuer = |state: &AppState| {
+        let store = Arc::clone(&state.store);
+        async move {
+            store
+                .lock()
+                .await
+                .get_certificate("c-1")
+                .expect("read")
+                .expect("row")
+                .issuer_cert_pem
+        }
+    };
+    let put = |cert_pem: String| {
+        send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "PUT",
+            "/api/v1/certificates/c-1",
+            &cookie,
+            Some(serde_json::json!({ "cert_pem": cert_pem })),
+        )
+    };
+
+    assert_eq!(put(test_leaf(&root, &key)).await.status(), StatusCode::OK);
+    assert_eq!(
+        stored_issuer(&state).await.as_deref(),
+        Some(root_pem.as_str()),
+        "a leaf the same root issued keeps it"
+    );
+
+    let self_signed = rcgen::CertificateParams::new(vec!["web.example.com".to_string()])
+        .expect("test setup: params")
+        .self_signed(&key)
+        .expect("test setup: self-signed")
+        .pem();
+    assert_eq!(put(self_signed).await.status(), StatusCode::OK);
+    assert_eq!(stored_issuer(&state).await, None, "{id}: another issuer");
+}
+
 pub(crate) async fn send(
     state: &AppState,
     session_store: &SessionStore,
@@ -12176,4 +12281,80 @@ async fn test_route_spoofed_ai_fallback_round_trips_and_inherits_again() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(route["ai_bot_spoofed_fallback"].is_null(), "{route}");
+}
+
+/// `ConfigStore::handshake_schema_version()` in the wire's type.
+fn offered_schema_version(store: &lorica_config::ConfigStore) -> u32 {
+    u32::try_from(store.handshake_schema_version().expect("schema version"))
+        .expect("schema version fits the wire")
+}
+
+fn hello_offering(schema_version: u32) -> lorica_cluster::Hello {
+    lorica_cluster::Hello {
+        protocol_min: lorica_cluster::PROTOCOL_VERSION,
+        protocol_max: lorica_cluster::PROTOCOL_VERSION,
+        schema_version,
+        ..Default::default()
+    }
+}
+
+/// The handshake gate fed with `handshake_schema_version()` on both
+/// sides: a control plane whose database records a version a later
+/// build added (a rollback, or an upgrade that ran its migrations and
+/// failed) admits a follower on its own build, and refuses a follower
+/// whose database an older build left, one version short of this
+/// build's head. That every call site offers this value is held by
+/// `every_cluster_call_site_offers_the_capped_schema_version` in the
+/// `lorica` crate.
+#[test]
+fn the_handshake_schema_gate_compares_what_each_build_understands() {
+    let head = lorica_config::ConfigStore::open_in_memory()
+        .expect("test setup")
+        .schema_version()
+        .expect("schema version");
+    let dir = tempfile::tempdir().expect("test tempdir");
+
+    let control_plane_db = dir.path().join("control-plane.db");
+    let control_plane =
+        lorica_config::ConfigStore::open(&control_plane_db, None).expect("test setup");
+    rusqlite::Connection::open(&control_plane_db)
+        .expect("test setup")
+        .execute(
+            "INSERT INTO schema_migrations (version) VALUES (?1)",
+            [head + 1],
+        )
+        .expect("a later build records its migration");
+    assert_eq!(
+        control_plane.schema_version().expect("schema version"),
+        head + 1
+    );
+    let gate = lorica_cluster::HandshakeConfig::new(offered_schema_version(&control_plane));
+    let nothing_applied = lorica_cluster::ConfigVersion::default();
+
+    let same_build = lorica_config::ConfigStore::open_in_memory().expect("test setup");
+    assert!(lorica_cluster::evaluate_hello(
+        &gate,
+        0,
+        &nothing_applied,
+        &hello_offering(offered_schema_version(&same_build)),
+    )
+    .is_ok());
+
+    // A build one migration behind records, and so offers, at most the
+    // version before this build's head.
+    let behind_db = dir.path().join("behind.db");
+    let behind = lorica_config::ConfigStore::open(&behind_db, None).expect("test setup");
+    rusqlite::Connection::open(&behind_db)
+        .expect("test setup")
+        .execute("DELETE FROM schema_migrations WHERE version = ?1", [head])
+        .expect("an older build never recorded the head");
+    assert_eq!(
+        lorica_cluster::evaluate_hello(
+            &gate,
+            0,
+            &nothing_applied,
+            &hello_offering(offered_schema_version(&behind)),
+        ),
+        Err(lorica_cluster::ClusterStatus::SchemaTooOld)
+    );
 }

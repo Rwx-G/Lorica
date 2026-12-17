@@ -51,8 +51,14 @@ pub struct HandshakeConfig {
     pub protocol_min: u32,
     /// Highest protocol version this node speaks.
     pub protocol_max: u32,
-    /// This node's database schema version
-    /// (`ConfigStore::schema_version()` at boot).
+    /// This node's schema version, read at boot. Both sides offer what
+    /// their build understands (`ConfigStore::handshake_schema_version()`,
+    /// the recorded version capped at the last one the build lists), so
+    /// the gate compares two builds: a follower rolled back onto a
+    /// database a newer build migrated is refused with
+    /// [`ClusterStatus::SchemaTooOld`] under a control plane whose build
+    /// is ahead of it, and a control plane rolled back the same way still
+    /// admits the followers on its own build.
     pub schema_version: u32,
     /// This build's version string, sent in the Hello for display
     /// (Story 9.3 AC #9). Default empty.

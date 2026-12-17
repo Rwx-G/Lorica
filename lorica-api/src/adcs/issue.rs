@@ -70,8 +70,10 @@ use lorica_config::models::{
     Certificate,
 };
 use lorica_config::ConfigStore;
+use lorica_tls::x509::first_certificate_in_pem;
 use serde::{Deserialize, Serialize};
 
+use super::backfill::{fill_issuers_after_issuance, or_logged};
 use super::error::{
     IssuanceStep, BUSY, BUSY_MESSAGE, DENIED, FAILED, SAN_REFUSED, STILL_RUNNING,
     STILL_RUNNING_MESSAGE, TEMPLATE_REFUSED,
@@ -82,7 +84,8 @@ use super::{
     subject_fields, validate_subject, AdcsOperation, AdcsUnavailable, LazySession, NotRun,
 };
 use crate::audit::{AuditContext, ClientConnectInfo};
-use crate::certificates::{cert_to_response, parse_cert_pem};
+use crate::cert_metadata::parse_cert_pem;
+use crate::certificates::cert_to_response;
 use crate::db::db_blocking;
 use crate::error::{json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
@@ -1101,12 +1104,14 @@ async fn record_outcome(
         Ok(EnrollOutcome::Issued {
             leaf_der,
             chain_der,
+            root_der,
             request_id,
             ..
         }) => {
             let issued: Issued = Issued {
                 leaf_der,
                 chain_der,
+                root_der,
                 request_id,
                 private_key_pem: csr.private_key_pem,
             };
@@ -1119,6 +1124,7 @@ async fn record_outcome(
 struct Issued {
     leaf_der: Vec<u8>,
     chain_der: Vec<Vec<u8>>,
+    root_der: Option<Vec<u8>>,
     request_id: Option<String>,
     private_key_pem: String,
 }
@@ -1178,7 +1184,18 @@ async fn store_issued(
         )
         .await);
     }
-    let issuing_ca_pem: Option<String> = verified_issuing_ca(&issued.leaf_der, &issued.chain_der);
+    let issuing_ca_pem: Option<String> = verified_issuing_ca(
+        &issued.leaf_der,
+        &issued.chain_der,
+        issued.root_der.as_deref(),
+    );
+    // A root that signs leaves directly answers no chain, and the served
+    // bundle is the leaf alone: OCSP stapling needs that root beside it.
+    let issuer_cert_pem: Option<String> = if issued.chain_der.is_empty() {
+        issuing_ca_pem.clone()
+    } else {
+        None
+    };
     let parsed = parse_cert_pem(&cert_pem);
     let now = Utc::now();
     let cert: Certificate = Certificate {
@@ -1204,6 +1221,7 @@ async fn store_issued(
         adcs_template_oid: facts.template_oid,
         adcs_request_id: issued.request_id.clone(),
         acme_contact_email: None,
+        issuer_cert_pem,
     };
 
     let authority_id: String = authority.id.clone();
@@ -1278,16 +1296,6 @@ async fn store_issued(
     Ok(IssueOutcome::Issued(Box::new(stored.cert)))
 }
 
-/// The DER of the first certificate in the PEM `text`, the one adoption
-/// verifies against.
-fn first_certificate_der(text: &str) -> Option<Vec<u8>> {
-    pem::parse_many(text)
-        .ok()?
-        .into_iter()
-        .find(|block: &pem::Pem| block.tag() == "CERTIFICATE")
-        .map(|block: pem::Pem| block.contents().to_vec())
-}
-
 /// How [`write_issued`] treats the row.
 struct WriteMode {
     /// Replace the row with the certificate's id in place, keeping its
@@ -1301,7 +1309,12 @@ struct WriteMode {
 /// The store side of an issued certificate, inside one transaction:
 /// the row, created or replaced in place, and the issuing CA
 /// certificate on the authority when it has none yet and the leaf
-/// verifies under it (D12).
+/// verifies under it (D12). Then the issuer certificates this issuance
+/// can change are brought in line ([`fill_issuers_after_issuance`]): a
+/// CA certificate learned here is the issuer of the earlier certificates
+/// it signed whose bundle stops before it, and the stored one is the
+/// issuer of this leaf when it signed it, the bundle stops before it,
+/// and the answer gave none that verifies.
 ///
 /// A replacement is written only while the row is still managed by
 /// this authority: a reversion, or a PEM replaced through the generic
@@ -1335,31 +1348,43 @@ fn write_issued(
     }
 
     let mut learned_issuing_ca: bool = false;
-    if let (Some(pem), Some(mut authority)) = (issuing_ca_pem, store.get_adcs_authority()?) {
-        if authority.id == authority_id {
-            match authority.issuing_ca_pem.as_deref() {
-                None => {
-                    authority.issuing_ca_pem = Some(pem);
-                    store.upsert_adcs_authority(&authority)?;
-                    learned_issuing_ca = true;
-                }
-                // A renewed CA certificate, or a stored one pasted for
-                // another CA: adoption verifies against the stored one
-                // only, so it would stop recognising what this CA signs.
-                // Replacing it is a SuperAdmin's decision, not an
-                // issuance's.
-                Some(stored) if first_certificate_der(stored) != first_certificate_der(&pem) => {
-                    tracing::warn!(
+    let mut authority: Option<AdcsAuthority> = store
+        .get_adcs_authority()?
+        .filter(|authority: &AdcsAuthority| authority.id == authority_id);
+    if let (Some(pem), Some(authority)) = (issuing_ca_pem, authority.as_mut()) {
+        match authority.issuing_ca_pem.as_deref() {
+            None => {
+                authority.issuing_ca_pem = Some(pem);
+                store.upsert_adcs_authority(authority)?;
+                learned_issuing_ca = true;
+            }
+            // A renewed CA certificate, or a stored one pasted for
+            // another CA: adoption verifies against the stored one
+            // only, so it would stop recognising what this CA signs.
+            // Replacing it is a SuperAdmin's decision, not an
+            // issuance's.
+            Some(stored) if first_certificate_in_pem(stored) != first_certificate_in_pem(&pem) => {
+                tracing::warn!(
                     authority_id = %authority.id,
                     "AD CS issuance: the issued certificate verifies under an issuing CA \
                      certificate other than the authority's stored one; adoption keeps verifying \
                      against the stored one until a SuperAdmin replaces it"
-                    )
-                }
-                Some(_) => {}
+                )
             }
+            Some(_) => {}
         }
     }
+    // The certificate is issued at the authority whatever happens here:
+    // a failure to bring the rows in line must not roll its row back.
+    if let Some(authority) = &authority {
+        or_logged(
+            fill_issuers_after_issuance(store, authority, &cert, learned_issuing_ca),
+            "after an AD CS issuance",
+        );
+    }
+    let cert: Certificate = store
+        .get_certificate(&cert.id)?
+        .ok_or_else(|| ApiError::NotFound(format!("certificate {}", cert.id)))?;
     let export_snapshot = crate::cert_export::snapshot_export_inputs(store);
     Ok(Stored {
         cert,

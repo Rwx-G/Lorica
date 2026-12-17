@@ -2066,6 +2066,59 @@ mod tests {
             .all(|cert| cert.acme_contact_email.is_none()));
     }
 
+    /// The issuer certificate rides the blob, and a blob a 1.11.2
+    /// control plane sends, which has no such field, decodes to none:
+    /// what 1.11.2 stapled with.
+    #[test]
+    fn a_1_11_2_blob_without_the_issuer_certificate_decodes_to_none() {
+        let root_pem = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        let mut cfg = fleet_config();
+        cfg.certificates[0].issuer_cert_pem = Some(root_pem.to_string());
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        assert_eq!(
+            carried.certificates[0].issuer_cert_pem.as_deref(),
+            Some(root_pem)
+        );
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        for cert in root["certificates"]
+            .as_array_mut()
+            .expect("test setup: certificates is an array")
+        {
+            let object = cert
+                .as_object_mut()
+                .expect("test setup: a certificate is an object");
+            assert!(
+                object.remove("issuer_cert_pem").is_some(),
+                "the issuer is on the wire"
+            );
+        }
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.11.2-shaped blob still decodes");
+        assert!(decoded
+            .certificates
+            .iter()
+            .all(|cert| cert.issuer_cert_pem.is_none()));
+    }
+
+    /// A follower whose row lacks the issuer the control plane stored, or
+    /// holds another one, has drifted.
+    #[test]
+    fn a_changed_issuer_certificate_moves_the_fleet_hash() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store opens");
+        populate(&store, false);
+        let baseline = canonical_hash(&store).expect("hash");
+        let mut certs = store.list_certificates().expect("certs");
+        certs.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut filled = certs[0].clone();
+        filled.issuer_cert_pem =
+            Some("-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n".into());
+        store.update_certificate(&filled).expect("issuer stored");
+        assert_ne!(baseline, canonical_hash(&store).expect("hash"));
+    }
+
     /// The source and its interval ride the blob, and a blob a 1.11.1
     /// control plane sends, which has neither, decodes to the built-in
     /// feed every six hours, what 1.11.1 fetched.
@@ -2638,8 +2691,23 @@ mod tests {
     /// control plane's blob to those defaults; a 1.11.1 follower is behind
     /// on schema and refused at the handshake before it meets the fields.
     /// Pinned by `a_1_11_1_blob_without_the_blocklist_source_decodes_to_the_built_in_feed`.
+    ///
+    /// 1.11.3 moved it, on the same argument: `Certificate` gained
+    /// `issuer_cert_pem`, an `Option` with a serde default. A 1.11.3
+    /// follower decodes its 1.11.2 control plane's blob to no issuer
+    /// certificate, which is what 1.11.2 stapled with. A 1.11.2 follower
+    /// whose database 1.11.3 never opened is behind on schema (migration
+    /// 85) and refused at the handshake before it meets the field. One
+    /// rolled back from 1.11.3 is not: 1.11.2 reports the version its
+    /// database records, 85, so it is admitted, refuses every blob on the
+    /// field it does not know, and each refusal aborts the round for the
+    /// whole fleet until it runs 1.11.3 again or leaves. From 1.11.3 a
+    /// follower reports the version its build understands
+    /// (`ConfigStore::handshake_schema_version`), so a later rollback is
+    /// refused at the handshake and stalls that node alone. Pinned by
+    /// `a_1_11_2_blob_without_the_issuer_certificate_decodes_to_none`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "aeae24132575eabf283d15b2d0ec1ccc456ed88c7005ec4c8ec084cb83fc4425";
+        "008dfc940b041c3b63513f03f3f08c0dd43b7e087ba627fe58be226c6f0d2ecc";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3404,6 +3472,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         }
     }
 

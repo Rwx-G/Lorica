@@ -583,28 +583,23 @@ pub(crate) async fn handle_config_reload_commit(
             // separately.
             crate::reload::apply_per_process_reload_state(store).await;
             // Reply BEFORE the cert resolver reload. The supervisor
-            // coordinator's `CONFIG_RELOAD_COMMIT_TIMEOUT` is 500 ms,
-            // and `reload_cert_resolver` does OCSP fetches with a
-            // 10 s per-responder timeout (see `try_fetch_ocsp`). A
-            // slow OCSP responder would otherwise blow the deadline,
-            // trigger the legacy-broadcast fallback, and duplicate
-            // the reload work on a second command channel. Replying
-            // first keeps the two-phase semantics atomic at the
-            // ProxyConfig + connection-filter level (what the 500 ms
-            // deadline actually protects) while letting the TLS
-            // resolver update best-effort in the background of the
-            // same handler. Single-process mode already has this
-            // exact window (see `main.rs:3868-3878` : sequential
-            // `reload_proxy_config_with_mtls` then
-            // `reload_cert_resolver`) - worker mode now matches.
+            // coordinator's `CONFIG_RELOAD_COMMIT_TIMEOUT` is 500 ms and
+            // protects the ProxyConfig + connection-filter swap above.
+            // `reload_cert_resolver` reads and parses every served
+            // certificate and takes its turn with a staple refresh on
+            // the resolver's lock; none of that belongs inside the
+            // deadline, where a miss triggers the legacy-broadcast
+            // fallback and duplicates the reload on a second command
+            // channel. OCSP fetching is not part of it: the refresh
+            // loop does that on its own schedule. Single-process mode
+            // has the same order: `reload_proxy_config_with_mtls`, then
+            // `reload_cert_resolver`.
             let _ = inc.reply(lorica_command::Response::ok(0)).await;
             // Reload the TLS cert resolver so uploaded / ACME-issued
             // certificates become visible on the worker without a
             // restart. Previously only the supervisor's single-process
             // reload path called `reload_cert_resolver`, so in worker
             // mode the cert set was frozen at worker boot (v1.5.2 fix).
-            // Kept last because of the OCSP latency risk documented
-            // above.
             crate::reload::reload_cert_resolver(store, cert_resolver).await;
         }
         None => {

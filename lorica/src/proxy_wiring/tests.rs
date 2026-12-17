@@ -134,6 +134,7 @@ fn make_certificate(id: &str, domain: &str) -> Certificate {
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     }
 }
 

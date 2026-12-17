@@ -94,7 +94,7 @@ pub(crate) fn issued_certificate(
     acme_dns_provider_id: Option<String>,
     acme_auto_renew: bool,
 ) -> lorica_config::models::Certificate {
-    let parsed = crate::certificates::parse_cert_pem(&cert_pem);
+    let parsed = crate::cert_metadata::parse_cert_pem(&cert_pem);
     lorica_config::models::Certificate {
         id,
         domain: domains[0].clone(),
@@ -119,6 +119,7 @@ pub(crate) fn issued_certificate(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     }
 }
 

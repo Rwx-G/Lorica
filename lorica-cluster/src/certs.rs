@@ -754,8 +754,9 @@ mod tests {
     #[tokio::test]
     async fn a_break_glass_node_still_receives_key_material() {
         let registry = SessionRegistry::new();
-        // Unlike a replication round, which skips it: a private key
-        // overwrites no operator edit, and a suspended delivery could
+        // Unlike a replication round, which skips it: a key replaces only
+        // the certificate's chain and key (the follower keeps its other
+        // columns inside the window), and a suspended delivery could
         // expire a certificate mid-incident (D9).
         let broken_glass = spawn_follower(
             &registry,
