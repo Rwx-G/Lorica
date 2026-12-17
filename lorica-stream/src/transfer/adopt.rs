@@ -198,8 +198,7 @@ impl Adoption {
         let engine = self.engine.as_ref().ok_or(TransferRefusal::NoEngine)?;
         let (client, backend) = {
             let _runtime = self.runtime.enter();
-            let register =
-                |fd: OwnedFd| TcpStream::from_std(std::net::TcpStream::from(fd)).ok();
+            let register = |fd: OwnedFd| TcpStream::from_std(std::net::TcpStream::from(fd)).ok();
             (register(client), register(backend))
         };
         let (Some(client), Some(backend)) = (client, backend) else {

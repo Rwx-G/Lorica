@@ -895,7 +895,9 @@ impl<'a> Reader<'a> {
                 let port = self.u16()?;
                 let flowinfo = self.u32()?;
                 let scope_id = self.u32()?;
-                Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, flowinfo, scope_id)))
+                Ok(SocketAddr::V6(SocketAddrV6::new(
+                    ip, port, flowinfo, scope_id,
+                )))
             }
             _ => Err(FrameError::Invalid("address family")),
         }
@@ -1132,7 +1134,10 @@ mod tests {
             if cut >= FRAME_HEADER_LEN {
                 let body = (cut - FRAME_HEADER_LEN) as u32;
                 short[1..5].copy_from_slice(&body.to_be_bytes());
-                assert!(decode(&short, vec![fd(), fd()]).is_err(), "rewritten at {cut}");
+                assert!(
+                    decode(&short, vec![fd(), fd()]).is_err(),
+                    "rewritten at {cut}"
+                );
             }
         }
     }
@@ -1205,21 +1210,33 @@ mod tests {
         let mut s = state();
         s.forward.upload.phase = DirectionPhase::Writing(vec![7]);
         let bytes = Frame::TcpConnection(Box::new(s)).encode().unwrap();
-        // The first byte that differs from the same state with the upload
-        // direction `Closed` is that direction's phase.
+        // Past the header (whose body length differs), the first byte
+        // that differs from the same state with the upload direction
+        // `Closed` is that direction's phase.
         let mut closed = state();
         closed.forward.upload.phase = DirectionPhase::Closed;
         let reference = Frame::TcpConnection(Box::new(closed)).encode().unwrap();
-        let at = bytes
-            .iter()
-            .zip(&reference)
-            .position(|(a, b)| a != b)
-            .unwrap();
+        let at = FRAME_HEADER_LEN
+            + bytes[FRAME_HEADER_LEN..]
+                .iter()
+                .zip(&reference[FRAME_HEADER_LEN..])
+                .position(|(a, b)| a != b)
+                .unwrap();
         let mut reading = bytes.clone();
         reading[at] = 0;
         assert_eq!(
             decode(&reading, vec![fd(), fd()]).unwrap_err(),
             FrameError::Invalid("held bytes outside a write")
+        );
+        // The upload direction has no bucket: its held count follows the
+        // phase, the pending-FIN flag and the bucket's absent marker.
+        let count = at + 3;
+        assert_eq!(bytes[count..count + 4], 1u32.to_be_bytes());
+        let mut past = bytes;
+        past[count..count + 4].copy_from_slice(&(MAX_HELD_BYTES as u32 + 1).to_be_bytes());
+        assert_eq!(
+            decode(&past, vec![fd(), fd()]).unwrap_err(),
+            FrameError::Invalid("held bytes")
         );
     }
 }

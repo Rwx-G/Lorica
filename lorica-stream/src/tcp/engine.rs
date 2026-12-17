@@ -95,8 +95,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
-    Backend, Stream, StreamEndReason, StreamMatchRule, StreamProtocol, StreamRefusal,
-    StreamTlsMode,
+    Backend, Stream, StreamEndReason, StreamMatchRule, StreamProtocol, StreamRefusal, StreamTlsMode,
 };
 use lorica_config::route_selection::canonical_hostname;
 use lorica_core::protocols::proxy_protocol::{
@@ -138,8 +137,8 @@ use crate::tls::server::TerminateConfigs;
 use crate::tls::{client_auth, matcher, server, TlsContext, TlsParts};
 use crate::tracker::TrackedConnection;
 use crate::transfer::{
-    instant_at, AdoptedTcp, Decision, ForwardState, Frame, ParkedTcp, Release,
-    TcpConnectionState, TransferRefusal,
+    instant_at, AdoptedTcp, Decision, ForwardState, Frame, ParkedTcp, Release, TcpConnectionState,
+    TransferRefusal,
 };
 use crate::{canonical, sleep_until_opt};
 
@@ -819,9 +818,7 @@ impl Inner {
                     .find(|link| link.backend.id == id)
             })
             .ok_or(TransferRefusal::BackendGone)?;
-        let address = record
-            .backend_address
-            .ok_or(TransferRefusal::BackendGone)?;
+        let address = record.backend_address.ok_or(TransferRefusal::BackendGone)?;
         let admitted = self
             .admission
             .admit_transferred(&caps, &snapshot, record.client.ip())
@@ -1503,7 +1500,10 @@ impl Inner {
         C: AsyncRead + AsyncWrite + Unpin,
     {
         match self.connect_backend(conn, snapshot, stats, route).await {
-            Ok(linked) => self.forward_linked(client, linked, conn, snapshot, stats).await,
+            Ok(linked) => {
+                self.forward_linked(client, linked, conn, snapshot, stats)
+                    .await
+            }
             Err(reason) => reason,
         }
     }

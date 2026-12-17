@@ -220,7 +220,8 @@ impl ParkedTcp {
     }
 
     fn resume(&mut self) {
-        if let (Some(decision), Some((client, backend))) = (self.decision.take(), self.sockets.take())
+        if let (Some(decision), Some((client, backend))) =
+            (self.decision.take(), self.sockets.take())
         {
             // A task gone hands the sockets back in the error, and they
             // close with it.
@@ -281,19 +282,16 @@ impl ParkedBatch {
 
     /// The parked connections not resumed yet, in index order.
     pub fn items(&self) -> impl Iterator<Item = ParkedItem<'_>> {
-        self.items
-            .iter()
-            .zip(0u32..)
-            .filter_map(|(item, index)| {
-                let item = item.as_ref()?;
-                let (client, backend) = item.sockets.as_ref()?;
-                Some(ParkedItem {
-                    index,
-                    stream_id: &item.stream_id,
-                    frame: &item.frame,
-                    fds: [client.as_fd(), backend.as_fd()],
-                })
+        self.items.iter().zip(0u32..).filter_map(|(item, index)| {
+            let item = item.as_ref()?;
+            let (client, backend) = item.sockets.as_ref()?;
+            Some(ParkedItem {
+                index,
+                stream_id: &item.stream_id,
+                frame: &item.frame,
+                fds: [client.as_fd(), backend.as_fd()],
             })
+        })
     }
 
     /// The `END` frame of this batch.
@@ -423,7 +421,10 @@ mod tests {
         assert!(arm.claim());
         assert!(signal.deadline_passed(), "the item is on its way");
         arm.resumed();
-        assert!(signal.request().is_none(), "a resumed loop never parks again");
+        assert!(
+            signal.request().is_none(),
+            "a resumed loop never parks again"
+        );
     }
 
     #[test]
@@ -458,7 +459,13 @@ mod tests {
     async fn a_parked_item_dropped_undecided_resumes_its_connection() {
         let (client, backend) = socket_pair();
         let (decided, decision) = oneshot::channel();
-        drop(ParkedTcp::new("s".into(), Vec::new(), client, backend, decided));
+        drop(ParkedTcp::new(
+            "s".into(),
+            Vec::new(),
+            client,
+            backend,
+            decided,
+        ));
         assert!(matches!(decision.await, Ok(Decision::Resume { .. })));
     }
 

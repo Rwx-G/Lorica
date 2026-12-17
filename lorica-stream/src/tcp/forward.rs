@@ -62,8 +62,7 @@ use crate::counters::{LinkStats, ProxyHeaderOutcome, StreamStats};
 use crate::tracker::TrackedConnection;
 use crate::transfer::frame::MAX_HELD_BYTES;
 use crate::transfer::{
-    instant_at, monotonic_ns, BucketState, DirectionPhase, DirectionSnapshot, ForwardState,
-    ParkArm,
+    instant_at, monotonic_ns, BucketState, DirectionPhase, DirectionSnapshot, ForwardState, ParkArm,
 };
 
 /// Where one direction stands.
@@ -250,7 +249,11 @@ impl Direction {
         buf[..held.len()].copy_from_slice(held);
         let mut direction = Direction::new(reads_from, None, buf);
         direction.bucket = snapshot.bucket.map(|bucket| {
-            TokenBucket::restored(bucket.rate, bucket.tokens, instant_at(bucket.refilled_at_ns))
+            TokenBucket::restored(
+                bucket.rate,
+                bucket.tokens,
+                instant_at(bucket.refilled_at_ns),
+            )
         });
         direction.fin_after_write = snapshot.fin_after_write;
         match snapshot.phase {
