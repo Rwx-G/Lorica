@@ -2321,17 +2321,21 @@ pub fn inc_cert_resolver_reload(result: &str) {
 }
 
 /// Counter: OCSP staple background-refresh fetches by outcome. `result`
-/// is `"ok"` (staple fetched and swapped in) or `"fail"` (a responder
-/// fetch failed for a still-registered cert). Per-worker aggregated.
+/// is `"ok"` (a staple saying the certificate is good, swapped in),
+/// `"revoked"` (a staple saying it is revoked, swapped in too: the client
+/// refuses the certificate) or `"fail"` (no staple: the fetch failed, or
+/// its response was refused). A certificate naming no OCSP responder
+/// has nothing to fetch and is not counted. Per-worker aggregated.
 static OCSP_REFRESH_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     lorica_metrics::register_int_counter_vec(
         "ocsp_refresh_total",
-        "OCSP staple background-refresh fetches by outcome (result=ok|fail)",
+        "OCSP staple background-refresh fetches by outcome (result=ok|revoked|fail)",
         &["result"],
     )
 });
 
-/// Bump the OCSP-refresh counter by `count` for `result` (`"ok"`|`"fail"`).
+/// Bump the OCSP-refresh counter by `count` for `result` (`"ok"`,
+/// `"revoked"` or `"fail"`).
 pub fn inc_ocsp_refresh_by(result: &str, count: u64) {
     if count == 0 {
         return;
@@ -2381,6 +2385,12 @@ pub fn set_cert_resolver_pending_ocsp_seconds(domain: &str, seconds: f64) {
     CERT_RESOLVER_PENDING_OCSP_SECONDS
         .with_label_values(&[domain])
         .set(seconds);
+}
+
+/// Drop the pending-OCSP-seconds series of `domain`, which no served
+/// certificate names any more.
+pub fn remove_cert_resolver_pending_ocsp_seconds(domain: &str) {
+    let _ = CERT_RESOLVER_PENDING_OCSP_SECONDS.remove_label_values(&[domain]);
 }
 
 /// Counter: two-phase config reload rounds where the Commit phase
@@ -3920,6 +3930,22 @@ mod tests {
         for (_, _, v) in &snap {
             assert!(*v > 0, "snapshot must not emit zero entries");
         }
+    }
+
+    #[test]
+    fn a_removed_pending_ocsp_series_leaves_the_scrape() {
+        let scrape = || -> String {
+            let mut buf = Vec::new();
+            TextEncoder::new()
+                .encode(&REGISTRY.gather(), &mut buf)
+                .expect("test setup: encode metrics");
+            String::from_utf8(buf).expect("test setup: metrics output is UTF-8")
+        };
+        set_cert_resolver_pending_ocsp_seconds("pruned.example.com", 5.0);
+        assert!(scrape().contains("domain=\"pruned.example.com\""));
+        remove_cert_resolver_pending_ocsp_seconds("pruned.example.com");
+        assert!(!scrape().contains("domain=\"pruned.example.com\""));
+        remove_cert_resolver_pending_ocsp_seconds("never-set.example.com");
     }
 
     #[test]

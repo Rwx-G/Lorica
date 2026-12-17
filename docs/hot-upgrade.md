@@ -422,17 +422,64 @@ networks have not changed meanwhile: an old list, whose age the status
 shows, for the few seconds a fetch takes. Deleting the file before
 upgrading again starts with none.
 
-**From 1.12.0 back to 1.11.x.** Story 12.13 adds two migrations: 85, a
+**From 1.11.3 back to 1.11.2.** 1.11.3 adds one migration, 85: a
+nullable `issuer_cert_pem` column on `certificates`, the certificate
+that issued a leaf its served bundle stops before (an AD CS root that
+signs leaves directly), kept for OCSP stapling and never served.
+A standalone node or a control plane on 1.11.2 opens a database at
+schema 85 and runs as before, for the reason 1.11.1 opens one at
+schema 84; a follower does not, see below. Every statement 1.11.2 runs on
+`certificates` names its columns, so it neither reads nor writes this
+one: a certificate it renews, or whose PEM is replaced under it, keeps
+the issuer stored for the previous leaf. Back on 1.11.3, the start of
+a node that is not a follower drops every stored issuer that did not
+issue its certificate's leaf, checked by signature, and fills in again
+the AD CS certificates the authority's issuing CA signed. A 1.11.3
+export that carries an issuer certificate is refused by 1.11.2, which
+does not know the field.
+
+A fleet whose control plane is rolled back to 1.11.2 while its
+followers stay on 1.11.3 runs, as any fleet with followers ahead does,
+but the configurations it sends have no issuer field, which a 1.11.3
+follower reads as no issuer certificate: each certificate row it
+writes from them loses the one it stored. A follower then staples OCSP
+for an AD CS certificate its root signs directly only when the
+certificate names an `http` or `https` caIssuers URL that serves the
+root. It gets the issuer back with the first configuration a 1.11.3
+control plane sends it.
+
+**Do not roll back one follower to 1.11.2 while its control plane stays
+on 1.11.3: it stalls configuration replication for the whole fleet.**
+1.11.2 reports the schema version its database records, 85, so the
+control plane admits it at the handshake. Its decoder then refuses
+every configuration on the `issuer_cert_pem` field it does not know,
+and one node refusing a configuration aborts that round for every node
+([Cluster](cluster.md), "The two phases, and what the guarantee
+actually is"). From then on no configuration
+change reaches any node until that follower runs 1.11.3 again or
+leaves the fleet; traffic keeps flowing everywhere on what each node
+last applied. Roll the control plane back first, or take the follower
+out of the fleet before rolling it back. From 1.11.3 on, a follower
+reports the schema version its build understands, so rolling a later
+release back on one follower below its control plane gets that
+follower refused at the handshake, and stalls it alone. A 1.11.3 or
+later control plane reports what its build understands too, so rolling
+a later release back on the whole fleet, the control plane first, ends
+with every node admitted again once each runs the same build.
+
+**From 1.12.0 back to 1.11.x.** Story 12.13 adds two migrations: 86, a
 nullable `load_balancing_ext` column on `routes` and on `streams`, and
-86, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. Story 12.14
-adds 87: `backends.health_check_port` and
+87, `streams.transparent`, `INTEGER NOT NULL DEFAULT 0`. Story 12.14
+adds 88: `backends.health_check_port` and
 `backends.health_check_enabled_ext`, both nullable. Story 12.15 adds
-88: five nullable columns on `streams`, `tls_mode_ext`,
+89: five nullable columns on `streams`, `tls_mode_ext`,
 `match_rules_ext`, `no_sni_acknowledged_ext`,
 `clienthello_timeout_ms_ext` and `silent_client_acknowledged_ext`.
-1.11.2 opens a database carrying them and runs as before: its runner
-applies nothing above its own last migration (84), and all four are
-additive, which `migrations_after_1_11_2_are_additive` holds every later
+1.11.3 and 1.11.2 open a database carrying them and run as before:
+1.11.2's runner applies nothing above its own last migration (84), and
+1.11.3's runs its own migrations above 81 again, which find what they
+add already there. All four are additive, which
+`migrations_after_1_11_2_and_1_11_3_are_additive` holds every later
 migration to. Every statement 1.11.x runs on `routes`, `streams` and
 `backends` names its columns, so it never reads or writes any new one.
 
@@ -520,7 +567,7 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   stores, in the columns 1.11.x reads, the values of a stream that reads
   nothing (`tls_mode` `none`, no rule, no acknowledgement, no read
   deadline), and its mode, rules, acknowledgements and deadline in the
-  columns of migration 88; a `passthrough`, `terminate` or `none` stream
+  columns of migration 89; a `passthrough`, `terminate` or `none` stream
   is stored exactly as 1.11.2 stores it (`tls_to_columns` in
   `lorica-config/src/store/streams.rs`). Its links still name its rules,
   so under 1.11.x the stream lists, binds and forwards nothing: a plain
@@ -543,7 +590,7 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   update sends its links per rule again, and which a 1.12.0 follower
   refuses in a replicated configuration.
 - **Back on 1.12.0, a mode set under 1.11.x wins.** 1.12.0 reads the
-  migration-88 columns only while `tls_mode` still holds `none`, so a
+  migration-89 columns only while `tls_mode` still holds `none`, so a
   `detect` stream switched to `passthrough` or `terminate` under 1.11.x
   stays what it was switched to. One edit cannot be told apart: a switch
   to another mode and back to `none` leaves the row as 1.11.x found it,

@@ -28,7 +28,7 @@ use super::{
     ENROLLMENT_NS, PKCS7_VALUE_TYPE, SOAP_ENVELOPE_NS, WSSE_NS, WS_TRUST_NS, X509V3_VALUE_TYPE,
     XSI_NS,
 };
-use crate::chain::chain_from_cmc;
+use crate::chain::{chain_from_cmc, CmcChain};
 use crate::AdcsError;
 
 /// `CERTSRV_E_TEMPLATE_DENIED`: no Enroll permission on the template
@@ -68,8 +68,13 @@ pub enum EnrollmentResponse {
         /// The issued certificate, DER.
         leaf_der: Vec<u8>,
         /// The issuing chain in path order from the leaf's issuer
-        /// upwards, DER, without the self-signed root.
+        /// upwards, DER, without the self-issued root.
         chain_der: Vec<Vec<u8>>,
+        /// The self-issued root the chain ends on, DER, when the
+        /// authority sent it. Not to be served; when `chain_der` is
+        /// empty it is the leaf's issuer, a root signing leaves
+        /// directly.
+        root_der: Option<Vec<u8>>,
         /// The authority's request identifier, when given.
         request_id: Option<String>,
         /// The authority's disposition text, when given.
@@ -187,10 +192,14 @@ fn parse_collection(collection: &Element) -> Result<EnrollmentResponse, AdcsErro
             )
         })?;
     let cmc_der: Vec<u8> = decode_base64(&cmc_token.text, "the CMC response")?;
-    let chain_der: Vec<Vec<u8>> = chain_from_cmc(&leaf_der, &cmc_der)?;
+    let CmcChain {
+        chain: chain_der,
+        root: root_der,
+    } = chain_from_cmc(&leaf_der, &cmc_der)?;
     Ok(EnrollmentResponse::Issued {
         leaf_der,
         chain_der,
+        root_der,
         request_id,
         disposition_message,
     })
@@ -469,11 +478,13 @@ mod tests {
             EnrollmentResponse::Issued {
                 leaf_der,
                 chain_der,
+                root_der,
                 request_id,
                 disposition_message,
             } => {
                 assert_eq!(leaf_der, pki.leaf);
                 assert_eq!(chain_der, vec![pki.intermediate.clone()]);
+                assert_eq!(root_der, Some(pki.root.clone()));
                 assert_eq!(request_id.as_deref(), Some("61"));
                 assert_eq!(disposition_message.as_deref(), Some("Issued"));
             }

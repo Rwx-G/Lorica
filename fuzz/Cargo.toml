@@ -30,8 +30,8 @@ path = "fuzz_targets/fuzz_api_input.rs"
 doc = false
 
 [[bin]]
-name = "fuzz_ocsp_response"
-path = "fuzz_targets/fuzz_ocsp_response.rs"
+name = "fuzz_ocsp_verify"
+path = "fuzz_targets/fuzz_ocsp_verify.rs"
 doc = false
 
 [[bin]]

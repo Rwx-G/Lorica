@@ -636,6 +636,7 @@ fn adcs_row(
         adcs_template_oid: oid.map(str::to_string),
         adcs_request_id: request_id.map(str::to_string),
         acme_contact_email: None,
+        issuer_cert_pem: None,
     }
 }
 
@@ -774,6 +775,40 @@ async fn adoption_sets_the_references_and_issues_nothing() {
             format!("adcs.certificate.adopt:{first}"),
             format!("adcs.certificate.adopt:{second}"),
         ]
+    );
+}
+
+/// A certificate uploaded without its issuer, whose leaf the
+/// authority's issuing CA signed directly, a root, is stored with that
+/// root as its issuer once adopted, so every node holding it can staple.
+#[tokio::test]
+async fn adopting_a_leaf_its_root_signed_directly_stores_the_root_as_its_issuer() {
+    let stub = StubAuthority::new(issue_v2());
+    let root_ca = root("Example Root CA");
+    let f = with_authority(&stub, &root_ca.pem).await;
+    let id = upload(
+        &f,
+        "web01.corp.example.org",
+        leaf(
+            &root_ca.issuer,
+            &["web01.corp.example.org"],
+            TemplateExtension::V1Utf8,
+        ),
+        "",
+    )
+    .await;
+    assert_eq!(stored(&f, &id).await.issuer_cert_pem, None, "test setup");
+    let operator = f.user("operator-adopt", Role::Operator).await;
+
+    let (status, json) = post(&f, &adopt_path(&id), &operator, None).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let issuer = stored(&f, &id)
+        .await
+        .issuer_cert_pem
+        .expect("the root is stored as the issuer");
+    assert_eq!(
+        lorica_tls::x509::certificates_in_pem(issuer.as_bytes()).expect("PEM"),
+        lorica_tls::x509::certificates_in_pem(root_ca.pem.as_bytes()).expect("PEM"),
     );
 }
 

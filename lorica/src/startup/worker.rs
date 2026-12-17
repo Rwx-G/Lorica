@@ -1111,7 +1111,7 @@ fn worker_load_certs_into_resolver(
     cert_resolver: &Arc<lorica_tls::cert_resolver::CertResolver>,
     id: u32,
 ) {
-    let certs = store.list_certificates().unwrap_or_default();
+    let certs = lorica::reload::served_certificates(store).unwrap_or_default();
     if certs.is_empty() {
         return;
     }

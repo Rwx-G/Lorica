@@ -21,14 +21,15 @@
 //! issuing CA certificate signed, and whose names a renewal could
 //! request: every one of them under an allowed suffix, none a wildcard
 //! (the rule issuance applies, [`check_sans`]). "Signed" is
-//! [`lorica_adcs::issued_by`], the rule the client applies to an issued
-//! chain: the leaf's signature verifies against the issuing CA
+//! [`lorica_tls::x509::issued_by`], the rule the client applies to an
+//! issued chain: the leaf's signature verifies against the issuing CA
 //! certificate's public key, the leaf's issuer name is that
 //! certificate's subject, and, when the leaf carries an authority key
 //! identifier and the CA a subject key identifier, the two are equal. The issuer name alone
 //! proves nothing (anyone can mint a CA with the same name), and a root
-//! would match every issuing CA under it, so only the first certificate
-//! of the authority's `issuing_ca_pem` is ever used.
+//! above the issuing CA would match every issuing CA under it, so only
+//! the first certificate of the authority's `issuing_ca_pem` is ever
+//! used. A root that signs leaves directly is that first certificate.
 //!
 //! Detection is a pure read: nothing about a candidate is stored, so
 //! there is nothing to keep in sync when the certificates or the issuing
@@ -64,6 +65,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use x509_parser::certificate::X509Certificate;
 
+use super::backfill::{fill_issuer, issuing_ca_der};
 use super::error::{NOT_CANDIDATE, NO_ISSUING_CA};
 use super::issue::{check_sans, normalize_sans, IssueError};
 use super::leaf::template_oid_of;
@@ -183,22 +185,6 @@ impl NotCandidate {
     }
 }
 
-/// The DER of the first certificate in `issuing_ca_pem`, or `None` when
-/// there is none to verify against.
-fn issuing_ca_der(authority: &AdcsAuthority) -> Result<Option<Vec<u8>>, ApiError> {
-    let Some(text) = authority.issuing_ca_pem.as_deref() else {
-        return Ok(None);
-    };
-    // Validated when it was written or learned, so a refusal here means
-    // the row was changed behind the API's back.
-    let blocks: Vec<pem::Pem> = pem::parse_many(text)
-        .map_err(|err| ApiError::Internal(format!("stored AD CS issuing CA certificate: {err}")))?;
-    Ok(blocks
-        .iter()
-        .find(|block| block.tag() == "CERTIFICATE")
-        .map(|block| block.contents().to_vec()))
-}
-
 fn parse_issuing_ca(der: &[u8]) -> Result<X509Certificate<'_>, ApiError> {
     x509_parser::parse_x509_certificate(der)
         .map(|(_, ca)| ca)
@@ -237,7 +223,7 @@ fn signature_verdict(
     let (_, leaf) = x509_parser::parse_x509_certificate(&leaf_der).map_err(|err| {
         NotCandidate::Unreadable(format!("the stored certificate does not parse: {err}"))
     })?;
-    if !lorica_adcs::issued_by(&leaf, ca) {
+    if !lorica_tls::x509::issued_by(&leaf, ca) {
         return Err(NotCandidate::NotSignedByIssuingCa);
     }
     Ok(template_oid_of(&leaf))
@@ -477,6 +463,9 @@ fn write_adoption(
     // none (see `observed_template`).
     after.adcs_request_id = None;
     after.acme_auto_renew = auto_renew.unwrap_or(authority.auto_renew_default);
+    // An upload of the leaf alone, signed by a root that signs leaves
+    // directly, staples OCSP only with that root beside it.
+    fill_issuer(&mut after, &authority, &ca_der);
     store.update_certificate(&after)?;
     Ok(Written { before, after })
 }
@@ -492,6 +481,8 @@ fn write_reversion(store: &ConfigStore, id: &str) -> Result<Written, ApiError> {
         )));
     }
     let mut after: Certificate = before.clone();
+    // `issuer_cert_pem` stays: the leaf is the same, and so is what
+    // issued it. Replacing the PEM afterwards drops it.
     after.adcs_authority_id = None;
     store.update_certificate(&after)?;
     Ok(Written { before, after })

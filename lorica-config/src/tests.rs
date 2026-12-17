@@ -144,6 +144,7 @@ mod tests {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         }
     }
 
@@ -1732,6 +1733,46 @@ created_at = "2026-01-01T00:00:00Z"
         assert_ne!(older, toml_str, "test setup: the field was in the export");
         let data = parse_toml(&older).expect("an export without the field parses");
         assert_eq!(data.certificates[0].acme_contact_email, None);
+    }
+
+    /// A certificate's issuer certificate survives an export and an
+    /// import, and an export written before the field existed imports
+    /// with none.
+    #[test]
+    fn test_a_certificate_s_issuer_survives_export_and_import() {
+        let store1 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        let mut cert = make_certificate();
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        cert.issuer_cert_pem = Some(root.into());
+        store1
+            .create_certificate(&cert)
+            .expect("test setup: certificate");
+        let toml_str = export_to_toml(&store1)
+            .expect("test setup: toml export succeeds")
+            .replace("**REDACTED**", &cert.key_pem.replace('\n', "\\n"));
+
+        let data = parse_toml(&toml_str).expect("the export parses");
+        let store2 = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        import_to_store(&store2, &data).expect("test setup: import succeeds");
+        let imported = store2
+            .get_certificate(&cert.id)
+            .expect("reads")
+            .expect("imported");
+        assert_eq!(imported.issuer_cert_pem.as_deref(), Some(root));
+
+        // The PEM spans lines, so the field is removed from the parsed
+        // document rather than line by line.
+        let mut older: toml::Table = toml::from_str(&toml_str).expect("test setup: TOML");
+        let removed = older["certificates"]
+            .as_array_mut()
+            .expect("test setup: certificates is an array")
+            .iter_mut()
+            .filter_map(|cert| cert.as_table_mut()?.remove("issuer_cert_pem"))
+            .count();
+        assert_eq!(removed, 1, "test setup: the field was in the export");
+        let older = toml::to_string_pretty(&older).expect("test setup: re-encode");
+        let data = parse_toml(&older).expect("an export without the field parses");
+        assert_eq!(data.certificates[0].issuer_cert_pem, None);
     }
 
     /// A certificate domain the API refuses is refused in a file too,

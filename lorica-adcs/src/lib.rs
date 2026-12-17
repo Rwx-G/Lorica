@@ -26,9 +26,10 @@
 //! WS-Trust envelope, response and fault parsing, chain extraction, CSR
 //! construction and the `krb5.conf` renderer. Its one first-party
 //! dependency is `lorica-tls`, for the TLS policy every outbound HTTP
-//! client is built on; it knows nothing about the store, routes or the
-//! dashboard, and when to issue, renew and store is `lorica-api`'s
-//! business.
+//! client is built on and for the rule a chain is walked by, who issued
+//! a certificate (`lorica_tls::x509`, which every crate calls there); it
+//! knows nothing about the store, routes or the dashboard, and when to
+//! issue, renew and store is `lorica-api`'s business.
 //!
 //! The calls the rest of Lorica makes go through a [`CesSession`], which
 //! acquires one ticket and turns CSRs from [`build_csr`] into
@@ -59,7 +60,6 @@ mod test_support;
 mod tls;
 mod wstep;
 
-pub use chain::issued_by;
 pub use client::{enroll, test_connection, CesParams, CesSession, CesTimeouts, EnrollOutcome};
 pub use csr::{build_csr, GeneratedCsr, KeyType, SubjectFields};
 pub use error::{AdcsError, FailureScope, FailureStep};

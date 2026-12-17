@@ -137,7 +137,7 @@ fn json_object<T: serde::de::DeserializeOwned>(
 }
 
 /// The TLS columns of a stream (Story 12.4, D-k), in `STREAM_COLUMNS`
-/// order, and the detection columns of Story 12.15 (migration 88).
+/// order, and the detection columns of Story 12.15 (migration 89).
 struct TlsColumns {
     tls_mode: &'static str,
     match_rules: String,
@@ -148,7 +148,7 @@ struct TlsColumns {
     detect: DetectColumns,
 }
 
-/// The migration-88 columns of a stream, every one NULL unless the
+/// The migration-89 columns of a stream, every one NULL unless the
 /// stream is a detect one.
 #[derive(Debug, Default)]
 struct DetectColumns {
@@ -168,7 +168,7 @@ struct DetectColumns {
 /// stream. So a detect stream stores, in the columns 1.11.x reads, the
 /// values of a stream that reads nothing (`none`, no rule, no
 /// acknowledgement, no deadline), which 1.11.x also accepts on a write,
-/// and its detection state in the migration-88 columns. Its links still
+/// and its detection state in the migration-89 columns. Its links still
 /// name its rules, so on 1.11.x it binds, finds no link serving the rule
 /// it asks for, and ends each connection `no_healthy_backend`; a 1.11.x
 /// write touching it or its links is refused there as a rule link on a
@@ -220,7 +220,7 @@ struct ReadMode {
 /// The mode, rules, acknowledgements and read deadline a row stores,
 /// read back from the columns [`tls_to_columns`] writes.
 ///
-/// The migration-88 columns are honoured only while `tls_mode` still
+/// The migration-89 columns are honoured only while `tls_mode` still
 /// holds `none`, the value the writer pairs them with, and only when
 /// they name a mode stored there whose rules this binary decodes. A
 /// 1.11.x binary rolled back onto this database edits the 1.11 columns
@@ -1285,7 +1285,7 @@ mod tests {
         assert_eq!(store.list_stream_backends().expect("links"), links);
     }
 
-    /// The 1.11 TLS columns and the migration-88 columns of `id`, as
+    /// The 1.11 TLS columns and the migration-89 columns of `id`, as
     /// stored: `(tls_mode, match_rules, no_sni_acknowledged,
     /// clienthello_timeout_ms)` and `(tls_mode_ext, match_rules_ext,
     /// no_sni_acknowledged_ext, clienthello_timeout_ms_ext,
@@ -1330,7 +1330,7 @@ mod tests {
 
     /// Story 12.15: a detect stream stores, in the columns 1.11.x reads,
     /// a stream that reads nothing, and its detection state in the
-    /// migration-88 columns, on a create and on an update; it reads back
+    /// migration-89 columns, on a create and on an update; it reads back
     /// as it was written, every kind and both acknowledgements included.
     /// A stream of any other mode stores nothing there.
     #[test]
@@ -1385,7 +1385,7 @@ mod tests {
             "{err}"
         );
 
-        // An update to passthrough clears the migration-88 columns and
+        // An update to passthrough clears the migration-89 columns and
         // stores the mode where 1.11.x reads it.
         let mut passthrough = s.clone();
         passthrough.tls_mode = StreamTlsMode::Passthrough;
@@ -1414,7 +1414,7 @@ mod tests {
 
     /// What a node rolled back to 1.11.x can leave in a detect row, and
     /// what this release reads after the roll-forward. 1.11.x writes the
-    /// 1.11 columns and never the migration-88 ones; its API refuses a
+    /// 1.11 columns and never the migration-89 ones; its API refuses a
     /// write while the links name rules, so the edits here are the row
     /// shapes it can still produce (a switch to passthrough replaces the
     /// links in the same write).

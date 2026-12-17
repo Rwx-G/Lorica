@@ -945,6 +945,7 @@ mod tests {
             adcs_template_oid: None,
             adcs_request_id: None,
             acme_contact_email: None,
+            issuer_cert_pem: None,
         };
         store
             .create_certificate(&cert)

@@ -1063,8 +1063,9 @@ companion `style-src-attr 'unsafe-inline'` keeps Svelte's runtime inline
 Fuzz targets are set up for:
 1. **API JSON input** (`fuzz_api_input`) - invalid JSON, extreme values, nested objects
 2. **WAF rule evaluation** (`fuzz_waf_evaluate`) - crafted attack payloads
-3. **OCSP response parsing** (`fuzz_ocsp_response`) - the hand-rolled DER decoding of a stapled response
-4. **PROXY protocol headers** (`fuzz_proxy_protocol`, v1.11.0) - the v1 and v2 parser and the signature check a listener runs on its first bytes: no panic, a header never longer than its input or the 4 KiB bound, and the same verdict however the bytes are split
+3. **OCSP response verification** (`fuzz_ocsp_verify`, v1.11.3) - the DER navigation of a responder's answer before it is stapled: responseBytes, BasicOCSPResponse, responderID and certs, then, through a fuzzing-only entry point since random input never passes the signature check, the SingleResponse with its CertID, certStatus and times
+4. **TLS stream ClientHello** (`fuzz_client_hello`, v1.11.0) - the reader a TLS stream runs on a client's first bytes, before any rule admits it: no panic, never more bytes than given, the same verdict however the bytes arrive, and a rustls-written hello parsed back to its name and ALPN list
+5. **PROXY protocol headers** (`fuzz_proxy_protocol`, v1.11.0) - the v1 and v2 parser and the signature check a listener runs on its first bytes: no panic, a header never longer than its input or the 4 KiB bound, and the same verdict however the bytes are split
 
 The `Fuzz Testing` workflow (`.github/workflows/fuzz.yml`) runs every
 target of its matrix weekly; that matrix, not this list, is what runs.

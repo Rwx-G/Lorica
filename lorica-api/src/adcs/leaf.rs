@@ -153,15 +153,18 @@ pub(super) fn leaf_facts(leaf_der: &[u8]) -> Result<LeafFacts, String> {
     })
 }
 
-/// The first certificate of the issued chain, as PEM, when the leaf's
+/// The first certificate of the issued chain, or the root when the chain
+/// is empty (a root that signs leaves directly), as PEM, when the leaf's
 /// signature verifies under its key: the only issuing CA the authority
 /// may learn from an issuance (D12). Names and key identifiers are
 /// copied at will, so they alone prove nothing.
-pub(super) fn verified_issuing_ca(leaf_der: &[u8], chain_der: &[Vec<u8>]) -> Option<String> {
-    let issuer_der: &Vec<u8> = chain_der.first()?;
-    let (_, leaf) = x509_parser::parse_x509_certificate(leaf_der).ok()?;
-    let (_, issuer) = x509_parser::parse_x509_certificate(issuer_der).ok()?;
-    lorica_adcs::issued_by(&leaf, &issuer).then(|| pem_certificate(issuer_der))
+pub(super) fn verified_issuing_ca(
+    leaf_der: &[u8],
+    chain_der: &[Vec<u8>],
+    root_der: Option<&[u8]>,
+) -> Option<String> {
+    let issuer_der: &[u8] = chain_der.first().map(Vec::as_slice).or(root_der)?;
+    lorica_tls::x509::der_issued_by(leaf_der, issuer_der).then(|| pem_certificate(issuer_der))
 }
 
 /// The template an issued certificate names: the OID of extension

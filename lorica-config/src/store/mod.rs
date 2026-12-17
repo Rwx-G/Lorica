@@ -52,7 +52,7 @@ mod oidc_issuer;
 mod preferences;
 mod probes;
 mod replica;
-pub use replica::{ReplicaError, ReplicaOutcome};
+pub use replica::{key_matches_digest, ReplicaError, ReplicaOutcome};
 mod route_protection_records;
 mod routes;
 pub use routes::HostnameClaim;
@@ -108,10 +108,11 @@ const MIGRATION_V19: &str = include_str!("../migrations/019_sessions.sql");
 /// that applies it. Entries live in [`MIGRATIONS`], ascending.
 type Migration = (i64, fn(&Connection) -> rusqlite::Result<()>);
 
-/// Every schema migration, in ascending version order.
-/// [`ConfigStore::run_migrations`] applies each entry whose version is
-/// greater than the highest recorded in `schema_migrations`, then
-/// records that version.
+/// Every schema migration up to [`REPLAYED_AFTER`], in ascending version
+/// order. [`ConfigStore::run_migrations`] applies each entry whose
+/// version is greater than the highest recorded in `schema_migrations`,
+/// then records that version. The migrations after it are
+/// [`REPLAYED`], which takes no function.
 ///
 /// Versions 1-22 map to the historical gates: the numbered `.sql`
 /// batches, a few inline column additions, and the RBAC backfill at
@@ -213,19 +214,302 @@ const MIGRATIONS: &[Migration] = &[
     (79, migrate_stream_sla),
     (80, migrate_subscribe_stream_observability_alerts),
     (81, migrate_route_compression_settings),
-    (82, migrate_certificate_acme_contact),
-    (83, migrate_certificate_renewals),
-    (84, migrate_certificate_renewal_leaf),
-    (85, migrate_load_balancing_ext),
-    (86, migrate_stream_transparent),
-    (87, migrate_backend_health_check_port),
-    (88, migrate_stream_detect),
-    (89, migrate_stream_transfer_on_upgrade),
 ];
 
-/// The newest schema version, the last entry of [`MIGRATIONS`].
+/// The last migration `v1.11.0` shipped, after which the migration
+/// numbers stop being identities.
+///
+/// From there on two release lines add migrations at once: the patch
+/// line of the released minor, and the next minor, which takes each
+/// patch in at merge-back and renumbers its own migrations after the
+/// patch's. A version recorded in `schema_migrations` then says only
+/// that the build which wrote it ran the body it had under that number.
+/// A database opened by a pre-merge build of the next minor records the
+/// minor's own migration under the number the patch's took, and the
+/// reverse: neither "above the highest recorded" nor "not recorded yet"
+/// tells the runner that the other body never ran.
+///
+/// So [`ConfigStore::run_migrations`] runs every migration above this
+/// version on every open, whatever is recorded, and records each such
+/// version it does not find. A migration that runs at every start must
+/// never write data: a backfill or a default written there would rewrite
+/// operator data at every start. That is why the migrations above this
+/// version are not functions but [`Replayed`] steps, listed in
+/// [`REPLAYED`]: each is DDL the runner builds from the step's fields,
+/// columns added when absent or a table created when absent, one
+/// statement at a time, so none can hold an `UPDATE`, `INSERT` or
+/// `DELETE`.
+///
+/// Data a new column needs is written by application code, as the AD CS
+/// issuer backfill does for `issuer_cert_pem`, and code that runs at
+/// every start must be idempotent by nature, as that one is. A data step
+/// that must run exactly once (a rewrite of stored values, a
+/// subscription to a new alert type, a table rebuilt) cannot be keyed by
+/// a migration number above this version, because those numbers are not
+/// identities. It gets a table of its own recording each step done under
+/// a stable name, a text key chosen once and never reused, and runs when
+/// its name is absent. No such step exists yet; the first one to need it
+/// adds that table.
+const REPLAYED_AFTER: i64 = 81;
+
+/// One migration above [`REPLAYED_AFTER`], as data: the runner builds
+/// its DDL from it, one statement per column or table, and it is a no-op
+/// on a schema that already holds what it adds.
+#[derive(Debug, Clone, Copy)]
+enum Replayed {
+    /// `ALTER TABLE {table} ADD COLUMN {column} {definition}`, when the
+    /// column is absent ([`add_column_if_absent`]).
+    AddColumn {
+        table: &'static str,
+        column: &'static str,
+        definition: &'static str,
+    },
+    /// [`Replayed::AddColumn`] for each `(column, definition)` in turn,
+    /// on one table: a migration that adds several columns keeps one
+    /// version, so the numbers after it do not move.
+    AddColumns {
+        table: &'static str,
+        columns: &'static [(&'static str, &'static str)],
+    },
+    /// [`Replayed::AddColumn`] of one column on each table in turn: a
+    /// migration that adds the same column to several tables keeps one
+    /// version.
+    AddColumnToTables {
+        tables: &'static [&'static str],
+        column: &'static str,
+        definition: &'static str,
+    },
+    /// `CREATE TABLE IF NOT EXISTS {table} ({columns})`.
+    CreateTable {
+        table: &'static str,
+        columns: &'static str,
+    },
+}
+
+impl Replayed {
+    /// Run the step's statements on `conn`, each built from the fields
+    /// and prepared alone. A field that tries to append a further
+    /// statement is refused: rusqlite prepares one statement and fails on
+    /// anything after it.
+    fn apply(self, conn: &Connection) -> rusqlite::Result<()> {
+        match self {
+            Replayed::AddColumn {
+                table,
+                column,
+                definition,
+            } => add_column_if_absent(conn, table, column, definition),
+            Replayed::AddColumns { table, columns } => {
+                columns.iter().try_for_each(|&(column, definition)| {
+                    add_column_if_absent(conn, table, column, definition)
+                })
+            }
+            Replayed::AddColumnToTables {
+                tables,
+                column,
+                definition,
+            } => tables
+                .iter()
+                .try_for_each(|&table| add_column_if_absent(conn, table, column, definition)),
+            Replayed::CreateTable { table, columns } => conn
+                .execute(
+                    &format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"),
+                    [],
+                )
+                .map(drop),
+        }
+    }
+}
+
+/// The migrations above [`REPLAYED_AFTER`], in ascending version order,
+/// which [`ConfigStore::run_migrations`] runs on every open.
+const REPLAYED: &[(i64, Replayed)] = &[
+    // The ACME account contact a certificate was issued with, so its
+    // renewals order with the same one: every order creates a fresh
+    // account, and the address the operator typed was kept nowhere. NULL
+    // for every existing row, which is what each of them renewed with,
+    // and for every certificate ACME does not issue.
+    (
+        82,
+        Replayed::AddColumn {
+            table: "certificates",
+            column: "acme_contact_email",
+            definition: "TEXT DEFAULT NULL",
+        },
+    ),
+    // The last renewal attempt of each certificate: when, what it came
+    // to, and for a failure the closed word of what failed. A table of
+    // its own rather than columns on `certificates`: that row is
+    // replicated to every follower and compared for drift, while an
+    // attempt is the issuing node's own state, written on every attempt.
+    // A certificate's row goes with it when it is deleted, whichever
+    // binary deletes it. The column text is the one this table was first
+    // created with, which `sqlite_master` keeps.
+    (
+        83,
+        Replayed::CreateTable {
+            table: "certificate_renewals",
+            columns: "\n            certificate_id TEXT PRIMARY KEY\n                \
+                      REFERENCES certificates(id) ON DELETE CASCADE,\n            \
+                      attempted_at TEXT NOT NULL,\n            \
+                      outcome TEXT NOT NULL,\n            \
+                      error_class TEXT\n        ",
+        },
+    ),
+    // The fingerprint of the leaf each renewal attempt was made on, so a
+    // failure stops describing a certificate as soon as it serves another
+    // leaf, however that leaf arrived: a renewal, an upload, an import,
+    // or a release that kept no record. Comparing the attempt's time with
+    // the new leaf's `notBefore` did not hold: a CA that backdates
+    // `notBefore` (Let's Encrypt sets it an hour early) made a failure
+    // recorded just before a successful renewal look newer than the leaf
+    // it preceded. NULL for an attempt recorded before it, which is then
+    // never shown as a failure.
+    (
+        84,
+        Replayed::AddColumn {
+            table: "certificate_renewals",
+            column: "leaf_fingerprint",
+            definition: "TEXT DEFAULT NULL",
+        },
+    ),
+    // The certificate that issued a certificate's leaf, kept beside the
+    // row when the served bundle stops before it: a root that signs
+    // leaves directly is never part of what a server sends, and OCSP
+    // stapling cannot build a request without it. A column of
+    // `certificates` rather than a table of its own, because it must
+    // reach every follower with the certificate it belongs to. NULL for
+    // every existing row.
+    (
+        85,
+        Replayed::AddColumn {
+            table: "certificates",
+            column: "issuer_cert_pem",
+            definition: "TEXT DEFAULT NULL",
+        },
+    ),
+    // `load_balancing_ext` on `routes` and `streams` (Story 12.13): where
+    // an algorithm 1.11.x does not know is stored, so `load_balancing`
+    // holds only values a rolled-back 1.11.x parses
+    // (`row_helpers::load_balancing_to_columns`). Nullable, no default:
+    // NULL on every row written before it and on every row whose
+    // algorithm 1.11.x knows. A 1.11.x binary writes both tables with
+    // explicit column lists and never names it.
+    (
+        86,
+        Replayed::AddColumnToTables {
+            tables: &["routes", "streams"],
+            column: "load_balancing_ext",
+            definition: "TEXT",
+        },
+    ),
+    // `streams.transparent` (Story 12.13): whether backend connections
+    // leave from the client's address. Off on every existing row, which
+    // is what each of them did. A 1.11.x binary rolled back onto this
+    // database never names the column, so its own inserts take the
+    // default and a transparent stream serves from the node's own address
+    // there.
+    (
+        87,
+        Replayed::AddColumn {
+            table: "streams",
+            column: "transparent",
+            definition: "INTEGER NOT NULL DEFAULT 0",
+        },
+    ),
+    // `backends.health_check_port` and `backends.health_check_enabled_ext`
+    // (Story 12.14). The port a probe targets instead of the traffic
+    // port, NULL for the traffic port; and where an enabled check a
+    // 1.11.x binary cannot run is recorded, so `health_check_enabled`
+    // holds 0 for it and a rolled-back node does not probe it
+    // (`row_helpers::health_check_enabled_to_columns`). Both nullable, no
+    // default: NULL on every row written before them, which is what each
+    // of those rows meant. A 1.11.x binary writes the table with explicit
+    // column lists and names neither.
+    (
+        88,
+        Replayed::AddColumns {
+            table: "backends",
+            columns: &[
+                ("health_check_port", "INTEGER"),
+                ("health_check_enabled_ext", "INTEGER"),
+            ],
+        },
+    ),
+    // Where a detect stream (Story 12.15) keeps its detection state, so
+    // its 1.11-read columns hold only values a rolled-back 1.11.x binary
+    // parses and accepts (`streams::tls_to_columns`). 1.11.x fails its
+    // whole stream list on a `tls_mode` or a matcher kind it does not
+    // know, so a detect stream stores `tls_mode 'none'`, `match_rules
+    // '[]'`, no acknowledgement and no read deadline there, and its mode,
+    // rules, acknowledgements and deadline here. All nullable, no
+    // default: NULL on every row written before them and on every stream
+    // that is not a detect one. A 1.11.x binary writes the table with
+    // explicit column lists and names none of them.
+    (
+        89,
+        Replayed::AddColumns {
+            table: "streams",
+            columns: &STREAM_DETECT_COLUMNS,
+        },
+    ),
+    // `streams.transfer_on_upgrade` (Story 12.16): whether a hot upgrade
+    // hands the stream's connections to the new generation. On for every
+    // existing row, the shipped default. A 1.11.x binary rolled back onto
+    // this database never names the column, so its own inserts take the
+    // default, and it has no live transfer to apply it to.
+    (
+        90,
+        Replayed::AddColumn {
+            table: "streams",
+            column: "transfer_on_upgrade",
+            definition: "INTEGER NOT NULL DEFAULT 1",
+        },
+    ),
+];
+
+/// The `streams` columns migration 89 adds, with their DDL. Frozen here
+/// on purpose, as migration 77's are.
+const STREAM_DETECT_COLUMNS: [(&str, &str); 5] = [
+    ("tls_mode_ext", "TEXT"),
+    ("match_rules_ext", "TEXT"),
+    ("no_sni_acknowledged_ext", "INTEGER"),
+    ("clienthello_timeout_ms_ext", "INTEGER"),
+    ("silent_client_acknowledged_ext", "INTEGER"),
+];
+
+/// The newest schema version this build knows, the last entry of
+/// [`REPLAYED`].
+pub(crate) const SCHEMA_HEAD: i64 = REPLAYED[REPLAYED.len() - 1].0;
+
+// The two lists meet at the floor: a function listed above it would run
+// at every start, and a step listed at or below it would be skipped by
+// the databases that recorded its number.
+const _: () = assert!(
+    MIGRATIONS[MIGRATIONS.len() - 1].0 == REPLAYED_AFTER && REPLAYED[0].0 == REPLAYED_AFTER + 1
+);
+
+/// Every migration this build lists, the functions up to the floor then
+/// the replayed steps, each as something that runs on a connection.
 #[cfg(test)]
-pub(crate) const SCHEMA_HEAD: i64 = MIGRATIONS[MIGRATIONS.len() - 1].0;
+#[allow(clippy::type_complexity)] // a test helper: the boxed closure is its whole point
+fn every_migration() -> Vec<(i64, Box<dyn Fn(&Connection) -> rusqlite::Result<()>>)> {
+    MIGRATIONS
+        .iter()
+        .map(|&(version, migrate)| {
+            (
+                version,
+                Box::new(migrate) as Box<dyn Fn(&Connection) -> rusqlite::Result<()>>,
+            )
+        })
+        .chain(REPLAYED.iter().map(|&(version, step)| {
+            (
+                version,
+                Box::new(move |conn: &Connection| step.apply(conn))
+                    as Box<dyn Fn(&Connection) -> rusqlite::Result<()>>,
+            )
+        }))
+        .collect()
+}
 
 /// Which telemetry fan-in cursor a follower is reading or advancing
 /// (Story 9.6 AC #5).
@@ -1971,134 +2255,6 @@ fn migrate_route_compression_settings(conn: &Connection) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// The ACME account contact a certificate was issued with, so its
-/// renewals order with the same one: every order creates a fresh
-/// account, and the address the operator typed was kept nowhere. NULL
-/// for every existing row, which is what each of them renewed with, and
-/// for every certificate ACME does not issue.
-fn migrate_certificate_acme_contact(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_absent(
-        conn,
-        "certificates",
-        "acme_contact_email",
-        "TEXT DEFAULT NULL",
-    )
-}
-
-/// The last renewal attempt of each certificate: when, what it came to,
-/// and for a failure the closed word of what failed. A table of its own
-/// rather than columns on `certificates`: that row is replicated to
-/// every follower and compared for drift, while an attempt is the
-/// issuing node's own state, written on every attempt. A certificate's
-/// row goes with it when it is deleted, whichever binary deletes it.
-fn migrate_certificate_renewals(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS certificate_renewals (
-            certificate_id TEXT PRIMARY KEY
-                REFERENCES certificates(id) ON DELETE CASCADE,
-            attempted_at TEXT NOT NULL,
-            outcome TEXT NOT NULL,
-            error_class TEXT
-        );",
-    )
-}
-
-/// The fingerprint of the leaf each renewal attempt was made on, so a
-/// failure stops describing a certificate as soon as it serves another
-/// leaf, however that leaf arrived: a renewal, an upload, an import, or
-/// a release that kept no record. Comparing the attempt's time with the
-/// new leaf's `notBefore` did not hold: a CA that backdates `notBefore`
-/// (Let's Encrypt sets it an hour early) made a failure recorded just
-/// before a successful renewal look newer than the leaf it preceded.
-/// NULL for an attempt recorded before it, which is then never shown as
-/// a failure.
-fn migrate_certificate_renewal_leaf(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_absent(
-        conn,
-        "certificate_renewals",
-        "leaf_fingerprint",
-        "TEXT DEFAULT NULL",
-    )
-}
-
-/// `load_balancing_ext` on `routes` and `streams` (Story 12.13): where
-/// an algorithm 1.11.x does not know is stored, so `load_balancing`
-/// holds only values a rolled-back 1.11.x parses
-/// (`row_helpers::load_balancing_to_columns`). Nullable, no default:
-/// NULL on every row written before it and on every row whose algorithm
-/// 1.11.x knows. A 1.11.x binary writes both tables with explicit column
-/// lists and never names it.
-fn migrate_load_balancing_ext(conn: &Connection) -> rusqlite::Result<()> {
-    for table in ["routes", "streams"] {
-        add_column_if_absent(conn, table, "load_balancing_ext", "TEXT")?;
-    }
-    Ok(())
-}
-
-/// `streams.transparent` (Story 12.13): whether backend connections leave
-/// from the client's address. Off on every existing row, which is what
-/// each of them did. A 1.11.x binary rolled back onto this database never
-/// names the column, so its own inserts take the default and a transparent
-/// stream serves from the node's own address there.
-fn migrate_stream_transparent(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_absent(conn, "streams", "transparent", "INTEGER NOT NULL DEFAULT 0")
-}
-
-/// `backends.health_check_port` and `backends.health_check_enabled_ext`
-/// (Story 12.14). The port a probe targets instead of the traffic port,
-/// NULL for the traffic port; and where an enabled check a 1.11.x
-/// binary cannot run is recorded, so `health_check_enabled` holds 0 for
-/// it and a rolled-back node does not probe it
-/// (`row_helpers::health_check_enabled_to_columns`). Both nullable, no
-/// default: NULL on every row written before them, which is what each
-/// of those rows meant. A 1.11.x binary writes the table with explicit
-/// column lists and names neither.
-fn migrate_backend_health_check_port(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_absent(conn, "backends", "health_check_port", "INTEGER")?;
-    add_column_if_absent(conn, "backends", "health_check_enabled_ext", "INTEGER")
-}
-
-/// The `streams` columns migration 88 adds, with their DDL. Frozen here
-/// on purpose, as migration 77's are.
-const STREAM_DETECT_COLUMNS: [(&str, &str); 5] = [
-    ("tls_mode_ext", "TEXT"),
-    ("match_rules_ext", "TEXT"),
-    ("no_sni_acknowledged_ext", "INTEGER"),
-    ("clienthello_timeout_ms_ext", "INTEGER"),
-    ("silent_client_acknowledged_ext", "INTEGER"),
-];
-
-/// Where a detect stream (Story 12.15) keeps its detection state, so its
-/// 1.11-read columns hold only values a rolled-back 1.11.x binary parses
-/// and accepts (`streams::tls_to_columns`). 1.11.x fails its whole
-/// stream list on a `tls_mode` or a matcher kind it does not know, so a
-/// detect stream stores `tls_mode 'none'`, `match_rules '[]'`, no
-/// acknowledgement and no read deadline there, and its mode, rules,
-/// acknowledgements and deadline here. All nullable, no default: NULL on
-/// every row written before them and on every stream that is not a
-/// detect one. A 1.11.x binary writes the table with explicit column
-/// lists and names none of them.
-fn migrate_stream_detect(conn: &Connection) -> rusqlite::Result<()> {
-    for (column, ddl) in STREAM_DETECT_COLUMNS {
-        add_column_if_absent(conn, "streams", column, ddl)?;
-    }
-    Ok(())
-}
-
-/// `streams.transfer_on_upgrade` (Story 12.16): whether a hot upgrade
-/// hands the stream's connections to the new generation. On for every
-/// existing row, the shipped default. A 1.11.x binary rolled back onto
-/// this database never names the column, so its own inserts take the
-/// default, and it has no live transfer to apply it to.
-fn migrate_stream_transfer_on_upgrade(conn: &Connection) -> rusqlite::Result<()> {
-    add_column_if_absent(
-        conn,
-        "streams",
-        "transfer_on_upgrade",
-        "INTEGER NOT NULL DEFAULT 1",
-    )
-}
-
 /// A stored wildcard pattern whose body names an address (`*.0.2.10`),
 /// which the matchers no longer let cover one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2532,6 +2688,17 @@ impl ConfigStore {
         }
     }
 
+    /// Bring the schema to the head of [`REPLAYED`], recording each
+    /// version applied in its own `schema_migrations` row, a fresh
+    /// database included.
+    ///
+    /// Two rules, either side of [`REPLAYED_AFTER`]. Up to it
+    /// ([`MIGRATIONS`]), a version is applied when it is above the highest
+    /// recorded, the rule every release has used. Above it ([`REPLAYED`]),
+    /// every step runs on every open and a version not recorded is
+    /// recorded: a recorded number does not prove that this build's step
+    /// ran (see [`REPLAYED_AFTER`]), and every step there is DDL that
+    /// adds only what is absent.
     fn run_migrations(&self) -> Result<()> {
         // Ensure schema_migrations table exists before querying it.
         self.conn.execute_batch(
@@ -2552,7 +2719,35 @@ impl ConfigStore {
                 self.apply_migration(version, migrate)?;
             }
         }
+        self.replay_migrations_after_the_floor()
+    }
 
+    /// Run every step of [`REPLAYED`] and record each of their versions
+    /// not recorded yet, in one IMMEDIATE transaction, for the reason
+    /// [`ConfigStore::apply_migration`] gives.
+    fn replay_migrations_after_the_floor(&self) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        for &(version, step) in REPLAYED {
+            let recorded: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![version],
+                |row| row.get(0),
+            )?;
+            if !recorded {
+                tracing::info!("applying schema migration v{version}");
+            }
+            step.apply(&tx)?;
+            if !recorded {
+                tx.execute(
+                    "INSERT INTO schema_migrations (version) VALUES (?1)",
+                    params![version],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2607,6 +2802,27 @@ impl ConfigStore {
             |row| row.get(0),
         )?;
         Ok(v)
+    }
+
+    /// The schema version this node offers at the cluster handshake,
+    /// whichever side of it the node is on: the highest version
+    /// recorded, but never above the last one this build lists.
+    ///
+    /// A binary rolled back onto a database a newer build migrated
+    /// records versions it does not know. On a follower, its decoder
+    /// refuses the fields they added: reporting what the build
+    /// understands lets a control plane ahead of it refuse it at the
+    /// handshake, which stalls that node alone, rather than admit it to
+    /// refuse every round. On a control plane, it still encodes
+    /// configurations in its own build's format: reporting what the
+    /// build understands keeps it admitting the followers on that build,
+    /// where the recorded version would refuse every one of them.
+    ///
+    /// # Errors
+    ///
+    /// The database's error reading `schema_migrations`.
+    pub fn handshake_schema_version(&self) -> Result<i64> {
+        Ok(self.schema_version()?.min(SCHEMA_HEAD))
     }
 
     // ---- Key Rotation ----
@@ -2880,31 +3096,79 @@ impl ConfigStore {
         Ok(out)
     }
 
-    /// Run `f` inside a SQLite savepoint: its writes are kept when it
-    /// returns `Ok` and undone when it returns `Err`.
+    /// Run `f` inside a SQLite savepoint: every store call it makes is
+    /// kept when it returns `Ok` and undone when it returns `Err`, inside
+    /// a transaction the caller holds or on its own.
     ///
-    /// A savepoint rather than a transaction because a checked write
-    /// (one that writes, then verifies a rule over the resulting rows)
-    /// is also called from inside [`ConfigStore::in_transaction`], and
-    /// SQLite refuses a `BEGIN` inside a `BEGIN` but nests savepoints.
+    /// A savepoint rather than a transaction because SQLite refuses a
+    /// `BEGIN` inside a `BEGIN` but nests savepoints: a write that must
+    /// leave nothing behind when it fails, while the caller's transaction
+    /// keeps whatever else it did, runs here. The error type is the
+    /// caller's, as in [`ConfigStore::in_transaction`].
+    ///
+    /// The savepoint is rolled back and released on every way out but a
+    /// successful release, a panic in `f` included, so the connection is
+    /// never left inside it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `f` returns, plus a database error when the savepoint
+    /// cannot be opened or released.
+    ///
+    /// ```
+    /// use lorica_config::{ConfigError, ConfigStore};
+    ///
+    /// let store = ConfigStore::open_in_memory()?;
+    /// let failed: Result<(), ConfigError> =
+    ///     store.in_savepoint(|store| store.set_certificate_issuer("absent", None));
+    /// assert!(failed.is_err());
+    /// # Ok::<(), ConfigError>(())
+    /// ```
+    pub fn in_savepoint<T, E, F>(&self, f: F) -> std::result::Result<T, E>
+    where
+        E: From<ConfigError>,
+        F: FnOnce(&ConfigStore) -> std::result::Result<T, E>,
+    {
+        self.conn
+            .execute_batch("SAVEPOINT lorica_savepoint")
+            .map_err(ConfigError::from)?;
+        let mut open = OpenSavepoint {
+            conn: &self.conn,
+            released: false,
+        };
+        let value: T = f(self)?;
+        self.conn
+            .execute_batch("RELEASE SAVEPOINT lorica_savepoint")
+            .map_err(ConfigError::from)?;
+        open.released = true;
+        Ok(value)
+    }
+
+    /// [`ConfigStore::in_savepoint`] for a write of this crate: a checked
+    /// write (one that writes, then verifies a rule over the resulting
+    /// rows) is also called from inside [`ConfigStore::in_transaction`].
     pub(crate) fn within_savepoint<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("SAVEPOINT lorica_checked_write")?;
-        match f() {
-            Ok(value) => {
-                self.conn
-                    .execute_batch("RELEASE SAVEPOINT lorica_checked_write")?;
-                Ok(value)
-            }
-            Err(e) => {
-                // The rollback's own failure would hide the refusal the
-                // caller needs to see, and the savepoint is released
-                // either way.
-                let _ = self.conn.execute_batch(
-                    "ROLLBACK TO SAVEPOINT lorica_checked_write; \
-                     RELEASE SAVEPOINT lorica_checked_write",
-                );
-                Err(e)
-            }
+        self.in_savepoint(|_| f())
+    }
+}
+
+/// The savepoint [`ConfigStore::in_savepoint`] opened, rolled back and
+/// released when dropped before it was released: on an error, a failed
+/// release, or a panic unwinding through the closure.
+struct OpenSavepoint<'a> {
+    conn: &'a Connection,
+    released: bool,
+}
+
+impl Drop for OpenSavepoint<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            // Nothing to report it to: the caller sees the error or the
+            // panic that brought it here, and the release runs either way.
+            let _ = self.conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT lorica_savepoint; \
+                 RELEASE SAVEPOINT lorica_savepoint",
+            );
         }
     }
 }
@@ -2935,11 +3199,11 @@ mod migration_tests {
     ];
 
     fn max_migration_version() -> i64 {
-        MIGRATIONS
+        every_migration()
             .iter()
-            .map(|&(version, _)| version)
+            .map(|(version, _)| *version)
             .max()
-            .expect("MIGRATIONS is non-empty")
+            .expect("migrations are listed")
     }
 
     fn column_count(conn: &Connection, table: &str, column: &str) -> i64 {
@@ -2956,13 +3220,70 @@ mod migration_tests {
         // A gap or a duplicate would let an entry silently never run
         // (or run twice) on some databases; assert the invariant the
         // whole runner leans on.
-        for (index, &(version, _)) in MIGRATIONS.iter().enumerate() {
+        for (index, (version, _)) in every_migration().iter().enumerate() {
             assert_eq!(
-                version,
+                *version,
                 index as i64 + 1,
-                "MIGRATIONS[{index}] must have version {}",
+                "migration {index} must have version {}",
                 index + 1
             );
+        }
+    }
+
+    /// The schema version a node offers is what its build lists, not a
+    /// version a newer build recorded in its database.
+    #[test]
+    fn the_handshake_offers_no_version_this_build_does_not_list() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        assert_eq!(
+            store.handshake_schema_version().expect("reads"),
+            SCHEMA_HEAD
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                params![SCHEMA_HEAD + 1],
+            )
+            .expect("test setup: a newer build migrated this database");
+        assert_eq!(store.schema_version().expect("reads"), SCHEMA_HEAD + 1);
+        assert_eq!(
+            store.handshake_schema_version().expect("reads"),
+            SCHEMA_HEAD
+        );
+    }
+
+    /// A replayed step runs one statement: a field that appends a second
+    /// one, a data write, is refused and writes nothing.
+    #[test]
+    fn a_replayed_step_cannot_carry_a_second_statement() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .create_certificate(&a_certificate())
+            .expect("test setup: a certificate");
+        let before = content_of(&store.conn);
+        for step in [
+            Replayed::CreateTable {
+                table: "smuggled",
+                columns: "id TEXT); UPDATE certificates SET domain = 'rewritten'; --",
+            },
+            Replayed::AddColumn {
+                table: "certificates",
+                column: "smuggled",
+                definition: "TEXT; DELETE FROM certificates",
+            },
+            Replayed::AddColumns {
+                table: "certificates",
+                columns: &[("smuggled", "TEXT; DELETE FROM certificates")],
+            },
+            Replayed::AddColumnToTables {
+                tables: &["certificates"],
+                column: "smuggled",
+                definition: "TEXT; DELETE FROM certificates",
+            },
+        ] {
+            assert!(step.apply(&store.conn).is_err(), "{step:?}");
+            assert_eq!(content_of(&store.conn), before, "{step:?}");
         }
     }
 
@@ -3081,13 +3402,514 @@ mod migration_tests {
         assert_eq!(version_after_first, max_migration_version());
         drop(first);
 
-        // Re-opening runs run_migrations again; every entry is already
-        // recorded, so the loop body never fires and nothing changes.
+        // Re-opening runs run_migrations again: every version is already
+        // recorded, so only the bodies above the floor run, on their own
+        // output, and nothing changes.
         let second = ConfigStore::open(&db_path, None).expect("second open is a no-op");
         assert_eq!(
             second.schema_version().expect("version read"),
             version_after_first,
             "a second run must not advance or regress the version"
+        );
+    }
+
+    /// Every table, index and trigger, with its DDL.
+    fn schema_of(conn: &Connection) -> Vec<(String, String)> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, COALESCE(sql, '') FROM sqlite_master \
+                 WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .expect("sqlite_master query");
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("sqlite_master rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("sqlite_master read")
+    }
+
+    /// Every version `schema_migrations` records, in order.
+    fn recorded_versions(conn: &Connection) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .expect("schema_migrations query");
+        stmt.query_map([], |row| row.get(0))
+            .expect("schema_migrations rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("schema_migrations read")
+    }
+
+    fn listed_versions() -> Vec<i64> {
+        every_migration()
+            .iter()
+            .map(|(version, _)| *version)
+            .collect()
+    }
+
+    /// Run the replayed step listed as `version` on `conn`.
+    fn replay(conn: &Connection, version: i64) {
+        let (_, step) = REPLAYED
+            .iter()
+            .find(|(listed, _)| *listed == version)
+            .unwrap_or_else(|| panic!("migration {version} is replayed"));
+        step.apply(conn)
+            .unwrap_or_else(|e| panic!("migration {version} runs: {e}"));
+    }
+
+    /// Every row of every table, each value in its debug form and the
+    /// rows of a table sorted: what a migration must not move.
+    fn content_of(conn: &Connection) -> Vec<(String, Vec<String>)> {
+        let tables: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master \
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("sqlite_master query");
+            stmt.query_map([], |row| row.get(0))
+                .expect("sqlite_master rows")
+                .collect::<rusqlite::Result<_>>()
+                .expect("sqlite_master read")
+        };
+        tables
+            .into_iter()
+            .map(|table: String| {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT * FROM \"{}\"", table.replace('"', "\"\"")))
+                    .expect("table query");
+                let columns: usize = stmt.column_count();
+                let mut rows: Vec<String> = stmt
+                    .query_map([], |row| {
+                        (0..columns)
+                            .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .map(|values| format!("{values:?}"))
+                    })
+                    .expect("table rows")
+                    .collect::<rusqlite::Result<_>>()
+                    .expect("table read");
+                rows.sort();
+                (table, rows)
+            })
+            .collect()
+    }
+
+    /// A certificate whose columns added above the floor hold values
+    /// other than their defaults.
+    fn a_certificate() -> crate::models::Certificate {
+        crate::models::Certificate {
+            id: "c-1".to_string(),
+            domain: "web.example.com".to_string(),
+            san_domains: vec!["web.example.com".to_string()],
+            fingerprint: "fp".to_string(),
+            cert_pem: "pem".to_string(),
+            key_pem: "key".to_string(),
+            issuer: "Test Root".to_string(),
+            not_before: chrono::Utc::now(),
+            not_after: chrono::Utc::now(),
+            is_acme: false,
+            acme_auto_renew: false,
+            created_at: chrono::Utc::now(),
+            acme_method: None,
+            acme_dns_provider_id: None,
+            adcs_authority_id: None,
+            adcs_template: None,
+            adcs_template_oid: None,
+            adcs_request_id: None,
+            acme_contact_email: Some("admin@example.com".to_string()),
+            issuer_cert_pem: Some(
+                "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n".to_string(),
+            ),
+        }
+    }
+
+    /// The steps above the floor run on every open, so each must leave
+    /// its own output as it found it: the schema, and every row of every
+    /// table. A step cannot hold a data write
+    /// (`a_replayed_step_cannot_carry_a_second_statement`); this holds
+    /// what each one builds to adding only what is absent.
+    #[test]
+    fn every_migration_above_the_floor_is_a_no_op_on_its_own_output() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .create_certificate(&a_certificate())
+            .expect("test setup: a certificate");
+        store
+            .conn
+            .execute(
+                "INSERT INTO certificate_renewals \
+                     (certificate_id, attempted_at, outcome, error_class, leaf_fingerprint) \
+                 VALUES ('c-1', '2026-12-01T00:00:00+00:00', 'failed', 'network', 'fp')",
+                [],
+            )
+            .expect("test setup: a renewal attempt");
+        let before = schema_of(&store.conn);
+        let rows_before = content_of(&store.conn);
+        assert!(!REPLAYED.is_empty(), "the floor is below the head");
+        for &(version, step) in REPLAYED {
+            step.apply(&store.conn)
+                .unwrap_or_else(|e| panic!("migration {version} on its own output: {e}"));
+            assert_eq!(
+                schema_of(&store.conn),
+                before,
+                "migration {version} changed the schema on a second run"
+            );
+            assert_eq!(
+                content_of(&store.conn),
+                rows_before,
+                "migration {version} changed stored rows on a second run"
+            );
+        }
+    }
+
+    /// A fresh database records each listed version in a row of its own,
+    /// and opening it again leaves its shape and its records as they are.
+    #[test]
+    fn a_fresh_database_records_every_version_and_a_reopen_changes_nothing() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        assert_at_head(&store);
+        let shape = schema_of(&store.conn);
+
+        store.run_migrations().expect("a second run");
+        assert_eq!(schema_of(&store.conn), shape);
+        assert_at_head(&store);
+    }
+
+    /// The merge-back case: above the floor, a version recorded for
+    /// another body (here the issuer column's number, with the column
+    /// absent) and a version not recorded at all both end with their own
+    /// body's effect, and the rows already stored stay as they were.
+    #[test]
+    fn a_version_above_the_floor_runs_whether_or_not_its_number_is_recorded() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .create_certificate(&crate::models::Certificate {
+                issuer_cert_pem: None,
+                ..a_certificate()
+            })
+            .expect("test setup: a certificate");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificate_renewals (certificate_id, attempted_at, outcome)
+                     VALUES ('c-1', '2026-12-01T00:00:00+00:00', 'renewed');
+                 ALTER TABLE certificates DROP COLUMN issuer_cert_pem;
+                 DELETE FROM schema_migrations WHERE version = 83;",
+            )
+            .expect("test setup: 85 recorded for another body, 83 not recorded");
+        assert!(
+            listed_versions().contains(&83)
+                && listed_versions().contains(&85)
+                && REPLAYED_AFTER < 83,
+            "test setup: both versions are above the floor"
+        );
+
+        store.run_migrations().expect("migrations run");
+
+        assert!(column_exists(&store.conn, "certificates", "issuer_cert_pem").expect("pragma"));
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(
+            cert.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+        assert_eq!(cert.issuer_cert_pem, None);
+        let renewals: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM certificate_renewals", [], |row| {
+                row.get(0)
+            })
+            .expect("renewals count");
+        assert_eq!(renewals, 1, "re-running 83 kept the table's rows");
+    }
+
+    /// The columns of `table`, in their order.
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .expect("pragma_table_info query");
+        stmt.query_map(params![table], |row| row.get(0))
+            .expect("pragma_table_info rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("pragma_table_info read")
+    }
+
+    /// `AddColumns` adds each listed column the table lacks, in the
+    /// listed order, and leaves the one it already holds as it was,
+    /// whatever definition the step gives it. Run again, it changes
+    /// nothing.
+    #[test]
+    fn add_columns_adds_each_absent_column_and_is_a_no_op_the_second_time() {
+        let conn = Connection::open_in_memory().expect("raw connection");
+        conn.execute_batch(
+            "CREATE TABLE t (id TEXT PRIMARY KEY, present TEXT);
+             INSERT INTO t (id, present) VALUES ('r-1', 'kept');",
+        )
+        .expect("test setup: a table that holds one of the columns");
+        let step = Replayed::AddColumns {
+            table: "t",
+            columns: &[
+                ("first", "TEXT"),
+                ("present", "INTEGER NOT NULL DEFAULT 0"),
+                ("last", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+        };
+        step.apply(&conn).expect("the first run");
+        let shape = schema_of(&conn);
+        let rows = content_of(&conn);
+        assert_eq!(column_names(&conn, "t"), ["id", "present", "first", "last"]);
+        assert_eq!(
+            columns(&conn)[&("t".to_string(), "present".to_string())].0,
+            "TEXT",
+            "the column already there keeps its definition"
+        );
+        let stored: (String, Option<String>, i64) = conn
+            .query_row("SELECT present, first, last FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("the row reads");
+        assert_eq!(stored, ("kept".to_string(), None, 1));
+
+        step.apply(&conn).expect("the second run");
+        assert_eq!(schema_of(&conn), shape);
+        assert_eq!(content_of(&conn), rows);
+    }
+
+    /// `AddColumnToTables` adds the column to each table that lacks it
+    /// and leaves the table that already holds it as it was. Run again,
+    /// it changes nothing.
+    #[test]
+    fn add_column_to_tables_adds_the_column_where_it_is_absent_and_is_a_no_op_the_second_time() {
+        let conn = Connection::open_in_memory().expect("raw connection");
+        conn.execute_batch(
+            "CREATE TABLE a (id TEXT PRIMARY KEY, ext TEXT);
+             CREATE TABLE b (id TEXT PRIMARY KEY);
+             INSERT INTO a (id, ext) VALUES ('a-1', 'kept');
+             INSERT INTO b (id) VALUES ('b-1');",
+        )
+        .expect("test setup: one table holds the column, one does not");
+        let step = Replayed::AddColumnToTables {
+            tables: &["a", "b"],
+            column: "ext",
+            definition: "INTEGER NOT NULL DEFAULT 3",
+        };
+        step.apply(&conn).expect("the first run");
+        let shape = schema_of(&conn);
+        let rows = content_of(&conn);
+        for table in ["a", "b"] {
+            assert_eq!(column_names(&conn, table), ["id", "ext"], "{table}");
+        }
+        assert_eq!(
+            columns(&conn)[&("a".to_string(), "ext".to_string())].0,
+            "TEXT",
+            "the column already there keeps its definition"
+        );
+        let stored: (String, i64) = conn
+            .query_row(
+                "SELECT a.ext, b.ext FROM a, b WHERE a.id = 'a-1' AND b.id = 'b-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the rows read");
+        assert_eq!(stored, ("kept".to_string(), 3));
+
+        step.apply(&conn).expect("the second run");
+        assert_eq!(schema_of(&conn), shape);
+        assert_eq!(content_of(&conn), rows);
+    }
+
+    /// What `step` adds is in place on `conn`: each column it adds, or
+    /// the table it creates.
+    fn step_is_in_place(conn: &Connection, step: Replayed) -> bool {
+        let has = |table: &str, column: &str| column_exists(conn, table, column).expect("pragma");
+        match step {
+            Replayed::AddColumn { table, column, .. } => has(table, column),
+            Replayed::AddColumns { table, columns } => {
+                columns.iter().all(|&(column, _)| has(table, column))
+            }
+            Replayed::AddColumnToTables { tables, column, .. } => {
+                tables.iter().all(|&table| has(table, column))
+            }
+            Replayed::CreateTable { table, .. } => conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                     WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .expect("sqlite_master read"),
+        }
+    }
+
+    /// `store` is at this build's head: every listed version recorded, up
+    /// to [`SCHEMA_HEAD`], what every replayed step adds in place, and
+    /// the schema a fresh database has, column order included.
+    /// `schema_migrations` is left out of that comparison: its DDL text
+    /// is whichever creator ran first, the runner or migration 1, and
+    /// what it holds is compared on its own.
+    fn assert_at_head(store: &ConfigStore) {
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        assert_eq!(store.schema_version().expect("reads"), SCHEMA_HEAD);
+        for &(version, step) in REPLAYED {
+            assert!(
+                step_is_in_place(&store.conn, step),
+                "what migration {version} adds is missing"
+            );
+        }
+        let fresh = ConfigStore::open_in_memory().expect("fresh store at head");
+        let migrated_shape = |conn: &Connection| -> Vec<(String, String)> {
+            schema_of(conn)
+                .into_iter()
+                .filter(|(name, _)| name != "schema_migrations")
+                .collect()
+        };
+        assert_eq!(migrated_shape(&store.conn), migrated_shape(&fresh.conn));
+    }
+
+    /// A database file as a build left it: each migration `ran` lets
+    /// through, in order, on a raw connection, then each version of
+    /// `recorded` written to `schema_migrations`, as that build's runner
+    /// recorded it.
+    fn database_left_by(
+        path: &Path,
+        ran: impl Fn(i64) -> bool,
+        recorded: std::ops::RangeInclusive<i64>,
+    ) -> Connection {
+        let conn = Connection::open(path).expect("raw open");
+        conn.execute_batch("PRAGMA foreign_keys=ON;")
+            .expect("foreign keys");
+        for (version, migrate) in every_migration() {
+            if ran(version) {
+                migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
+            }
+        }
+        for version in recorded {
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                params![version],
+            )
+            .expect("test setup: a recorded version");
+        }
+        conn
+    }
+
+    /// The last migration 1.11.2 shipped.
+    const LAST_1_11_2_MIGRATION: i64 = 84;
+
+    /// The last migration 1.11.3 shipped, its only one: the
+    /// `issuer_cert_pem` column.
+    const LAST_1_11_3_MIGRATION: i64 = 85;
+
+    /// The head of a 1.12.0 build from before 1.11.3 was taken in, whose
+    /// own migrations were numbered from 85.
+    const PRE_MERGE_1_12_0_HEAD: i64 = 89;
+
+    /// The 1.11.3 upgrade: a database 1.11.3 left at schema 85 opens at
+    /// head, and its rows read back as 1.11.3 stored them, with what
+    /// 1.12.0 adds at its defaults.
+    #[test]
+    fn a_1_11_3_database_at_schema_85_opens_at_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("1.11.3.db");
+        let id = crate::models::sample_stream_id("s-1");
+        database_left_by(
+            &path,
+            |version| version <= LAST_1_11_3_MIGRATION,
+            1..=LAST_1_11_3_MIGRATION,
+        )
+        .execute_batch(&format!(
+            "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                 issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                 adcs_authority_id, issuer_cert_pem)
+             VALUES ('c-1', 'web.example.com', '[\"web.example.com\"]', 'fp', 'pem',
+                 CAST('key' AS BLOB), 'CN=Example Root', '2026-11-01T00:00:00+00:00',
+                 '2027-11-01T00:00:00+00:00', 0, 1, '2026-11-01T00:00:00+00:00', 'adcs-1',
+                 'root');
+             INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                 port_first, port_last, node_selector, created_at, updated_at)
+             VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                 '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');"
+        ))
+        .expect("test setup: 1.11.3 rows");
+
+        let store = ConfigStore::open(&path, None).expect("a 1.11.3 database opens");
+
+        assert_at_head(&store);
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(cert.issuer_cert_pem.as_deref(), Some("root"));
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432)
+        );
+    }
+
+    /// A database a 1.12.0 build from before 1.11.3 was taken in opened:
+    /// it records 85 to 89 for that build's own migrations, 85 for
+    /// `load_balancing_ext` up to 89 for `transfer_on_upgrade`, and has
+    /// no `issuer_cert_pem`. It opens at head, the column 1.11.3 added
+    /// in place, and its rows read back as that build stored them.
+    #[test]
+    fn a_database_a_pre_merge_1_12_0_build_opened_reaches_head() {
+        assert!(
+            matches!(
+                REPLAYED
+                    .iter()
+                    .find(|(version, _)| *version == LAST_1_11_3_MIGRATION),
+                Some((
+                    _,
+                    Replayed::AddColumn {
+                        table: "certificates",
+                        column: "issuer_cert_pem",
+                        ..
+                    }
+                ))
+            ),
+            "test setup: the 1.11.3 migration is the issuer column"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pre-merge-1.12.0.db");
+        let id = crate::models::sample_stream_id("s-1");
+        {
+            let conn = database_left_by(
+                &path,
+                |version| version != LAST_1_11_3_MIGRATION,
+                1..=PRE_MERGE_1_12_0_HEAD,
+            );
+            assert!(
+                !column_exists(&conn, "certificates", "issuer_cert_pem").expect("pragma"),
+                "test setup: that build never added the issuer column"
+            );
+            conn.execute_batch(&format!(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     acme_method, acme_contact_email)
+                 VALUES ('c-1', 'shop.example.com', '[\"shop.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=R11', '2026-11-01T00:00:00+00:00',
+                     '2027-01-30T00:00:00+00:00', 1, 1, '2026-11-01T00:00:00+00:00', 'http01',
+                     'admin@example.com');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at,
+                     transfer_on_upgrade)
+                 VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00', 0);"
+            ))
+            .expect("test setup: rows that build stored");
+        }
+
+        let store = ConfigStore::open(&path, None).expect("a pre-merge 1.12.0 database opens");
+
+        assert_at_head(&store);
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(cert.issuer_cert_pem, None);
+        assert_eq!(
+            cert.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+        let mut expected =
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432);
+        expected.transfer_on_upgrade = false;
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            expected
         );
     }
 
@@ -3115,7 +3937,7 @@ mod migration_tests {
                 .expect("sqlite_master read")
         };
         let before = schema(&store.conn);
-        for &(version, migrate) in MIGRATIONS {
+        for (version, migrate) in every_migration() {
             if version > LAST_1_10_6_MIGRATION {
                 migrate(&store.conn)
                     .unwrap_or_else(|e| panic!("migration {version} on its own output: {e}"));
@@ -3229,7 +4051,7 @@ mod migration_tests {
             )
             .expect("test setup: a 1.11.1 row");
         for _ in 0..2 {
-            migrate_certificate_acme_contact(&store.conn).expect("migration 82 runs");
+            replay(&store.conn, 82);
         }
         let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
         assert_eq!(read.acme_contact_email, None);
@@ -3246,11 +4068,11 @@ mod migration_tests {
         );
     }
 
-    /// A route and a stream stored by 1.11.2, before migrations 85 and
-    /// 86, read back once they have run (twice) with the algorithm they
+    /// A route and a stream stored by 1.11.2, before migrations 86 and
+    /// 87, read back once they have run (twice) with the algorithm they
     /// stored and the stream not transparent.
     #[test]
-    fn rows_stored_before_migrations_85_and_86_keep_their_algorithm_and_are_not_transparent() {
+    fn rows_stored_before_migrations_86_and_87_keep_their_algorithm_and_are_not_transparent() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
         for (table, column) in [
             ("routes", "load_balancing_ext"),
@@ -3277,8 +4099,8 @@ mod migration_tests {
             ))
             .expect("test setup: 1.11.2 rows");
         for _ in 0..2 {
-            migrate_load_balancing_ext(&store.conn).expect("migration 85 runs");
-            migrate_stream_transparent(&store.conn).expect("migration 86 runs");
+            replay(&store.conn, 86);
+            replay(&store.conn, 87);
         }
         let route = store.get_route("r-1").expect("reads").expect("kept");
         assert_eq!(
@@ -3294,10 +4116,10 @@ mod migration_tests {
         );
     }
 
-    /// A backend stored by 1.11.2, before migration 87, reads back once
+    /// A backend stored by 1.11.2, before migration 88, reads back once
     /// it has run (twice) with no check port and its flag as stored.
     #[test]
-    fn a_backend_stored_before_migration_87_keeps_its_flag_and_has_no_check_port() {
+    fn a_backend_stored_before_migration_88_keeps_its_flag_and_has_no_check_port() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
         for column in ["health_check_port", "health_check_enabled_ext"] {
             store
@@ -3317,7 +4139,7 @@ mod migration_tests {
             )
             .expect("test setup: 1.11.2 rows");
         for _ in 0..2 {
-            migrate_backend_health_check_port(&store.conn).expect("migration 87 runs");
+            replay(&store.conn, 88);
         }
         for (id, enabled) in [("b-on", true), ("b-off", false)] {
             let backend = store.get_backend(id).expect("reads").expect("kept");
@@ -3326,10 +4148,10 @@ mod migration_tests {
         }
     }
 
-    /// TLS streams stored by 1.11.2, before migration 88, read back once
+    /// TLS streams stored by 1.11.2, before migration 89, read back once
     /// it has run (twice) with the mode, rules and settings they stored.
     #[test]
-    fn streams_stored_before_migration_88_keep_their_tls_mode() {
+    fn streams_stored_before_migration_89_keep_their_tls_mode() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
         for (column, _) in STREAM_DETECT_COLUMNS {
             store
@@ -3376,7 +4198,7 @@ mod migration_tests {
                 .expect("test setup: a 1.11.2 row");
         }
         for _ in 0..2 {
-            migrate_stream_detect(&store.conn).expect("migration 88 runs");
+            replay(&store.conn, 89);
         }
         for s in [tls, passthrough] {
             assert_eq!(store.get_stream(&s.id).expect("reads").expect("kept"), s);
@@ -3385,7 +4207,7 @@ mod migration_tests {
 
     /// A stream written as 1.11.2 writes it, which never names
     /// `transfer_on_upgrade`, reads back transferring: one stored before
-    /// migration 89 once it has run (twice), and one a rolled-back 1.11.2
+    /// migration 90 once it has run (twice), and one a rolled-back 1.11.2
     /// inserts after it, which takes the column's default.
     #[test]
     fn streams_written_as_1_11_2_writes_them_transfer_on_upgrade() {
@@ -3404,7 +4226,7 @@ mod migration_tests {
             .execute(AS_1_11_2_INSERTS, params![before, "before", 5432])
             .expect("test setup: a 1.11.2 row");
         for _ in 0..2 {
-            migrate_stream_transfer_on_upgrade(&store.conn).expect("migration 89 runs");
+            replay(&store.conn, 90);
         }
         let after = crate::models::sample_stream_id("s-after");
         store
@@ -3598,6 +4420,50 @@ mod migration_tests {
         assert_eq!(read.health_check_port, Some(5353));
         assert!(!read.health_check_enabled);
         assert_eq!(read.weight, 7);
+    }
+
+    /// A certificate stored by 1.11.2, before migration 85, reads back
+    /// once that step has run (twice) with no issuer certificate, and the
+    /// column then takes one. That the runner records the version is
+    /// `a_version_above_the_floor_runs_whether_or_not_its_number_is_recorded`.
+    #[test]
+    fn a_certificate_stored_before_migration_85_reads_with_no_issuer() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute("ALTER TABLE certificates DROP COLUMN issuer_cert_pem", [])
+            .expect("test setup: back to the 1.11.2 shape");
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     adcs_authority_id)
+                 VALUES ('c-1', 'web.example.com', '[\"web.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=Example Root', '2026-11-01T00:00:00+00:00',
+                     '2027-11-01T00:00:00+00:00', 0, 1, '2026-11-01T00:00:00+00:00', 'adcs-1');",
+            )
+            .expect("test setup: a 1.11.2 row");
+        for _ in 0..2 {
+            replay(&store.conn, 85);
+        }
+        assert!(column_exists(&store.conn, "certificates", "issuer_cert_pem").expect("pragma"));
+
+        let mut read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.issuer_cert_pem, None);
+        assert_eq!(read.adcs_authority_id.as_deref(), Some("adcs-1"));
+
+        let root = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        read.issuer_cert_pem = Some(root.to_string());
+        store
+            .update_certificate(&read)
+            .expect("the column takes an issuer");
+        let read = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(read.issuer_cert_pem.as_deref(), Some(root));
+        let listed = store
+            .list_certificates_without_private_keys()
+            .expect("lists");
+        assert_eq!(listed[0].issuer_cert_pem.as_deref(), Some(root));
     }
 
     /// A stream and a link written with the 12.1 columns only read back,
@@ -3887,7 +4753,7 @@ mod migration_tests {
         let conn = Connection::open_in_memory().expect("raw connection");
         conn.execute_batch("PRAGMA foreign_keys=ON;")
             .expect("foreign keys");
-        for &(version, migrate) in MIGRATIONS {
+        for (version, migrate) in every_migration() {
             if version <= last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
@@ -3897,7 +4763,7 @@ mod migration_tests {
             old_columns.keys().map(|(table, _)| table.clone()).collect();
         let old_constraints = unique_indexes_and_triggers(&conn);
 
-        for &(version, migrate) in MIGRATIONS {
+        for (version, migrate) in every_migration() {
             if version > last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
@@ -3944,30 +4810,36 @@ mod migration_tests {
         assert!(new_columns.contains_key(&("streams".to_string(), "port_first".to_string())));
     }
 
-    /// The last migration 1.11.2 shipped, the release a 1.12.0 rollback
-    /// returns to.
-    const LAST_1_11_2_MIGRATION: i64 = 84;
+    /// The 1.11 patches a 1.12.0 rollback returns to, each with the last
+    /// migration it shipped: 1.11.3, the last patch, and 1.11.2, the one
+    /// before its migration.
+    const ROLLBACK_TARGETS: [(i64, &str); 2] = [
+        (LAST_1_11_2_MIGRATION, "1.11.2"),
+        (LAST_1_11_3_MIGRATION, "1.11.3"),
+    ];
 
     #[test]
-    fn migrations_after_1_11_2_are_additive() {
-        let new_columns = assert_additive_after(LAST_1_11_2_MIGRATION, "1.11.2");
-        // The guard saw the 1.12.0 additions to 1.11.2's own tables, so
-        // it is not vacuous.
-        for (table, column) in [
-            ("routes", "load_balancing_ext"),
-            ("streams", "load_balancing_ext"),
-            ("streams", "transparent"),
-            ("backends", "health_check_port"),
-            ("backends", "health_check_enabled_ext"),
-            ("streams", "transfer_on_upgrade"),
-        ]
-        .into_iter()
-        .chain(STREAM_DETECT_COLUMNS.map(|(column, _)| ("streams", column)))
-        {
-            assert!(
-                new_columns.contains_key(&(table.to_string(), column.to_string())),
-                "{table}.{column}"
-            );
+    fn migrations_after_1_11_2_and_1_11_3_are_additive() {
+        for (last_released, release) in ROLLBACK_TARGETS {
+            let new_columns = assert_additive_after(last_released, release);
+            // The guard saw the 1.12.0 additions to the release's own
+            // tables, so it is not vacuous.
+            for (table, column) in [
+                ("routes", "load_balancing_ext"),
+                ("streams", "load_balancing_ext"),
+                ("streams", "transparent"),
+                ("backends", "health_check_port"),
+                ("backends", "health_check_enabled_ext"),
+                ("streams", "transfer_on_upgrade"),
+            ]
+            .into_iter()
+            .chain(STREAM_DETECT_COLUMNS.map(|(column, _)| ("streams", column)))
+            {
+                assert!(
+                    new_columns.contains_key(&(table.to_string(), column.to_string())),
+                    "{release}: {table}.{column}"
+                );
+            }
         }
     }
 

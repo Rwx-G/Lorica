@@ -9,27 +9,92 @@
 > banner ; it was refreshed during the v1.8.0 cycle.
 >
 > **What is true today.** The configuration database's schema version
-> is the last entry of `MIGRATIONS` (below); this banner no longer
-> quotes it or a table count, which it used to do and which drifted
-> with every cycle that added a migration. Captured traffic is not in
+> is `SCHEMA_HEAD`, the last entry of `REPLAYED` (below); this banner
+> no longer quotes it or a table count, which it used to do and which
+> drifted with every cycle that added a migration. Captured traffic is not in
 > it: a capture rule is a row, the captured bodies are files on disk.
 >
 > ## Where the migrations actually live
 >
-> The authoritative list is the `MIGRATIONS` constant in
-> `lorica-config/src/store/mod.rs`: a slice of `(version, fn)` pairs,
-> from 1 in ascending order, applied by
-> `ConfigStore::run_migrations`. Start there. It is the only place that
-> enumerates the whole history.
+> The authoritative history is two constants in
+> `lorica-config/src/store/mod.rs`, read in order: `MIGRATIONS`, a slice
+> of `(version, fn)` pairs from 1 in ascending order up to
+> `REPLAYED_AFTER`, followed by `REPLAYED`, the versions above it as
+> `Replayed` steps. `ConfigStore::run_migrations` applies both, and the
+> test helper `every_migration()` iterates both, in that order. Start
+> there. Together they are the only place that enumerates the whole
+> history; `MIGRATIONS` alone stops at the floor.
 >
 > **`lorica-config/src/migrations/` is not that list.** The directory
-> holds 18 `.sql` batch files and they cover schema versions 1-16, 19
-> and 21 only. Every other version (17, 18, 20, and 22 onwards) is a
-> Rust function in `store/mod.rs` carrying its DDL inline. A reader who
-> follows the directory alone sees 18 migrations and misses every table
-> added since v1.6.0. The filenames also drift from the
-> version numbers past 16: `017_acme_method.sql` is version 19 and
+> holds `.sql` batch files for some of the earliest versions only. Every
+> other version is a Rust function in `store/mod.rs` or a `Replayed`
+> step, carrying its DDL inline. A reader who follows the directory
+> alone misses every table added since v1.6.0. The filenames also
+> drift from the version numbers past 16: `017_acme_method.sql` is version 19 and
 > `019_sessions.sql` is version 21, and no `018_*.sql` exists.
+>
+> ## How the runner applies them
+>
+> Each version applied is recorded in a row of its own in
+> `schema_migrations`, a fresh database included. The runner then
+> follows two rules, either side of the `REPLAYED_AFTER` constant, the
+> last migration v1.11.0 shipped:
+>
+> - Up to it (`MIGRATIONS`, a list of functions), a version is applied
+>   when it is above the highest one recorded, the rule every release
+>   has used.
+> - Above it (`REPLAYED`), every migration runs on every open, whatever
+>   is recorded,
+>   and a version not recorded yet is recorded. From v1.11.0 on, a patch
+>   line and the next minor add migrations at the same time, and the
+>   minor renumbers its own after each patch it takes in, so a recorded
+>   number no longer proves that this build's body ran: a database opened
+>   by a pre-merge build of the minor records the minor's migration under
+>   the number the patch's now holds, and a pre-merge build of the minor
+>   opening a patch's database skips its own migration of that number
+>   the same way. Running the whole tail heals either database the first
+>   time a build carrying this runner opens it.
+>
+> So a migration above the floor runs on its own output at every start,
+> and must never write data: a backfill or a default written there would
+> rewrite operator data at every start, undoing every edit made since.
+> That is enforced by the type, not by review. A migration above the
+> floor is not a function but a `Replayed` step, data the runner turns
+> into DDL, one statement at a time: `AddColumn` (a column added when
+> absent), `AddColumns` (several columns of one table, each added when
+> absent), `AddColumnToTables` (one column added to each of several
+> tables where absent) or `CreateTable` (`CREATE TABLE IF NOT EXISTS`).
+> A migration keeps one version whatever it adds, so the minor's numbers
+> move only by the patch's count at merge-back. No step can hold an
+> `UPDATE`, `INSERT` or `DELETE`, and a field that tries to append a
+> further statement is refused when the step runs
+> (`a_replayed_step_cannot_carry_a_second_statement`). A compile-time
+> assertion holds the two lists to meeting at the floor. The
+> `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
+> replays every step on a store holding rows and compares the schema and
+> every row of every table before and after. A new kind of DDL (an
+> index, say) is a new `Replayed` variant, idempotent by construction.
+>
+> Data a new column needs is written by application code, and code that
+> runs at every start must be idempotent by nature, as the AD CS issuer
+> backfill for `issuer_cert_pem` is. A data step that must run exactly
+> once (a rewrite of stored values like migrations 68 and 70, a
+> subscription to a new alert type like 74 and 80, a table rebuilt like
+> 55) has no migration number to hang on above the floor, because those
+> numbers are not identities there. It gets a table of its own that
+> records each step done under a stable name, a text key chosen once and
+> never reused, and runs when its name is absent, so renumbering at
+> merge-back cannot make it run twice or never. No such step exists
+> yet; the first one to need it adds that table, beside `REPLAYED`.
+>
+> `schema_version` still reports the highest version recorded. Both
+> sides of the cluster handshake offer `handshake_schema_version`
+> instead, the recorded version capped at the last one their build
+> lists, so the gate compares two builds: a follower rolled back onto a
+> database a newer build migrated is refused under a control plane whose
+> build is ahead of it, and a control plane rolled back the same way
+> still admits the followers on its own build (see `docs/cluster.md`,
+> running a mixed-version fleet).
 >
 > ## The rest of the current sources
 >
@@ -123,11 +188,12 @@
 >   route. Every one is additive, so 1.10.7 still opens the database
 >   after a rollback (`docs/hot-upgrade.md`, "Rollback"). The column
 >   sets are the `STREAM_*_COLUMNS` constants beside the migrations.
-> - v1.12.0 (migrations from 85, Epic 12 Phase 2): `load_balancing_ext`
->   on `routes` and `streams` (85), nullable, where an algorithm 1.11.x
+> - v1.12.0 (migrations from 86, Epic 12 Phase 2, numbered from 85
+>   until 1.11.3's migration 85 was taken in): `load_balancing_ext`
+>   on `routes` and `streams` (86), nullable, where an algorithm 1.11.x
 >   does not know (`p2c`) is stored so that `load_balancing` holds only
->   values a rolled-back 1.11.x reads; and `streams.transparent` (86),
->   default 0. Both replicate with their row. Migration 87 (Story 12.14)
+>   values a rolled-back 1.11.x reads; and `streams.transparent` (87),
+>   default 0. Both replicate with their row. Migration 88 (Story 12.14)
 >   adds `backends.health_check_port` and
 >   `backends.health_check_enabled_ext`, both nullable with no default:
 >   the port every probe targets instead of the traffic port, and where
@@ -136,7 +202,7 @@
 >   `health_check_enabled` holds 0 for it so a rolled-back node does not
 >   probe it. The port replicates with the backend; the canonical blob
 >   carries one logical `health_check_enabled`, not the two columns.
->   Migration 88 (Story 12.15) adds five nullable columns to `streams`
+>   Migration 89 (Story 12.15) adds five nullable columns to `streams`
 >   with no default, `STREAM_DETECT_COLUMNS` beside the migrations:
 >   `tls_mode_ext` and `match_rules_ext` (TEXT, the mode and the JSON
 >   rules), `no_sni_acknowledged_ext`, `clienthello_timeout_ms_ext` and
@@ -149,8 +215,8 @@
 >   warning (`tls_to_columns` and `tls_from_columns` in
 >   `lorica-config/src/store/streams.rs`). The canonical blob carries the
 >   one logical `tls_mode`, `detect` included, not the columns.
->   All four are additive for 1.11.2
->   (`migrations_after_1_11_2_are_additive`; `docs/hot-upgrade.md`,
+>   All four are additive for 1.11.2 and 1.11.3
+>   (`migrations_after_1_11_2_and_1_11_3_are_additive`; `docs/hot-upgrade.md`,
 >   "From 1.12.0 back to 1.11.x").
 >
 > The `Route` table grew from 9 columns to 30+ (basic-auth,

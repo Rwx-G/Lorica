@@ -29,6 +29,7 @@ pub mod cache;
 pub mod capture;
 pub mod capture_ring;
 pub mod cert_export;
+pub mod cert_metadata;
 pub mod certificates;
 pub mod cluster;
 pub mod config;

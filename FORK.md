@@ -41,8 +41,9 @@ All crate names and Rust module paths were renamed:
 Cloudflare's copyright tracks `pingora-rustls` and is diffed against it
 on a sync; one that carries Lorica's has no upstream counterpart and is
 not (the SNI certificate resolver and its hot swap, OCSP stapling, the
-inlined `no_debug`, and `http_client`, the TLS policy of every outbound
-`reqwest` client). `grep -l Cloudflare lorica-tls/src/*.rs` lists the
+inlined `no_debug`, `http_client`, the TLS policy of every outbound
+`reqwest` client, and `x509`, the rule that says which certificate
+issued another). `grep -l Cloudflare lorica-tls/src/*.rs` lists the
 first kind.
 
 ## Removed Components

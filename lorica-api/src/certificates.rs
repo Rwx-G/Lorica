@@ -13,6 +13,8 @@ use lorica_config::models::CertificateSource;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::cert_metadata::parse_cert_pem;
+use crate::cert_metadata::refresh_derived_metadata;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::middleware::auth::Session;
@@ -445,15 +447,6 @@ fn escape_rfc4514(value: &str) -> String {
     out
 }
 
-/// Parsed X.509 metadata from a PEM certificate.
-pub(crate) struct ParsedCertInfo {
-    pub(crate) issuer: String,
-    pub(crate) not_before: chrono::DateTime<chrono::Utc>,
-    pub(crate) not_after: chrono::DateTime<chrono::Utc>,
-    pub(crate) san_domains: Vec<String>,
-    pub(crate) fingerprint: String,
-}
-
 /// Reject a bundle the worker would silently fail to serve. Validates
 /// three invariants against the exact code path the runtime uses :
 /// (1) the cert PEM contains at least one X.509 leaf, (2) the key PEM
@@ -479,129 +472,6 @@ pub(crate) fn validate_certificate_bundle(cert_pem: &str, key_pem: &str) -> Resu
         crate::metrics::inc_certificates_invalid_bundle("upload");
         ApiError::BadRequest(format!("invalid certificate bundle : {e}"))
     })
-}
-
-/// Parse X.509 metadata from a PEM certificate string.
-/// Falls back to defaults if parsing fails (so uploads always succeed).
-pub(crate) fn parse_cert_pem(cert_pem: &str) -> ParsedCertInfo {
-    try_parse_cert_pem(cert_pem).unwrap_or_else(|| ParsedCertInfo {
-        issuer: "unknown".to_string(),
-        not_before: chrono::Utc::now(),
-        not_after: chrono::Utc::now() + chrono::Duration::days(365),
-        san_domains: Vec::new(),
-        fingerprint: compute_fingerprint_from_pem(cert_pem),
-    })
-}
-
-/// Overwrite the metadata a certificate row derives from its PEM (the
-/// issuer, the validity window, the SAN names and the fingerprint) with
-/// what the leaf of `cert.cert_pem` says. A PEM whose leaf does not
-/// parse leaves the row as it was.
-///
-/// For a path that replaces the PEM of an existing row without the
-/// metadata that came with it, such as a follower installing a key the
-/// control plane sent: the row must not keep describing the previous
-/// certificate.
-pub fn refresh_derived_metadata(cert: &mut lorica_config::models::Certificate) {
-    if let Some(parsed) = try_parse_cert_pem(&cert.cert_pem) {
-        cert.issuer = parsed.issuer;
-        cert.not_before = parsed.not_before;
-        cert.not_after = parsed.not_after;
-        cert.san_domains = parsed.san_domains;
-        cert.fingerprint = parsed.fingerprint;
-    }
-}
-
-/// [`parse_cert_pem`] without the defaults: `None` when the first PEM
-/// block is not an X.509 certificate.
-fn try_parse_cert_pem(cert_pem: &str) -> Option<ParsedCertInfo> {
-    let pem_block = match pem::parse(cert_pem) {
-        Ok(p) => p,
-        // A chain: the leaf is the first block.
-        Err(_) => pem::parse_many(cert_pem).ok()?.into_iter().next()?,
-    };
-
-    let der = pem_block.contents();
-    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-
-    // Issuer: extract Organization + Common Name
-    let issuer = {
-        let mut parts = Vec::new();
-        for attr in cert.issuer().iter_organization() {
-            if let Ok(s) = attr.as_str() {
-                parts.push(s.to_string());
-            }
-        }
-        for attr in cert.issuer().iter_common_name() {
-            if let Ok(s) = attr.as_str() {
-                parts.push(s.to_string());
-            }
-        }
-        if parts.is_empty() {
-            "unknown".to_string()
-        } else {
-            parts.join(" - ")
-        }
-    };
-
-    // Validity dates
-    let not_before = asn1_to_chrono(cert.validity().not_before);
-    let not_after = asn1_to_chrono(cert.validity().not_after);
-
-    // SAN domains
-    let mut san_domains = Vec::new();
-    if let Ok(Some(san)) = cert.subject_alternative_name() {
-        for name in &san.value.general_names {
-            if let x509_parser::prelude::GeneralName::DNSName(dns) = name {
-                san_domains.push(dns.to_string());
-            }
-        }
-    }
-
-    // Fingerprint from DER bytes (matches browser display)
-    let fingerprint = compute_fingerprint_from_der(der);
-
-    Some(ParsedCertInfo {
-        issuer,
-        not_before,
-        not_after,
-        san_domains,
-        fingerprint,
-    })
-}
-
-fn asn1_to_chrono(t: x509_parser::prelude::ASN1Time) -> chrono::DateTime<chrono::Utc> {
-    use chrono::TimeZone;
-    chrono::Utc
-        .timestamp_opt(t.timestamp(), 0)
-        .single()
-        .unwrap_or_else(chrono::Utc::now)
-}
-
-fn compute_fingerprint_from_der(der: &[u8]) -> String {
-    use std::fmt::Write;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
-    let mut hex = String::with_capacity(digest.as_ref().len() * 3);
-    for (i, byte) in digest.as_ref().iter().enumerate() {
-        if i > 0 {
-            hex.push(':');
-        }
-        write!(hex, "{byte:02X}").expect("write to String is infallible");
-    }
-    hex
-}
-
-fn compute_fingerprint_from_pem(cert_pem: &str) -> String {
-    use std::fmt::Write;
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert_pem.as_bytes());
-    let mut hex = String::with_capacity(digest.as_ref().len() * 3);
-    for (i, byte) in digest.as_ref().iter().enumerate() {
-        if i > 0 {
-            hex.push(':');
-        }
-        write!(hex, "{byte:02X}").expect("write to String is infallible");
-    }
-    hex
 }
 
 /// GET /api/v1/certificates - list every stored certificate (without PEM
@@ -688,6 +558,7 @@ pub async fn create_certificate(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     let (cert, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -830,13 +701,8 @@ pub async fn update_certificate(
             validate_certificate_bundle(candidate_cert, candidate_key)?;
         }
         if let Some(cert_pem) = body.cert_pem {
-            let parsed = parse_cert_pem(&cert_pem);
-            cert.fingerprint = parsed.fingerprint;
-            cert.issuer = parsed.issuer;
-            cert.not_before = parsed.not_before;
-            cert.not_after = parsed.not_after;
-            cert.san_domains = parsed.san_domains;
             cert.cert_pem = cert_pem;
+            refresh_derived_metadata(&mut cert);
         }
         if let Some(key_pem) = body.key_pem {
             cert.key_pem = key_pem;
@@ -1081,6 +947,7 @@ pub async fn generate_self_signed(
         adcs_template_oid: None,
         adcs_request_id: None,
         acme_contact_email: None,
+        issuer_cert_pem: None,
     };
 
     let (certificate, export_snapshot) = db_blocking(&state.store, move |store| {
@@ -1413,49 +1280,6 @@ mod download_tests {
         assert_eq!(leaf_pem(&chain), format!("{leaf}\n"));
         assert_eq!(leaf_pem(leaf), format!("{leaf}\n"));
         assert_eq!(leaf_pem("not a pem"), "not a pem");
-    }
-
-    /// A PEM replaced without its metadata gets the metadata of the new
-    /// leaf; one that does not parse leaves the row as it was.
-    #[test]
-    fn refresh_derived_metadata_follows_the_leaf() {
-        let params = rcgen::CertificateParams::new(vec!["fresh.example.com".to_string()])
-            .expect("test setup: params");
-        let key =
-            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("test setup: key");
-        let pem = params.self_signed(&key).expect("test setup: cert").pem();
-        let now = Utc::now();
-        let mut row = lorica_config::models::Certificate {
-            id: "c1".into(),
-            domain: "fresh.example.com".into(),
-            san_domains: Vec::new(),
-            fingerprint: "stale".into(),
-            cert_pem: pem.clone(),
-            key_pem: String::new(),
-            issuer: "stale".into(),
-            not_before: now,
-            not_after: now,
-            is_acme: false,
-            acme_auto_renew: false,
-            created_at: now,
-            acme_method: None,
-            acme_dns_provider_id: None,
-            adcs_authority_id: None,
-            adcs_template: None,
-            adcs_template_oid: None,
-            adcs_request_id: None,
-            acme_contact_email: None,
-        };
-        refresh_derived_metadata(&mut row);
-        let parsed = parse_cert_pem(&pem);
-        assert_eq!(row.fingerprint, parsed.fingerprint);
-        assert_eq!(row.not_after, parsed.not_after);
-        assert_eq!(row.san_domains, vec!["fresh.example.com".to_string()]);
-
-        row.cert_pem = "garbage".into();
-        let before = row.fingerprint.clone();
-        refresh_derived_metadata(&mut row);
-        assert_eq!(row.fingerprint, before);
     }
 
     #[test]

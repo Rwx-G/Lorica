@@ -465,6 +465,7 @@ mod tests {
             adcs_template_oid: authority_id.map(|_| "1.3.6.1.4.1.311.21.8.1.2".to_string()),
             adcs_request_id: authority_id.map(|_| "4242".to_string()),
             acme_contact_email: None,
+            issuer_cert_pem: None,
         }
     }
 

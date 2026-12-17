@@ -18,9 +18,12 @@
 #![warn(clippy::all)]
 
 pub mod cert_resolver;
+pub mod der;
 pub mod http_client;
 pub mod no_debug;
 pub mod ocsp;
+pub mod ocsp_verify;
+pub mod x509;
 
 use std::fs;
 use std::path::Path;

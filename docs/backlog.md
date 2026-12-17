@@ -7,7 +7,7 @@ Bug fixes, improvements, and maintenance tasks. For new features, see the [roadm
 Sorted by number, which is the order they were raised. Only work still to do
 is listed: an entry is removed when it ships, and its reasoning lives in the
 commit that resolved it, `CHANGELOG.md` and the story it belonged to.
-Numbers are never reused; the highest assigned so far is 101.
+Numbers are never reused; the highest assigned so far is 102.
 
 | # | Item | Type | Notes |
 |---|------|------|-------|
