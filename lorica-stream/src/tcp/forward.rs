@@ -34,8 +34,13 @@
 //! and [`Forwarder::run`] can be dropped at any await and called again
 //! with nothing lost or repeated: between a completed write and the next
 //! read, with both directions [`DirectionState::Reading`] or
-//! [`DirectionState::Closed`], no forwarded byte is in userspace. That
-//! is the quiesce point Story 12.16 parks a connection on.
+//! [`DirectionState::Closed`], no forwarded byte is in userspace.
+//!
+//! Story 12.16 parks a connection at any of those awaits, not only at
+//! that quiesce point: [`Forwarder::snapshot`] takes the unwritten part
+//! of each buffer with the rest of the state, and [`Forwarder::resume`]
+//! rebuilds the loop in the next generation with those bytes written
+//! first, each in its own direction.
 
 use std::future::Future;
 use std::io;
@@ -55,6 +60,11 @@ use super::bandwidth::TokenBucket;
 use super::FORWARD_BUFFER_SIZE;
 use crate::counters::{LinkStats, ProxyHeaderOutcome, StreamStats};
 use crate::tracker::TrackedConnection;
+use crate::transfer::frame::MAX_HELD_BYTES;
+use crate::transfer::{
+    instant_at, monotonic_ns, BucketState, DirectionPhase, DirectionSnapshot, ForwardState,
+    ParkArm,
+};
 
 /// Where one direction stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +202,69 @@ impl Direction {
 
     fn is_closed(&self) -> bool {
         self.state == DirectionState::Closed
+    }
+
+    /// What crosses of this direction, or `None` while it holds client
+    /// bytes not yet known to open no PROXY signature, or more held
+    /// bytes than a transfer carries (a replayed ClientHello past one
+    /// buffer, written yet).
+    fn snapshot(&self) -> Option<DirectionSnapshot> {
+        if self.classify {
+            return None;
+        }
+        let phase = match self.state {
+            _ if self.shutting_down => DirectionPhase::ShuttingDown,
+            DirectionState::Reading => DirectionPhase::Reading,
+            DirectionState::Classifying { .. } => return None,
+            DirectionState::Writing { filled, written } => {
+                let held = &self.buf[written..filled];
+                if held.len() > MAX_HELD_BYTES {
+                    return None;
+                }
+                DirectionPhase::Writing(held.to_vec())
+            }
+            DirectionState::Closed => DirectionPhase::Closed,
+        };
+        Some(DirectionSnapshot {
+            phase,
+            fin_after_write: self.fin_after_write,
+            bucket: self.bucket.as_ref().map(|bucket| {
+                let (rate, tokens, refilled_at) = bucket.state();
+                BucketState {
+                    rate,
+                    tokens,
+                    refilled_at_ns: monotonic_ns(refilled_at),
+                }
+            }),
+        })
+    }
+
+    /// The direction a previous generation parked as `snapshot`, its held
+    /// bytes the first chunk it writes.
+    fn resumed(reads_from: Side, snapshot: &DirectionSnapshot) -> Self {
+        let held = match &snapshot.phase {
+            DirectionPhase::Writing(held) => held.as_slice(),
+            _ => &[],
+        };
+        let mut buf = vec![0u8; FORWARD_BUFFER_SIZE.max(held.len())];
+        buf[..held.len()].copy_from_slice(held);
+        let mut direction = Direction::new(reads_from, None, buf);
+        direction.bucket = snapshot.bucket.map(|bucket| {
+            TokenBucket::restored(bucket.rate, bucket.tokens, instant_at(bucket.refilled_at_ns))
+        });
+        direction.fin_after_write = snapshot.fin_after_write;
+        match snapshot.phase {
+            DirectionPhase::Reading => {}
+            DirectionPhase::Writing(_) => {
+                direction.state = DirectionState::Writing {
+                    filled: held.len(),
+                    written: 0,
+                };
+            }
+            DirectionPhase::ShuttingDown => direction.shutting_down = true,
+            DirectionPhase::Closed => direction.state = DirectionState::Closed,
+        }
+        direction
     }
 
     /// Ready once the bucket, if any, allows a read. A bucket with
@@ -443,6 +516,16 @@ where
     }
 }
 
+/// Why [`Forwarder::run_or_park`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Forwarded {
+    /// The connection ended.
+    Ended(StreamEndReason),
+    /// A park was requested; the forwarder is consistent and callable
+    /// again.
+    ParkRequested,
+}
+
 /// The two directions of one connection and its timers.
 #[derive(Debug)]
 pub struct Forwarder {
@@ -506,6 +589,39 @@ impl Forwarder {
         }
     }
 
+    /// The forwarder of a connection a previous generation parked as
+    /// `state` (Story 12.16): each direction where it stood, its held
+    /// bytes written before anything new is read; the deadlines, the
+    /// last activity and the buckets as they were, so the time parked
+    /// counts as idle. Its counts start at zero: this generation counts
+    /// only what it forwards.
+    pub(crate) fn resume(state: &ForwardState, stats: Arc<StreamStats>) -> Self {
+        Forwarder {
+            upload: Direction::resumed(Side::Client, &state.upload),
+            download: Direction::resumed(Side::Backend, &state.download),
+            first: Side::Client,
+            idle: state.idle_timeout,
+            total_deadline: state.total_deadline_ns.map(instant_at),
+            last_activity: instant_at(state.last_activity_ns),
+            first_end: state.first_end,
+            stats,
+            link: None,
+        }
+    }
+
+    /// What crosses to the next generation of the loop as it stands, or
+    /// `None` when it cannot cross now (see [`Direction::snapshot`]).
+    pub(crate) fn snapshot(&self) -> Option<ForwardState> {
+        Some(ForwardState {
+            idle_timeout: self.idle,
+            total_deadline_ns: self.total_deadline.map(monotonic_ns),
+            last_activity_ns: monotonic_ns(self.last_activity),
+            first_end: self.first_end,
+            upload: self.upload.snapshot()?,
+            download: self.download.snapshot()?,
+        })
+    }
+
     /// Count the forwarded bytes on the backend's link too (Story 12.9
     /// D-e), as they are written, beside the stream's.
     pub fn counting_link(mut self, link: Arc<LinkStats>) -> Self {
@@ -563,13 +679,43 @@ impl Forwarder {
         C: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
+        loop {
+            if let Forwarded::Ended(reason) = self.run_or_park(client, backend, tracked, None).await
+            {
+                return reason;
+            }
+        }
+    }
+
+    /// [`Forwarder::run`], returning [`Forwarded::ParkRequested`] as soon
+    /// as `park` is asked to park (Story 12.16), whatever each direction
+    /// holds: the tracker's close goes first, then the park, then the
+    /// timers and the sockets.
+    pub(crate) async fn run_or_park<C, B>(
+        &mut self,
+        client: &mut C,
+        backend: &mut B,
+        tracked: &mut TrackedConnection,
+        park: Option<&ParkArm>,
+    ) -> Forwarded
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+    {
         let closed = tracked.closed();
         tokio::pin!(closed);
+        let parked = async {
+            match park {
+                Some(arm) => arm.requested().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(parked);
         let timer = tokio::time::sleep_until(self.next_deadline());
         tokio::pin!(timer);
         loop {
             if self.upload.is_closed() && self.download.is_closed() {
-                return self.natural_end();
+                return Forwarded::Ended(self.natural_end());
             }
             let (upload, download, first) = (&mut self.upload, &mut self.download, &mut self.first);
             let tally = Tally {
@@ -578,14 +724,15 @@ impl Forwarder {
             };
             let turn = tokio::select! {
                 biased;
-                reason = &mut closed => return reason,
+                reason = &mut closed => return Forwarded::Ended(reason),
+                () = &mut parked => return Forwarded::ParkRequested,
                 () = &mut timer => {
                     let now = Instant::now();
                     if self.total_deadline.is_some_and(|total| total <= now) {
-                        return StreamEndReason::TotalTimeout;
+                        return Forwarded::Ended(StreamEndReason::TotalTimeout);
                     }
                     if self.last_activity + self.idle <= now {
-                        return StreamEndReason::IdleTimeout;
+                        return Forwarded::Ended(StreamEndReason::IdleTimeout);
                     }
                     timer.as_mut().reset(self.next_deadline());
                     continue;
@@ -605,10 +752,10 @@ impl Forwarder {
                 Some(Event::ProxySignature) => {
                     self.stats
                         .proxy_header(ProxyHeaderOutcome::RefusedUntrustedPeer);
-                    return StreamEndReason::ProxyHeaderInvalid;
+                    return Forwarded::Ended(StreamEndReason::ProxyHeaderInvalid);
                 }
                 Some(Event::Failed(side)) => {
-                    return self.first_end.get_or_insert(side).end_reason();
+                    return Forwarded::Ended(self.first_end.get_or_insert(side).end_reason());
                 }
             }
         }

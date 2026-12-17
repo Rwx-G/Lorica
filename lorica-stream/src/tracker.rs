@@ -32,7 +32,12 @@
 //! leave (Story 12.11 D-g), [`ConnectionTracker::upgrade_drain_counts`]:
 //! `closed` when they end with that reason, `finished` when they end on
 //! their own first. That reason is only ever set by an upgrade quiesce,
-//! so the counts start with it.
+//! so the counts start with it. A connection handed to the next
+//! generation (Story 12.16) is counted `transferred` as it leaves.
+//!
+//! Each entry also carries its connection's park signal (Story 12.16),
+//! beside its close watch: [`ConnectionTracker::request_parks`] asks the
+//! forwarding loops that can park to do so.
 //!
 //! The tracker only signals. Closing the socket is the engine's job, on
 //! [`TrackedConnection::closed`]; the entry leaves the tracker when the
@@ -43,8 +48,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use lorica_config::models::{Stream, StreamEndReason};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::Instant;
+
+use crate::transfer::{ParkArm, ParkSignal, ParkedTcp};
 
 #[derive(Debug, Clone, Copy)]
 struct Drain {
@@ -61,6 +68,7 @@ struct Entry {
     snapshot: Arc<Stream>,
     drain: Option<Drain>,
     close: watch::Sender<Option<StreamEndReason>>,
+    park: Arc<ParkSignal>,
 }
 
 /// The live entries of one binding, and the wait for its last end once
@@ -123,6 +131,8 @@ pub struct UpgradeDrainCounts {
     pub closed: u64,
     /// Marked draining for the upgrade, ended on their own first.
     pub finished: u64,
+    /// Handed to the next generation (Story 12.16).
+    pub transferred: u64,
 }
 
 #[derive(Debug, Default)]
@@ -172,6 +182,7 @@ impl ConnectionTracker {
     /// `snapshot`'s stream. The returned guard deregisters it on drop.
     pub fn register(&self, bind_gen: u64, snapshot: Arc<Stream>) -> TrackedConnection {
         let (close, close_rx) = watch::channel(None);
+        let park = Arc::new(ParkSignal::default());
         let id = self.with_state(|s| {
             let id = s.next_id;
             s.next_id = s.next_id.wrapping_add(1);
@@ -184,6 +195,7 @@ impl ConnectionTracker {
                     snapshot: Arc::clone(&snapshot),
                     drain: None,
                     close,
+                    park: Arc::clone(&park),
                 },
             );
             s.binding_registered(&snapshot.id, bind_gen);
@@ -195,7 +207,41 @@ impl ConnectionTracker {
             snapshot,
             close_rx,
             ended: None,
+            park,
+            transferred: false,
         }
+    }
+
+    /// Ask every connection `eligible` selects to park, at most `limit`
+    /// of them: those in a forwarding loop that can park and not
+    /// draining. Each answer is the connection's signal and the receiver
+    /// it arrives on once parked, which closes if it does not.
+    pub(crate) fn request_parks(
+        &self,
+        mut eligible: impl FnMut(&EntryView<'_>) -> bool,
+        limit: usize,
+    ) -> Vec<(Arc<ParkSignal>, oneshot::Receiver<ParkedTcp>)> {
+        self.with_state(|s| {
+            let mut requested = Vec::new();
+            for entry in s.entries.values() {
+                if requested.len() == limit {
+                    break;
+                }
+                let view = EntryView {
+                    stream_id: &entry.stream_id,
+                    bind_gen: entry.bind_gen,
+                    backend_id: entry.backend_id.as_deref(),
+                    snapshot: &entry.snapshot,
+                };
+                if entry.drain.is_some() || !entry.park.is_running() || !eligible(&view) {
+                    continue;
+                }
+                if let Some(item) = entry.park.request() {
+                    requested.push((Arc::clone(&entry.park), item));
+                }
+            }
+            requested
+        })
     }
 
     /// Mark draining every connection `pred` selects, closing at
@@ -365,12 +411,17 @@ impl ConnectionTracker {
 
     /// Remove entry `id`, which ended with `ended` when its engine said
     /// so ([`TrackedConnection::finish`]), and count it if the upgrade
-    /// marked it.
-    fn deregister(&self, id: u64, ended: Option<StreamEndReason>) {
+    /// marked it or it was `transferred`.
+    fn deregister(&self, id: u64, ended: Option<StreamEndReason>, transferred: bool) {
         let binding_ended = self.with_state(|s| {
             let entry = s.entries.remove(&id)?;
             let binding_ended = s.binding_deregistered(&entry.stream_id, entry.bind_gen);
-            if let Some(drain) = entry
+            if transferred {
+                s.upgrade_counts
+                    .entry(entry.stream_id)
+                    .or_default()
+                    .transferred += 1;
+            } else if let Some(drain) = entry
                 .drain
                 .filter(|d| d.reason == StreamEndReason::DrainedByUpgrade)
             {
@@ -400,6 +451,9 @@ pub struct TrackedConnection {
     close_rx: watch::Receiver<Option<StreamEndReason>>,
     /// The reason [`TrackedConnection::finish`] reported, for the count.
     ended: Option<StreamEndReason>,
+    park: Arc<ParkSignal>,
+    /// Set by [`TrackedConnection::finish_transferred`], for the count.
+    transferred: bool,
 }
 
 impl TrackedConnection {
@@ -459,11 +513,28 @@ impl TrackedConnection {
         drop(self);
         reported
     }
+
+    /// The connection's forwarding loop can park from now on, until the
+    /// returned arm drops.
+    pub(crate) fn arm_park(&self) -> ParkArm {
+        ParkArm::new(Arc::clone(&self.park))
+    }
+
+    /// The connection was handed to the next generation (Story 12.16):
+    /// `report` runs while the entry is still registered, as in
+    /// [`TrackedConnection::finish`], then the entry leaves counted
+    /// `transferred`.
+    pub(crate) fn finish_transferred(mut self, report: impl FnOnce()) {
+        report();
+        self.transferred = true;
+        drop(self);
+    }
 }
 
 impl Drop for TrackedConnection {
     fn drop(&mut self) {
-        self.tracker.deregister(self.id, self.ended);
+        self.tracker
+            .deregister(self.id, self.ended, self.transferred);
     }
 }
 
@@ -763,7 +834,8 @@ mod tests {
                 "a".to_string(),
                 UpgradeDrainCounts {
                     closed: 2,
-                    finished: 1
+                    finished: 1,
+                    transferred: 0
                 }
             )]
         );

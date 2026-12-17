@@ -254,6 +254,10 @@ impl BackendSelector for StreamSelector {
             .record(&backend.address, connect_latency.as_secs_f64() * 1e6);
     }
 
+    fn adopted(&self, _stream_id: &str, backend: &Backend, _address: SocketAddr) {
+        self.connections.increment(&backend.address);
+    }
+
     fn closed(&self, _stream_id: &str, backend: &Backend, _address: SocketAddr) {
         self.connections.decrement(&backend.address);
     }

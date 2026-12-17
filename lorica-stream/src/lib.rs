@@ -46,7 +46,9 @@
 //! and open rates live on the stream-caps regions of [`caps`] (Story
 //! 12.5 D-d, Story 12.6 D-e): created by the supervisor, mapped by every
 //! worker. Both engines admit through one sequence (Story 12.6 D-a), and
-//! report refusals through the [`refusal_log`] limiter.
+//! report refusals through the [`refusal_log`] limiter. A hot upgrade
+//! hands established TCP connections to the next generation through
+//! [`transfer`] (Story 12.16).
 //!
 //! The crate opens no store and spawns nothing on its own: the binary
 //! composes it (Story 12.2 Lot D), the API reads its types (Lot E3).
@@ -70,6 +72,7 @@ pub mod table;
 pub mod tcp;
 pub mod tls;
 pub mod tracker;
+pub mod transfer;
 pub mod transport;
 pub mod udp;
 
@@ -101,6 +104,7 @@ pub use table::{ClientIdentity, StreamTable, StreamTableSource};
 pub use tcp::{TcpEngine, TcpEngineParts};
 pub use tls::TlsParts;
 pub use tracker::{ConnectionTracker, TrackedConnection, UpgradeDrainCounts};
+pub use transfer::{AdoptedTcp, Adoption, ParkedBatch, ParkedItem, TransferRefusal};
 pub use transport::{ControlTransport, InProcessPeer};
 pub use udp::{UdpEngine, UdpEngineParts};
 

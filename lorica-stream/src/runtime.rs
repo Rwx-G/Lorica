@@ -82,6 +82,13 @@
 //! [`GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S`], the setting's hard
 //! maximum, whatever the message says.
 //!
+//! A hot upgrade can hand established TCP connections to the next
+//! generation instead of draining them (Story 12.16):
+//! [`StreamRuntimeHandle::park_for_transfer`] on the old side,
+//! [`StreamRuntimeHandle::adoption`] on the new one; [`crate::transfer`]
+//! describes the protocol the caller drives with them. The transfer runs
+//! before the upgrade quiesce, which then drains what did not transfer.
+//!
 //! Nothing restarts a part of the runtime that dies (Story 12.2 D-b, as
 //! amended on 2026-11-21): when the control thread panics, or a TCP
 //! accept loop or UDP receive loop panics or ends without being told to
@@ -120,6 +127,7 @@ use crate::listener::{self, AdoptedSocket, LoopContext, LoopMode};
 use crate::local::BoundPorts;
 use crate::table::{SharedTable, StreamTable, StreamTableSource};
 use crate::tracker::ConnectionTracker;
+use crate::transfer::{self, Adoption, ParkedBatch, Release};
 use crate::transport::{ActiveTransport, ControlTransport, TransportError};
 
 /// Name of the runtime's OS thread, and prefix of its tokio thread.
@@ -254,6 +262,12 @@ enum Command {
 pub struct StreamRuntimeHandle {
     tracker: ConnectionTracker,
     counters: Arc<StreamCounters>,
+    /// The runtime's tokio handle, where transfers park and adopt.
+    runtime: tokio::runtime::Handle,
+    engines: Engines,
+    table: SharedTable,
+    caps: CapsRegistry,
+    bound_ports: BoundPorts,
     quiesced: watch::Receiver<Option<Quiesced>>,
     died: watch::Receiver<Option<StreamDeath>>,
     commands: mpsc::UnboundedSender<Command>,
@@ -341,6 +355,51 @@ impl StreamRuntimeHandle {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(DrainReportError::RuntimeGone)
             }
+        }
+    }
+
+    /// Old generation, live transfer (Story 12.16): ask every eligible
+    /// connection to park, and resolve with those that did within `wait`
+    /// (the caller's `transfer_timeout` share for the park). Eligible: a
+    /// TCP connection in its forwarding loop over a plain client socket
+    /// and a plain backend socket, not draining, on a stream the current
+    /// table holds and for which
+    /// [`Stream::transfers_on_upgrade`]`(node_transfers)` holds;
+    /// `node_transfers` is `stream_transfer_on_upgrade` as read at the
+    /// handoff. A connection in an earlier phase, behind TLS, or one
+    /// whose state cannot cross at that instant (a client's first bytes
+    /// not yet classified) is not asked or declines, and drains with the
+    /// upgrade quiesce. At most [`transfer::MAX_TRANSFER_ITEMS`] park.
+    ///
+    /// Each parked connection has left the runtime and holds its permit
+    /// until [`ParkedBatch::commit`]; dropping the batch resumes them all.
+    /// Call it before the `quiesce reason=upgrade`, which drains whatever
+    /// is still here. An empty batch when the runtime is gone.
+    pub async fn park_for_transfer(&self, node_transfers: bool, wait: Duration) -> ParkedBatch {
+        let parking = self.runtime.spawn(transfer::park(
+            self.tracker.clone(),
+            self.table.current(),
+            node_transfers,
+            wait,
+        ));
+        parking.await.unwrap_or_default()
+    }
+
+    /// New generation, live transfer (Story 12.16): an [`Adoption`] for
+    /// one incoming transfer, against the table and caps regions as they
+    /// stand now. Feed it every item frame, answer `READY` with
+    /// [`Adoption::ready_frame`], then commit or abort it.
+    pub fn adoption(&self) -> Adoption {
+        Adoption {
+            runtime: self.runtime.clone(),
+            engine: self.engines.tcp.clone(),
+            tracker: self.tracker.clone(),
+            table: self.table.current(),
+            bound_ports: self.bound_ports.clone(),
+            caps: self.caps.clone(),
+            release: watch::channel(Release::Held).0,
+            items: 0,
+            refused: Vec::new(),
         }
     }
 
@@ -433,15 +492,33 @@ impl StreamRuntime {
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (death, died) = DeathSignal::new();
         let counters = Arc::clone(&engines.counters);
+        let (table, bound_ports, caps) = (
+            SharedTable::default(),
+            BoundPorts::new(),
+            CapsRegistry::new(),
+        );
+        let mut handle = StreamRuntimeHandle {
+            tracker: tracker.clone(),
+            counters,
+            runtime: rt.handle().clone(),
+            engines: engines.clone(),
+            table: table.clone(),
+            caps: caps.clone(),
+            bound_ports: bound_ports.clone(),
+            quiesced: quiesced_rx,
+            died,
+            commands: commands_tx,
+            thread: None,
+        };
         let runtime = StreamRuntime {
             transport,
             engines,
             source,
-            table: SharedTable::default(),
-            tracker: tracker.clone(),
+            table,
+            tracker,
             bindings: HashMap::new(),
-            bound_ports: BoundPorts::new(),
-            caps: CapsRegistry::new(),
+            bound_ports,
+            caps,
             draining: Vec::new(),
             ending: watch::channel(false).0,
             quiesced: quiesced_tx,
@@ -460,14 +537,8 @@ impl StreamRuntime {
                 }
             })
             .map_err(StreamRuntimeError::Thread)?;
-        Ok(StreamRuntimeHandle {
-            tracker,
-            counters,
-            quiesced: quiesced_rx,
-            died,
-            commands: commands_tx,
-            thread: Some(thread),
-        })
+        handle.thread = Some(thread);
+        Ok(handle)
     }
 
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {

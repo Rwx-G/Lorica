@@ -83,7 +83,16 @@ pub trait BackendSelector: Send + Sync + 'static {
         connect_latency: Duration,
     );
 
-    /// A connection [`BackendSelector::connected`] reported has ended.
+    /// A connection to `backend` at `address` that the previous
+    /// generation established and transferred (Story 12.16) forwards
+    /// here now: counted as [`BackendSelector::connected`] counts one,
+    /// with no latency sample, since this process connected nothing.
+    /// [`BackendSelector::closed`] reports its end.
+    fn adopted(&self, stream_id: &str, backend: &Backend, address: SocketAddr);
+
+    /// A connection [`BackendSelector::connected`] or
+    /// [`BackendSelector::adopted`] reported has ended, or was
+    /// transferred to the next generation.
     fn closed(&self, stream_id: &str, backend: &Backend, address: SocketAddr);
 
     /// Told after every table load: drop the state of streams the

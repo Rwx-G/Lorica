@@ -72,6 +72,21 @@ impl TokenBucket {
         self.capacity
     }
 
+    /// Its rate, its tokens and its last refill, for a transfer (Story
+    /// 12.16 AC #3).
+    pub(crate) fn state(&self) -> (u64, f64, Instant) {
+        (self.rate, self.tokens, self.refilled_at)
+    }
+
+    /// The bucket another generation left at `rate`, holding `tokens` at
+    /// `refilled_at`: what it spent past its tokens still has to refill.
+    pub(crate) fn restored(rate: u64, tokens: f64, refilled_at: Instant) -> Self {
+        let mut bucket = TokenBucket::new(rate);
+        bucket.tokens = tokens.min(bucket.capacity as f64);
+        bucket.refilled_at = refilled_at;
+        bucket
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.refilled_at);
         self.tokens =

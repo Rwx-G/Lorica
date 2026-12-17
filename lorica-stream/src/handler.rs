@@ -42,6 +42,7 @@ use crate::counters::StreamCounters;
 use crate::local::BoundPorts;
 use crate::table::StreamTable;
 use crate::tracker::{ConnectionTracker, TrackedConnection};
+use crate::transfer::{AdoptedTcp, TransferRefusal};
 
 /// The future a TCP handler returns; the runtime spawns it.
 pub type HandlerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -83,6 +84,20 @@ pub trait StreamHandler: Send + Sync + 'static {
     /// stream or backend and learns the host names it must resolve,
     /// without polling (Story 12.3 D-i). Must not block.
     fn table_changed(&self, _table: &StreamTable) {}
+
+    /// Take a connection the previous generation transferred (Story
+    /// 12.16): admit it in this generation's caps region and return the
+    /// task that holds it until the transfer commits, then forwards it.
+    /// Runs on the caller's thread inside the stream runtime's context.
+    /// The default refuses: an engine that cannot resume a connection
+    /// leaves it to the old generation.
+    ///
+    /// # Errors
+    ///
+    /// [`TransferRefusal`]: the connection stays with the old generation.
+    fn adopt(&self, _adopted: AdoptedTcp) -> Result<HandlerFuture, TransferRefusal> {
+        Err(TransferRefusal::NoEngine)
+    }
 }
 
 /// A datagram received on a stream's UDP socket, borrowed from the
@@ -537,6 +552,24 @@ pub trait ConnectionObserver: Send + Sync + 'static {
             tls = ?record.tls,
             detected_protocol = ?record.detected_protocol,
             "stream connection ended"
+        );
+    }
+
+    /// Take the record of a connection this generation handed to the
+    /// next one (Story 12.16): its counters cumulative from accept, its
+    /// `ended_at` the handover instant. It is no end: the generation that
+    /// ends the connection hands its record to
+    /// [`ConnectionObserver::observe`]. Runs on the stream runtime's
+    /// thread, so it must not block.
+    fn transferred(&self, record: &ConnectionRecord) {
+        debug!(
+            stream_id = %record.stream_id,
+            client = %record.client,
+            backend_id = ?record.backend_id,
+            bytes_upload = record.bytes_upload,
+            bytes_download = record.bytes_download,
+            transferred_at = %record.ended_at,
+            "stream connection transferred"
         );
     }
 }

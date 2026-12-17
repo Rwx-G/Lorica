@@ -1455,6 +1455,7 @@ async fn an_upgrade_ends_an_unbounded_session_at_once() {
         UpgradeDrainCounts {
             closed: 1,
             finished: 0,
+            transferred: 0,
         },
     )
     .await;
@@ -1521,6 +1522,7 @@ async fn an_upgrade_relays_the_response_a_bounded_session_is_owed_then_ends_it_o
         UpgradeDrainCounts {
             closed: 0,
             finished: 1,
+            transferred: 0,
         },
     )
     .await;
@@ -1546,6 +1548,7 @@ async fn an_upgrade_drained_session_that_idles_ends_with_drained_by_upgrade() {
         UpgradeDrainCounts {
             closed: 1,
             finished: 0,
+            transferred: 0,
         },
     )
     .await;

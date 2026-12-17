@@ -413,6 +413,13 @@ impl StreamStats {
         ActiveGuard::new(&self.active)
     }
 
+    /// Count a connection the previous generation transferred (Story
+    /// 12.16) active until the guard drops. It is no accept: the
+    /// generation that accepted it counted that.
+    pub(crate) fn adopted(&self) -> ActiveGuard {
+        ActiveGuard::new(&self.active)
+    }
+
     /// Count a connection ended with `kind`.
     pub fn ended(&self, kind: StreamEndKind) {
         self.ended.add(kind);
@@ -689,6 +696,13 @@ impl LinkStats {
     pub fn connected(&self, latency: Duration) -> ActiveGuard {
         bump(&self.connects);
         self.connect_latency.observe(latency);
+        ActiveGuard::new(&self.active)
+    }
+
+    /// Count a transferred connection (Story 12.16) active on the link
+    /// until the guard drops. No connect and no latency: the previous
+    /// generation counted both.
+    pub(crate) fn adopted(&self) -> ActiveGuard {
         ActiveGuard::new(&self.active)
     }
 

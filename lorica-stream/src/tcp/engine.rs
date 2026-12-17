@@ -46,6 +46,19 @@
 //! The observer also hears how phase 3 resolved, once, when it does
 //! ([`ConnectOutcome`], Story 12.9 D-g).
 //!
+//! **Transfer** (Story 12.16). A connection whose client and backend
+//! sides are both plain sockets forwards in a loop that can park: asked
+//! by [`crate::StreamRuntimeHandle::park_for_transfer`], it takes both
+//! sockets out of the runtime and hands them over with its state, then
+//! waits. Resumed, it forwards again from where it stopped and never
+//! parks again in this generation; committed, it writes its
+//! `Transferred` record and gives back its region counts, backend slot
+//! and gauges, its sockets closed by the batch without `shutdown(2)`.
+//! [`StreamHandler::adopt`] takes such a connection in the next
+//! generation, bypassing phases 1 to 3: admitted in this generation's
+//! region without an open charged, held unforwarded until the transfer
+//! commits, then forwarded by the same loop, which can park again.
+//!
 //! The tracker's close and the total timeout are watched beside every
 //! await of phases 2 to 4, so a drain ends a connection in any phase.
 //! Closing means `shutdown(Both)` on both sockets, then drop: the peers
@@ -79,27 +92,34 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
-    Stream, StreamEndReason, StreamMatchRule, StreamProtocol, StreamRefusal, StreamTlsMode,
+    Backend, Stream, StreamEndReason, StreamMatchRule, StreamProtocol, StreamRefusal,
+    StreamTlsMode,
 };
 use lorica_config::route_selection::canonical_hostname;
 use lorica_core::protocols::proxy_protocol::{
     classify_prefix, Prefix, HEADER_READ_TIMEOUT, MAX_HEADER_LEN,
 };
+use lorica_shmem::BackendSlot;
 use lorica_tls::{ClientConfig, ServerTlsStream};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
-use tracing::debug;
+use tracing::{debug, warn};
 
-use super::connect::{Connected, ProxyHeaderTo, Request, Rotation, Shared, UpstreamAttempt};
-use super::forward::{close, Forwarder};
+use super::connect::{
+    Connected, ProxyHeaderTo, Request, Rotation, Shared, Upstream, UpstreamAttempt,
+};
+use super::forward::{close, Forwarded, Forwarder};
 use super::proxy_header::{read_trusted, HeaderRead, TrustedPeers};
-use crate::admission::{AdmissionControl, Admitted};
+use crate::admission::{claim_backend, AdmissionControl, Admitted};
 use crate::counters::{
-    ClientHelloOutcome, HandshakeOutcome, ProxyHeaderOutcome, StreamCounters, StreamStats,
+    ActiveGuard, ClientHelloOutcome, HandshakeOutcome, LinkStats, ProxyHeaderOutcome,
+    StreamCounters, StreamStats,
 };
 use crate::detect::{self, Detection};
 use crate::handler::{
@@ -117,6 +137,10 @@ use crate::tls::rewind::Rewind;
 use crate::tls::server::TerminateConfigs;
 use crate::tls::{client_auth, matcher, server, TlsContext, TlsParts};
 use crate::tracker::TrackedConnection;
+use crate::transfer::{
+    instant_at, AdoptedTcp, Decision, ForwardState, Frame, ParkedTcp, Release,
+    TcpConnectionState, TransferRefusal,
+};
 use crate::{canonical, sleep_until_opt};
 
 // What a trusted peer's PROXY read leaves past its header always fits in
@@ -210,6 +234,12 @@ impl StreamHandler for TcpEngine {
         Box::pin(async move { inner.serve(conn).await })
     }
 
+    fn adopt(&self, adopted: AdoptedTcp) -> Result<HandlerFuture, TransferRefusal> {
+        let held = self.inner.admit_adopted(adopted)?;
+        let inner = Arc::clone(&self.inner);
+        Ok(Box::pin(async move { inner.serve_adopted(held).await }))
+    }
+
     fn table_changed(&self, table: &StreamTable) {
         let shared = &self.inner.shared;
         shared.resolver.track(table);
@@ -253,9 +283,17 @@ struct Conn {
     tracked: TrackedConnection,
     table: Arc<StreamTable>,
     bound_ports: BoundPorts,
+    /// When this generation took the connection: its accept, or its
+    /// adoption from the previous generation.
     accepted_at: Instant,
     total: Option<Instant>,
+    /// Its counters cumulative from accept: what earlier generations
+    /// forwarded, plus this one's once [`Conn::count_forwarded`] runs.
     record: ConnectionRecord,
+    /// The bytes earlier generations forwarded, upload then download.
+    carried: (u64, u64),
+    /// Transfers the connection went through before this generation.
+    hops: u32,
     /// The connection's counts in its stream's region, given back when
     /// it ends; the pending slot is given back when phase 3 starts.
     admitted: Admitted,
@@ -288,6 +326,134 @@ impl Conn {
     fn tls_record(&mut self) -> Option<&mut TlsRecord> {
         self.record.tls.as_mut()
     }
+
+    /// The record's counters: what earlier generations forwarded, and
+    /// what `forwarder` forwarded in this one.
+    fn count_forwarded(&mut self, forwarder: &Forwarder) {
+        self.record.bytes_upload = self.carried.0 + forwarder.upload().forwarded();
+        self.record.bytes_download = self.carried.1 + forwarder.download().forwarded();
+    }
+}
+
+/// What a forwarding connection holds on its backend: the selector's
+/// count, the link's gauge and its slot on the link's `max_active`,
+/// given back when it ends or transfers.
+struct BackendHold {
+    backend: Arc<Backend>,
+    address: SocketAddr,
+    _link_active: ActiveGuard,
+    _slot: Option<BackendSlot>,
+}
+
+/// A connection phase 3 connected, its PROXY header sent.
+struct Linked {
+    hold: BackendHold,
+    link: Arc<LinkStats>,
+    upstream: Upstream,
+    /// The route's preamble and whether its first bytes are classified,
+    /// for the forwarder.
+    preamble: Vec<u8>,
+    classify: bool,
+}
+
+/// A connection whose client and backend sides are both plain sockets,
+/// at phase 4.
+struct PlainLinked {
+    hold: BackendHold,
+    backend: TcpStream,
+    forwarder: Forwarder,
+}
+
+/// How phases 2 and 3 ended.
+enum Phase {
+    /// The connection has ended, forwarded or not, with its natural
+    /// reason.
+    Ended(StreamEndReason),
+    /// Both sides are plain sockets: [`Inner::serve`] forwards them,
+    /// owning both, so the connection can park.
+    Forward(Box<PlainLinked>),
+}
+
+/// How a loop that can park ended.
+enum Handover {
+    /// The connection ended here, with its natural reason.
+    Ended(StreamEndReason),
+    /// The next generation forwards it from `at`; `done` once this one
+    /// gave everything back.
+    Transferred {
+        at: DateTime<Utc>,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A transferred connection admitted in this generation, held until the
+/// transfer commits.
+struct HeldAdoption {
+    conn: Conn,
+    client: TcpStream,
+    backend: TcpStream,
+    forward: ForwardState,
+    linked: Arc<Backend>,
+    address: SocketAddr,
+    slot: Option<BackendSlot>,
+    release: watch::Receiver<Release>,
+}
+
+/// Take both sockets out of the runtime for a transfer, file status
+/// flags and options untouched. A socket whose deregistration fails is
+/// lost (closed); the other is closed with a FIN, and the connection
+/// ends `drained_by_upgrade`.
+fn into_std_pair(
+    stream_id: &str,
+    client: TcpStream,
+    backend: TcpStream,
+) -> Result<(std::net::TcpStream, std::net::TcpStream), StreamEndReason> {
+    let client = match client.into_std() {
+        Ok(client) => client,
+        Err(e) => {
+            warn!(%stream_id, error = %e, "client socket not deregistered: no transfer");
+            close(&backend);
+            return Err(StreamEndReason::DrainedByUpgrade);
+        }
+    };
+    match backend.into_std() {
+        Ok(backend) => Ok((client, backend)),
+        Err(e) => {
+            warn!(%stream_id, error = %e, "backend socket not deregistered: no transfer");
+            close_std(&client);
+            Err(StreamEndReason::DrainedByUpgrade)
+        }
+    }
+}
+
+/// Put a resumed connection's sockets back on the runtime. One that
+/// cannot be registered is lost as in [`into_std_pair`].
+fn from_std_pair(
+    stream_id: &str,
+    client: std::net::TcpStream,
+    backend: std::net::TcpStream,
+) -> Result<(TcpStream, TcpStream), StreamEndReason> {
+    let client = match TcpStream::from_std(client) {
+        Ok(client) => client,
+        Err(e) => {
+            warn!(%stream_id, error = %e, "resumed client socket not registered");
+            close_std(&backend);
+            return Err(StreamEndReason::DrainedByUpgrade);
+        }
+    };
+    match TcpStream::from_std(backend) {
+        Ok(backend) => Ok((client, backend)),
+        Err(e) => {
+            warn!(%stream_id, error = %e, "resumed backend socket not registered");
+            close(&client);
+            Err(StreamEndReason::DrainedByUpgrade)
+        }
+    }
+}
+
+/// [`close`] on a socket out of the runtime.
+fn close_std(socket: &std::net::TcpStream) {
+    let _ = SockRef::from(socket).shutdown(std::net::Shutdown::Both);
 }
 
 /// `client` as the source of a transparent connection, an IPv4-mapped
@@ -384,7 +550,7 @@ impl Inner {
         let accepted_at = Instant::now();
         let snapshot = Arc::clone(conn.tracked.snapshot());
         let stats = self.shared.counters.stream(&snapshot.id);
-        let _active = stats.accept();
+        let active = stats.accept();
         let peer = canonical(conn.peer);
         let local = conn.stream.local_addr().map(canonical).unwrap_or(peer);
         let trusted = snapshot.proxy_protocol_accept && self.trusts(&snapshot, peer.ip());
@@ -455,19 +621,51 @@ impl Inner {
                     .total_timeout_s
                     .map(|s| accepted_at + Duration::from_secs(u64::from(s))),
                 record,
+                carried: (0, 0),
+                hops: 0,
                 admitted,
                 header_carried_no_client: false,
             },
         };
 
-        let natural = self.pipeline(&mut live, trusted).await;
-        close(&live.client);
+        let phase = self.pipeline(&mut live, trusted).await;
+        let Live { client, mut conn } = live;
+        let natural = match phase {
+            Phase::Ended(reason) => {
+                close(&client);
+                reason
+            }
+            Phase::Forward(plain) => {
+                let PlainLinked {
+                    hold,
+                    backend,
+                    forwarder,
+                } = *plain;
+                let handover = self
+                    .forward_plain(client, backend, forwarder, hold, &mut conn, &snapshot)
+                    .await;
+                match handover {
+                    Handover::Ended(reason) => reason,
+                    Handover::Transferred { at, done } => {
+                        drop(active);
+                        self.transferred(conn, at, done);
+                        return;
+                    }
+                }
+            }
+        };
+        self.end(conn, natural, &stats);
+    }
+
+    /// End `conn` with `natural` unless the tracker closed it: its region
+    /// counts given back, then its record handed over.
+    fn end(&self, conn: Conn, natural: StreamEndReason, stats: &StreamStats) {
         let Conn {
             tracked,
             mut record,
             admitted,
             ..
-        } = live.conn;
+        } = conn;
         drop(admitted);
         // The record is handed over before the entry leaves the tracker
         // (Story 12.9 D-k): a drain waiting for an empty tracker then
@@ -483,9 +681,229 @@ impl Inner {
         });
     }
 
-    /// Phases 2 to 4; returns the natural end reason. `trusted`: the
+    /// `conn` was handed to the next generation at `at`: its
+    /// `Transferred` record, then its region counts given back, then
+    /// `done`. No end is counted: the generation that ends it counts it.
+    fn transferred(&self, conn: Conn, at: DateTime<Utc>, done: oneshot::Sender<()>) {
+        let Conn {
+            tracked,
+            mut record,
+            admitted,
+            ..
+        } = conn;
+        record.ended_at = at;
+        tracked.finish_transferred(|| self.observer.transferred(&record));
+        drop(admitted);
+        // The batch may have stopped waiting; everything is given back
+        // either way.
+        let _ = done.send(());
+    }
+
+    /// Phase 4 over two plain sockets, in a loop that can park (Story
+    /// 12.16). Asked to park, the connection declines when its state
+    /// cannot cross (see [`Forwarder::snapshot`]) and goes on; otherwise
+    /// it claims the park, unless the deadline took it first, takes both
+    /// sockets out of the runtime and hands them over with its frame,
+    /// then waits for the decision.
+    async fn forward_plain(
+        &self,
+        mut client: TcpStream,
+        mut backend: TcpStream,
+        mut forwarder: Forwarder,
+        hold: BackendHold,
+        conn: &mut Conn,
+        snapshot: &Arc<Stream>,
+    ) -> Handover {
+        let arm = conn.tracked.arm_park();
+        let reason = loop {
+            let forwarded = forwarder
+                .run_or_park(&mut client, &mut backend, &mut conn.tracked, Some(&arm))
+                .await;
+            if let Forwarded::Ended(reason) = forwarded {
+                break reason;
+            }
+            conn.count_forwarded(&forwarder);
+            let Some(frame) = park_frame(conn, &forwarder) else {
+                arm.decline();
+                continue;
+            };
+            if !arm.claim() {
+                continue;
+            }
+            let (decided, decision) = oneshot::channel();
+            match into_std_pair(&snapshot.id, client, backend) {
+                Ok((client, backend)) => arm.hand_off(ParkedTcp::new(
+                    snapshot.id.clone(),
+                    frame,
+                    client,
+                    backend,
+                    decided,
+                )),
+                Err(reason) => {
+                    self.backend_released(snapshot, &hold);
+                    return Handover::Ended(reason);
+                }
+            }
+            match decision.await {
+                Ok(Decision::Resume {
+                    client: resumed_client,
+                    backend: resumed_backend,
+                }) => {
+                    arm.resumed();
+                    match from_std_pair(&snapshot.id, resumed_client, resumed_backend) {
+                        Ok((resumed_client, resumed_backend)) => {
+                            client = resumed_client;
+                            backend = resumed_backend;
+                        }
+                        Err(reason) => {
+                            self.backend_released(snapshot, &hold);
+                            return Handover::Ended(reason);
+                        }
+                    }
+                }
+                Ok(Decision::Commit { at, done }) => {
+                    self.backend_released(snapshot, &hold);
+                    drop(hold);
+                    return Handover::Transferred { at, done };
+                }
+                // The parked item always answers, resuming when dropped
+                // undecided; were it lost with its sockets, the
+                // connection is gone.
+                Err(_) => {
+                    self.backend_released(snapshot, &hold);
+                    return Handover::Ended(StreamEndReason::DrainedByUpgrade);
+                }
+            }
+        };
+        conn.count_forwarded(&forwarder);
+        close(&client);
+        close(&backend);
+        self.backend_released(snapshot, &hold);
+        Handover::Ended(reason)
+    }
+
+    /// The selector's count of `hold`'s backend given back.
+    fn backend_released(&self, snapshot: &Stream, hold: &BackendHold) {
+        self.shared
+            .selector
+            .closed(&snapshot.id, &hold.backend, hold.address);
+    }
+
+    /// Admit a connection the previous generation transferred, before
+    /// `READY`: its backend must still be linked to the stream, then this
+    /// generation's region admits it and the link's slot is claimed.
+    fn admit_adopted(&self, adopted: AdoptedTcp) -> Result<HeldAdoption, TransferRefusal> {
+        let AdoptedTcp {
+            state,
+            client,
+            backend,
+            tracked,
+            table,
+            bound_ports,
+            caps,
+            release,
+        } = adopted;
+        let snapshot = Arc::clone(tracked.snapshot());
+        let TcpConnectionState {
+            hops,
+            record,
+            forward,
+        } = state;
+        let link = record
+            .backend_id
+            .as_deref()
+            .and_then(|id| {
+                table
+                    .linked_backends(&snapshot.id)
+                    .iter()
+                    .find(|link| link.backend.id == id)
+            })
+            .ok_or(TransferRefusal::BackendGone)?;
+        let address = record
+            .backend_address
+            .ok_or(TransferRefusal::BackendGone)?;
+        let admitted = self
+            .admission
+            .admit_transferred(&caps, &snapshot, record.client.ip())
+            .map_err(TransferRefusal::Caps)?;
+        let slot = claim_backend(admitted.worker_caps().as_ref(), link)
+            .map_err(|()| TransferRefusal::BackendAtCap)?;
+        tracked.set_backend(&link.backend.id);
+        let linked = Arc::clone(&link.backend);
+        Ok(HeldAdoption {
+            conn: Conn {
+                tracked,
+                table,
+                bound_ports,
+                accepted_at: Instant::now(),
+                total: forward.total_deadline_ns.map(instant_at),
+                carried: (record.bytes_upload, record.bytes_download),
+                record,
+                hops: hops.saturating_add(1),
+                admitted,
+                header_carried_no_client: false,
+            },
+            client,
+            backend,
+            forward,
+            linked,
+            address,
+            slot,
+            release,
+        })
+    }
+
+    /// An adopted connection's task: nothing until the transfer is
+    /// decided; on a commit, the held bytes then forwarding, ended here
+    /// with its cumulative record or transferred again. On an abort it
+    /// lets go: no row, its region counts given back, its sockets closed
+    /// without `shutdown(2)`, the old generation forwarding them again.
+    async fn serve_adopted(&self, held: HeldAdoption) {
+        let HeldAdoption {
+            mut conn,
+            client,
+            backend,
+            forward,
+            linked,
+            address,
+            slot,
+            mut release,
+        } = held;
+        let committed = release
+            .wait_for(|release| *release != Release::Held)
+            .await
+            .is_ok_and(|release| *release == Release::Commit);
+        if !committed {
+            return;
+        }
+        let snapshot = Arc::clone(conn.tracked.snapshot());
+        let stats = self.shared.counters.stream(&snapshot.id);
+        let active = stats.adopted();
+        let link = self.shared.counters.link(&snapshot.id, &linked.id);
+        self.shared.selector.adopted(&snapshot.id, &linked, address);
+        let hold = BackendHold {
+            _link_active: link.adopted(),
+            backend: linked,
+            address,
+            _slot: slot,
+        };
+        let forwarder = Forwarder::resume(&forward, Arc::clone(&stats)).counting_link(link);
+        let handover = self
+            .forward_plain(client, backend, forwarder, hold, &mut conn, &snapshot)
+            .await;
+        match handover {
+            Handover::Ended(reason) => self.end(conn, reason, &stats),
+            Handover::Transferred { at, done } => {
+                drop(active);
+                self.transferred(conn, at, done);
+            }
+        }
+    }
+
+    /// Phases 2 and 3, and phase 4 unless both sides are plain sockets,
+    /// which [`Phase::Forward`] hands to [`Inner::serve`]. `trusted`: the
     /// peer is a trusted PROXY peer, admitted for the stream only.
-    async fn pipeline(&self, live: &mut Live, trusted: bool) -> StreamEndReason {
+    async fn pipeline(&self, live: &mut Live, trusted: bool) -> Phase {
         let snapshot = Arc::clone(live.conn.tracked.snapshot());
         let stats = self.shared.counters.stream(&snapshot.id);
         let read_deadline = snapshot.tls_mode.reads_before_choosing().then(|| {
@@ -501,7 +919,7 @@ impl Inner {
                 .await
             {
                 Ok(read) => read,
-                Err(reason) => return reason,
+                Err(reason) => return Phase::Ended(reason),
             }
         } else {
             (live.conn.record.local, Vec::new())
@@ -513,7 +931,7 @@ impl Inner {
                 .await
             {
                 Ok(detected) => detected,
-                Err(reason) => return reason,
+                Err(reason) => return Phase::Ended(reason),
             };
             let route = Route {
                 rule: Some(&detected.rule),
@@ -525,9 +943,7 @@ impl Inner {
                 // model's validation).
                 upstream: None,
             };
-            return self
-                .connect_and_forward(&mut live.client, &mut live.conn, &snapshot, &stats, route)
-                .await;
+            return self.connect_plain(live, &snapshot, &stats, route).await;
         }
         let hello_deadline = read_deadline;
         let (hello, preamble) = match hello_deadline {
@@ -538,7 +954,7 @@ impl Inner {
                     .await
                 {
                     Ok(hello) => (Some(hello), Vec::new()),
-                    Err(reason) => return reason,
+                    Err(reason) => return Phase::Ended(reason),
                 }
             }
         };
@@ -574,7 +990,7 @@ impl Inner {
                     .await;
                 let mut tls = match terminated {
                     Ok(tls) => tls,
-                    Err(reason) => return reason,
+                    Err(reason) => return Phase::Ended(reason),
                 };
                 let route = Route {
                     rule: Some(&rule),
@@ -584,8 +1000,10 @@ impl Inner {
                     client_sni: client_sni.as_deref(),
                     upstream,
                 };
-                self.connect_and_forward(&mut tls, &mut live.conn, &snapshot, &stats, route)
-                    .await
+                Phase::Ended(
+                    self.connect_and_forward(&mut tls, &mut live.conn, &snapshot, &stats, route)
+                        .await,
+                )
             }
             (_, hello) => {
                 // Passthrough replays the ClientHello and whatever
@@ -603,8 +1021,7 @@ impl Inner {
                     client_sni: client_sni.as_deref(),
                     upstream,
                 };
-                self.connect_and_forward(&mut live.client, &mut live.conn, &snapshot, &stats, route)
-                    .await
+                self.connect_plain(live, &snapshot, &stats, route).await
             }
         }
     }
@@ -1072,8 +1489,8 @@ impl Inner {
         }
     }
 
-    /// Phases 3 and 4 for a connection whose client side is `client`:
-    /// the plain socket, or the TLS stream Lorica terminated over it.
+    /// Phases 3 and 4 for a connection whose client side is the TLS
+    /// stream Lorica terminated.
     async fn connect_and_forward<C>(
         &self,
         client: &mut C,
@@ -1085,6 +1502,113 @@ impl Inner {
     where
         C: AsyncRead + AsyncWrite + Unpin,
     {
+        match self.connect_backend(conn, snapshot, stats, route).await {
+            Ok(linked) => self.forward_linked(client, linked, conn, snapshot, stats).await,
+            Err(reason) => reason,
+        }
+    }
+
+    /// Phase 3 for a connection whose client side is the plain socket;
+    /// phase 4 too when Lorica originates TLS to the backend, otherwise
+    /// [`Phase::Forward`].
+    async fn connect_plain(
+        &self,
+        live: &mut Live,
+        snapshot: &Arc<Stream>,
+        stats: &Arc<StreamStats>,
+        route: Route<'_>,
+    ) -> Phase {
+        let linked = match self
+            .connect_backend(&mut live.conn, snapshot, stats, route)
+            .await
+        {
+            Ok(linked) => linked,
+            Err(reason) => return Phase::Ended(reason),
+        };
+        let Linked {
+            hold,
+            link,
+            upstream,
+            preamble,
+            classify,
+        } = linked;
+        match upstream {
+            Upstream::Plain(backend) => {
+                let forwarder = Forwarder::new(
+                    snapshot,
+                    live.conn.accepted_at,
+                    preamble,
+                    classify,
+                    Arc::clone(stats),
+                )
+                .counting_link(link);
+                Phase::Forward(Box::new(PlainLinked {
+                    hold,
+                    backend,
+                    forwarder,
+                }))
+            }
+            upstream => {
+                let linked = Linked {
+                    hold,
+                    link,
+                    upstream,
+                    preamble,
+                    classify,
+                };
+                Phase::Ended(
+                    self.forward_linked(&mut live.client, linked, &mut live.conn, snapshot, stats)
+                        .await,
+                )
+            }
+        }
+    }
+
+    /// Phase 4 over `client` and `linked`'s backend side, in a loop that
+    /// never parks: one side at least is TLS.
+    async fn forward_linked<C>(
+        &self,
+        client: &mut C,
+        linked: Linked,
+        conn: &mut Conn,
+        snapshot: &Arc<Stream>,
+        stats: &Arc<StreamStats>,
+    ) -> StreamEndReason
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Linked {
+            hold,
+            link,
+            mut upstream,
+            preamble,
+            classify,
+        } = linked;
+        let mut forwarder = Forwarder::new(
+            snapshot,
+            conn.accepted_at,
+            preamble,
+            classify,
+            Arc::clone(stats),
+        )
+        .counting_link(link);
+        let reason = forwarder
+            .run(client, &mut upstream, &mut conn.tracked)
+            .await;
+        conn.count_forwarded(&forwarder);
+        close(upstream.socket());
+        self.backend_released(snapshot, &hold);
+        reason
+    }
+
+    /// Phase 3: connect, then the PROXY header to the backend.
+    async fn connect_backend(
+        &self,
+        conn: &mut Conn,
+        snapshot: &Arc<Stream>,
+        stats: &Arc<StreamStats>,
+        route: Route<'_>,
+    ) -> Result<Linked, StreamEndReason> {
         // Phase 2 is over: its pending slot goes back before the connect,
         // whose own bound is the connect timeout.
         conn.admitted.end_pending();
@@ -1135,16 +1659,16 @@ impl Inner {
             address,
             socket: mut upstream,
             latency,
-            backend_slot: _backend_slot,
+            backend_slot,
             hairpin,
         } = match connected {
-            Err(reason) => return reason,
+            Err(reason) => return Err(reason),
             Ok(Err(reason)) => {
                 if let Some(outcome) = ConnectOutcome::for_unconnected(reason) {
                     self.observer
                         .connect_outcome(&snapshot.id, StreamProtocol::Tcp, outcome);
                 }
-                return reason;
+                return Err(reason);
             }
             Ok(Ok(connected)) => connected,
         };
@@ -1163,7 +1687,12 @@ impl Inner {
             .selector
             .connected(&snapshot.id, &backend, address, latency);
         let link = self.shared.counters.link(&snapshot.id, &backend.id);
-        let _link_active = link.connected(latency);
+        let hold = BackendHold {
+            _link_active: link.connected(latency),
+            backend,
+            address,
+            _slot: backend_slot,
+        };
 
         // The PROXY header goes first, in plaintext. Committed: a failure
         // here is the backend's close, never a retry. With upstream TLS
@@ -1182,29 +1711,36 @@ impl Inner {
             None => Ok(()),
         };
 
-        // Phase 4: forward.
-        let reason = match sent {
-            Err(reason) => reason,
-            Ok(()) => {
-                let mut forwarder = Forwarder::new(
-                    snapshot,
-                    conn.accepted_at,
-                    route.preamble,
-                    route.classify,
-                    Arc::clone(stats),
-                )
-                .counting_link(link);
-                let reason = forwarder
-                    .run(client, &mut upstream, &mut conn.tracked)
-                    .await;
-                conn.record.bytes_upload = forwarder.upload().forwarded();
-                conn.record.bytes_download = forwarder.download().forwarded();
-                reason
-            }
-        };
-        close(upstream.socket());
-        self.shared.selector.closed(&snapshot.id, &backend, address);
-        reason
+        if let Err(reason) = sent {
+            close(upstream.socket());
+            self.backend_released(snapshot, &hold);
+            return Err(reason);
+        }
+        Ok(Linked {
+            hold,
+            link,
+            upstream,
+            preamble: route.preamble,
+            classify: route.classify,
+        })
+    }
+}
+
+/// The `TCP_CONNECTION` frame of `conn` as `forwarder` stands, its
+/// counters already counted; `None` when the state cannot cross.
+fn park_frame(conn: &Conn, forwarder: &Forwarder) -> Option<Vec<u8>> {
+    let state = TcpConnectionState {
+        hops: conn.hops,
+        record: conn.record.clone(),
+        forward: forwarder.snapshot()?,
+    };
+    match Frame::TcpConnection(Box::new(state)).encode() {
+        Ok(frame) => Some(frame),
+        Err(e) => {
+            debug!(stream_id = %conn.record.stream_id, error = %e,
+                   "connection state does not fit a transfer frame: it drains");
+            None
+        }
     }
 }
 
