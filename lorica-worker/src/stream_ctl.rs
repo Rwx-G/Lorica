@@ -32,14 +32,23 @@
 //! - `caps <seq> <stream_id> <caps_gen> slot=<i> stream-caps:<caps_gen>`,
 //!   exactly one `SCM_RIGHTS` fd: the memfd of the stream's caps region,
 //!   and `i` the worker's shard index in it, which the worker does not
-//!   otherwise know.
+//!   otherwise know;
+//! - `transfer <seq> slot=<k> timeout_ms=<n> stream-xfer`, exactly one
+//!   `SCM_RIGHTS` fd: the worker's end of the live-transfer channel to
+//!   the next generation's worker `k` ([`crate::transfer`], Story 12.16),
+//!   sent on a hot upgrade before the `quiesce reason=upgrade`. The
+//!   worker hands over what it can, bounded by `timeout_ms` on the new
+//!   side's `READY`, and answers `ack <seq> <transferred>` once the
+//!   transfer is over, so the quiesce that follows drains only what
+//!   stayed.
 //!
 //! Worker to supervisor: `ack <seq> <count>` or `nack <seq> <reason>`,
 //! where `reason` is a [`NackReason`] token, never free text. At the end
 //! of an upgrade drain (Story 12.11 D-g), the worker's drain report,
 //! under the seq of the `quiesce reason=upgrade` it answers:
 //!
-//! - `drained <seq> <closed>:<finished>:<stream_id>...`, as many as the
+//! - `drained <seq> <closed>:<finished>:<transferred>:<stream_id>...`, as
+//!   many as the
 //!   entries need, each packed to the payload buffer ([`pack_drained`]);
 //!   the stream id goes last because it is the one unvalidated string;
 //! - then `drained_end <seq> <end> http_cut=<n> entries=<n>
@@ -108,8 +117,24 @@ const _: () = assert!(
 /// Longest `drained <seq>` header.
 const DRAINED_HEADER_MAX_LEN: usize = "drained".len() + 1 + U64_MAX_DIGITS;
 
-/// Longest `<closed>:<finished>:<stream_id>` entry.
-const DRAINED_ENTRY_MAX_LEN: usize = U64_MAX_DIGITS + 1 + U64_MAX_DIGITS + 1 + MAX_STREAM_ID_LEN;
+/// Longest `<closed>:<finished>:<transferred>:<stream_id>` entry.
+const DRAINED_ENTRY_MAX_LEN: usize = 3 * (U64_MAX_DIGITS + 1) + MAX_STREAM_ID_LEN;
+
+/// Longest `transfer` message, its one fd token included.
+const TRANSFER_MAX_LEN: usize = "transfer".len()
+    + 1
+    + U64_MAX_DIGITS
+    + " slot=".len()
+    + U32_MAX_DIGITS
+    + " timeout_ms=".len()
+    + U64_MAX_DIGITS
+    + 1
+    + "stream-xfer".len();
+
+const _: () = assert!(
+    TRANSFER_MAX_LEN <= PAYLOAD_BUF_SIZE,
+    "a transfer message must fit the payload buffer"
+);
 
 /// Longest `drained_end` message.
 const DRAINED_END_MAX_LEN: usize = "drained_end".len()
@@ -228,25 +253,32 @@ pub struct DrainedEntry {
     pub closed: u64,
     /// Those marked draining for the upgrade that ended on their own.
     pub finished: u64,
+    /// Those handed to the next generation by a live transfer (Story
+    /// 12.16), which this generation neither closed nor saw end.
+    pub transferred: u64,
 }
 
 impl DrainedEntry {
     fn to_token(&self) -> String {
-        format!("{}:{}:{}", self.closed, self.finished, self.stream_id)
+        format!(
+            "{}:{}:{}:{}",
+            self.closed, self.finished, self.transferred, self.stream_id
+        )
     }
 
     fn from_token(tok: &str) -> Result<Self, StreamCtlError> {
-        let mut parts = tok.splitn(3, ':');
-        let (Some(closed), Some(finished), Some(stream_id)) =
-            (parts.next(), parts.next(), parts.next())
+        let mut parts = tok.splitn(4, ':');
+        let (Some(closed), Some(finished), Some(transferred), Some(stream_id)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(StreamCtlError::Malformed(
-                "a drained entry is closed:finished:stream_id",
+                "a drained entry is closed:finished:transferred:stream_id",
             ));
         };
         Ok(DrainedEntry {
             closed: parse_u64(closed)?,
             finished: parse_u64(finished)?,
+            transferred: parse_u64(transferred)?,
             stream_id: parse_stream_id(stream_id)?,
         })
     }
@@ -365,8 +397,20 @@ pub enum StreamCtlMsg {
         slot: u32,
         region: OwnedFd,
     },
+    /// Hot upgrade, live transfer (Story 12.16): hand what can cross to
+    /// the next generation's worker `slot` over `channel`, the worker's
+    /// end of their transfer channel, waiting at most `timeout_ms` for
+    /// its `READY`. Answered once the transfer is over, with the count
+    /// of connections and sessions it handed over.
+    Transfer {
+        seq: u64,
+        slot: u32,
+        timeout_ms: u64,
+        channel: OwnedFd,
+    },
     /// The worker applied message `seq`; `count` is what it applied (the
-    /// number of sockets adopted for an `attach`).
+    /// number of sockets adopted for an `attach`, the connections and
+    /// sessions handed over for a `transfer`).
     Ack { seq: u64, count: u32 },
     /// The worker refused message `seq`.
     Nack { seq: u64, reason: NackReason },
@@ -396,6 +440,7 @@ impl StreamCtlMsg {
             | StreamCtlMsg::Refresh { seq, .. }
             | StreamCtlMsg::Quiesce { seq, .. }
             | StreamCtlMsg::Caps { seq, .. }
+            | StreamCtlMsg::Transfer { seq, .. }
             | StreamCtlMsg::Ack { seq, .. }
             | StreamCtlMsg::Nack { seq, .. }
             | StreamCtlMsg::Drained { seq, .. }
@@ -475,6 +520,18 @@ impl StreamCtlMsg {
                     vec![region.as_raw_fd()],
                 ))
             }
+            StreamCtlMsg::Transfer {
+                seq,
+                slot,
+                timeout_ms,
+                channel,
+            } => Ok((
+                format!(
+                    "transfer {seq} slot={slot} timeout_ms={timeout_ms} {}",
+                    FdKind::StreamTransfer.to_token()
+                ),
+                vec![channel.as_raw_fd()],
+            )),
             StreamCtlMsg::Ack { seq, count } => Ok((format!("ack {seq} {count}"), Vec::new())),
             StreamCtlMsg::Nack { seq, reason } => {
                 Ok((format!("nack {seq} {}", reason.as_str()), Vec::new()))
@@ -522,7 +579,7 @@ impl StreamCtlMsg {
         let (&verb, args) = tokens
             .split_first()
             .ok_or(StreamCtlError::Malformed("empty payload"))?;
-        if verb != "attach" && verb != "caps" && !fds.is_empty() {
+        if !matches!(verb, "attach" | "caps" | "transfer") && !fds.is_empty() {
             return Err(StreamCtlError::FdCountMismatch {
                 fds: fds.len(),
                 tokens: 0,
@@ -609,6 +666,24 @@ impl StreamCtlMsg {
                     slot: u32::try_from(parse_u64(keyed(slot, "slot")?)?)
                         .map_err(|_| StreamCtlError::Malformed("caps slot out of range"))?,
                     region,
+                })
+            }
+            ("transfer", [seq, slot, timeout_ms, token]) => {
+                let [channel] = <[OwnedFd; 1]>::try_from(fds).map_err(|fds| {
+                    StreamCtlError::FdCountMismatch {
+                        fds: fds.len(),
+                        tokens: 1,
+                    }
+                })?;
+                if !matches!(FdKind::from_token(token), Ok(FdKind::StreamTransfer)) {
+                    return Err(StreamCtlError::Malformed("bad transfer channel token"));
+                }
+                Ok(StreamCtlMsg::Transfer {
+                    seq: parse_u64(seq)?,
+                    slot: u32::try_from(parse_u64(keyed(slot, "slot")?)?)
+                        .map_err(|_| StreamCtlError::Malformed("transfer slot out of range"))?,
+                    timeout_ms: parse_u64(keyed(timeout_ms, "timeout_ms")?)?,
+                    channel,
                 })
             }
             ("ack", [seq, count]) => Ok(StreamCtlMsg::Ack {
@@ -985,9 +1060,9 @@ mod tests {
             (
                 StreamCtlMsg::Drained {
                     seq: 9,
-                    entries: vec![entry("s1", 3, 1), entry("s:2", 0, 7)],
+                    entries: vec![entry("s1", 3, 1), transferred("s:2", 0, 7, 2)],
                 },
-                "drained 9 3:1:s1 0:7:s:2",
+                "drained 9 3:1:0:s1 0:7:2:s:2",
             ),
             (
                 StreamCtlMsg::DrainedEnd {
@@ -1039,8 +1114,11 @@ mod tests {
             "quiesce 1 shutdown drain_ms=5",
             "drained 1",
             "drained 1 5:0",
-            "drained 1 x:0:s1",
-            "drained 1 1:2:",
+            "drained 1 5:0:s1",
+            "drained 1 x:0:0:s1",
+            "drained 1 1:2:0:",
+            "transfer 1 slot=0 timeout_ms=5",
+            "transfer 1 slot=0 timeout_ms=5 stream-xfer",
             "drained_end 1 idle http_cut=0 entries=0",
             "drained_end 1 stopped http_cut=0 entries=0 report=complete",
             "drained_end 1 idle http_cut=0 entries=0 report=partial",
@@ -1168,10 +1246,15 @@ mod tests {
     }
 
     fn entry(stream_id: &str, closed: u64, finished: u64) -> DrainedEntry {
+        transferred(stream_id, closed, finished, 0)
+    }
+
+    fn transferred(stream_id: &str, closed: u64, finished: u64, moved: u64) -> DrainedEntry {
         DrainedEntry {
             stream_id: stream_id.into(),
             closed,
             finished,
+            transferred: moved,
         }
     }
 
@@ -1205,7 +1288,10 @@ mod tests {
     fn drain_report_messages_round_trip() {
         let drained = StreamCtlMsg::Drained {
             seq: 4,
-            entries: vec![entry(&uuid(1), u64::MAX, 0), entry("a:b:c", 0, 2)],
+            entries: vec![
+                transferred(&uuid(1), u64::MAX, 0, u64::MAX),
+                entry("a:b:c", 0, 2),
+            ],
         };
         let StreamCtlMsg::Drained { seq, entries } = roundtrip(drained) else {
             panic!("expected drained");
@@ -1213,7 +1299,10 @@ mod tests {
         assert_eq!(seq, 4);
         assert_eq!(
             entries,
-            vec![entry(&uuid(1), u64::MAX, 0), entry("a:b:c", 0, 2)],
+            vec![
+                transferred(&uuid(1), u64::MAX, 0, u64::MAX),
+                entry("a:b:c", 0, 2)
+            ],
             "the stream id is last, so it may hold colons"
         );
         for end in DrainEnd::ALL {
@@ -1249,7 +1338,8 @@ mod tests {
             truncated: true,
         };
         assert_eq!(msg.encode().unwrap().0.len(), DRAINED_END_MAX_LEN);
-        let longest_entry = entry(&"a".repeat(MAX_STREAM_ID_LEN), u64::MAX, u64::MAX);
+        let longest_entry =
+            transferred(&"a".repeat(MAX_STREAM_ID_LEN), u64::MAX, u64::MAX, u64::MAX);
         assert_eq!(longest_entry.to_token().len(), DRAINED_ENTRY_MAX_LEN);
         assert!(
             DrainEnd::ALL
@@ -1394,5 +1484,64 @@ mod tests {
         let result = send_drain_report(&worker, 7, report(3));
         assert!(matches!(&result, Err(e) if would_block(e)), "{result:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn transfer_wire_form_is_the_documented_one_and_round_trips() {
+        let (channel, _peer) = create_seqpacket_pair().unwrap();
+        let msg = StreamCtlMsg::Transfer {
+            seq: 9,
+            slot: 2,
+            timeout_ms: 1_000,
+            channel,
+        };
+        let (payload, fds) = msg.encode().unwrap();
+        assert_eq!(payload, "transfer 9 slot=2 timeout_ms=1000 stream-xfer");
+        assert_eq!(fds.len(), 1);
+        let (carried, _other) = create_seqpacket_pair().unwrap();
+        let StreamCtlMsg::Transfer {
+            seq,
+            slot,
+            timeout_ms,
+            ..
+        } = StreamCtlMsg::decode(&payload, vec![carried]).unwrap()
+        else {
+            panic!("expected transfer");
+        };
+        assert_eq!((seq, slot, timeout_ms), (9, 2, 1_000));
+    }
+
+    #[test]
+    fn longest_transfer_message_matches_its_bound() {
+        let (channel, _peer) = create_seqpacket_pair().unwrap();
+        let msg = StreamCtlMsg::Transfer {
+            seq: u64::MAX,
+            slot: u32::MAX,
+            timeout_ms: u64::MAX,
+            channel,
+        };
+        assert_eq!(msg.encode().unwrap().0.len(), TRANSFER_MAX_LEN);
+    }
+
+    #[test]
+    fn transfer_decode_refuses_a_wrong_fd_count_or_token() {
+        for count in [0, 2] {
+            let fds = (0..count).map(|_| memfd()).collect();
+            assert!(matches!(
+                StreamCtlMsg::decode("transfer 1 slot=0 timeout_ms=5 stream-xfer", fds),
+                Err(StreamCtlError::FdCountMismatch { fds, tokens: 1 }) if fds == count
+            ));
+        }
+        for bad in [
+            "transfer 1 slot=0 timeout_ms=5 stream-caps:1",
+            "transfer 1 0 timeout_ms=5 stream-xfer",
+            "transfer 1 slot=4294967296 timeout_ms=5 stream-xfer",
+            "transfer 1 slot=0 timeout=5 stream-xfer",
+        ] {
+            assert!(
+                StreamCtlMsg::decode(bad, vec![memfd()]).is_err(),
+                "{bad:?} was accepted"
+            );
+        }
     }
 }

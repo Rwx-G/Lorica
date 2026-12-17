@@ -331,10 +331,14 @@ impl<K> Default for Keyed<K> {
 
 impl<K: Counted> Keyed<K> {
     fn add(&self, key: K) {
+        self.add_n(key, 1);
+    }
+
+    fn add_n(&self, key: K, n: u64) {
         match self.slots.get(key.slot()) {
             Some(slot) => {
                 slot.key.get_or_init(|| key);
-                bump(&slot.count);
+                slot.count.fetch_add(n, Ordering::Relaxed);
             }
             None => {
                 *self
@@ -342,7 +346,7 @@ impl<K: Counted> Keyed<K> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(key)
-                    .or_default() += 1;
+                    .or_default() += n;
             }
         }
     }
@@ -498,6 +502,15 @@ impl StreamStats {
     /// Count a datagram dropped for `reason`.
     pub fn dropped(&self, reason: DatagramDropReason) {
         self.dropped.add(reason);
+    }
+
+    /// Count `n` datagrams dropped for `reason` at once: the kernel's
+    /// overflow count of a slot socket moves by more than one between
+    /// two reads.
+    pub fn dropped_many(&self, reason: DatagramDropReason, n: u64) {
+        if n > 0 {
+            self.dropped.add_n(reason, n);
+        }
     }
 
     /// A `session_cap` refusal: raises the "ceiling reached" edge unless

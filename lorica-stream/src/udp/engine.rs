@@ -48,6 +48,16 @@
 //! deadline. Meanwhile it relays the responses it is still owed from its
 //! own handle on the slot socket, ends on its bound with its natural
 //! reason, or idles out with `drained_by_upgrade`.
+//!
+//! A live transfer (Story 12.16) takes an open session instead: asked to
+//! park, its task takes its state, hands its upstream socket over and
+//! waits. Committed, it writes its `Transferred` row and gives back its
+//! counts; resumed, it serves on. On the new generation
+//! [`DatagramHandler::adopt`] admits the session in this generation's
+//! region, holds it until the commit, then sends its datagrams in hand
+//! and serves it as any other, from this worker's handle on the same
+//! slot socket. [`DatagramHandler::inject`] hands a session the old
+//! generation kept the client datagrams the new one read for it.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -66,11 +76,13 @@ use lorica_shmem::{now_ns, BackendSlot, NewSessionVerdict, SourceKey, StreamPerm
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::session::{
-    fits, icmp_kind, rate_limits, send_to_client, Bounds, Ending, Offer, Session, SessionKey,
+    fits, icmp_kind, rate_limits, send_to_client, Bounds, Carried, Ending, Forwarded, Offer,
+    Session, SessionKey,
 };
 use super::UPSTREAM_RECEIVE_BUFFER;
 use crate::admission::{
@@ -78,7 +90,8 @@ use crate::admission::{
 };
 use crate::counters::{ActiveGuard, ConnectFailureKind, LinkStats, StreamCounters, StreamStats};
 use crate::handler::{
-    ConnectOutcome, ConnectionObserver, ConnectionRecord, Datagram, DatagramHandler, RefusalRecord,
+    ConnectOutcome, ConnectionObserver, ConnectionRecord, Datagram, DatagramHandler, HandlerFuture,
+    RefusalRecord,
 };
 use crate::listener::with_receive_buffer;
 use crate::local::BoundPorts;
@@ -89,6 +102,10 @@ use crate::selection::{
 };
 use crate::table::StreamTable;
 use crate::tracker::TrackedConnection;
+use crate::transfer::{
+    instant_at, monotonic_ns, session_key, AdoptedUdp, AnyParked, Decision, ForwardedDatagram,
+    Frame, Injection, ParkArm, ParkedUdp, Release, TransferRefusal, UdpSessionState,
+};
 use crate::{canonical, sleep_until_opt};
 
 /// What the UDP engine is built from: the process's selector, breaker
@@ -178,10 +195,32 @@ impl DatagramHandler for UdpEngine {
         inner.admission.table_changed(table);
         inner.rotation.retain(table);
     }
+
+    fn adopt(&self, adopted: AdoptedUdp) -> Result<HandlerFuture, TransferRefusal> {
+        let held = self.inner.admit_adopted(adopted)?;
+        let inner = Arc::clone(&self.inner);
+        Ok(Box::pin(async move { inner.serve_adopted(held).await }))
+    }
+
+    fn inject(&self, datagram: &ForwardedDatagram) -> Injection {
+        self.inner.inject(datagram)
+    }
 }
 
 /// What the session task needs beyond the shared session.
 struct SessionTask {
+    held: Held,
+    /// The client as the slot socket reports it, to answer to.
+    client: SocketAddr,
+    /// The address the client targeted, on a wildcard socket.
+    reply_from: Option<IpAddr>,
+    table: Arc<StreamTable>,
+    bound_ports: BoundPorts,
+    accepted_at: Instant,
+}
+
+/// What a session holds to its end, and gives back there.
+struct Held {
     session: Arc<Session>,
     tracked: TrackedConnection,
     /// Holds the session's place in the region's counts until the end.
@@ -191,15 +230,62 @@ struct SessionTask {
     /// The slot socket replies leave from. Dropped before `tracked`, so
     /// a draining binding's sockets close once its last session ends.
     slot: Arc<UdpSocket>,
-    /// The client as the slot socket reports it, to answer to.
-    client: SocketAddr,
-    /// The address the client targeted, on a wildcard socket.
-    reply_from: Option<IpAddr>,
-    table: Arc<StreamTable>,
-    bound_ports: BoundPorts,
     max_sessions: u64,
-    accepted_at: Instant,
-    accepted_wall: DateTime<Utc>,
+    record: ConnectionRecord,
+    /// Transfers the session went through before this generation.
+    hops: u32,
+}
+
+/// An adopted session waiting for its transfer's decision.
+struct HeldAdoption {
+    session: Arc<Session>,
+    tracked: TrackedConnection,
+    permit: StreamPermit,
+    stats: Arc<StreamStats>,
+    slot: Arc<UdpSocket>,
+    max_sessions: u64,
+    record: ConnectionRecord,
+    hops: u32,
+    upstream: UdpSocket,
+    backend: Arc<Backend>,
+    address: SocketAddr,
+    backend_slot: Option<BackendSlot>,
+    reply_to: SocketAddr,
+    reply_from: Option<IpAddr>,
+    idle: Duration,
+    total: Option<Instant>,
+    release: watch::Receiver<Release>,
+}
+
+/// How a session's time in this generation ended.
+enum Outcome {
+    /// It ended here, for this reason.
+    Ended(StreamEndReason),
+    /// The next generation took it at `at`; `done` once everything is
+    /// given back.
+    Transferred {
+        at: DateTime<Utc>,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A served session's backend: its upstream socket, the link it counts
+/// on, and what it holds there until it ends or leaves.
+struct Linked {
+    backend: Arc<Backend>,
+    address: SocketAddr,
+    socket: Arc<UdpSocket>,
+    was_probe: bool,
+    link: Arc<LinkStats>,
+    _link_active: ActiveGuard,
+    _backend_slot: Option<BackendSlot>,
+}
+
+/// How a served session stopped being served.
+enum Served {
+    Ended(StreamEndReason),
+    /// A transfer asks it to park.
+    ParkRequested,
 }
 
 /// A session's backend, once its upstream socket is connected.
@@ -306,14 +392,7 @@ impl Inner {
             refuse(StreamRefusal::CapsUnavailable);
             return;
         };
-        let header = match snapshot.proxy_protocol_send {
-            StreamProxyProtocol::V2 => {
-                Some(encode_v2_dgram(key.client, key.local).into_boxed_slice())
-            }
-            // `v1` is refused on a UDP stream at validation: its text
-            // format has no UDP transport.
-            StreamProxyProtocol::Off | StreamProxyProtocol::V1 => None,
-        };
+        let header = proxy_header(snapshot, key);
         if !fits(header.as_deref(), d.payload.len()) {
             stats.dropped(DatagramDropReason::RequestOversize);
             return;
@@ -389,124 +468,458 @@ impl Inner {
             self.sessions().insert(key, Arc::clone(&session));
         }
         let reply_from = d.wildcard.then_some(d.local.ip());
+        let tracked = d.tracker.register(d.bind_gen, Arc::clone(snapshot));
+        let record = ConnectionRecord::accepted(
+            snapshot,
+            StreamProtocol::Udp,
+            key.bind_gen,
+            key.client,
+            key.local,
+            Utc::now(),
+        );
         let task = SessionTask {
-            session,
-            tracked: d.tracker.register(d.bind_gen, Arc::clone(snapshot)),
-            permit,
-            active: stats.accept(),
-            stats,
-            slot: Arc::clone(d.socket),
+            held: Held {
+                session,
+                tracked,
+                permit,
+                active: stats.accept(),
+                stats,
+                slot: Arc::clone(d.socket),
+                max_sessions,
+                record,
+                hops: 0,
+            },
             client: d.source,
             reply_from,
             table: Arc::clone(d.table),
             bound_ports: d.bound_ports.clone(),
-            max_sessions,
             accepted_at: Instant::now(),
-            accepted_wall: Utc::now(),
         };
         tokio::spawn(Arc::clone(self).run(task));
     }
 
     async fn run(self: Arc<Self>, task: SessionTask) {
         let SessionTask {
-            session,
-            mut tracked,
-            permit,
-            active,
-            stats,
-            slot,
+            mut held,
             client,
             reply_from,
             table,
             bound_ports,
-            max_sessions,
             accepted_at,
-            accepted_wall,
         } = task;
-        let snapshot = Arc::clone(tracked.snapshot());
+        let snapshot = Arc::clone(held.tracked.snapshot());
         let total = snapshot
             .total_timeout_s
             .map(|s| accepted_at + Duration::from_secs(u64::from(s)));
-        let mut record = ConnectionRecord::accepted(
-            &snapshot,
-            StreamProtocol::Udp,
-            session.key.bind_gen,
-            session.key.client,
-            session.key.local,
-            accepted_wall,
-        );
 
-        let backend_caps = permit.region().worker(permit.slot());
+        let backend_caps = held.permit.region().worker(held.permit.slot());
+        let key = held.session.key;
         let opening = tokio::select! {
             biased;
-            reason = tracked.closed() => Err(reason),
+            reason = held.tracked.closed() => Err(reason),
             _ = sleep_until_opt(total) => Err(StreamEndReason::TotalTimeout),
-            opened = self.open(&snapshot, &table, &bound_ports, &stats, session.key, accepted_at, backend_caps.as_ref()) => opened,
+            opened = self.open(&snapshot, &table, &bound_ports, &held.stats, key, accepted_at, backend_caps.as_ref()) => opened,
         };
-        let natural = match opening {
+        let outcome = match opening {
             Err(reason) => {
                 if let Some(outcome) = ConnectOutcome::for_unconnected(reason) {
                     self.observer
                         .connect_outcome(&snapshot.id, StreamProtocol::Udp, outcome);
                 }
-                reason
+                Outcome::Ended(reason)
             }
             Ok(opened) => {
-                tracked.set_backend(&opened.backend.id);
-                record.backend_id = Some(opened.backend.id.clone());
-                record.backend_address = Some(opened.address);
+                let Opened {
+                    backend,
+                    address,
+                    socket,
+                    was_probe,
+                    _backend_slot,
+                } = opened;
+                held.tracked.set_backend(&backend.id);
+                let record = &mut held.record;
+                record.backend_id = Some(backend.id.clone());
+                record.backend_address = Some(address);
                 record.attempts = 1;
                 record.connected_at = Some(Utc::now());
-                self.selector.connected(
-                    &snapshot.id,
-                    &opened.backend,
-                    opened.address,
-                    Duration::ZERO,
-                );
-                let link = self.counters.link(&snapshot.id, &opened.backend.id);
-                let _link_active = link.session_opened();
-                session.counting_link(Arc::clone(&link));
-                session.opened(&opened.socket);
+                self.selector
+                    .connected(&snapshot.id, &backend, address, Duration::ZERO);
+                let link = self.counters.link(&snapshot.id, &backend.id);
+                let linked = Linked {
+                    _link_active: link.session_opened(),
+                    backend,
+                    address,
+                    socket,
+                    was_probe,
+                    link,
+                    _backend_slot,
+                };
+                held.session.counting_link(Arc::clone(&linked.link));
+                held.session.opened(&linked.socket);
                 let serving = Serving {
-                    session: &session,
-                    opened: &opened,
-                    link: &link,
+                    session: &held.session,
                     stream_id: &snapshot.id,
-                    slot: &slot,
+                    slot: &held.slot,
                     client,
                     reply_from,
                     idle: Duration::from_secs(u64::from(snapshot.idle_timeout_s)),
                     total,
                 };
-                let reason = self.serve(&serving, &mut tracked).await;
-                self.selector
-                    .closed(&snapshot.id, &opened.backend, opened.address);
-                reason
+                self.forward(&serving, &mut held.tracked, linked, &held.record, held.hops)
+                    .await
             }
         };
+        self.finish(held, outcome);
+    }
 
+    /// A session's end in this generation: its key forgotten, its counts
+    /// given back, then its record handed over, the session's own one or
+    /// its `Transferred` row.
+    fn finish(&self, held: Held, outcome: Outcome) {
+        let Held {
+            session,
+            tracked,
+            permit,
+            active,
+            stats,
+            slot,
+            max_sessions,
+            mut record,
+            hops: _,
+        } = held;
         session.end();
         self.forget(&session);
         drop(slot);
-        let forwarded = session.forwarded();
+        count_forwarded(&mut record, session.forwarded());
         let region = Arc::clone(session.region());
-        drop(permit);
-        stats.sessions_held(region.total(), max_sessions);
-        // The record is handed over before the entry leaves the tracker
-        // (Story 12.9 D-k): a drain waiting for an empty tracker then
-        // never stops with a row still in flight.
-        tracked.finish(natural, |reason| {
-            stats.ended(reason.kind());
-            drop(active);
-            record.bytes_upload = forwarded.bytes_upload;
-            record.bytes_download = forwarded.bytes_download;
-            record.datagrams_upload = Some(forwarded.datagrams_upload);
-            record.datagrams_download = Some(forwarded.datagrams_download);
-            record.end(reason);
-            // A refused session is a row through the refusal log, not a
-            // record (Story 12.6 D-j).
-            self.admission.ended(record);
-        });
+        match outcome {
+            Outcome::Ended(natural) => {
+                drop(permit);
+                stats.sessions_held(region.total(), max_sessions);
+                // The record is handed over before the entry leaves the
+                // tracker (Story 12.9 D-k): a drain waiting for an empty
+                // tracker then never stops with a row still in flight.
+                tracked.finish(natural, |reason| {
+                    stats.ended(reason.kind());
+                    drop(active);
+                    record.end(reason);
+                    // A refused session is a row through the refusal log,
+                    // not a record (Story 12.6 D-j).
+                    self.admission.ended(record);
+                });
+            }
+            Outcome::Transferred { at, done } => {
+                // No end is counted: the generation that ends it does.
+                drop(active);
+                record.ended_at = at;
+                tracked.finish_transferred(|| self.observer.transferred(&record));
+                drop(permit);
+                stats.sessions_held(region.total(), max_sessions);
+                // The batch may have stopped waiting; everything is given
+                // back either way.
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Serve a session on `linked` until it ends here or transfers.
+    /// Asked to park, it declines when it cannot cross (still holding
+    /// datagrams of its opening, or with its end decided), otherwise it
+    /// claims the park, unless the deadline took it first, hands its
+    /// upstream socket over with its frame, and waits for the decision.
+    async fn forward(
+        &self,
+        s: &Serving<'_>,
+        tracked: &mut TrackedConnection,
+        mut linked: Linked,
+        record: &ConnectionRecord,
+        hops: u32,
+    ) -> Outcome {
+        let arm = tracked.arm_park();
+        let outcome = loop {
+            if let Served::Ended(reason) = self.serve(s, &linked, tracked, &arm).await {
+                break Outcome::Ended(reason);
+            }
+            let Some(frame) = park_frame(s, record, hops) else {
+                arm.decline();
+                continue;
+            };
+            if !arm.claim() {
+                continue;
+            }
+            s.session.park();
+            // The session gave its handle up; nothing else holds one.
+            let socket = match Arc::try_unwrap(linked.socket) {
+                Ok(socket) => socket,
+                Err(socket) => {
+                    arm.abandon();
+                    s.session.reopen(&socket);
+                    linked.socket = socket;
+                    continue;
+                }
+            };
+            let socket = match socket.into_std() {
+                Ok(socket) => socket,
+                Err(e) => {
+                    warn!(stream_id = %s.stream_id, error = %e,
+                          "UDP session socket not deregistered: no transfer");
+                    break Outcome::Ended(StreamEndReason::DrainedByUpgrade);
+                }
+            };
+            let (decided, decision) = oneshot::channel();
+            arm.hand_off(AnyParked::Udp(ParkedUdp::new(
+                s.stream_id.to_string(),
+                frame,
+                socket,
+                decided,
+            )));
+            match decision.await {
+                Ok(Decision::Resume(socket)) => {
+                    arm.resumed();
+                    match UdpSocket::from_std(socket) {
+                        Ok(socket) => {
+                            let socket = Arc::new(socket);
+                            s.session.reopen(&socket);
+                            linked.socket = socket;
+                        }
+                        Err(e) => {
+                            warn!(stream_id = %s.stream_id, error = %e,
+                                  "resumed UDP session socket not registered: session lost");
+                            break Outcome::Ended(StreamEndReason::DrainedByUpgrade);
+                        }
+                    }
+                }
+                Ok(Decision::Commit { at, done }) => break Outcome::Transferred { at, done },
+                // The parked item always answers, resuming when dropped
+                // undecided; were it lost with its socket, the session is
+                // gone.
+                Err(_) => break Outcome::Ended(StreamEndReason::DrainedByUpgrade),
+            }
+        };
+        self.selector
+            .closed(s.stream_id, &linked.backend, linked.address);
+        outcome
+    }
+
+    /// Admit a session the previous generation transferred, before
+    /// `READY`: its stream's UDP settings and its backend still linked,
+    /// then this generation's region admits it (stream and source session
+    /// caps, no rate charged) and the link's slot is claimed. The session
+    /// takes its key now, so a datagram of its client is never a new
+    /// session's.
+    fn admit_adopted(&self, adopted: AdoptedUdp) -> Result<HeldAdoption, TransferRefusal> {
+        let AdoptedUdp {
+            state,
+            upstream,
+            slot,
+            tracked,
+            table,
+            caps,
+            release,
+        } = adopted;
+        let snapshot = Arc::clone(tracked.snapshot());
+        let udp = snapshot.udp.as_ref().ok_or(TransferRefusal::NotEligible)?;
+        let UdpSessionState {
+            hops,
+            record,
+            reply_to,
+            reply_from,
+            slot: _,
+            taken,
+            received,
+            retired,
+            idle_timeout,
+            total_deadline_ns,
+            last_activity_ns,
+            in_hand,
+        } = state;
+        let link = record
+            .backend_id
+            .as_deref()
+            .and_then(|id| {
+                table
+                    .linked_backends(&snapshot.id)
+                    .iter()
+                    .find(|link| link.backend.id == id)
+            })
+            .ok_or(TransferRefusal::BackendGone)?;
+        let address = record.backend_address.ok_or(TransferRefusal::BackendGone)?;
+        let caps = caps
+            .get(&snapshot.id)
+            .ok_or(TransferRefusal::Caps(StreamRefusal::CapsUnavailable))?;
+        let key = SessionKey {
+            bind_gen: record.bind_gen,
+            local: canonical(record.local),
+            client: canonical(record.client),
+        };
+        let source = SourceKey::of(key.client.ip());
+        let max_sessions = u64::from(udp.max_sessions);
+        let current = caps.current();
+        let region = current.region();
+        let permit = current
+            .admit_stream(caps.stream_cap_left(max_sessions), false, 0)
+            .and_then(|permit| {
+                permit.admit_source(
+                    source,
+                    u64::from(udp.effective_source_session_cap()),
+                    u64::MAX,
+                )
+            })
+            .map_err(|refusal| TransferRefusal::Caps(udp_cap_refusal(refusal)))?;
+        let backend_slot = claim_backend(permit.region().worker(permit.slot()).as_ref(), link)
+            .map_err(|()| TransferRefusal::BackendAtCap)?;
+        let stats = self.counters.stream(&snapshot.id);
+        stats.sessions_held(
+            caps.retired_sessions().saturating_add(region.total()),
+            max_sessions,
+        );
+        let carried = Carried {
+            taken,
+            received,
+            forwarded: Forwarded {
+                datagrams_upload: record.datagrams_upload.unwrap_or(0),
+                bytes_upload: record.bytes_upload,
+                datagrams_download: record.datagrams_download.unwrap_or(0),
+                bytes_download: record.bytes_download,
+            },
+            retired,
+            last_activity: instant_at(last_activity_ns),
+        };
+        let session = Arc::new(Session::adopted(
+            key,
+            Bounds::of(udp),
+            proxy_header(&snapshot, key),
+            Arc::clone(region),
+            source,
+            rate_limits(udp),
+            Arc::clone(&stats),
+            carried,
+            in_hand.into_iter().map(Vec::into_boxed_slice).collect(),
+        ));
+        if !retired {
+            self.sessions().insert(key, Arc::clone(&session));
+        }
+        tracked.set_backend(&link.backend.id);
+        Ok(HeldAdoption {
+            session,
+            tracked,
+            permit,
+            stats,
+            slot,
+            max_sessions,
+            record,
+            hops: hops.saturating_add(1),
+            upstream,
+            backend: Arc::clone(&link.backend),
+            address,
+            backend_slot,
+            reply_to,
+            reply_from,
+            idle: idle_timeout,
+            total: total_deadline_ns.map(instant_at),
+            release,
+        })
+    }
+
+    /// An adopted session's task: nothing until the transfer is decided;
+    /// on a commit, its datagrams in hand, then served as any other,
+    /// ended here with its cumulative record or transferred again. On an
+    /// abort it lets go: no row, its region counts given back, its
+    /// upstream socket closed, the old generation serving it again.
+    async fn serve_adopted(self: Arc<Self>, adoption: HeldAdoption) {
+        let HeldAdoption {
+            session,
+            tracked,
+            permit,
+            stats,
+            slot,
+            max_sessions,
+            record,
+            hops,
+            upstream,
+            backend,
+            address,
+            backend_slot,
+            reply_to,
+            reply_from,
+            idle,
+            total,
+            mut release,
+        } = adoption;
+        let committed = release
+            .wait_for(|release| *release != Release::Held)
+            .await
+            .is_ok_and(|release| *release == Release::Commit);
+        if !committed {
+            session.end();
+            self.forget(&session);
+            return;
+        }
+        let snapshot = Arc::clone(tracked.snapshot());
+        let mut held = Held {
+            session,
+            tracked,
+            permit,
+            active: stats.adopted(),
+            stats,
+            slot,
+            max_sessions,
+            record,
+            hops,
+        };
+        self.selector.adopted(&snapshot.id, &backend, address);
+        let link = self.counters.link(&snapshot.id, &backend.id);
+        let linked = Linked {
+            _link_active: link.adopted(),
+            backend,
+            address,
+            socket: Arc::new(upstream),
+            was_probe: false,
+            link,
+            _backend_slot: backend_slot,
+        };
+        held.session.counting_link(Arc::clone(&linked.link));
+        held.session.opened(&linked.socket);
+        let serving = Serving {
+            session: &held.session,
+            stream_id: &snapshot.id,
+            slot: &held.slot,
+            client: reply_to,
+            reply_from,
+            idle,
+            total,
+        };
+        let outcome = self
+            .forward(&serving, &mut held.tracked, linked, &held.record, held.hops)
+            .await;
+        self.finish(held, outcome);
+    }
+
+    /// Hand a datagram the next generation read to the session this one
+    /// kept for its client, as the receive loop would.
+    fn inject(&self, datagram: &ForwardedDatagram) -> Injection {
+        let key = session_key(&datagram.key);
+        let Some(session) = self.sessions().get(&key).cloned() else {
+            return Injection::SessionGone;
+        };
+        if datagram.payload.len() > session.bounds().max_datagram() {
+            self.counters
+                .stream(&datagram.key.stream_id)
+                .dropped(DatagramDropReason::RequestOversize);
+            return Injection::Delivered;
+        }
+        match session.offer(&datagram.payload) {
+            Offer::Taken { retired } => {
+                if retired {
+                    self.forget(&session);
+                }
+                Injection::Delivered
+            }
+            Offer::Gone => {
+                self.forget(&session);
+                Injection::SessionGone
+            }
+        }
     }
 
     /// Select a backend, admit it through the breaker, check it is not a
@@ -668,8 +1081,29 @@ impl Inner {
         }
     }
 
-    /// Forward responses until the session ends; returns how it ended.
-    async fn serve(&self, s: &Serving<'_>, tracked: &mut TrackedConnection) -> StreamEndReason {
+    /// Forward responses until the session ends or a transfer asks it to
+    /// park.
+    async fn serve(
+        &self,
+        s: &Serving<'_>,
+        linked: &Linked,
+        tracked: &mut TrackedConnection,
+        arm: &ParkArm,
+    ) -> Served {
+        match self.serve_until(s, linked, tracked, arm).await {
+            Some(reason) => Served::Ended(reason),
+            None => Served::ParkRequested,
+        }
+    }
+
+    /// [`Inner::serve`]'s loop: `None` when a park is requested.
+    async fn serve_until(
+        &self,
+        s: &Serving<'_>,
+        linked: &Linked,
+        tracked: &mut TrackedConnection,
+        arm: &ParkArm,
+    ) -> Option<StreamEndReason> {
         let mut reported = false;
         // One timer each for the session's life, never one per relayed
         // datagram: the idle one fires at the deadline it was armed for
@@ -679,40 +1113,44 @@ impl Inner {
         tokio::pin!(total);
         let idle = tokio::time::sleep_until(s.session.last_activity() + s.idle);
         tokio::pin!(idle);
+        let socket = &linked.socket;
         loop {
             tokio::select! {
                 biased;
-                reason = tracked.closed() => return reason,
-                _ = &mut total => return StreamEndReason::TotalTimeout,
+                reason = tracked.closed() => return Some(reason),
+                _ = &mut total => return Some(StreamEndReason::TotalTimeout),
                 _ = s.session.wake.notified() => match s.session.take_pending_end() {
-                    Some(Ending::Natural(reason)) => return reason,
-                    Some(Ending::Icmp(kind)) => return self.icmp_end(s, kind, reported).await,
+                    Some(Ending::Natural(reason)) => return Some(reason),
+                    Some(Ending::Icmp(kind)) => {
+                        return Some(self.icmp_end(s, linked, kind, reported).await);
+                    }
                     None => {}
                 },
+                () = arm.requested() => return None,
                 _ = &mut idle => {
                     let idle_at = s.session.last_activity() + s.idle;
                     if idle_at <= Instant::now() {
                         if s.session.bounds().expects_responses() && !s.session.received_any() {
-                            s.link.connect_failed(ConnectFailureKind::NoResponse);
-                            self.report(s, ConnectOutcome::NoResponse).await;
+                            linked.link.connect_failed(ConnectFailureKind::NoResponse);
+                            self.report(s, linked, ConnectOutcome::NoResponse).await;
                         }
-                        return idle_end(tracked);
+                        return Some(idle_end(tracked));
                     }
                     idle.as_mut().reset(idle_at);
                 },
                 // An ICMP error raises only `EPOLLERR` on a UDP socket,
                 // which read readiness alone never sees.
-                ready = s.opened.socket.ready(Interest::READABLE | Interest::ERROR) => {
+                ready = socket.ready(Interest::READABLE | Interest::ERROR) => {
                     let ready = match ready {
                         Ok(ready) => ready,
                         Err(e) => {
                             debug!(stream_id = %s.stream_id, error = %e,
                                    "UDP session socket readiness failed");
-                            return StreamEndReason::BackendClose;
+                            return Some(StreamEndReason::BackendClose);
                         }
                     };
                     let error = if ready.is_error() {
-                        pending_error(&s.opened.socket)
+                        pending_error(socket)
                     } else {
                         None
                     };
@@ -720,7 +1158,7 @@ impl Inner {
                         Some(e) => Err(e),
                         None if !ready.is_readable() => continue,
                         None => with_receive_buffer(|buf| {
-                            let n = s.opened.socket.try_recv(buf)?;
+                            let n = socket.try_recv(buf)?;
                             Ok::<_, io::Error>(s.session.on_response(&buf[..n], |payload| {
                                 send_to_client(s.slot, payload, s.client, s.reply_from)
                             }))
@@ -730,19 +1168,21 @@ impl Inner {
                         Ok(response) => {
                             if response.first && !reported {
                                 reported = true;
-                                self.report(s, ConnectOutcome::Answered).await;
+                                self.report(s, linked, ConnectOutcome::Answered).await;
                             }
                             if let Some(end) = response.end {
-                                return end;
+                                return Some(end);
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(e) => match icmp_kind(&e) {
-                            Some(kind) => return self.icmp_end(s, kind, reported).await,
+                            Some(kind) => {
+                                return Some(self.icmp_end(s, linked, kind, reported).await);
+                            }
                             None => {
                                 debug!(stream_id = %s.stream_id, error = %e,
                                        "UDP session receive failed");
-                                return StreamEndReason::BackendClose;
+                                return Some(StreamEndReason::BackendClose);
                             }
                         },
                     }
@@ -756,15 +1196,16 @@ impl Inner {
     async fn icmp_end(
         &self,
         s: &Serving<'_>,
+        linked: &Linked,
         kind: ConnectFailureKind,
         reported: bool,
     ) -> StreamEndReason {
         if s.session.received_any() {
             return StreamEndReason::BackendClose;
         }
-        s.link.connect_failed(kind);
+        linked.link.connect_failed(kind);
         if !reported {
-            self.report(s, ConnectOutcome::IcmpError).await;
+            self.report(s, linked, ConnectOutcome::IcmpError).await;
         }
         StreamEndReason::ConnectFailed
     }
@@ -776,8 +1217,8 @@ impl Inner {
     /// it; only a half-open probe is answered, as a success, because it
     /// drew no ICMP error and an unreported probe would hold the probe
     /// slot until the supervisor counts it failed.
-    async fn report(&self, s: &Serving<'_>, outcome: ConnectOutcome) {
-        let was_probe = s.opened.was_probe;
+    async fn report(&self, s: &Serving<'_>, linked: &Linked, outcome: ConnectOutcome) {
+        let was_probe = linked.was_probe;
         let success = match outcome {
             ConnectOutcome::Answered => Some(true),
             ConnectOutcome::IcmpError => Some(false),
@@ -786,7 +1227,7 @@ impl Inner {
         };
         if let Some(success) = success {
             self.breaker
-                .record(s.stream_id, &s.opened.backend, success, was_probe)
+                .record(s.stream_id, &linked.backend, success, was_probe)
                 .await;
         }
         self.observer
@@ -817,17 +1258,61 @@ fn pending_error(socket: &UdpSocket) -> Option<io::Error> {
         .ok()
 }
 
-/// A session being served: what [`Inner::serve`] reads.
+/// A session being served: what [`Inner::serve`] reads beside its
+/// backend.
 struct Serving<'a> {
     session: &'a Session,
-    opened: &'a Opened,
-    link: &'a LinkStats,
     stream_id: &'a str,
     slot: &'a UdpSocket,
     client: SocketAddr,
     reply_from: Option<IpAddr>,
     idle: Duration,
     total: Option<Instant>,
+}
+
+/// The PROXY v2 header a session of `key` sends before each datagram
+/// (D-j), encoded once.
+fn proxy_header(snapshot: &Stream, key: SessionKey) -> Option<Box<[u8]>> {
+    match snapshot.proxy_protocol_send {
+        StreamProxyProtocol::V2 => Some(encode_v2_dgram(key.client, key.local).into_boxed_slice()),
+        // `v1` is refused on a UDP stream at validation: its text format
+        // has no UDP transport.
+        StreamProxyProtocol::Off | StreamProxyProtocol::V1 => None,
+    }
+}
+
+/// `forwarded` as the record's byte and datagram counts.
+fn count_forwarded(record: &mut ConnectionRecord, forwarded: Forwarded) {
+    record.bytes_upload = forwarded.bytes_upload;
+    record.bytes_download = forwarded.bytes_download;
+    record.datagrams_upload = Some(forwarded.datagrams_upload);
+    record.datagrams_download = Some(forwarded.datagrams_download);
+}
+
+/// The `UDP_SESSION` frame of a session asked to park, or `None` when it
+/// cannot cross now: not open, its end decided, or its frame past a
+/// bound. An open session forwards each client datagram as it takes it,
+/// so it crosses with no datagram in hand.
+fn park_frame(s: &Serving<'_>, record: &ConnectionRecord, hops: u32) -> Option<Vec<u8>> {
+    let carried = s.session.carried()?;
+    let slot = s.slot.local_addr().ok()?;
+    let mut record = record.clone();
+    count_forwarded(&mut record, carried.forwarded);
+    let state = UdpSessionState {
+        hops,
+        record,
+        reply_to: s.client,
+        reply_from: s.reply_from,
+        slot,
+        taken: carried.taken,
+        received: carried.received,
+        retired: carried.retired,
+        idle_timeout: s.idle,
+        total_deadline_ns: s.total.map(monotonic_ns),
+        last_activity_ns: monotonic_ns(carried.last_activity),
+        in_hand: Vec::new(),
+    };
+    Frame::UdpSession(Box::new(state)).encode().ok()
 }
 
 /// Open the upstream socket of a session: non-blocking, close-on-exec,

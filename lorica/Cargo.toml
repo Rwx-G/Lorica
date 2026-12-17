@@ -197,6 +197,13 @@ prometheus = ["lorica-core/prometheus"]
 # `lorica-api/route53`, which enables `lorica-acme/route53`.
 route53 = ["lorica-api/route53"]
 
+# Live-transfer fault injection (Story 12.16 IV3). Off by default and in
+# every release build: with it, each incoming worker reads
+# `LORICA_TRANSFER_FAULT` and fails its side of a hot upgrade's transfer
+# on purpose (`lorica::stream_transfer`), which only the end-to-end image
+# needs.
+transfer-fault-injection = []
+
 # Distributed tracing via OTLP export. Off by default.
 # Enable with `cargo build --release --features otel`. See Cargo.toml
 # section above for the exact crate versions pulled in.

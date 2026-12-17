@@ -179,7 +179,9 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     // The upgrade preview (Story 12.11 D-f) sits at the upload's floor:
     // it is the first step of the upgrade, and it names the node's
     // drain delay and the streams holding connections.
-    if path == "/api/v1/system/upgrade/preview" {
+    // The report of the last upgrade (Story 12.16) sits beside it, at
+    // the same floor: it names the same streams and counts.
+    if path == "/api/v1/system/upgrade/preview" || path == "/api/v1/system/upgrade/report" {
         return Role::SuperAdmin;
     }
 
@@ -872,6 +874,14 @@ mod tests {
         assert_eq!(
             required_role(&Method::GET, "/api/v1/system/upgrade/preview"),
             required_role(&Method::POST, "/api/v1/system/upgrade")
+        );
+    }
+
+    #[test]
+    fn the_upgrade_report_sits_beside_the_preview() {
+        assert_eq!(
+            required_role(&Method::GET, "/api/v1/system/upgrade/report"),
+            required_role(&Method::GET, "/api/v1/system/upgrade/preview")
         );
     }
 

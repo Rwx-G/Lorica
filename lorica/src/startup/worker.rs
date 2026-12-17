@@ -64,6 +64,7 @@ pub(crate) fn run_worker(
     let mut shmem_region: Option<&'static lorica_shmem::SharedRegion> = None;
     let mut rpc_fd: Option<i32> = None;
     let mut stream_ctl_fd: Option<OwnedFd> = None;
+    let mut inbound_transfer: Option<OwnedFd> = None;
     let mut listener_count = 0usize;
     for entry in entries {
         match entry.kind {
@@ -110,6 +111,15 @@ pub(crate) fn run_worker(
                 warn!(
                     worker_id = id,
                     caps_gen, "closed a stream caps region sent in the fork bundle"
+                );
+            }
+            fd_passing::FdKind::StreamTransfer => {
+                // SAFETY: as above, the FD is exclusively ours.
+                inbound_transfer = Some(unsafe { OwnedFd::from_raw_fd(entry.fd) });
+                info!(
+                    worker_id = id,
+                    fd = entry.fd,
+                    "adopted a live-transfer channel from the outgoing generation"
                 );
             }
         }
@@ -276,6 +286,21 @@ pub(crate) fn run_worker(
             std::process::exit(1);
         }
     };
+    // Live transfer (Story 12.16): this worker can hand its connections
+    // to the next generation, and adopt the outgoing generation's when
+    // it was started by a hot upgrade that brokered it a channel.
+    lorica::stream_report::install_worker_tracker(stream_runtime.tracker().clone());
+    lorica::stream_transfer::drive_outgoing_transfers(&stream_runtime);
+    if let Some(channel) = inbound_transfer {
+        if let Err(e) = lorica::stream_transfer::spawn_incoming_transfer(
+            &stream_runtime,
+            channel,
+            id,
+            crate::startup::hot_upgrade::incoming_transfer_bounds(),
+        ) {
+            warn!(worker_id = id, error = %e, "live transfer: the incoming side did not start; nothing is adopted");
+        }
+    }
     match lorica_worker::stream_sockets::process_fd_limit() {
         Ok(limit) => info!(worker_id = id, fd_limit = limit, "process fd limit"),
         Err(e) => warn!(worker_id = id, error = %e, "process fd limit unreadable"),

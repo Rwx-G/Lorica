@@ -22,12 +22,13 @@ use std::time::Duration;
 
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{
-    chunk_sockets, create_seqpacket_pair, recv_msg, send_msg, StreamCtlError, StreamCtlMsg,
-    StreamSocket, ATTACH_MAX_SOCKETS,
+    chunk_sockets, create_seqpacket_pair, recv_msg, send_msg, DrainedEntry, StreamCtlError,
+    StreamCtlMsg, StreamSocket, ATTACH_MAX_SOCKETS,
 };
 use lorica_worker::stream_sockets::{
     bind_range, bind_tcp_stream_listener, bind_udp_group, BindFailureKind,
 };
+use lorica_worker::transfer::TransferChannel;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::sys::socket::{
     self, getsockopt, sockopt, ControlMessage, ControlMessageOwned, MsgFlags, SockaddrStorage,
@@ -597,6 +598,103 @@ fn a_caps_with_a_wrong_fd_count_closes_what_arrived() {
             "a received copy of {name} leaked"
         );
     }
+}
+
+#[test]
+fn transfer_hands_the_worker_a_channel_end_that_still_reaches_its_pair() {
+    let (sup, wrk) = create_seqpacket_pair().unwrap();
+    let (ours, theirs) = TransferChannel::pair().unwrap();
+    let ino = inode(&theirs);
+
+    send_msg(
+        &sup,
+        &StreamCtlMsg::Transfer {
+            seq: 21,
+            slot: 2,
+            timeout_ms: 1_500,
+            channel: theirs.into_fd(),
+        },
+    )
+    .unwrap();
+    assert_eq!(open_fds_on(ino), 1, "the received copy is the only one");
+    let StreamCtlMsg::Transfer {
+        seq,
+        slot,
+        timeout_ms,
+        channel,
+    } = recv_msg(&wrk).unwrap()
+    else {
+        panic!("expected transfer");
+    };
+    assert_eq!((seq, slot, timeout_ms), (21, 2, 1_500));
+    assert_eq!(inode(&channel), ino, "same socket, fresh descriptor");
+    let flags = FdFlag::from_bits_truncate(fcntl(&channel, FcntlArg::F_GETFD).unwrap());
+    assert!(flags.contains(FdFlag::FD_CLOEXEC), "MSG_CMSG_CLOEXEC");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let channel = TransferChannel::from(channel);
+    ours.send_frame(b"hello", &[], deadline).unwrap();
+    assert_eq!(channel.recv_frame(64, 2, deadline).unwrap().bytes, b"hello");
+}
+
+#[test]
+fn a_transfer_with_a_wrong_fd_count_closes_what_arrived() {
+    let (sup, wrk) = create_seqpacket_pair().unwrap();
+    let first = memfd(c"lorica-xfer-first");
+    let second = memfd(c"lorica-xfer-second");
+
+    send_raw(
+        &sup,
+        b"transfer 1 slot=0 timeout_ms=1000 stream-xfer",
+        &[first.as_raw_fd(), second.as_raw_fd()],
+    );
+    assert!(matches!(
+        recv_msg(&wrk),
+        Err(StreamCtlError::FdCountMismatch { fds: 2, tokens: 1 })
+    ));
+    send_raw(&sup, b"transfer 2 slot=0 timeout_ms=1000 stream-xfer", &[]);
+    assert!(matches!(
+        recv_msg(&wrk),
+        Err(StreamCtlError::FdCountMismatch { fds: 0, tokens: 1 })
+    ));
+    for name in ["lorica-xfer-first", "lorica-xfer-second"] {
+        assert_eq!(
+            open_fds_on_memfd(name),
+            1,
+            "a received copy of {name} leaked"
+        );
+    }
+}
+
+#[test]
+fn a_drain_report_carries_what_each_stream_transferred() {
+    let (sup, wrk) = create_seqpacket_pair().unwrap();
+    let entries = vec![
+        DrainedEntry {
+            stream_id: STREAM_ID.into(),
+            closed: 1,
+            finished: 2,
+            transferred: 3,
+        },
+        DrainedEntry {
+            stream_id: "s2".into(),
+            closed: 0,
+            finished: 0,
+            transferred: u64::MAX,
+        },
+    ];
+    send_msg(
+        &wrk,
+        &StreamCtlMsg::Drained {
+            seq: 4,
+            entries: entries.clone(),
+        },
+    )
+    .unwrap();
+    let StreamCtlMsg::Drained { seq, entries: got } = recv_msg(&sup).unwrap() else {
+        panic!("expected drained");
+    };
+    assert_eq!((seq, got), (4, entries));
 }
 
 /// Receive one datagram on `fd` and return the destination address the

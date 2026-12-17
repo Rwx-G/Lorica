@@ -8269,8 +8269,8 @@ fn hot_upgrade_stream_connections_count_each_outcome_per_stream() {
             Some(first + 10)
         );
     }
-    // A zero still renders the series: both outcomes of a drained stream
-    // exist even when nothing finished on its own.
+    // A zero still renders the series: every outcome of a drained stream
+    // exists even when nothing finished on its own.
     record_hot_upgrade_stream_connections("s1211c-zero", HotUpgradeStreamOutcome::Finished, 0);
     assert_eq!(
         hot_upgrade_stream_connections_counter("s1211c-zero", "finished"),
@@ -8821,6 +8821,198 @@ async fn a_node_that_hands_off_previews_transfer_where_the_switch_and_the_stream
 }
 
 #[tokio::test]
+async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_decided() {
+    use crate::upgrade::TransferDecision;
+    use lorica_config::models::StreamProtocol;
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, _, _) = test_state_with_workers().await;
+    state.stream_plane = crate::stream_budget::StreamPlaneState::new(states.clone(), 65_536, 2);
+    let tcp = preview_stream(&state, Some(&states), "a-tcp", StreamProtocol::Tcp, 5432).await;
+    let mut opted_out = preview_model("b-pinned", StreamProtocol::Tcp, 5433);
+    opted_out.transfer_on_upgrade = false;
+    store_preview_stream(&state, Some(&states), &opted_out).await;
+
+    let counters = lorica_stream::StreamCounters::new();
+    let _open = [
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&opted_out.id).accept(),
+    ];
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+    collector.apply_worker(1, &counters.snapshot());
+    collector.apply_worker_transfer_eligible(
+        1,
+        std::collections::BTreeMap::from([(tcp.id.clone(), 2), (opted_out.id.clone(), 1)]),
+    );
+
+    let split =
+        |preview: crate::upgrade::UpgradePreview| -> Vec<(String, TransferDecision, u64, u64)> {
+            preview
+                .streams
+                .into_iter()
+                .map(|s| {
+                    assert_eq!(s.transfer_eligible + s.draining, s.established);
+                    (s.stream_id, s.transfer, s.transfer_eligible, s.draining)
+                })
+                .collect()
+        };
+    let on = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        split(on),
+        vec![
+            (tcp.id.clone(), TransferDecision::Transfer, 2, 1),
+            (opted_out.id.clone(), TransferDecision::StreamSetting, 0, 1),
+        ],
+        "the eligible gauge counts only where the stream transfers"
+    );
+
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.stream_transfer_on_upgrade = false;
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+    }
+    let off = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        split(off),
+        vec![
+            (tcp.id.clone(), TransferDecision::NodeSwitch, 0, 3),
+            (opted_out.id.clone(), TransferDecision::NodeSwitch, 0, 1),
+        ],
+        "the node switch is named before the stream's own"
+    );
+}
+
+#[test]
+fn a_transfer_decision_says_transfer_exactly_when_the_policy_does() {
+    use crate::upgrade::TransferDecision;
+    use lorica_config::models::{StreamProtocol, StreamUpstreamTls, UpgradePolicy};
+
+    for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
+        for (handoff, node, own, tls) in
+            (0..16u8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
+        {
+            let mut stream = preview_model("s", protocol, 5432);
+            stream.transfer_on_upgrade = own;
+            if tls {
+                stream.upstream_tls = Some(StreamUpstreamTls::default());
+            }
+            let decision = TransferDecision::of(&stream, handoff, node);
+            assert_eq!(
+                decision == TransferDecision::Transfer,
+                stream.upgrade_policy(handoff && node) == UpgradePolicy::Transfer,
+                "{protocol:?} handoff={handoff} node={node} own={own} tls={tls}: {decision:?}"
+            );
+            if !handoff {
+                assert_eq!(decision, TransferDecision::SingleProcess);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_upgrade_report_serves_the_last_drain_report_received() {
+    use crate::upgrade::{
+        DrainReport, GenerationDrainEnd, GenerationTransfer, StreamDrainCounts, TransferSkip,
+    };
+
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let operator = create_user_and_login(
+        &state,
+        &sessions,
+        &limiter,
+        "operator02",
+        lorica_config::models::Role::Operator,
+    )
+    .await;
+    let get = |cookie: String| {
+        let (state, sessions, limiter) = (state.clone(), sessions.clone(), limiter.clone());
+        async move {
+            let response = send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/system/upgrade/report",
+                &cookie,
+                None,
+            )
+            .await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).expect("json"),
+            )
+        }
+    };
+
+    let (status, _) = get(operator).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let report = DrainReport {
+        old_pid: 10,
+        new_pid: 20,
+        drain_timeout_s: 30,
+        drain_secs: 1.5,
+        end: GenerationDrainEnd::Idle,
+        workers_unreported: 0,
+        http_cut: 0,
+        streams: std::collections::BTreeMap::from([(
+            "s1".to_string(),
+            StreamDrainCounts {
+                closed: 1,
+                finished: 2,
+                transferred: 3,
+            },
+        )]),
+        transfer: Some(GenerationTransfer {
+            applied: false,
+            skipped: Some(TransferSkip::NotPulled),
+            timeout_ms: 1_000,
+        }),
+    };
+    crate::upgrade::record_last_drain_report(report.clone());
+    let (status, answer) = get(admin).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let last = &answer["data"]["last"];
+    assert_eq!(last["report"]["streams"]["s1"]["transferred"], 3);
+    assert_eq!(last["report"]["transfer"]["skipped"], "not_pulled");
+
+    let schema = openapi_schema("DrainReport");
+    let body = serde_json::to_value(&report).expect("serialises");
+    assert_eq!(openapi_properties(&schema), json_keys(&body));
+    assert_eq!(
+        openapi_list(&schema, "      ", "required"),
+        json_keys(&body)
+    );
+    let skips: std::collections::BTreeSet<String> = TransferSkip::ALL
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "            skipped:")
+        .expect("a skipped property");
+    assert_eq!(openapi_list(&schema[at..], "              ", "enum"), skips);
+    assert_eq!(
+        openapi_list(&openapi_schema("UpgradeReport"), "      ", "required"),
+        json_keys(&serde_json::to_value(crate::upgrade::UpgradeReport { last: None }).unwrap())
+    );
+}
+
+#[tokio::test]
 async fn the_preview_names_a_previous_generation_still_draining() {
     let states = lorica_stream::StreamBindStates::new();
     let (state, _, _) = preview_node(&states).await;
@@ -8918,6 +9110,24 @@ async fn the_published_upgrade_preview_names_exactly_the_fields_it_answers() {
         .map(|p| p.as_str().to_string())
         .collect();
     assert_eq!(openapi_list(&entry, "          ", "enum"), words);
+    let decisions: std::collections::BTreeSet<String> = crate::upgrade::TransferDecision::ALL
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
+    let transfer_at = entry
+        .iter()
+        .position(|l| l.trim_end() == "        transfer:")
+        .expect("a transfer property");
+    assert_eq!(
+        openapi_list(&entry[transfer_at..], "          ", "enum"),
+        decisions
+    );
+    for decision in crate::upgrade::TransferDecision::ALL {
+        assert_eq!(
+            serde_json::to_value(decision).expect("serialises"),
+            decision.as_str()
+        );
+    }
     let pid =
         serde_json::to_value(crate::upgrade::PreviousGeneration { pid: 1 }).expect("serialises");
     assert_eq!(

@@ -51,7 +51,7 @@ use lorica_config::models::{Stream, StreamEndReason};
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::Instant;
 
-use crate::transfer::{ParkArm, ParkSignal, ParkedTcp};
+use crate::transfer::{AnyParked, ParkArm, ParkSignal};
 
 #[derive(Debug, Clone, Copy)]
 struct Drain {
@@ -220,7 +220,7 @@ impl ConnectionTracker {
         &self,
         mut eligible: impl FnMut(&EntryView<'_>) -> bool,
         limit: usize,
-    ) -> Vec<(Arc<ParkSignal>, oneshot::Receiver<ParkedTcp>)> {
+    ) -> Vec<(Arc<ParkSignal>, oneshot::Receiver<AnyParked>)> {
         self.with_state(|s| {
             let mut requested = Vec::new();
             for entry in s.entries.values() {
@@ -395,6 +395,22 @@ impl ConnectionTracker {
     /// watcher once the tracker is empty or the deadline has passed.
     pub fn upgrade_drain_counts(&self) -> BTreeMap<String, UpgradeDrainCounts> {
         self.with_state(|s| s.upgrade_counts.clone())
+    }
+
+    /// Per stream, the live connections a live transfer could ask to
+    /// park now (Story 12.16): in a forwarding loop that can park and
+    /// not draining. The upgrade preview's eligible count, before the
+    /// stream's and the node's transfer settings are applied.
+    pub fn parkable_counts(&self) -> BTreeMap<String, u64> {
+        self.with_state(|s| {
+            let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in s.entries.values() {
+                if entry.drain.is_none() && entry.park.is_running() {
+                    *counts.entry(entry.stream_id.clone()).or_default() += 1;
+                }
+            }
+            counts
+        })
     }
 
     fn set_backend(&self, id: u64, backend_id: &str) {

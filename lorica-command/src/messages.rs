@@ -634,6 +634,12 @@ pub struct StreamCountersEntry {
     pub transparent_fallback: u64,
     #[prost(uint64, tag = "27")]
     pub silent_client_matched: u64,
+    /// A gauge, not a counter: connections a live transfer could park
+    /// now, in a forwarding loop over two plain sockets and not draining
+    /// (Story 12.16), the upgrade preview's eligible count. Read from the
+    /// worker's tracker, not its counters.
+    #[prost(uint64, tag = "28")]
+    pub transfer_eligible: u64,
 }
 
 /// One (stream, backend)'s counters, the connect latency histogram
@@ -1249,6 +1255,7 @@ mod tests {
                 geoip_unknown: 30,
                 transparent_fallback: 47,
                 silent_client_matched: 48,
+                transfer_eligible: 49,
             }],
             links: vec![StreamLinkCountersEntry {
                 stream_id: "s1".into(),

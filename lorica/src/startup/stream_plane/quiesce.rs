@@ -16,16 +16,19 @@
 //! (Story 12.11), and the drain reports an upgrade quiesce reads back.
 
 use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use futures_util::future::join_all;
 use lorica_stream::ReleaseCause;
 use lorica_worker::stream_ctl::{DrainEnd, DrainedEntry, QuiesceReason, StreamCtlMsg};
-use tracing::warn;
+use tracing::{info, warn};
 
-use super::exchange::WorkerSlot;
+use super::exchange::{Answer, WorkerSlot};
 use super::{LinkError, PlaneEvent, StreamPlane, WorkerLink};
-use crate::startup::hot_upgrade::{DrainReport, GenerationDrainEnd, StreamDrainCounts};
+use crate::startup::hot_upgrade::{
+    DrainReport, GenerationDrainEnd, GenerationTransfer, StreamDrainCounts,
+};
 
 /// What one worker's drain report said (Story 12.11 D-g).
 #[derive(Debug, Default)]
@@ -151,6 +154,7 @@ impl UpgradeDrainReports {
             let counts = self.streams.entry(entry.stream_id).or_default();
             counts.closed = counts.closed.saturating_add(entry.closed);
             counts.finished = counts.finished.saturating_add(entry.finished);
+            counts.transferred = counts.transferred.saturating_add(entry.transferred);
         }
         let Some(end) = report.end else {
             warn!(
@@ -174,6 +178,14 @@ impl UpgradeDrainReports {
         self.deadline |= end.end == DrainEnd::Deadline;
         self.http_cut = self.http_cut.saturating_add(end.http_cut);
     }
+}
+
+/// The longest a worker takes to answer its `transfer` under `timeout`:
+/// the `HELLO` it waits for, the park, the items with `READY`, and the
+/// `COMMITTED`, each bounded by `timeout`, then the release and the
+/// answer itself within `ack_timeout`.
+pub(crate) fn transfer_answer_bound(timeout: Duration, ack_timeout: Duration) -> Duration {
+    timeout.saturating_mul(4).saturating_add(ack_timeout)
 }
 
 /// What an old generation's upgrade drain did, as its supervisor saw it
@@ -202,8 +214,14 @@ impl UpgradeDrain {
     }
 
     /// The report the generation writes for `new_pid`, its drain having
-    /// been `drain`.
-    pub(crate) fn report(&self, old_pid: u32, new_pid: u32, drain: Duration) -> DrainReport {
+    /// been `drain` and its live transfer `transfer`.
+    pub(crate) fn report(
+        &self,
+        old_pid: u32,
+        new_pid: u32,
+        drain: Duration,
+        transfer: GenerationTransfer,
+    ) -> DrainReport {
         DrainReport {
             old_pid,
             new_pid,
@@ -213,6 +231,7 @@ impl UpgradeDrain {
             workers_unreported: self.reports.unreported,
             http_cut: self.reports.http_cut,
             streams: self.reports.streams.clone(),
+            transfer: Some(transfer),
         }
     }
 }
@@ -243,6 +262,70 @@ impl<L: WorkerLink> StreamPlane<L> {
         self.quiesced = true;
         self.send_all(per_worker).await;
         seqs
+    }
+
+    /// Story 12.16, before the upgrade quiesce: send worker `k` a
+    /// `transfer` carrying `channels[k]`, its end of the channel to the
+    /// new generation's worker `k`, every worker at once. Each answers
+    /// once its transfer is over, with the count it handed over; the
+    /// wait for it is bounded by what the protocol's steps take at most
+    /// under `timeout`. A channel with no worker of its slot here is
+    /// closed, which the new worker reads as no transfer. Returns the
+    /// count each worker that answered in time handed over.
+    pub(crate) async fn transfer_for_upgrade(
+        &mut self,
+        channels: Vec<OwnedFd>,
+        timeout: Duration,
+    ) -> BTreeMap<u32, u32> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        let bound = transfer_answer_bound(timeout, self.ack_timeout);
+        let mut msgs: BTreeMap<u32, StreamCtlMsg> = BTreeMap::new();
+        for (slot, channel) in (0u32..).zip(channels) {
+            if !self.workers.contains_key(&slot) {
+                continue;
+            }
+            let seq = self.seq();
+            msgs.insert(
+                slot,
+                StreamCtlMsg::Transfer {
+                    seq,
+                    slot,
+                    timeout_ms,
+                    channel,
+                },
+            );
+        }
+        let answers = join_all(self.workers.iter_mut().filter_map(|(id, slot)| {
+            let msg = msgs.remove(id)?;
+            Some(async move {
+                let mut stale = Vec::new();
+                let answer = slot.exchange(*id, msg, bound, &mut stale).await;
+                (*id, answer, stale)
+            })
+        }))
+        .await;
+        let mut handed = BTreeMap::new();
+        for (worker, answer, stale) in answers {
+            match answer {
+                Answer::Ack(count) => {
+                    info!(
+                        worker_id = worker,
+                        transferred = count,
+                        "live transfer: the worker handed over"
+                    );
+                    handed.insert(worker, count);
+                }
+                other => warn!(
+                    worker_id = worker,
+                    answer = ?other,
+                    "live transfer: the worker did not answer its transfer; what it kept drains"
+                ),
+            }
+            for msg in stale {
+                self.late_answer(worker, msg);
+            }
+        }
+        handed
     }
 
     /// D-b step 4 of a hot upgrade (Story 12.11): quiesce every worker
@@ -319,12 +402,23 @@ mod tests {
     };
 
     fn entry(stream_id: &str, closed: u64, finished: u64) -> DrainedEntry {
+        moved(stream_id, closed, finished, 0)
+    }
+
+    fn moved(stream_id: &str, closed: u64, finished: u64, transferred: u64) -> DrainedEntry {
         DrainedEntry {
             stream_id: stream_id.to_string(),
             closed,
             finished,
+            transferred,
         }
     }
+
+    const APPLIED: GenerationTransfer = GenerationTransfer {
+        applied: true,
+        skipped: None,
+        timeout_ms: 1_000,
+    };
 
     #[tokio::test]
     async fn quiesce_reaches_every_worker_and_releases_with_shutdown() {
@@ -380,7 +474,7 @@ mod tests {
     ) {
         let (w0, seen0) = FakeLink::reporting(
             &[],
-            vec![entry("db", 2, 3), entry("dns", 1, 0)],
+            vec![moved("db", 2, 3, 6), entry("dns", 1, 0)],
             DrainEnd::Deadline,
             4,
         );
@@ -388,7 +482,7 @@ mod tests {
         // from where the quiesce exchange set it aside.
         let (w1, seen1) = FakeLink::reporting(
             &[Reply::Ack, Reply::Ack, Reply::Ack, Reply::Silent],
-            vec![entry("db", 5, 1)],
+            vec![moved("db", 5, 1, 2)],
             DrainEnd::Idle,
             0,
         );
@@ -445,7 +539,7 @@ mod tests {
                         StreamDrainCounts {
                             closed: 7,
                             finished: 4,
-                            transferred: 0
+                            transferred: 8
                         }
                     ),
                     (
@@ -461,11 +555,12 @@ mod tests {
         );
         assert!(drained.clean);
         assert_eq!(drained.end(), GenerationDrainEnd::Deadline);
-        let report = drained.report(10, 20, drain);
+        let report = drained.report(10, 20, drain, APPLIED);
         assert_eq!(
             (report.old_pid, report.new_pid, report.drain_timeout_s),
             (10, 20, 120)
         );
+        assert_eq!(report.transfer, Some(APPLIED));
         assert_eq!(report.streams, drained.reports.streams);
         assert!(
             matches!(states.get("s1"), Some(BindState::Bound { .. })),
@@ -492,7 +587,7 @@ mod tests {
         assert_eq!(drained.end(), GenerationDrainEnd::Killed);
         assert_eq!(
             drained
-                .report(1, 2, Duration::from_secs(1))
+                .report(1, 2, Duration::from_secs(1), APPLIED)
                 .workers_unreported,
             1
         );
@@ -558,5 +653,42 @@ mod tests {
         assert_eq!((reports.reported, reports.unreported), (1, 0));
         assert!(reports.deadline);
         assert_eq!(reports.http_cut, 2);
+    }
+
+    #[tokio::test]
+    async fn a_transfer_reaches_each_worker_with_its_own_slot_and_counts_what_each_handed() {
+        let (w0, seen0) = FakeLink::new(&[]);
+        let (w1, seen1) = FakeLink::new(&[Reply::Silent]);
+        let (mut plane, _) = plane(vec![w0, w1]);
+        let channels: Vec<OwnedFd> = (0..3)
+            .map(|_| {
+                let (end, _peer) = stream_ctl::create_seqpacket_pair().unwrap();
+                end
+            })
+            .collect();
+
+        let handed = plane
+            .transfer_for_upgrade(channels, Duration::from_millis(1))
+            .await;
+
+        assert_eq!(
+            seen(&seen0),
+            vec![Seen::Transfer {
+                slot: 0,
+                timeout_ms: 1
+            }]
+        );
+        assert_eq!(
+            seen(&seen1),
+            vec![Seen::Transfer {
+                slot: 1,
+                timeout_ms: 1
+            }]
+        );
+        assert_eq!(
+            handed,
+            BTreeMap::from([(0, 1)]),
+            "the silent worker counts nothing; the channel past the workers is closed"
+        );
     }
 }

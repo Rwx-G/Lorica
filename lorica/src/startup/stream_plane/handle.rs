@@ -326,6 +326,22 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
         }
     }
 
+    /// Story 12.16, a hot upgrade's old side before the quiesce: have
+    /// each worker hand what it can over its channel to the new
+    /// generation ([`StreamPlane::transfer_for_upgrade`]). Returns the
+    /// count each worker handed over.
+    pub(crate) async fn transfer_for_upgrade(
+        &self,
+        channels: Vec<std::os::fd::OwnedFd>,
+        timeout: Duration,
+    ) -> std::collections::BTreeMap<u32, u32> {
+        self.plane
+            .lock()
+            .await
+            .transfer_for_upgrade(channels, timeout)
+            .await
+    }
+
     /// D-b steps 4 to 6 of a hot upgrade's old side (Story 12.11): quiesce
     /// every worker for `drain` with reason `upgrade`, then `terminate`
     /// them, which SIGTERMs, waits and SIGKILLs past the bound it is

@@ -42,7 +42,7 @@ use crate::counters::StreamCounters;
 use crate::local::BoundPorts;
 use crate::table::StreamTable;
 use crate::tracker::{ConnectionTracker, TrackedConnection};
-use crate::transfer::{AdoptedTcp, TransferRefusal};
+use crate::transfer::{AdoptedTcp, AdoptedUdp, ForwardedDatagram, Injection, TransferRefusal};
 
 /// The future a TCP handler returns; the runtime spawns it.
 pub type HandlerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -162,6 +162,28 @@ pub trait DatagramHandler: Send + Sync + 'static {
     /// runtime's thread, as [`StreamHandler::table_changed`]. Must not
     /// block.
     fn table_changed(&self, _table: &StreamTable) {}
+
+    /// Take a session the previous generation transferred (Story 12.16),
+    /// as [`StreamHandler::adopt`] takes a connection: admitted in this
+    /// generation's caps region, and the task returned holds it until the
+    /// transfer commits, then sends its datagrams in hand and serves it.
+    /// The default refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`TransferRefusal`]: the session stays with the old generation.
+    fn adopt(&self, _adopted: AdoptedUdp) -> Result<HandlerFuture, TransferRefusal> {
+        Err(TransferRefusal::NoEngine)
+    }
+
+    /// Old generation, after a commit: hand a client datagram the new
+    /// generation read for a session this one kept (Story 12.16 AC #10)
+    /// to that session, as if read from its slot socket. Synchronous, as
+    /// [`DatagramHandler::handle`]. The default has no session to take
+    /// it.
+    fn inject(&self, _datagram: &ForwardedDatagram) -> Injection {
+        Injection::SessionGone
+    }
 }
 
 /// What one stream connection did, built once when it ends (Story 12.3

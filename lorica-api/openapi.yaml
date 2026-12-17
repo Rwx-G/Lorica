@@ -3140,6 +3140,34 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /api/v1/system/upgrade/report:
+    get:
+      tags: [System]
+      summary: What the last hot upgrade did on this node (Story 12.16)
+      description: >-
+        The drain report the previous generation of the answering node
+        wrote for it: per stream the connections and sessions it closed,
+        those that finished on their own and those it handed over, and
+        whether the live transfer ran and, if not, which switch decided.
+        `last` is `null` until a hot upgrade started this process and its
+        predecessor's report arrived. SuperAdmin, as the preview.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: This node's last upgrade report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/UpgradeReport"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   # ---------------------------------------------------------------------------
   # WAF
   # ---------------------------------------------------------------------------
@@ -12526,8 +12554,11 @@ components:
         the word the stream counters carry. `binding_draining`: a
         datagram that would open a session on a binding being removed;
         `send_failed`: a send that found the socket's buffer full or
-        failed.
-      enum: [request_oversize, response_oversize, source_datagram_rate, source_byte_rate, response_count_bound, response_byte_bound, binding_draining, send_failed]
+        failed; `slot_overflow`: dropped by the kernel on a full listen
+        socket receive queue; `forward_queue_full`: after a live
+        transfer, a datagram for a session the previous generation kept,
+        dropped on a full queue towards it.
+      enum: [request_oversize, response_oversize, source_datagram_rate, source_byte_rate, response_count_bound, response_byte_bound, binding_draining, send_failed, slot_overflow, forward_queue_full]
 
     StreamReadResponse:
       description: A stream as the reads answer it, with this node's bind state of it.
@@ -12983,7 +13014,7 @@ components:
     UpgradePreviewStream:
       type: object
       description: One stream this node binds, in an upgrade preview.
-      required: [stream_id, name, protocol, established, on_upgrade, drains_on_upgrade]
+      required: [stream_id, name, protocol, established, on_upgrade, transfer, transfer_eligible, draining, drains_on_upgrade]
       properties:
         stream_id:
           type: string
@@ -13014,12 +13045,129 @@ components:
             a response. A new binary that takes no transfer (1.11.x, or a
             different worker count) gets every connection drained,
             whatever this says.
+        transfer:
+          type: string
+          enum: [transfer, single_process, node_switch, not_eligible, stream_setting]
+          description: >-
+            What decided whether the stream's connections cross, the first
+            switch that says no: `single_process` (no new generation),
+            `node_switch` (the node's `stream_transfer_on_upgrade` is off),
+            `not_eligible` (the stream terminates or originates TLS),
+            `stream_setting` (the stream's `transfer_on_upgrade` is off);
+            `transfer` when none does.
+        transfer_eligible:
+          type: integer
+          description: >-
+            Of `established`, those a transfer would hand over now: in a
+            forwarding loop over two plain sockets, on a stream whose
+            `transfer` is `transfer`. 0 otherwise.
+        draining:
+          type: integer
+          description: >-
+            Of `established`, those the old generation would drain: every
+            one on a stream that does not transfer, and on one that does,
+            those still in their first reads (protocol detection, PROXY
+            header, ClientHello) or already draining.
         drains_on_upgrade:
           type: boolean
           description: >-
             The stream's `drains_on_upgrade`: true when it terminates or
             originates TLS, so it drains whatever the transfer settings
             say.
+
+    UpgradeReport:
+      type: object
+      description: >-
+        The last upgrade's drain report on the answering node
+        (`GET /api/v1/system/upgrade/report`).
+      required: [last]
+      properties:
+        last:
+          type: object
+          nullable: true
+          description: >-
+            The report the previous generation wrote for this process,
+            `null` until a hot upgrade started it and that report arrived.
+            Kept in memory: a restart forgets it.
+          required: [received_at, report]
+          properties:
+            received_at:
+              type: string
+              format: date-time
+              description: When this process read the report.
+            report:
+              $ref: "#/components/schemas/DrainReport"
+
+    DrainReport:
+      type: object
+      description: What an outgoing generation's drain did, as it wrote it for the new one.
+      required: [old_pid, new_pid, drain_timeout_s, drain_secs, end, workers_unreported, http_cut, streams, transfer]
+      properties:
+        old_pid:
+          type: integer
+        new_pid:
+          type: integer
+        drain_timeout_s:
+          type: integer
+          description: "`worker_drain_timeout_s` as read at the handoff."
+        drain_secs:
+          type: number
+          description: From the SIGTERM to the last worker's exit.
+        end:
+          type: string
+          enum: [idle, deadline, killed]
+          description: >-
+            `idle`: every worker ran out of traffic first; `deadline`: one
+            reached the deadline and closed what was left; `killed`: one
+            outlived it and its margin.
+        workers_unreported:
+          type: integer
+          description: Workers that sent no end of report; their streams count what they sent.
+        http_cut:
+          type: integer
+          description: HTTP requests in flight at the deadline.
+        streams:
+          type: object
+          description: Per stream id, summed over the workers.
+          additionalProperties:
+            type: object
+            required: [closed, finished, transferred]
+            properties:
+              closed:
+                type: integer
+                description: Ended by the upgrade, `drained_by_upgrade`.
+              finished:
+                type: integer
+                description: Marked draining, ended on their own.
+              transferred:
+                type: integer
+                description: Handed to the new generation.
+        transfer:
+          type: object
+          nullable: true
+          description: >-
+            Whether the generation ran a live transfer; `null` in a report
+            a 1.11.x generation wrote, which never transfers.
+          required: [applied, skipped, timeout_ms]
+          properties:
+            applied:
+              type: boolean
+              description: >-
+                The node switch was on and the new generation took its
+                channels. A stream's own setting or its TLS still kept its
+                connections out: its `transferred` says.
+            skipped:
+              type: string
+              nullable: true
+              enum: [node_switch, not_pulled]
+              description: >-
+                Why it did not run: `node_switch`, the node's
+                `stream_transfer_on_upgrade` was off; `not_pulled`, the new
+                generation took no channel (a binary without live
+                transfer, another worker count). `null` when it ran.
+            timeout_ms:
+              type: integer
+              description: "`stream_transfer_timeout_ms` as read at the handoff."
 
     StreamNodeState:
       type: object

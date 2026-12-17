@@ -13,14 +13,15 @@
 // limitations under the License.
 
 //! The old generation's side: the park signal each tracked connection
-//! carries beside its close watch, and the batch of parked connections
-//! the caller hands over.
+//! or session carries beside its close watch, and the batch of parked
+//! items the caller hands over.
 //!
-//! A connection's park mode moves by compare-and-swap only, so the park
-//! and the deadline never both win (Story 12.16 AC #2):
+//! An item's park mode moves by compare-and-swap only, so the park and
+//! the deadline never both win (Story 12.16 AC #2):
 //!
 //! - `UNARMED` until its engine reaches the forwarding loop of a
-//!   connection whose two sides are plain sockets, `RUNNING` from there;
+//!   connection whose two sides are plain sockets, or serves a UDP
+//!   session whose upstream socket is connected, `RUNNING` from there;
 //! - the caller moves `RUNNING -> PARK_REQ` and wakes the loop;
 //! - the loop moves `PARK_REQ -> PARKED` and hands the connection over,
 //!   or declines it, `PARK_REQ -> DRAIN`, when its state cannot cross;
@@ -29,7 +30,7 @@
 //! - `DRAIN` never parks again in this generation, and `ENDED` is a loop
 //!   that has stopped.
 
-use std::net::TcpStream as StdTcpStream;
+use std::net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -39,7 +40,10 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::Instant;
 
+use lorica_config::models::StreamProtocol;
+
 use super::frame::{Frame, MAX_TRANSFER_ITEMS};
+use super::slots::{SlotHolds, SlotReadHold};
 use crate::table::StreamTable;
 use crate::tracker::ConnectionTracker;
 
@@ -56,7 +60,7 @@ const ENDED: u8 = 5;
 pub(crate) struct ParkSignal {
     mode: AtomicU8,
     requested: Notify,
-    handoff: Mutex<Option<oneshot::Sender<ParkedTcp>>>,
+    handoff: Mutex<Option<oneshot::Sender<AnyParked>>>,
 }
 
 impl Default for ParkSignal {
@@ -70,7 +74,7 @@ impl Default for ParkSignal {
 }
 
 impl ParkSignal {
-    fn handoff(&self) -> MutexGuard<'_, Option<oneshot::Sender<ParkedTcp>>> {
+    fn handoff(&self) -> MutexGuard<'_, Option<oneshot::Sender<AnyParked>>> {
         // One slot set or taken whole: a poisoned lock is still usable.
         self.handoff.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -88,7 +92,7 @@ impl ParkSignal {
     /// Ask the connection to park. The receiver gets it once parked, or
     /// closes when it declines, ends, or the deadline wins; `None` when
     /// it is not in a forwarding loop that can park.
-    pub(crate) fn request(&self) -> Option<oneshot::Receiver<ParkedTcp>> {
+    pub(crate) fn request(&self) -> Option<oneshot::Receiver<AnyParked>> {
         let (tx, rx) = oneshot::channel();
         *self.handoff() = Some(tx);
         if self.swap(RUNNING, PARK_REQ).is_err() {
@@ -150,9 +154,9 @@ impl ParkArm {
         }
     }
 
-    /// Hand the claimed connection to whoever requested it. Nobody left
-    /// to take it drops it, which resumes it.
-    pub(crate) fn hand_off(&self, parked: ParkedTcp) {
+    /// Hand the claimed item to whoever requested it. Nobody left to take
+    /// it drops it, which resumes it.
+    pub(crate) fn hand_off(&self, parked: AnyParked) {
         let handoff = self.0.handoff().take();
         if let Some(handoff) = handoff {
             // A receiver gone hands the item back here, and dropping it
@@ -166,6 +170,14 @@ impl ParkArm {
     pub(crate) fn resumed(&self) {
         self.0.mode.store(DRAIN, Ordering::Release);
     }
+
+    /// A claimed park that cannot go ahead after all: nothing is handed
+    /// over, the requester's wait ends, and the item never parks again
+    /// in this generation.
+    pub(crate) fn abandon(&self) {
+        self.0.mode.store(DRAIN, Ordering::Release);
+        self.0.handoff().take();
+    }
 }
 
 impl Drop for ParkArm {
@@ -175,15 +187,13 @@ impl Drop for ParkArm {
     }
 }
 
-/// What the caller decided for a parked connection, sent to its task.
+/// What the caller decided for a parked item, sent to its task. `S` is
+/// what crossed: a connection's two sockets, a session's upstream one.
 #[derive(Debug)]
-pub(crate) enum Decision {
+pub(crate) enum Decision<S> {
     /// Forward again, on these sockets: the new generation refused it,
     /// or the transfer aborted.
-    Resume {
-        client: StdTcpStream,
-        backend: StdTcpStream,
-    },
+    Resume(S),
     /// The new generation forwards it: write the `Transferred` row with
     /// `at` as its handover instant, give back everything, then signal
     /// `done`.
@@ -193,39 +203,105 @@ pub(crate) enum Decision {
     },
 }
 
-/// One parked connection: its frame, its sockets out of the old runtime,
-/// and the way back to its task. Dropped undecided, it resumes.
-#[derive(Debug)]
-pub(crate) struct ParkedTcp {
-    stream_id: String,
-    frame: Vec<u8>,
-    sockets: Option<(StdTcpStream, StdTcpStream)>,
-    decision: Option<oneshot::Sender<Decision>>,
+/// What a parked item's descriptors are, in the order its frame type
+/// sends them.
+pub(crate) trait Crossing: std::fmt::Debug + Send + 'static {
+    fn fds(&self) -> Vec<BorrowedFd<'_>>;
 }
 
-impl ParkedTcp {
+impl Crossing for (StdTcpStream, StdTcpStream) {
+    fn fds(&self) -> Vec<BorrowedFd<'_>> {
+        vec![self.0.as_fd(), self.1.as_fd()]
+    }
+}
+
+impl Crossing for StdUdpSocket {
+    fn fds(&self) -> Vec<BorrowedFd<'_>> {
+        vec![self.as_fd()]
+    }
+}
+
+/// One parked item: its frame, its sockets out of the old runtime, and
+/// the way back to its task. Dropped undecided, it resumes.
+#[derive(Debug)]
+pub(crate) struct Parked<S: Crossing> {
+    stream_id: String,
+    frame: Vec<u8>,
+    sockets: Option<S>,
+    decision: Option<oneshot::Sender<Decision<S>>>,
+}
+
+/// A parked TCP connection: its client then its backend socket.
+pub(crate) type ParkedTcp = Parked<(StdTcpStream, StdTcpStream)>;
+
+/// A parked UDP session: its upstream socket. Its slot socket stays: the
+/// new generation holds its own descriptor of it.
+pub(crate) type ParkedUdp = Parked<StdUdpSocket>;
+
+/// A parked item of either kind, as the park signal hands it over.
+#[derive(Debug)]
+pub(crate) enum AnyParked {
+    Tcp(ParkedTcp),
+    Udp(ParkedUdp),
+}
+
+impl AnyParked {
+    fn stream_id(&self) -> &str {
+        match self {
+            AnyParked::Tcp(p) => &p.stream_id,
+            AnyParked::Udp(p) => &p.stream_id,
+        }
+    }
+
+    fn frame(&self) -> &[u8] {
+        match self {
+            AnyParked::Tcp(p) => &p.frame,
+            AnyParked::Udp(p) => &p.frame,
+        }
+    }
+
+    fn fds(&self) -> Option<Vec<BorrowedFd<'_>>> {
+        match self {
+            AnyParked::Tcp(p) => p.sockets.as_ref().map(Crossing::fds),
+            AnyParked::Udp(p) => p.sockets.as_ref().map(Crossing::fds),
+        }
+    }
+
+    fn protocol(&self) -> StreamProtocol {
+        match self {
+            AnyParked::Tcp(_) => StreamProtocol::Tcp,
+            AnyParked::Udp(_) => StreamProtocol::Udp,
+        }
+    }
+
+    fn commit(&mut self, at: DateTime<Utc>) -> Option<oneshot::Receiver<()>> {
+        match self {
+            AnyParked::Tcp(p) => p.commit(at),
+            AnyParked::Udp(p) => p.commit(at),
+        }
+    }
+}
+
+impl<S: Crossing> Parked<S> {
     pub(crate) fn new(
         stream_id: String,
         frame: Vec<u8>,
-        client: StdTcpStream,
-        backend: StdTcpStream,
-        decision: oneshot::Sender<Decision>,
-    ) -> ParkedTcp {
-        ParkedTcp {
+        sockets: S,
+        decision: oneshot::Sender<Decision<S>>,
+    ) -> Self {
+        Parked {
             stream_id,
             frame,
-            sockets: Some((client, backend)),
+            sockets: Some(sockets),
             decision: Some(decision),
         }
     }
 
     fn resume(&mut self) {
-        if let (Some(decision), Some((client, backend))) =
-            (self.decision.take(), self.sockets.take())
-        {
+        if let (Some(decision), Some(sockets)) = (self.decision.take(), self.sockets.take()) {
             // A task gone hands the sockets back in the error, and they
             // close with it.
-            let _ = decision.send(Decision::Resume { client, backend });
+            let _ = decision.send(Decision::Resume(sockets));
         }
     }
 
@@ -240,37 +316,49 @@ impl ParkedTcp {
     }
 }
 
-impl Drop for ParkedTcp {
+impl<S: Crossing> Drop for Parked<S> {
     fn drop(&mut self) {
         self.resume();
     }
 }
 
-/// One parked connection as the caller sends it.
+/// One parked item as the caller sends it.
 #[derive(Debug)]
 pub struct ParkedItem<'a> {
     /// Its index, the id `READY` refuses it by.
     pub index: u32,
     /// Its stream.
     pub stream_id: &'a str,
-    /// The encoded `TCP_CONNECTION` frame.
+    /// What it is: TCP, a connection; UDP, a session.
+    pub protocol: StreamProtocol,
+    /// The encoded frame: `TCP_CONNECTION` or `UDP_SESSION`.
     pub frame: &'a [u8],
-    /// The descriptors to send beside it, client then backend.
-    pub fds: [BorrowedFd<'a>; 2],
+    /// The descriptors to send beside it, as many as its frame type
+    /// carries: a connection's client then backend socket, a session's
+    /// upstream socket.
+    pub fds: Vec<BorrowedFd<'a>>,
 }
 
-/// The connections this worker parked for a transfer, by index, the
-/// order their frames are sent in. Until [`ParkedBatch::commit`] each
-/// keeps its sockets here and its permit in this generation's caps
-/// region; dropping the batch, or [`ParkedBatch::abort`], resumes every
-/// one still in it, which the upgrade quiesce then drains.
+/// The connections and sessions this worker parked for a transfer, by
+/// index, the order their frames are sent in. Until
+/// [`ParkedBatch::commit`] each keeps its sockets here and its permit in
+/// this generation's caps region; dropping the batch, or
+/// [`ParkedBatch::abort`], resumes every one still in it, which the
+/// upgrade quiesce then drains.
+///
+/// The batch also holds this worker's reads of the slot sockets of
+/// every UDP stream that transfers, stopped before any session was
+/// asked to park: dropping or aborting the batch resumes them, a commit
+/// keeps them stopped for the rest of this generation, the new one
+/// reading those sockets from then on.
 #[derive(Debug, Default)]
 pub struct ParkedBatch {
-    items: Vec<Option<ParkedTcp>>,
+    items: Vec<Option<AnyParked>>,
+    slot_reads: Option<SlotReadHold>,
 }
 
 impl ParkedBatch {
-    /// Connections parked: the TCP count `END` announces.
+    /// Items parked, both kinds: the sum of the counts `END` announces.
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -280,31 +368,40 @@ impl ParkedBatch {
         self.items.is_empty()
     }
 
-    /// The parked connections not resumed yet, in index order.
+    /// The parked items not resumed yet, in index order.
     pub fn items(&self) -> impl Iterator<Item = ParkedItem<'_>> {
         self.items.iter().zip(0u32..).filter_map(|(item, index)| {
             let item = item.as_ref()?;
-            let (client, backend) = item.sockets.as_ref()?;
             Some(ParkedItem {
                 index,
-                stream_id: &item.stream_id,
-                frame: &item.frame,
-                fds: [client.as_fd(), backend.as_fd()],
+                stream_id: item.stream_id(),
+                protocol: item.protocol(),
+                frame: item.frame(),
+                fds: item.fds()?,
             })
         })
     }
 
     /// The `END` frame of this batch.
     pub fn end_frame(&self) -> Frame {
+        let udp = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, Some(AnyParked::Udp(_))))
+            .count();
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         Frame::End {
-            tcp: u32::try_from(self.items.len()).unwrap_or(u32::MAX),
-            udp: 0,
+            tcp: count(self.items.len() - udp),
+            udp: count(udp),
         }
     }
 
-    /// Resume the connections `READY` refused, by index: each goes back
-    /// to its forwarding loop at once, to drain with the rest of this
-    /// generation. An index not in the batch is ignored.
+    /// Resume the items `READY` refused, by index: each goes back to its
+    /// forwarding loop at once, to drain with the rest of this
+    /// generation. An index not in the batch is ignored. A refused UDP
+    /// session takes its client's datagrams from
+    /// [`crate::StreamRuntimeHandle::inject_datagram`] from now on: this
+    /// worker no longer reads its slot socket.
     pub fn resume(&mut self, refused: &[u32]) {
         for &index in refused {
             if let Some(slot) = self.items.get_mut(index as usize) {
@@ -313,13 +410,17 @@ impl ParkedBatch {
         }
     }
 
-    /// The new generation forwards what it did not refuse: each
-    /// connection still in the batch writes its `Transferred` row with
-    /// one handover instant, leaves this worker's tracker and gives back
-    /// its caps permit, backend slot and gauges; its descriptors here
-    /// close without `shutdown(2)`. Call it only once `COMMITTED` is
-    /// read. Resolves once every one has; returns how many transferred.
+    /// The new generation forwards what it did not refuse: each item
+    /// still in the batch writes its `Transferred` row with one handover
+    /// instant, leaves this worker's tracker and gives back its caps
+    /// permit, backend slot and gauges; its descriptors here close
+    /// without `shutdown(2)`. The slot reads stay stopped. Call it only
+    /// once `COMMITTED` is read. Resolves once every one has; returns how
+    /// many transferred.
     pub async fn commit(mut self) -> usize {
+        if let Some(hold) = self.slot_reads.take() {
+            hold.keep();
+        }
         let at = Utc::now();
         let released: Vec<oneshot::Receiver<()>> = self
             .items
@@ -336,26 +437,37 @@ impl ParkedBatch {
         transferred
     }
 
-    /// Resume every connection still in the batch: `ABORT` sent, or the
-    /// channel lost before `COMMITTED`.
+    /// Resume every item still in the batch, and this worker's slot
+    /// reads: `ABORT` sent, or the channel lost before `COMMITTED`.
     pub fn abort(self) {
         drop(self);
     }
 }
 
-/// Ask every eligible forwarding connection of `tracker` to park, and
-/// collect those that do by `wait` from now. Eligible: in a forwarding
-/// loop over two plain sockets, not draining, on a stream `table` holds
-/// and that transfers under `node_transfers`
-/// ([`lorica_config::models::Stream::transfers_on_upgrade`]). At most
-/// [`MAX_TRANSFER_ITEMS`] are asked.
+/// Stop this worker's reads of the slot sockets of every UDP stream that
+/// transfers, then ask every eligible item of `tracker` to park, and
+/// collect those that do by `wait` from now. Eligible: a TCP connection
+/// in a forwarding loop over two plain sockets, or an open UDP session,
+/// not draining, on a stream `table` holds and that transfers under
+/// `node_transfers` ([`lorica_config::models::Stream::transfers_on_upgrade`]).
+/// At most [`MAX_TRANSFER_ITEMS`] are asked.
 pub(crate) async fn park(
     tracker: ConnectionTracker,
     table: Arc<StreamTable>,
+    holds: SlotHolds,
     node_transfers: bool,
     wait: Duration,
 ) -> ParkedBatch {
     let deadline = Instant::now() + wait;
+    // Before any session is asked: no client datagram reaches a session
+    // after its state was taken.
+    let slot_reads = holds.hold(
+        table
+            .streams()
+            .filter(|s| s.protocol == StreamProtocol::Udp && s.transfers_on_upgrade(node_transfers))
+            .map(|s| s.id.clone())
+            .collect(),
+    );
     let requests = tracker.request_parks(
         |entry| {
             table
@@ -373,7 +485,10 @@ pub(crate) async fn park(
         };
         items.extend(parked.map(Some));
     }
-    ParkedBatch { items }
+    ParkedBatch {
+        items,
+        slot_reads: Some(slot_reads),
+    }
 }
 
 #[cfg(test)]
@@ -457,16 +572,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_parked_item_dropped_undecided_resumes_its_connection() {
-        let (client, backend) = socket_pair();
         let (decided, decision) = oneshot::channel();
         drop(ParkedTcp::new(
             "s".into(),
             Vec::new(),
-            client,
-            backend,
+            socket_pair(),
             decided,
         ));
-        assert!(matches!(decision.await, Ok(Decision::Resume { .. })));
+        assert!(matches!(decision.await, Ok(Decision::Resume(_))));
     }
 
     #[tokio::test]
@@ -474,30 +587,51 @@ mod tests {
         let mut decisions = Vec::new();
         let mut items = Vec::new();
         for _ in 0..3 {
-            let (client, backend) = socket_pair();
             let (decided, decision) = oneshot::channel();
-            items.push(Some(ParkedTcp::new(
+            items.push(Some(AnyParked::Tcp(ParkedTcp::new(
                 "s".into(),
                 vec![1],
-                client,
-                backend,
+                socket_pair(),
                 decided,
-            )));
+            ))));
             decisions.push(decision);
         }
-        let mut batch = ParkedBatch { items };
-        assert_eq!(batch.end_frame(), Frame::End { tcp: 3, udp: 0 });
+        let (decided, udp_decision) = oneshot::channel();
+        let upstream = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        items.push(Some(AnyParked::Udp(ParkedUdp::new(
+            "u".into(),
+            vec![2],
+            upstream,
+            decided,
+        ))));
+        let holds = SlotHolds::default();
+        let mut batch = ParkedBatch {
+            items,
+            slot_reads: Some(holds.hold(vec!["u".into()])),
+        };
+        assert_eq!(batch.end_frame(), Frame::End { tcp: 3, udp: 1 });
+        let fds: Vec<usize> = batch.items().map(|item| item.fds.len()).collect();
+        assert_eq!(fds, vec![2, 2, 2, 1]);
+        let udp_task = tokio::spawn(async move {
+            match udp_decision.await.unwrap() {
+                Decision::Resume(_) => "resumed",
+                Decision::Commit { done, .. } => {
+                    done.send(()).unwrap();
+                    "committed"
+                }
+            }
+        });
         batch.resume(&[1, 7]);
         assert_eq!(
             batch.items().map(|item| item.index).collect::<Vec<_>>(),
-            vec![0, 2]
+            vec![0, 2, 3]
         );
         let tasks: Vec<_> = decisions
             .into_iter()
             .map(|decision| {
                 tokio::spawn(async move {
                     match decision.await.unwrap() {
-                        Decision::Resume { .. } => "resumed",
+                        Decision::Resume(_) => "resumed",
                         Decision::Commit { done, .. } => {
                             done.send(()).unwrap();
                             "committed"
@@ -506,11 +640,28 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!(batch.commit().await, 2);
+        assert_eq!(batch.commit().await, 3);
         let mut outcomes = Vec::new();
         for task in tasks {
             outcomes.push(task.await.unwrap());
         }
         assert_eq!(outcomes, vec!["committed", "resumed", "committed"]);
+        assert_eq!(udp_task.await.unwrap(), "committed");
+        assert!(
+            holds.is_held("u", || false),
+            "a commit keeps the slot reads stopped for this generation"
+        );
+    }
+
+    #[test]
+    fn an_aborted_batch_resumes_its_slot_reads() {
+        let holds = SlotHolds::default();
+        let batch = ParkedBatch {
+            items: Vec::new(),
+            slot_reads: Some(holds.hold(vec!["u".into()])),
+        };
+        assert!(holds.is_held("u", || false));
+        batch.abort();
+        assert!(!holds.is_held("u", || false));
     }
 }

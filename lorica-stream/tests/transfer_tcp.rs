@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
     Stream, StreamBackend, StreamEndReason, StreamMatchRule, StreamMatcher, StreamProtocol,
     StreamRefusal, StreamTlsMode, StreamUpstreamTls,
@@ -177,6 +178,17 @@ impl Generation {
     /// A runtime serving `streams`, linked to backend `b` at `backend`,
     /// with a caps region for each stream.
     async fn start(streams: Vec<Stream>, backend: SocketAddr) -> Generation {
+        Generation::start_on(streams, backend, None, Gate::default()).await
+    }
+
+    /// [`Generation::start`] on a node with `reserved` ports, its source
+    /// controls and HTTPS PROXY trust those of `gate`.
+    async fn start_on(
+        streams: Vec<Stream>,
+        backend: SocketAddr,
+        reserved: Option<ReservedPorts>,
+        gate: Gate,
+    ) -> Generation {
         let source = Arc::new(Source::default());
         *source.0.lock().unwrap() = table(streams.clone(), backend);
         let counters = Arc::new(StreamCounters::new());
@@ -188,8 +200,8 @@ impl Generation {
             resolver: ResolverCache::new(Arc::new(Dns::default()), Arc::clone(&counters)),
             counters: Arc::clone(&counters),
             observer,
-            reserved_ports: None,
-            source_gate: Arc::new(Gate::default()),
+            reserved_ports: reserved,
+            source_gate: Arc::new(gate),
         });
         let (peer, transport) = ControlTransport::in_process_pair(8);
         let handle = StreamRuntime::spawn(
@@ -907,6 +919,54 @@ async fn deadlines_cross_as_absolute_instants() {
     }
     chatter.abort();
     assert!(old.observed.records.try_recv().is_err());
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// The HTTPS hairpin row (Story 12.15): a connection whose backend is
+/// this node's own HTTPS listener is never asked to park, since its HTTP
+/// side drains with the old generation anyway, and drains here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_to_the_https_hairpin_is_not_asked_and_drains() {
+    let https = echo().await;
+    let reserved = ReservedPorts {
+        management: 1,
+        http: 2,
+        https: https.port(),
+        cluster: None,
+        enrollment: None,
+        automation: None,
+    };
+    let gate = Gate::default();
+    gate.https_trusted
+        .lock()
+        .unwrap()
+        .insert("127.0.0.1".parse().unwrap());
+    let mut old = Generation::start_on(vec![stream("h")], https, Some(reserved), gate).await;
+    let new = Generation::start(vec![stream("h")], https).await;
+    let listen = old.listen("h").await;
+
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    // The hairpin echoes its PROXY v2 header, then the request: past the
+    // header, the connection is in its forwarding loop.
+    let mut first = [0u8; 12];
+    tokio::time::timeout(EVENT_WAIT, client.read_exact(&mut first))
+        .await
+        .expect("the echo in time")
+        .unwrap();
+    assert_eq!(&first, b"\r\n\r\n\0\r\nQUIT\n", "a PROXY v2 signature");
+
+    let transfer = Transfer::start(&old, &new).await;
+    assert!(transfer.states.is_empty(), "the hairpin is not asked");
+    assert_eq!(transfer.commit().await, 0);
+    assert!(old.observed.transferred.try_recv().is_err());
+
+    old.quiesce(0).await;
+    assert!(closed(&mut client).await);
+    let ended = common::next(&mut old.observed.records, "the drained record").await;
+    assert_eq!(ended.end_reason, StreamEndReason::DrainedByUpgrade);
+    assert!(new.handle.tracker().is_empty());
     old.handle.stop();
     new.handle.stop();
 }

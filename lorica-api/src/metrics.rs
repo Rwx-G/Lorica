@@ -2495,22 +2495,25 @@ pub fn observe_hot_upgrade_drain(seconds: f64) {
     HOT_UPGRADE_DRAIN_SECONDS.observe(seconds);
 }
 
-/// What became of a stream connection or session an upgrade marked
-/// draining: the `outcome` of
-/// `lorica_hot_upgrade_stream_connections_total` (Story 12.11 D-g).
+/// What became of a stream connection or session at a hot upgrade: the
+/// `outcome` of `lorica_hot_upgrade_stream_connections_total` (Story
+/// 12.11 D-g, Story 12.16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotUpgradeStreamOutcome {
     /// The upgrade ended it, with `drained_by_upgrade`.
     Drained,
     /// It ended on its own during the drain.
     Finished,
+    /// A live transfer handed it to the new generation.
+    Transferred,
 }
 
 impl HotUpgradeStreamOutcome {
     /// Every outcome, the family's closed label set.
-    pub const ALL: [HotUpgradeStreamOutcome; 2] = [
+    pub const ALL: [HotUpgradeStreamOutcome; 3] = [
         HotUpgradeStreamOutcome::Drained,
         HotUpgradeStreamOutcome::Finished,
+        HotUpgradeStreamOutcome::Transferred,
     ];
 
     /// The `outcome` label value.
@@ -2518,17 +2521,19 @@ impl HotUpgradeStreamOutcome {
         match self {
             HotUpgradeStreamOutcome::Drained => "drained",
             HotUpgradeStreamOutcome::Finished => "finished",
+            HotUpgradeStreamOutcome::Transferred => "transferred",
         }
     }
 }
 
 /// Counter: per stream, the connections and sessions a hot upgrade
-/// drained, by [`HotUpgradeStreamOutcome`] (Story 12.11 Resolved 1). It
-/// counts connections, never upgrades: `lorica_hot_upgrade_total` does.
+/// drained or transferred, by [`HotUpgradeStreamOutcome`] (Story 12.11
+/// Resolved 1, Story 12.16). It counts connections, never upgrades:
+/// `lorica_hot_upgrade_total` does.
 ///
 /// Recorded by the NEW supervisor from the outgoing generation's drain
 /// report, so it is read from the process that survives. Cardinality:
-/// two series per stream on the node, the label being the stream id
+/// one series per outcome per stream on the node, the label being the stream id
 /// (never its name, never client-chosen); a deleted stream's series are
 /// removed by [`retain_hot_upgrade_stream_connections`] on the table
 /// change that removes it.
@@ -2540,7 +2545,7 @@ static HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| 
     lorica_metrics::register_int_counter_vec(
         "hot_upgrade_stream_connections_total",
         &format!(
-            "Stream connections and sessions a hot upgrade drained, per stream (outcome={})",
+            "Stream connections and sessions a hot upgrade drained or transferred, per stream (outcome={})",
             outcomes.join("|")
         ),
         &["stream_id", "outcome"],
@@ -2548,7 +2553,7 @@ static HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| 
 });
 
 /// Add `connections` to `stream_id`'s series of `outcome`. A count of 0
-/// still creates the series, so both outcomes of a drained stream render.
+/// still creates the series, so every outcome of a drained stream renders.
 pub fn record_hot_upgrade_stream_connections(
     stream_id: &str,
     outcome: HotUpgradeStreamOutcome,

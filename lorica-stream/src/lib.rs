@@ -93,7 +93,7 @@ pub use refusal_log::{RefusalLogDecision, RefusalLogLimiter, REFUSAL_LOG_WINDOW}
 pub use resolver::ResolverCache;
 pub use runtime::{
     quiesce_end_reason, DrainReportError, Quiesced, StreamDeath, StreamRuntime, StreamRuntimeError,
-    StreamRuntimeHandle,
+    StreamRuntimeHandle, TransferDriver, TransferRequest,
 };
 pub use seams::{
     Admission, BackendSelector, BreakerGate, Candidate, Resolve, ResolveError, Resolved,
@@ -104,7 +104,10 @@ pub use table::{ClientIdentity, StreamTable, StreamTableSource};
 pub use tcp::{TcpEngine, TcpEngineParts};
 pub use tls::TlsParts;
 pub use tracker::{ConnectionTracker, TrackedConnection, UpgradeDrainCounts};
-pub use transfer::{AdoptedTcp, Adoption, ParkedBatch, ParkedItem, TransferRefusal};
+pub use transfer::{
+    AdoptedTcp, AdoptedUdp, Adoption, Injection, KeptSessions, ParkedBatch, ParkedItem,
+    SlotReadHold, TransferRefusal,
+};
 pub use transport::{ControlTransport, InProcessPeer};
 pub use udp::{UdpEngine, UdpEngineParts};
 

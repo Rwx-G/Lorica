@@ -28,18 +28,26 @@
 //! |---|---|---|
 //! | `HELLO` | protocol version `u16`, worker slot `u32` | 0 |
 //! | `TCP_CONNECTION` | a [`TcpConnectionState`], held bytes last | 2: client, backend |
-//! | `UDP_SESSION` | reserved for UDP sessions, refused by this decoder | 1 |
+//! | `UDP_SESSION` | a [`UdpSessionState`], its datagrams in hand last | 1: upstream |
 //! | `END` | items sent, TCP `u32` then UDP `u32` | 0 |
 //! | `READY` | items received `u32`, then one bit per item, set when refused | 0 |
 //! | `COMMIT`, `COMMITTED`, `ABORT` | empty | 0 |
+//! | `DATAGRAM` | a [`ForwardedDatagram`]: a session's key, then the payload | 0 |
+//! | `SESSION_ENDED` | a [`UdpSessionKey`] | 0 |
+//!
+//! `DATAGRAM` and `SESSION_ENDED` follow `COMMITTED`, for the UDP sessions
+//! the old generation kept (Story 12.16 AC #10): the new generation sends
+//! a kept session's client datagrams, the old one says when such a
+//! session has ended.
 //!
 //! Text fields carry a one-byte length, so none is longer than
 //! [`MAX_TEXT_LEN`]; a connection whose record holds a longer one, more
-//! than [`MAX_ALPN_PROTOCOLS`] offered ALPN protocols, or more than
-//! [`MAX_HELD_BYTES`] held in one direction cannot be encoded and does
-//! not transfer.
+//! than [`MAX_ALPN_PROTOCOLS`] offered ALPN protocols, more than
+//! [`MAX_HELD_BYTES`] held in one direction, or a session holding more
+//! than [`MAX_DATAGRAMS_IN_HAND`] datagrams or [`MAX_IN_HAND_BYTES`]
+//! cannot be encoded and does not transfer.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -47,6 +55,7 @@ use chrono::{DateTime, Utc};
 use lorica_config::models::{StreamEndReason, StreamProtocol, StreamTlsMode};
 
 use crate::handler::{ClientCertificateOutcome, ConnectionRecord, TlsRecord};
+use crate::listener::RECEIVE_BUFFER_SIZE;
 use crate::tcp::forward::Side;
 use crate::tcp::FORWARD_BUFFER_SIZE;
 
@@ -74,9 +83,22 @@ pub const MAX_TRANSFER_ITEMS: u32 = 65_536;
 /// The most descriptors one frame carries.
 pub const MAX_FDS_PER_FRAME: usize = 2;
 
+/// The most client datagrams a UDP session carries across: read from its
+/// slot socket and not yet forwarded to its backend.
+pub const MAX_DATAGRAMS_IN_HAND: usize = 16;
+
+/// The most bytes a UDP session's datagrams in hand carry together.
+pub const MAX_IN_HAND_BYTES: usize = 65_536;
+
+/// The longest datagram payload a frame carries: the receive loop's
+/// buffer, which no datagram read from a slot socket exceeds.
+pub const MAX_DATAGRAM_LEN: usize = RECEIVE_BUFFER_SIZE;
+
 /// Bytes of an encoded socket address at most: an IPv6 one (tag,
 /// address, port, flow info, scope id).
 const MAX_ADDR_LEN: usize = 1 + 16 + 2 + 4 + 4;
+/// Bytes of an encoded IP address at most: an IPv6 one (tag, address).
+const MAX_IP_LEN: usize = 1 + 16;
 /// Bytes of an encoded instant: seconds then nanoseconds.
 const TIME_LEN: usize = 8 + 4;
 /// Bytes of a text field at most: its length, then the text.
@@ -85,10 +107,9 @@ const MAX_TEXT_FIELD: usize = 1 + MAX_TEXT_LEN;
 /// FIN flag, a bucket (tag, rate, tokens, refill instant), held length.
 const DIRECTION_LEN: usize = 1 + 1 + (1 + 8 + 8 + 8) + 4;
 
-/// The longest encoded [`TcpConnectionState`] without its held bytes,
-/// every field at its maximum.
-pub const MAX_TCP_STATE_LEN: usize = 4 // hops
-    + 3 * MAX_TEXT_FIELD // stream id, stream name, backend id
+/// The longest encoded [`ConnectionRecord`], the part both item frames
+/// share, every field at its maximum.
+const MAX_RECORD_LEN: usize = 3 * MAX_TEXT_FIELD // stream id, stream name, backend id
     + 8 // bind_gen
     + MAX_ADDR_LEN // client
     + MAX_ADDR_LEN // peer
@@ -108,7 +129,12 @@ pub const MAX_TCP_STATE_LEN: usize = 4 // hops
     + 1 // ECH
     + 1 // client certificate
     + 1 // upstream TLS
-    + 1 + MAX_TEXT_FIELD // detected protocol
+    + 1 + MAX_TEXT_FIELD; // detected protocol
+
+/// The longest encoded [`TcpConnectionState`] without its held bytes,
+/// every field at its maximum.
+pub const MAX_TCP_STATE_LEN: usize = 4 // hops
+    + MAX_RECORD_LEN
     + 8 // idle timeout
     + 1 + 8 // total deadline
     + 8 // last activity
@@ -119,17 +145,51 @@ pub const MAX_TCP_STATE_LEN: usize = 4 // hops
 /// held bytes in full.
 pub const MAX_TCP_BODY_LEN: usize = MAX_TCP_STATE_LEN + 2 * MAX_HELD_BYTES;
 
+/// The longest encoded [`UdpSessionState`] without the bytes of its
+/// datagrams in hand, every field at its maximum.
+pub const MAX_UDP_STATE_LEN: usize = 4 // hops
+    + MAX_RECORD_LEN
+    + 8 + 8 // datagrams
+    + 8 // client datagrams taken
+    + 8 // backend datagrams received
+    + 1 // retired
+    + MAX_ADDR_LEN // reply to
+    + 1 + MAX_IP_LEN // reply from
+    + MAX_ADDR_LEN // slot
+    + 8 // idle timeout
+    + 1 + 8 // total deadline
+    + 8 // last activity
+    + 1 // datagrams in hand
+    + MAX_DATAGRAMS_IN_HAND * 4;
+
+/// The longest `UDP_SESSION` body: the state, then its datagrams in hand
+/// at their byte cap.
+pub const MAX_UDP_BODY_LEN: usize = MAX_UDP_STATE_LEN + MAX_IN_HAND_BYTES;
+
 /// The longest `READY` body: the item count, then one bit per item.
 pub const MAX_READY_BODY_LEN: usize = 4 + (MAX_TRANSFER_ITEMS as usize).div_ceil(8);
+
+/// The longest encoded [`UdpSessionKey`], the `SESSION_ENDED` body.
+pub const MAX_SESSION_KEY_LEN: usize = MAX_TEXT_FIELD + 8 + 2 * MAX_ADDR_LEN;
+
+/// The longest `DATAGRAM` body: a key, then a payload at its maximum.
+pub const MAX_DATAGRAM_BODY_LEN: usize = MAX_SESSION_KEY_LEN + 4 + MAX_DATAGRAM_LEN;
+
+const fn larger(a: usize, b: usize) -> usize {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
 
 /// The longest frame of any type: a receive buffer of this size takes
 /// every frame whole.
 pub const MAX_FRAME_LEN: usize = FRAME_HEADER_LEN
-    + if MAX_TCP_BODY_LEN > MAX_READY_BODY_LEN {
-        MAX_TCP_BODY_LEN
-    } else {
-        MAX_READY_BODY_LEN
-    };
+    + larger(
+        larger(MAX_TCP_BODY_LEN, MAX_UDP_BODY_LEN),
+        larger(MAX_READY_BODY_LEN, MAX_DATAGRAM_BODY_LEN),
+    );
 
 /// A frame's type, its first byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,8 +199,7 @@ pub enum FrameType {
     Hello = 1,
     /// Old side to new: one parked TCP connection.
     TcpConnection = 2,
-    /// Old side to new: one UDP session. Reserved for the UDP half of
-    /// the transfer; this decoder refuses it.
+    /// Old side to new: one UDP session.
     UdpSession = 3,
     /// Old side to new: every item was sent; the counts.
     End = 4,
@@ -154,11 +213,17 @@ pub enum FrameType {
     /// Old side to new: close what you received, never `shutdown`; the
     /// old side resumes everything.
     Abort = 8,
+    /// New side to old, after `COMMITTED`: a client datagram for a
+    /// session the old side kept.
+    Datagram = 9,
+    /// Old side to new, after `COMMITTED`: a session it kept has ended;
+    /// its client's next datagram opens a session on the new side.
+    SessionEnded = 10,
 }
 
 impl FrameType {
     /// Every type, in wire order.
-    pub const ALL: [FrameType; 8] = [
+    pub const ALL: [FrameType; 10] = [
         FrameType::Hello,
         FrameType::TcpConnection,
         FrameType::UdpSession,
@@ -167,6 +232,8 @@ impl FrameType {
         FrameType::Commit,
         FrameType::Committed,
         FrameType::Abort,
+        FrameType::Datagram,
+        FrameType::SessionEnded,
     ];
 
     /// The type a frame's first byte names.
@@ -188,11 +255,12 @@ impl FrameType {
         match self {
             FrameType::Hello => 2 + 4,
             FrameType::TcpConnection => MAX_TCP_BODY_LEN,
-            // Not decoded yet: no body is admissible.
-            FrameType::UdpSession => 0,
+            FrameType::UdpSession => MAX_UDP_BODY_LEN,
             FrameType::End => 4 + 4,
             FrameType::Ready => MAX_READY_BODY_LEN,
             FrameType::Commit | FrameType::Committed | FrameType::Abort => 0,
+            FrameType::Datagram => MAX_DATAGRAM_BODY_LEN,
+            FrameType::SessionEnded => MAX_SESSION_KEY_LEN,
         }
     }
 }
@@ -210,6 +278,8 @@ pub enum Frame {
     /// One parked TCP connection; its client and backend sockets travel
     /// beside it, in that order.
     TcpConnection(Box<TcpConnectionState>),
+    /// One parked UDP session; its upstream socket travels beside it.
+    UdpSession(Box<UdpSessionState>),
     /// Every item was sent.
     End {
         /// TCP connections sent.
@@ -231,6 +301,10 @@ pub enum Frame {
     Committed,
     /// Close what you received; nothing transfers.
     Abort,
+    /// A client datagram for a session the old generation kept.
+    Datagram(ForwardedDatagram),
+    /// A session the old generation kept has ended.
+    SessionEnded(UdpSessionKey),
 }
 
 impl Frame {
@@ -239,11 +313,14 @@ impl Frame {
         match self {
             Frame::Hello { .. } => FrameType::Hello,
             Frame::TcpConnection(_) => FrameType::TcpConnection,
+            Frame::UdpSession(_) => FrameType::UdpSession,
             Frame::End { .. } => FrameType::End,
             Frame::Ready { .. } => FrameType::Ready,
             Frame::Commit => FrameType::Commit,
             Frame::Committed => FrameType::Committed,
             Frame::Abort => FrameType::Abort,
+            Frame::Datagram(_) => FrameType::Datagram,
+            Frame::SessionEnded(_) => FrameType::SessionEnded,
         }
     }
 
@@ -253,7 +330,8 @@ impl Frame {
     /// # Errors
     ///
     /// [`FrameError`] when a field is past its maximum: a text, the
-    /// offered ALPN list, a direction's held bytes, a `READY` past
+    /// offered ALPN list, a direction's held bytes, a session's
+    /// datagrams in hand, a datagram's payload, a `READY` past
     /// [`MAX_TRANSFER_ITEMS`] or naming an item it did not count.
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         let mut w = Writer::default();
@@ -263,12 +341,22 @@ impl Frame {
                 w.u32(*slot);
             }
             Frame::TcpConnection(state) => encode_tcp(&mut w, state)?,
+            Frame::UdpSession(state) => encode_udp(&mut w, state)?,
             Frame::End { tcp, udp } => {
                 w.u32(*tcp);
                 w.u32(*udp);
             }
             Frame::Ready { items, refused } => encode_ready(&mut w, *items, refused)?,
             Frame::Commit | Frame::Committed | Frame::Abort => {}
+            Frame::Datagram(datagram) => {
+                encode_key(&mut w, &datagram.key)?;
+                if datagram.payload.len() > MAX_DATAGRAM_LEN {
+                    return Err(FrameError::Invalid("datagram payload"));
+                }
+                w.u32(datagram.payload.len() as u32);
+                w.0.extend_from_slice(&datagram.payload);
+            }
+            Frame::SessionEnded(key) => encode_key(&mut w, key)?,
         }
         let body = w.0;
         let frame_type = self.frame_type();
@@ -296,9 +384,9 @@ impl Frame {
 /// # Errors
 ///
 /// [`FrameError`]: a frame cut short, longer than its header says or
-/// than its type's maximum, of an unknown or reserved type, carrying
-/// another number of descriptors than its type, or whose body does not
-/// read as its type.
+/// than its type's maximum, of an unknown type, carrying another number
+/// of descriptors than its type, or whose body does not read as its
+/// type.
 pub fn decode(bytes: &[u8], fds: Vec<OwnedFd>) -> Result<(Frame, Vec<OwnedFd>), FrameError> {
     if bytes.len() < FRAME_HEADER_LEN {
         return Err(FrameError::Truncated);
@@ -333,7 +421,7 @@ pub fn decode(bytes: &[u8], fds: Vec<OwnedFd>) -> Result<(Frame, Vec<OwnedFd>), 
             slot: r.u32()?,
         },
         FrameType::TcpConnection => Frame::TcpConnection(Box::new(decode_tcp(&mut r)?)),
-        FrameType::UdpSession => return Err(FrameError::Reserved(frame_type)),
+        FrameType::UdpSession => Frame::UdpSession(Box::new(decode_udp(&mut r)?)),
         FrameType::End => Frame::End {
             tcp: r.u32()?,
             udp: r.u32()?,
@@ -342,6 +430,18 @@ pub fn decode(bytes: &[u8], fds: Vec<OwnedFd>) -> Result<(Frame, Vec<OwnedFd>), 
         FrameType::Commit => Frame::Commit,
         FrameType::Committed => Frame::Committed,
         FrameType::Abort => Frame::Abort,
+        FrameType::Datagram => {
+            let key = decode_key(&mut r)?;
+            let len = r.u32()? as usize;
+            if len > MAX_DATAGRAM_LEN {
+                return Err(FrameError::Invalid("datagram payload"));
+            }
+            Frame::Datagram(ForwardedDatagram {
+                key,
+                payload: r.take(len)?.to_vec(),
+            })
+        }
+        FrameType::SessionEnded => Frame::SessionEnded(decode_key(&mut r)?),
     };
     if !r.bytes.is_empty() {
         return Err(FrameError::TrailingBytes);
@@ -371,9 +471,6 @@ pub enum FrameError {
     /// A first byte no [`FrameType`] has.
     #[error("unknown frame type {0}")]
     UnknownType(u8),
-    /// A type this decoder does not read yet.
-    #[error("{0:?} frames are reserved")]
-    Reserved(FrameType),
     /// Another number of descriptors than the type carries.
     #[error("{frame_type:?} carries {expected} descriptors, {got} arrived")]
     FdCount {
@@ -461,6 +558,70 @@ pub struct BucketState {
     pub refilled_at_ns: u64,
 }
 
+/// A parked UDP session as it crosses (Story 12.16 AC #3, #5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UdpSessionState {
+    /// Transfers the session went through before this one.
+    pub hops: u32,
+    /// Its record, counters cumulative from its first datagram: the
+    /// datagram and byte counts are what the session forwarded each way,
+    /// which its bounds read. `protocol` is UDP; `ended_at` and
+    /// `end_reason` do not cross and decode as
+    /// [`ConnectionRecord::accepted`] leaves them. `client` and `local`
+    /// are canonical, the session's key with `bind_gen`.
+    pub record: ConnectionRecord,
+    /// The client as the slot socket reports it, the address replies go
+    /// to (IPv4-mapped on a dual-stack socket).
+    pub reply_to: SocketAddr,
+    /// The source replies name on a wildcard slot socket: the address the
+    /// client targeted.
+    pub reply_from: Option<IpAddr>,
+    /// The slot socket's own address, which names it among the binding's
+    /// sockets on the new side.
+    pub slot: SocketAddr,
+    /// Client datagrams the session took, forwarded or not.
+    pub taken: u64,
+    /// Backend datagrams it received, forwarded or not.
+    pub received: u64,
+    /// It took its last request: it waits for its responses only.
+    pub retired: bool,
+    /// The idle timeout it runs under.
+    pub idle_timeout: Duration,
+    /// The total-duration deadline, as an absolute `CLOCK_MONOTONIC`
+    /// value in nanoseconds.
+    pub total_deadline_ns: Option<u64>,
+    /// The last datagram forwarded either way, as an absolute
+    /// `CLOCK_MONOTONIC` value in nanoseconds.
+    pub last_activity_ns: u64,
+    /// Client datagrams read and not forwarded yet, in order: the new
+    /// side forwards them before anything it reads.
+    pub in_hand: Vec<Vec<u8>>,
+}
+
+/// What names a UDP session across the two generations: its stream, its
+/// binding, and the canonical local address and client of its key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UdpSessionKey {
+    /// The session's stream.
+    pub stream_id: String,
+    /// The binding generation its slot socket belongs to.
+    pub bind_gen: u64,
+    /// The local address the client targeted, canonical.
+    pub local: SocketAddr,
+    /// The client, canonical.
+    pub client: SocketAddr,
+}
+
+/// A client datagram the new generation read for a session the old one
+/// kept, on its way to that session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedDatagram {
+    /// The session it belongs to.
+    pub key: UdpSessionKey,
+    /// The payload, at most [`MAX_DATAGRAM_LEN`] bytes.
+    pub payload: Vec<u8>,
+}
+
 fn encode_ready(w: &mut Writer, items: u32, refused: &[u32]) -> Result<(), FrameError> {
     if items > MAX_TRANSFER_ITEMS {
         return Err(FrameError::Invalid("READY item count"));
@@ -500,15 +661,100 @@ fn decode_ready(r: &mut Reader<'_>) -> Result<Frame, FrameError> {
 }
 
 fn encode_tcp(w: &mut Writer, state: &TcpConnectionState) -> Result<(), FrameError> {
+    w.u32(state.hops);
+    encode_record(w, &state.record, StreamProtocol::Tcp)?;
+    let forward = &state.forward;
+    w.u64(u64::try_from(forward.idle_timeout.as_millis()).unwrap_or(u64::MAX));
+    w.opt(forward.total_deadline_ns.as_ref(), |w, ns| {
+        w.u64(*ns);
+        Ok(())
+    })?;
+    w.u64(forward.last_activity_ns);
+    w.u8(match forward.first_end {
+        None => 0,
+        Some(Side::Client) => 1,
+        Some(Side::Backend) => 2,
+    });
+    let upload = encode_direction(w, &forward.upload)?;
+    let download = encode_direction(w, &forward.download)?;
+    w.0.extend_from_slice(upload);
+    w.0.extend_from_slice(download);
+    Ok(())
+}
+
+fn encode_udp(w: &mut Writer, state: &UdpSessionState) -> Result<(), FrameError> {
     let record = &state.record;
+    let (Some(datagrams_upload), Some(datagrams_download)) =
+        (record.datagrams_upload, record.datagrams_download)
+    else {
+        return Err(FrameError::Invalid("record without datagram counts"));
+    };
+    if state.in_hand.len() > MAX_DATAGRAMS_IN_HAND {
+        return Err(FrameError::Invalid("datagrams in hand"));
+    }
+    if state.in_hand.iter().map(Vec::len).sum::<usize>() > MAX_IN_HAND_BYTES {
+        return Err(FrameError::Invalid("bytes in hand"));
+    }
+    w.u32(state.hops);
+    encode_record(w, record, StreamProtocol::Udp)?;
+    w.u64(datagrams_upload);
+    w.u64(datagrams_download);
+    w.u64(state.taken);
+    w.u64(state.received);
+    w.u8(u8::from(state.retired));
+    w.addr(state.reply_to);
+    w.opt(state.reply_from.as_ref(), |w, ip| {
+        w.ip(*ip);
+        Ok(())
+    })?;
+    w.addr(state.slot);
+    w.u64(u64::try_from(state.idle_timeout.as_millis()).unwrap_or(u64::MAX));
+    w.opt(state.total_deadline_ns.as_ref(), |w, ns| {
+        w.u64(*ns);
+        Ok(())
+    })?;
+    w.u64(state.last_activity_ns);
+    w.u8(state.in_hand.len() as u8);
+    for datagram in &state.in_hand {
+        w.u32(datagram.len() as u32);
+    }
+    for datagram in &state.in_hand {
+        w.0.extend_from_slice(datagram);
+    }
+    Ok(())
+}
+
+fn encode_key(w: &mut Writer, key: &UdpSessionKey) -> Result<(), FrameError> {
+    w.text(&key.stream_id)?;
+    w.u64(key.bind_gen);
+    w.addr(key.local);
+    w.addr(key.client);
+    Ok(())
+}
+
+fn decode_key(r: &mut Reader<'_>) -> Result<UdpSessionKey, FrameError> {
+    Ok(UdpSessionKey {
+        stream_id: r.text()?,
+        bind_gen: r.u64()?,
+        local: r.addr()?,
+        client: r.addr()?,
+    })
+}
+
+/// The record both item frames share: a forwarding connection's or an
+/// open session's, so its backend is set.
+fn encode_record(
+    w: &mut Writer,
+    record: &ConnectionRecord,
+    protocol: StreamProtocol,
+) -> Result<(), FrameError> {
     let (Some(backend_id), Some(backend_address)) = (&record.backend_id, record.backend_address)
     else {
         return Err(FrameError::Invalid("record without a backend"));
     };
-    if record.protocol != StreamProtocol::Tcp {
+    if record.protocol != protocol {
         return Err(FrameError::Invalid("record protocol"));
     }
-    w.u32(state.hops);
     w.text(&record.stream_id)?;
     w.text(&record.stream_name)?;
     w.text(backend_id)?;
@@ -531,22 +777,6 @@ fn encode_tcp(w: &mut Writer, state: &TcpConnectionState) -> Result<(), FrameErr
     })?;
     w.opt(record.tls.as_ref(), encode_tls)?;
     w.opt(record.detected_protocol.as_ref(), |w, p| w.text(p))?;
-    let forward = &state.forward;
-    w.u64(u64::try_from(forward.idle_timeout.as_millis()).unwrap_or(u64::MAX));
-    w.opt(forward.total_deadline_ns.as_ref(), |w, ns| {
-        w.u64(*ns);
-        Ok(())
-    })?;
-    w.u64(forward.last_activity_ns);
-    w.u8(match forward.first_end {
-        None => 0,
-        Some(Side::Client) => 1,
-        Some(Side::Backend) => 2,
-    });
-    let upload = encode_direction(w, &forward.upload)?;
-    let download = encode_direction(w, &forward.download)?;
-    w.0.extend_from_slice(upload);
-    w.0.extend_from_slice(download);
     Ok(())
 }
 
@@ -607,6 +837,84 @@ fn encode_tls(w: &mut Writer, tls: &TlsRecord) -> Result<(), FrameError> {
 
 fn decode_tcp(r: &mut Reader<'_>) -> Result<TcpConnectionState, FrameError> {
     let hops = r.u32()?;
+    let record = decode_record(r, StreamProtocol::Tcp)?;
+    let idle_timeout = Duration::from_millis(r.u64()?);
+    let total_deadline_ns = r.opt(Reader::u64)?;
+    let last_activity_ns = r.u64()?;
+    let first_end = match r.u8()? {
+        0 => None,
+        1 => Some(Side::Client),
+        2 => Some(Side::Backend),
+        _ => return Err(FrameError::Invalid("first end")),
+    };
+    let (upload, upload_held) = decode_direction(r)?;
+    let (download, download_held) = decode_direction(r)?;
+    let upload = with_held(upload, r.take(upload_held)?);
+    let download = with_held(download, r.take(download_held)?);
+    Ok(TcpConnectionState {
+        hops,
+        record,
+        forward: ForwardState {
+            idle_timeout,
+            total_deadline_ns,
+            last_activity_ns,
+            first_end,
+            upload,
+            download,
+        },
+    })
+}
+
+fn decode_udp(r: &mut Reader<'_>) -> Result<UdpSessionState, FrameError> {
+    let hops = r.u32()?;
+    let mut record = decode_record(r, StreamProtocol::Udp)?;
+    record.datagrams_upload = Some(r.u64()?);
+    record.datagrams_download = Some(r.u64()?);
+    let taken = r.u64()?;
+    let received = r.u64()?;
+    let retired = r.flag()?;
+    let reply_to = r.addr()?;
+    let reply_from = r.opt(Reader::ip)?;
+    let slot = r.addr()?;
+    let idle_timeout = Duration::from_millis(r.u64()?);
+    let total_deadline_ns = r.opt(Reader::u64)?;
+    let last_activity_ns = r.u64()?;
+    let count = r.u8()? as usize;
+    if count > MAX_DATAGRAMS_IN_HAND {
+        return Err(FrameError::Invalid("datagrams in hand"));
+    }
+    let lens = (0..count)
+        .map(|_| r.u32().map(|len| len as usize))
+        .collect::<Result<Vec<_>, _>>()?;
+    if lens.iter().sum::<usize>() > MAX_IN_HAND_BYTES {
+        return Err(FrameError::Invalid("bytes in hand"));
+    }
+    let in_hand = lens
+        .into_iter()
+        .map(|len| r.take(len).map(<[u8]>::to_vec))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(UdpSessionState {
+        hops,
+        record,
+        reply_to,
+        reply_from,
+        slot,
+        taken,
+        received,
+        retired,
+        idle_timeout,
+        total_deadline_ns,
+        last_activity_ns,
+        in_hand,
+    })
+}
+
+/// The shared record, its datagram counts `None` (a UDP frame reads them
+/// after it).
+fn decode_record(
+    r: &mut Reader<'_>,
+    protocol: StreamProtocol,
+) -> Result<ConnectionRecord, FrameError> {
     let stream_id = r.text()?;
     let stream_name = r.text()?;
     let backend_id = r.text()?;
@@ -623,52 +931,28 @@ fn decode_tcp(r: &mut Reader<'_>) -> Result<TcpConnectionState, FrameError> {
     let connected_at = r.opt(Reader::time)?;
     let tls = r.opt(decode_tls)?;
     let detected_protocol = r.opt(Reader::text)?;
-    let idle_timeout = Duration::from_millis(r.u64()?);
-    let total_deadline_ns = r.opt(Reader::u64)?;
-    let last_activity_ns = r.u64()?;
-    let first_end = match r.u8()? {
-        0 => None,
-        1 => Some(Side::Client),
-        2 => Some(Side::Backend),
-        _ => return Err(FrameError::Invalid("first end")),
-    };
-    let (upload, upload_held) = decode_direction(r)?;
-    let (download, download_held) = decode_direction(r)?;
-    let upload = with_held(upload, r.take(upload_held)?);
-    let download = with_held(download, r.take(download_held)?);
-    Ok(TcpConnectionState {
-        hops,
-        record: ConnectionRecord {
-            stream_id,
-            stream_name,
-            protocol: StreamProtocol::Tcp,
-            bind_gen,
-            client,
-            peer,
-            proxied_from,
-            local,
-            backend_id: Some(backend_id),
-            backend_address: Some(backend_address),
-            attempts,
-            bytes_upload,
-            bytes_download,
-            datagrams_upload: None,
-            datagrams_download: None,
-            accepted_at,
-            connected_at,
-            ended_at: accepted_at,
-            end_reason: StreamEndReason::ClientClose,
-            tls,
-            detected_protocol,
-        },
-        forward: ForwardState {
-            idle_timeout,
-            total_deadline_ns,
-            last_activity_ns,
-            first_end,
-            upload,
-            download,
-        },
+    Ok(ConnectionRecord {
+        stream_id,
+        stream_name,
+        protocol,
+        bind_gen,
+        client,
+        peer,
+        proxied_from,
+        local,
+        backend_id: Some(backend_id),
+        backend_address: Some(backend_address),
+        attempts,
+        bytes_upload,
+        bytes_download,
+        datagrams_upload: None,
+        datagrams_download: None,
+        accepted_at,
+        connected_at,
+        ended_at: accepted_at,
+        end_reason: StreamEndReason::ClientClose,
+        tls,
+        detected_protocol,
     })
 }
 
@@ -787,6 +1071,19 @@ impl Writer {
         self.u32(at.timestamp_subsec_nanos());
     }
 
+    fn ip(&mut self, ip: IpAddr) {
+        match ip {
+            IpAddr::V4(v4) => {
+                self.u8(4);
+                self.0.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                self.u8(6);
+                self.0.extend_from_slice(&v6.octets());
+            }
+        }
+    }
+
     fn addr(&mut self, addr: SocketAddr) {
         match addr {
             SocketAddr::V4(v4) => {
@@ -882,6 +1179,14 @@ impl<'a> Reader<'a> {
         let seconds = i64::from_be_bytes(self.array()?);
         let nanos = self.u32()?;
         DateTime::from_timestamp(seconds, nanos).ok_or(FrameError::Invalid("instant"))
+    }
+
+    fn ip(&mut self) -> Result<IpAddr, FrameError> {
+        match self.u8()? {
+            4 => Ok(IpAddr::V4(Ipv4Addr::from(self.array::<4>()?))),
+            6 => Ok(IpAddr::V6(Ipv6Addr::from(self.array::<16>()?))),
+            _ => Err(FrameError::Invalid("address family")),
+        }
     }
 
     fn addr(&mut self) -> Result<SocketAddr, FrameError> {
@@ -982,6 +1287,55 @@ mod tests {
         }
     }
 
+    fn session() -> UdpSessionState {
+        let accepted_at = DateTime::from_timestamp(1_765_000_000, 5).unwrap();
+        UdpSessionState {
+            hops: 1,
+            record: ConnectionRecord {
+                stream_id: "dns".into(),
+                stream_name: "DNS".into(),
+                protocol: StreamProtocol::Udp,
+                bind_gen: 4,
+                client: "192.0.2.10:5353".parse().unwrap(),
+                peer: "192.0.2.10:5353".parse().unwrap(),
+                proxied_from: None,
+                local: "192.0.2.1:53".parse().unwrap(),
+                backend_id: Some("ns1".into()),
+                backend_address: Some("10.0.0.53:53".parse().unwrap()),
+                attempts: 1,
+                bytes_upload: 120,
+                bytes_download: 900,
+                datagrams_upload: Some(3),
+                datagrams_download: Some(2),
+                accepted_at,
+                connected_at: Some(accepted_at),
+                ended_at: accepted_at,
+                end_reason: StreamEndReason::ClientClose,
+                tls: None,
+                detected_protocol: None,
+            },
+            reply_to: "[::ffff:192.0.2.10]:5353".parse().unwrap(),
+            reply_from: Some("::ffff:192.0.2.1".parse().unwrap()),
+            slot: "[::]:53".parse().unwrap(),
+            taken: 4,
+            received: 3,
+            retired: false,
+            idle_timeout: Duration::from_secs(30),
+            total_deadline_ns: Some(9_000_000_000),
+            last_activity_ns: 8_000_000_000,
+            in_hand: vec![b"query".to_vec(), Vec::new()],
+        }
+    }
+
+    fn key() -> UdpSessionKey {
+        UdpSessionKey {
+            stream_id: "dns".into(),
+            bind_gen: 4,
+            local: "192.0.2.1:53".parse().unwrap(),
+            client: "[2001:db8::10]:5353".parse().unwrap(),
+        }
+    }
+
     fn round_trip(frame: &Frame, fds: usize) -> Frame {
         let bytes = frame.encode().unwrap();
         let sent: Vec<OwnedFd> = (0..fds).map(|_| fd()).collect();
@@ -1002,7 +1356,8 @@ mod tests {
                 slot: 3,
             },
             Frame::TcpConnection(Box::new(state())),
-            Frame::End { tcp: 12, udp: 0 },
+            Frame::UdpSession(Box::new(session())),
+            Frame::End { tcp: 12, udp: 3 },
             Frame::Ready {
                 items: 12,
                 refused: vec![0, 7, 8, 11],
@@ -1014,15 +1369,28 @@ mod tests {
             Frame::Commit,
             Frame::Committed,
             Frame::Abort,
+            Frame::Datagram(ForwardedDatagram {
+                key: key(),
+                payload: b"query".to_vec(),
+            }),
+            Frame::SessionEnded(key()),
         ];
+        let written: Vec<FrameType> = frames.iter().map(Frame::frame_type).collect();
+        for frame_type in FrameType::ALL {
+            assert!(written.contains(&frame_type), "{frame_type:?} not written");
+        }
         for frame in frames {
             let fds = frame.frame_type().fds();
             assert_eq!(round_trip(&frame, fds), frame);
         }
+        let longest = FrameType::ALL
+            .iter()
+            .map(|t| FRAME_HEADER_LEN + t.max_body_len())
+            .max();
+        assert_eq!(longest, Some(MAX_FRAME_LEN));
         for frame_type in FrameType::ALL {
             assert_eq!(FrameType::of(frame_type as u8), Some(frame_type));
             assert!(frame_type.fds() <= MAX_FDS_PER_FRAME);
-            assert!(FRAME_HEADER_LEN + frame_type.max_body_len() <= MAX_FRAME_LEN);
         }
     }
 
@@ -1088,8 +1456,84 @@ mod tests {
         let mode_slack = MAX_TEXT_LEN - StreamTlsMode::Passthrough.as_str().len();
         let frame = Frame::TcpConnection(Box::new(s));
         let bytes = frame.encode().unwrap();
-        assert_eq!(bytes.len() + mode_slack, MAX_FRAME_LEN);
+        assert_eq!(
+            bytes.len() + mode_slack,
+            FRAME_HEADER_LEN + MAX_TCP_BODY_LEN
+        );
         assert_eq!(round_trip(&frame, 2), frame);
+    }
+
+    /// The largest session frame: every text at its maximum, IPv6
+    /// everywhere, every datagram in hand, their bytes at the cap. A
+    /// record over UDP carries no TLS, so the TLS block is the slack.
+    #[test]
+    fn the_largest_session_frame_is_the_named_maximum_and_reads_back() {
+        let long = "x".repeat(MAX_TEXT_LEN);
+        let mut s = session();
+        s.record.stream_id = long.clone();
+        s.record.stream_name = long.clone();
+        s.record.backend_id = Some(long.clone());
+        s.record.client = "[2001:db8::10]:1".parse().unwrap();
+        s.record.peer = "[2001:db8::11]:1".parse().unwrap();
+        s.record.proxied_from = Some("[2001:db8::12]:1".parse().unwrap());
+        s.record.local = "[2001:db8::14]:1".parse().unwrap();
+        s.record.backend_address = Some("[2001:db8::13]:1".parse().unwrap());
+        s.record.detected_protocol = Some(long.clone());
+        s.reply_to = "[2001:db8::10]:1".parse().unwrap();
+        s.reply_from = Some("2001:db8::14".parse().unwrap());
+        s.slot = "[::]:1".parse().unwrap();
+        let each = MAX_IN_HAND_BYTES / MAX_DATAGRAMS_IN_HAND;
+        s.in_hand = vec![vec![0x5A; each]; MAX_DATAGRAMS_IN_HAND];
+        s.in_hand[0].extend(std::iter::repeat_n(
+            0x5A,
+            MAX_IN_HAND_BYTES % MAX_DATAGRAMS_IN_HAND,
+        ));
+        let tls_slack = MAX_TEXT_FIELD // TLS mode
+            + 1 + MAX_TEXT_FIELD // server name
+            + 1 + MAX_ALPN_PROTOCOLS * MAX_TEXT_FIELD // offered ALPN
+            + 1 + MAX_TEXT_FIELD // negotiated ALPN
+            + 1 + MAX_TEXT_FIELD // rule
+            + 3; // ECH, client certificate, upstream TLS
+        let frame = Frame::UdpSession(Box::new(s));
+        let bytes = frame.encode().unwrap();
+        assert_eq!(bytes.len() + tls_slack, FRAME_HEADER_LEN + MAX_UDP_BODY_LEN);
+        assert_eq!(round_trip(&frame, 1), frame);
+    }
+
+    #[test]
+    fn a_session_past_its_datagram_caps_is_not_encoded_nor_read() {
+        let mut many = session();
+        many.in_hand = vec![vec![1]; MAX_DATAGRAMS_IN_HAND + 1];
+        let mut heavy = session();
+        heavy.in_hand = vec![vec![1; MAX_IN_HAND_BYTES], vec![1]];
+        let mut uncounted = session();
+        uncounted.record.datagrams_download = None;
+        for s in [many, heavy, uncounted] {
+            assert!(matches!(
+                Frame::UdpSession(Box::new(s)).encode(),
+                Err(FrameError::Invalid(_))
+            ));
+        }
+        let payload = vec![0; MAX_DATAGRAM_LEN + 1];
+        assert!(matches!(
+            Frame::Datagram(ForwardedDatagram {
+                key: key(),
+                payload
+            })
+            .encode(),
+            Err(FrameError::Invalid(_))
+        ));
+        // A count past the cap, written over an honest frame's.
+        let mut s = session();
+        s.in_hand.clear();
+        let bytes = Frame::UdpSession(Box::new(s)).encode().unwrap();
+        let mut forged = bytes.clone();
+        *forged.last_mut().unwrap() = (MAX_DATAGRAMS_IN_HAND + 1) as u8;
+        assert_eq!(
+            decode(&forged, vec![fd()]).unwrap_err(),
+            FrameError::Invalid("datagrams in hand")
+        );
+        assert_eq!(*bytes.last().unwrap(), 0, "the count is the last byte");
     }
 
     #[test]
@@ -1121,23 +1565,35 @@ mod tests {
 
     #[test]
     fn every_truncation_of_a_frame_is_refused_without_a_panic() {
-        let bytes = Frame::TcpConnection(Box::new(state())).encode().unwrap();
-        for cut in 0..bytes.len() {
-            let mut short = bytes[..cut].to_vec();
-            // The header keeps declaring the whole body.
-            assert_eq!(
-                decode(&short, vec![fd(), fd()]).unwrap_err(),
-                FrameError::Truncated,
-                "cut at {cut}"
-            );
-            // A header rewritten to the cut body reads past its end.
-            if cut >= FRAME_HEADER_LEN {
-                let body = (cut - FRAME_HEADER_LEN) as u32;
-                short[1..5].copy_from_slice(&body.to_be_bytes());
-                assert!(
-                    decode(&short, vec![fd(), fd()]).is_err(),
-                    "rewritten at {cut}"
+        for frame in [
+            Frame::TcpConnection(Box::new(state())),
+            Frame::UdpSession(Box::new(session())),
+            Frame::Datagram(ForwardedDatagram {
+                key: key(),
+                payload: b"query".to_vec(),
+            }),
+        ] {
+            let fds = || (0..frame.frame_type().fds()).map(|_| fd()).collect();
+            let bytes = frame.encode().unwrap();
+            for cut in 0..bytes.len() {
+                let mut short = bytes[..cut].to_vec();
+                // The header keeps declaring the whole body.
+                assert_eq!(
+                    decode(&short, fds()).unwrap_err(),
+                    FrameError::Truncated,
+                    "{:?} cut at {cut}",
+                    frame.frame_type()
                 );
+                // A header rewritten to the cut body reads past its end.
+                if cut >= FRAME_HEADER_LEN {
+                    let body = (cut - FRAME_HEADER_LEN) as u32;
+                    short[1..5].copy_from_slice(&body.to_be_bytes());
+                    assert!(
+                        decode(&short, fds()).is_err(),
+                        "{:?} rewritten at {cut}",
+                        frame.frame_type()
+                    );
+                }
             }
         }
     }
@@ -1157,17 +1613,23 @@ mod tests {
     }
 
     #[test]
-    fn unknown_reserved_and_mismatched_frames_are_refused() {
-        for byte in [0u8, 9, 0xFF] {
+    fn unknown_and_mismatched_frames_are_refused() {
+        let unknown = (0..=u8::MAX).filter(|b| FrameType::of(*b).is_none());
+        for byte in unknown {
             assert_eq!(
                 decode(&[byte, 0, 0, 0, 0], Vec::new()).unwrap_err(),
                 FrameError::UnknownType(byte)
             );
         }
-        assert_eq!(
-            decode(&[FrameType::UdpSession as u8, 0, 0, 0, 0], vec![fd()]).unwrap_err(),
-            FrameError::Reserved(FrameType::UdpSession)
-        );
+        let udp = Frame::UdpSession(Box::new(session())).encode().unwrap();
+        assert!(matches!(
+            decode(&udp, vec![fd(), fd()]),
+            Err(FrameError::FdCount {
+                expected: 1,
+                got: 2,
+                ..
+            })
+        ));
         let tcp = Frame::TcpConnection(Box::new(state())).encode().unwrap();
         assert!(matches!(
             decode(&tcp, vec![fd()]),

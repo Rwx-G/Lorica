@@ -39,11 +39,15 @@ use lorica_stream::counters::{
     HistogramSnapshot, LinkCountersSnapshot, ProxyHeaderOutcome, RuleCountersSnapshot,
     StreamCountersSnapshot, UpstreamTlsFailure,
 };
-use lorica_stream::{CountersSnapshot, StreamCounters};
+use lorica_stream::{ConnectionTracker, CountersSnapshot, StreamCounters};
 use strum::VariantArray;
 
 /// The worker's stream counters, installed once by its startup.
 static WORKER_COUNTERS: OnceLock<Arc<StreamCounters>> = OnceLock::new();
+
+/// The worker's connection tracker, installed once by its startup, read
+/// for the connections a live transfer could park (Story 12.16).
+static WORKER_TRACKER: OnceLock<ConnectionTracker> = OnceLock::new();
 
 /// Install the counters this worker's metrics reports carry: the
 /// `Arc` its stream engines count into. A second call keeps the first,
@@ -52,18 +56,34 @@ pub fn install_worker_counters(counters: Arc<StreamCounters>) {
     let _ = WORKER_COUNTERS.set(counters);
 }
 
+/// Install the tracker whose transfer-eligible connections this
+/// worker's metrics reports carry. A second call keeps the first.
+pub fn install_worker_tracker(tracker: ConnectionTracker) {
+    let _ = WORKER_TRACKER.set(tracker);
+}
+
 /// The installed counters as they stand, for a metrics report; `None`
 /// in a process that installed none (the supervisor, single-process
 /// mode, a test).
 pub fn worker_report() -> Option<StreamCountersReport> {
-    WORKER_COUNTERS
-        .get()
-        .map(|counters| report_of(&counters.snapshot()))
+    let mut report = report_of(&WORKER_COUNTERS.get()?.snapshot());
+    if let Some(tracker) = WORKER_TRACKER.get() {
+        with_transfer_eligible(&mut report, &tracker.parkable_counts());
+    }
+    Some(report)
+}
+
+/// Set each stream entry's transfer-eligible gauge from `eligible`, by
+/// stream id; a stream it does not name has none.
+fn with_transfer_eligible(report: &mut StreamCountersReport, eligible: &BTreeMap<String, u64>) {
+    for entry in &mut report.streams {
+        entry.transfer_eligible = eligible.get(&entry.stream_id).copied().unwrap_or(0);
+    }
 }
 
 /// Apply the stream counters of worker `worker_id`'s report to
-/// `collector`, the supervisor's. A report without them changes
-/// nothing.
+/// `collector`, the supervisor's, its transfer-eligible gauges
+/// included. A report without them changes nothing.
 pub fn apply_worker_report(
     collector: &StreamMetricsCollector,
     worker_id: u32,
@@ -71,6 +91,15 @@ pub fn apply_worker_report(
 ) {
     if let Some(counters) = &report.stream_counters {
         collector.apply_worker(worker_id, &snapshot_of(counters));
+        collector.apply_worker_transfer_eligible(
+            worker_id,
+            counters
+                .streams
+                .iter()
+                .filter(|s| s.transfer_eligible > 0)
+                .map(|s| (s.stream_id.clone(), s.transfer_eligible))
+                .collect(),
+        );
     }
 }
 
@@ -198,6 +227,8 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         geoip_unknown: *geoip_unknown,
         transparent_fallback: *transparent_fallback,
         silent_client_matched: *silent_client_matched,
+        // Not a counter: [`worker_report`] sets it from the tracker.
+        transfer_eligible: 0,
     }
 }
 
@@ -426,6 +457,41 @@ mod tests {
         assert_eq!(
             collector.counter_total(StreamFamily::Accepted, &["s1"]),
             Some(4)
+        );
+    }
+
+    #[test]
+    fn the_transfer_eligible_gauges_sum_over_the_workers_and_leave_with_a_dead_one() {
+        let collector = StreamMetricsCollector::new();
+        for (worker, eligible) in [(1, 3), (2, 4)] {
+            let mut counters = report_of(&full_snapshot());
+            with_transfer_eligible(
+                &mut counters,
+                &BTreeMap::from([("s1".to_string(), eligible)]),
+            );
+            let mut report = lorica_command::MetricsReport::new(worker, 0, 0);
+            report.stream_counters = Some(Box::new(counters));
+            apply_worker_report(&collector, worker, &report);
+        }
+        assert_eq!(
+            collector.transfer_eligible(),
+            BTreeMap::from([("s1".to_string(), 7)])
+        );
+
+        collector.forget_worker(2);
+        assert_eq!(
+            collector.transfer_eligible(),
+            BTreeMap::from([("s1".to_string(), 3)])
+        );
+
+        let mut idle = report_of(&full_snapshot());
+        with_transfer_eligible(&mut idle, &BTreeMap::new());
+        let mut report = lorica_command::MetricsReport::new(1, 0, 0);
+        report.stream_counters = Some(Box::new(idle));
+        apply_worker_report(&collector, 1, &report);
+        assert!(
+            collector.transfer_eligible().is_empty(),
+            "a report replaces the worker's previous gauges"
         );
     }
 

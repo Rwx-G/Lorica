@@ -187,6 +187,13 @@ impl ConnectionObserver for StreamLogObserver {
         }
         self.write(StreamLogEntry::from_connection(&record));
     }
+
+    /// The `transferred` row (Story 12.16). No SLA verdict: the
+    /// connection did not end, and the generation that ends it judges
+    /// it.
+    fn transferred(&self, record: &ConnectionRecord) {
+        self.write(StreamLogEntry::from_transfer(record));
+    }
 }
 
 impl StreamLogObserver {

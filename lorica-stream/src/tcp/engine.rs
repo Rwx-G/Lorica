@@ -137,8 +137,8 @@ use crate::tls::server::TerminateConfigs;
 use crate::tls::{client_auth, matcher, server, TlsContext, TlsParts};
 use crate::tracker::TrackedConnection;
 use crate::transfer::{
-    instant_at, AdoptedTcp, Decision, ForwardState, Frame, ParkedTcp, Release, TcpConnectionState,
-    TransferRefusal,
+    instant_at, AdoptedTcp, AnyParked, Decision, ForwardState, Frame, ParkedTcp, Release,
+    TcpConnectionState, TransferRefusal,
 };
 use crate::{canonical, sleep_until_opt};
 
@@ -340,6 +340,10 @@ impl Conn {
 struct BackendHold {
     backend: Arc<Backend>,
     address: SocketAddr,
+    /// The backend is this node's own HTTPS listener (Story 12.15): the
+    /// connection never parks, since its HTTP side drains with the old
+    /// generation anyway and a transfer would only hide the cut.
+    hairpin: bool,
     _link_active: ActiveGuard,
     _slot: Option<BackendSlot>,
 }
@@ -699,11 +703,12 @@ impl Inner {
     }
 
     /// Phase 4 over two plain sockets, in a loop that can park (Story
-    /// 12.16). Asked to park, the connection declines when its state
-    /// cannot cross (see [`Forwarder::snapshot`]) and goes on; otherwise
-    /// it claims the park, unless the deadline took it first, takes both
-    /// sockets out of the runtime and hands them over with its frame,
-    /// then waits for the decision.
+    /// 12.16) unless its backend is the HTTPS hairpin, which is never
+    /// asked and drains. Asked to park, the connection declines when its
+    /// state cannot cross (see [`Forwarder::snapshot`]) and goes on;
+    /// otherwise it claims the park, unless the deadline took it first,
+    /// takes both sockets out of the runtime and hands them over with its
+    /// frame, then waits for the decision.
     async fn forward_plain(
         &self,
         mut client: TcpStream,
@@ -713,14 +718,17 @@ impl Inner {
         conn: &mut Conn,
         snapshot: &Arc<Stream>,
     ) -> Handover {
-        let arm = conn.tracked.arm_park();
+        let arm = (!hold.hairpin).then(|| conn.tracked.arm_park());
         let reason = loop {
             let forwarded = forwarder
-                .run_or_park(&mut client, &mut backend, &mut conn.tracked, Some(&arm))
+                .run_or_park(&mut client, &mut backend, &mut conn.tracked, arm.as_ref())
                 .await;
-            if let Forwarded::Ended(reason) = forwarded {
-                break reason;
-            }
+            let arm = match (forwarded, arm.as_ref()) {
+                (Forwarded::Ended(reason), _) => break reason,
+                (Forwarded::ParkRequested, Some(arm)) => arm,
+                // Only an armed loop is asked to park.
+                (Forwarded::ParkRequested, None) => continue,
+            };
             conn.count_forwarded(&forwarder);
             let Some(frame) = park_frame(conn, &forwarder) else {
                 arm.decline();
@@ -731,23 +739,19 @@ impl Inner {
             }
             let (decided, decision) = oneshot::channel();
             match into_std_pair(&snapshot.id, client, backend) {
-                Ok((client, backend)) => arm.hand_off(ParkedTcp::new(
+                Ok(sockets) => arm.hand_off(AnyParked::Tcp(ParkedTcp::new(
                     snapshot.id.clone(),
                     frame,
-                    client,
-                    backend,
+                    sockets,
                     decided,
-                )),
+                ))),
                 Err(reason) => {
                     self.backend_released(snapshot, &hold);
                     return Handover::Ended(reason);
                 }
             }
             match decision.await {
-                Ok(Decision::Resume {
-                    client: resumed_client,
-                    backend: resumed_backend,
-                }) => {
+                Ok(Decision::Resume((resumed_client, resumed_backend))) => {
                     arm.resumed();
                     match from_std_pair(&snapshot.id, resumed_client, resumed_backend) {
                         Ok((resumed_client, resumed_backend)) => {
@@ -882,6 +886,8 @@ impl Inner {
             _link_active: link.adopted(),
             backend: linked,
             address,
+            // A hairpin never parks, so it never arrives here.
+            hairpin: false,
             _slot: slot,
         };
         let forwarder = Forwarder::resume(&forward, Arc::clone(&stats)).counting_link(link);
@@ -1691,6 +1697,7 @@ impl Inner {
             _link_active: link.connected(latency),
             backend,
             address,
+            hairpin,
             _slot: backend_slot,
         };
 

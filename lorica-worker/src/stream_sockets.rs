@@ -26,7 +26,11 @@
 //!   keeps every slot for the binding's life so the group size, and with
 //!   it the kernel's 4-tuple hash, never changes when a worker dies. On
 //!   the unspecified address each slot also reports every datagram's
-//!   destination address, so a reply can leave from it.
+//!   destination address, so a reply can leave from it. Each slot asks
+//!   for [`SLOT_RECEIVE_BUFFER`] and reports the kernel's overflow count
+//!   with every datagram (`SO_RXQ_OVFL`), so a datagram lost on a full
+//!   queue is counted, during a live transfer's held reads (Story 12.16)
+//!   as at any other time.
 //! - **IPv6:** `IPV6_V6ONLY` is set explicitly on every IPv6 socket, never
 //!   left to `net.ipv6.bindv6only`: off for the unspecified address `[::]`,
 //!   which then takes IPv4 too, on for every other IPv6 literal.
@@ -37,13 +41,22 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 
 use nix::errno::Errno;
 use nix::sys::resource::{getrlimit, Resource};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::fd_passing::StreamProto;
+
+/// `SO_RCVBUF` asked for on each UDP slot socket. The queue must hold
+/// what clients send while no worker reads the slot: a live transfer
+/// holds the new generation's reads until its decision, up to
+/// `stream_transfer_timeout_ms` (Story 12.16). The kernel doubles the
+/// figure for its bookkeeping and clamps the request to
+/// `net.core.rmem_max` without an error, so the size in force is read
+/// back with [`receive_buffer_size`] rather than assumed.
+pub const SLOT_RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
 
 /// Listen backlog of a TCP stream listener, the HTTP listeners' figure;
 /// the kernel clamps it to `net.core.somaxconn`.
@@ -220,8 +233,12 @@ fn apply_pktinfo_rule(socket: &Socket, addr: &SocketAddr) -> io::Result<()> {
 /// Bind a UDP `SO_REUSEPORT` group of `slots` sockets on `addr`, one per
 /// worker slot, all or none: a failure closes the slots already bound.
 /// On the unspecified address every slot also reports each datagram's
-/// destination address ([`apply_pktinfo_rule`]).
+/// destination address ([`apply_pktinfo_rule`]). Every slot asks for
+/// [`SLOT_RECEIVE_BUFFER`] and turns `SO_RXQ_OVFL` on, before `bind`:
+/// a slot is set up once, here, and no option is changed after it
+/// reaches a worker, which may hand it on across a hot upgrade.
 pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, BindError> {
+    use nix::sys::socket::{setsockopt, sockopt};
     let fail = |e: io::Error| BindError::new(StreamProto::Udp, addr, e);
     let mut group = Vec::with_capacity(slots);
     for _ in 0..slots {
@@ -230,10 +247,26 @@ pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, Bi
         socket.set_reuse_port(true).map_err(fail)?;
         apply_v6_rule(&socket, &addr).map_err(fail)?;
         apply_pktinfo_rule(&socket, &addr).map_err(fail)?;
+        socket
+            .set_recv_buffer_size(SLOT_RECEIVE_BUFFER)
+            .map_err(fail)?;
+        setsockopt(&socket, sockopt::RxqOvfl, &1).map_err(|e| fail(io::Error::from(e)))?;
         socket.bind(&addr.into()).map_err(fail)?;
         group.push(OwnedFd::from(socket));
     }
     Ok(group)
+}
+
+/// The receive buffer in force on `socket`, as the kernel reports it:
+/// twice what was granted of the request, the request being clamped to
+/// `net.core.rmem_max`. A UDP slot holding less than twice
+/// [`SLOT_RECEIVE_BUFFER`] was clamped.
+///
+/// # Errors
+///
+/// The `getsockopt` failure.
+pub fn receive_buffer_size(socket: &impl AsFd) -> io::Result<usize> {
+    SockRef::from(socket).recv_buffer_size()
 }
 
 /// Bind every port of `ports` on `ip`, all or none. TCP binds one
@@ -636,6 +669,28 @@ mod tests {
                 let refused = socket.set_ip_transparent_v4(true).unwrap_err();
                 assert_eq!(refused.raw_os_error(), Some(Errno::EPERM as i32));
             }
+        }
+    }
+
+    /// Every slot of a group reports its overflow count, and its receive
+    /// buffer is the one asked for (doubled by the kernel) unless
+    /// `net.core.rmem_max` clamped it.
+    #[test]
+    fn udp_slots_count_overflow_and_ask_for_their_receive_buffer() {
+        use nix::sys::socket::{getsockopt, sockopt::RxqOvfl};
+        let group = bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).expect("bind");
+        assert_eq!(group.len(), 2);
+        let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .expect("rmem_max")
+            .trim()
+            .parse()
+            .expect("a size");
+        for slot in &group {
+            assert_eq!(getsockopt(slot, RxqOvfl).expect("getsockopt"), 1);
+            assert_eq!(
+                receive_buffer_size(slot).expect("getsockopt"),
+                2 * SLOT_RECEIVE_BUFFER.min(rmem_max)
+            );
         }
     }
 

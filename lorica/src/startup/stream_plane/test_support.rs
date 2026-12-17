@@ -62,6 +62,12 @@ pub(super) enum Seen {
         slot: u32,
         total: u64,
     },
+    /// The channel end it carried is dropped on receipt, as a worker
+    /// with nothing to hand over closes it.
+    Transfer {
+        slot: u32,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,6 +186,9 @@ impl WorkerLink for FakeLink {
                     total: region.total(),
                 }
             }
+            StreamCtlMsg::Transfer {
+                slot, timeout_ms, ..
+            } => Seen::Transfer { slot, timeout_ms },
             other => panic!("a driver never sends {other:?}"),
         };
         self.seen.lock().unwrap().push(seen);

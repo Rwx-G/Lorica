@@ -82,12 +82,19 @@
 //! [`GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S`], the setting's hard
 //! maximum, whatever the message says.
 //!
-//! A hot upgrade can hand established TCP connections to the next
-//! generation instead of draining them (Story 12.16):
-//! [`StreamRuntimeHandle::park_for_transfer`] on the old side,
+//! A hot upgrade can hand established TCP connections and UDP sessions
+//! to the next generation instead of draining them (Story 12.16):
+//! [`StreamRuntimeHandle::park_for_transfer`] and
+//! [`StreamRuntimeHandle::inject_datagram`] on the old side,
+//! [`StreamRuntimeHandle::hold_slot_reads`] and
 //! [`StreamRuntimeHandle::adoption`] on the new one; [`crate::transfer`]
 //! describes the protocol the caller drives with them. The transfer runs
-//! before the upgrade quiesce, which then drains what did not transfer.
+//! before the upgrade quiesce, which then drains what did not transfer:
+//! the supervisor's `transfer` message carries the old side's channel
+//! end, and the runtime applies it by awaiting the
+//! [`TransferDriver`] the worker installed
+//! ([`StreamRuntimeHandle::drive_transfers_with`]), answering `ack` with
+//! the count handed over once it is done.
 //!
 //! Nothing restarts a part of the runtime that dies (Story 12.2 D-b, as
 //! amended on 2026-11-21): when the control thread panics, or a TCP
@@ -99,10 +106,12 @@
 
 use std::any::Any;
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -115,6 +124,7 @@ use lorica_worker::stream_ctl::{
     DrainEnd, DrainReport, DrainedEntry, NackReason, QuiesceReason, ReportSent, StreamCtlError,
     StreamCtlMsg, StreamSocket,
 };
+use lorica_worker::stream_sockets::{receive_buffer_size, SLOT_RECEIVE_BUFFER};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -127,7 +137,10 @@ use crate::listener::{self, AdoptedSocket, LoopContext, LoopMode};
 use crate::local::BoundPorts;
 use crate::table::{SharedTable, StreamTable, StreamTableSource};
 use crate::tracker::ConnectionTracker;
-use crate::transfer::{self, Adoption, ParkedBatch, Release};
+use crate::transfer::{
+    self, Adoption, ForwardedDatagram, Injection, KeptRegistry, ParkedBatch, Release, SlotHolds,
+    SlotReadHold, SlotRegistry,
+};
 use crate::transport::{ActiveTransport, ControlTransport, TransportError};
 
 /// Name of the runtime's OS thread, and prefix of its tokio thread.
@@ -248,6 +261,27 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
         .unwrap_or_else(|| "a panic without a message".to_string())
 }
 
+/// The old side of one live transfer (Story 12.16), as a `transfer`
+/// stream control message asks it: hand what can cross to the next
+/// generation's worker `slot` over `channel`, waiting at most `timeout`
+/// for its `READY`.
+#[derive(Debug)]
+pub struct TransferRequest {
+    /// The next generation's worker this one hands over to, its own slot.
+    pub slot: u32,
+    /// The bound on the new side's `READY`, `stream_transfer_timeout_ms`.
+    pub timeout: Duration,
+    /// This worker's end of the transfer channel.
+    pub channel: OwnedFd,
+}
+
+/// What drives the old side of a live transfer: the embedding worker's
+/// protocol, which resolves with the count it handed over. The runtime
+/// applies the `transfer` message by awaiting it, so the `quiesce
+/// reason=upgrade` that follows finds only what stayed.
+pub type TransferDriver =
+    Arc<dyn Fn(TransferRequest) -> Pin<Box<dyn Future<Output = u32> + Send>> + Send + Sync>;
+
 enum Command {
     Terminate(Duration),
     Report {
@@ -258,7 +292,6 @@ enum Command {
 
 /// The handle the worker keeps on its running stream runtime. Dropping
 /// it stops the runtime, so the worker holds it for its whole life.
-#[derive(Debug)]
 pub struct StreamRuntimeHandle {
     tracker: ConnectionTracker,
     counters: Arc<StreamCounters>,
@@ -268,10 +301,36 @@ pub struct StreamRuntimeHandle {
     table: SharedTable,
     caps: CapsRegistry,
     bound_ports: BoundPorts,
+    transfers: Transfers,
     quiesced: watch::Receiver<Option<Quiesced>>,
     died: watch::Receiver<Option<StreamDeath>>,
     commands: mpsc::UnboundedSender<Command>,
+    transfer_driver: Arc<OnceLock<TransferDriver>>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for StreamRuntimeHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The driver is a closure, which has no `Debug`.
+        f.debug_struct("StreamRuntimeHandle")
+            .field("engines", &self.engines)
+            .field("transfers", &self.transfers)
+            .field("transfer_driver", &self.transfer_driver.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the runtime and its handle share for live transfers of UDP
+/// sessions (Story 12.16).
+#[derive(Debug, Clone, Default)]
+struct Transfers {
+    /// Whose slot reads are held.
+    holds: SlotHolds,
+    /// Every UDP slot socket attached, where an adopted session finds
+    /// the one it answers from.
+    slots: SlotRegistry,
+    /// The sessions the previous generation kept.
+    kept: KeptRegistry,
 }
 
 impl StreamRuntimeHandle {
@@ -336,6 +395,7 @@ impl StreamRuntimeHandle {
                 stream_id,
                 closed: counts.closed,
                 finished: counts.finished,
+                transferred: counts.transferred,
             })
             .collect();
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
@@ -359,30 +419,67 @@ impl StreamRuntimeHandle {
     }
 
     /// Old generation, live transfer (Story 12.16): ask every eligible
-    /// connection to park, and resolve with those that did within `wait`
-    /// (the caller's `transfer_timeout` share for the park). Eligible: a
-    /// TCP connection in its forwarding loop over a plain client socket
-    /// and a plain backend socket, not draining, on a stream the current
-    /// table holds and for which
-    /// [`Stream::transfers_on_upgrade`]`(node_transfers)` holds;
+    /// connection and session to park, and resolve with those that did
+    /// within `wait` (the caller's `transfer_timeout` share for the
+    /// park). Eligible, on a stream the current table holds and for
+    /// which [`Stream::transfers_on_upgrade`]`(node_transfers)` holds,
+    /// not draining: a TCP connection in its forwarding loop over a plain
+    /// client socket and a plain backend socket whose backend is not the
+    /// node's own HTTPS listener (Story 12.15), or an open UDP session;
     /// `node_transfers` is `stream_transfer_on_upgrade` as read at the
-    /// handoff. A connection in an earlier phase, behind TLS, or one
-    /// whose state cannot cross at that instant (a client's first bytes
-    /// not yet classified) is not asked or declines, and drains with the
-    /// upgrade quiesce. At most [`transfer::MAX_TRANSFER_ITEMS`] park.
+    /// handoff. A connection in an earlier phase, behind TLS, to the
+    /// HTTPS hairpin, a session still selecting its backend, or one whose
+    /// state cannot cross at that instant (a client's first bytes not
+    /// yet classified, a session's end already decided) is not asked or
+    /// declines, and drains with the upgrade quiesce. At most
+    /// [`transfer::MAX_TRANSFER_ITEMS`] park.
     ///
-    /// Each parked connection has left the runtime and holds its permit
-    /// until [`ParkedBatch::commit`]; dropping the batch resumes them all.
+    /// Before asking anything it stops this worker's reads of the slot
+    /// sockets of those UDP streams: the batch holds them stopped until
+    /// it is dropped or aborted (reads resume) or committed (they stay
+    /// stopped: the next generation reads them).
+    ///
+    /// Each parked item has left the runtime and holds its permit until
+    /// [`ParkedBatch::commit`]; dropping the batch resumes them all.
     /// Call it before the `quiesce reason=upgrade`, which drains whatever
     /// is still here. An empty batch when the runtime is gone.
     pub async fn park_for_transfer(&self, node_transfers: bool, wait: Duration) -> ParkedBatch {
         let parking = self.runtime.spawn(transfer::park(
             self.tracker.clone(),
             self.table.current(),
+            self.transfers.holds.clone(),
             node_transfers,
             wait,
         ));
         parking.await.unwrap_or_default()
+    }
+
+    /// Old generation, after a commit (Story 12.16 AC #10): hand a client
+    /// datagram the next generation read for a session this worker kept
+    /// (one `READY` refused) to that session, as if read from its slot
+    /// socket: charged to its source, bounded and forwarded to its
+    /// backend on its own upstream socket. Never waits; callable from any
+    /// thread. [`Injection::SessionGone`] once no session of that key
+    /// takes datagrams here (ended, retired or never kept): answer it
+    /// with [`transfer::Frame::SessionEnded`].
+    pub fn inject_datagram(&self, datagram: &ForwardedDatagram) -> Injection {
+        match &self.engines.udp {
+            Some(udp) => udp.inject(datagram),
+            None => Injection::SessionGone,
+        }
+    }
+
+    /// New generation, live transfer (Story 12.16 AC #9): stop this
+    /// worker's reads of the slot sockets of every UDP stream that
+    /// transfers on an upgrade ([`Stream::transfers_on_upgrade`] with
+    /// the node's transfer on), as each receive loop reads its stream's
+    /// current snapshot, streams attached later included. Call it before
+    /// the runtime gets its first `attach`, so no datagram of a session
+    /// about to cross is read here first; keep the hold until the
+    /// transfer ends (after [`Adoption::commit`], an abort, or the
+    /// timeout, or at once when no transfer comes), then release it.
+    pub fn hold_slot_reads(&self) -> SlotReadHold {
+        self.transfers.holds.hold_transferring()
     }
 
     /// New generation, live transfer (Story 12.16): an [`Adoption`] for
@@ -392,15 +489,28 @@ impl StreamRuntimeHandle {
     pub fn adoption(&self) -> Adoption {
         Adoption {
             runtime: self.runtime.clone(),
-            engine: self.engines.tcp.clone(),
+            tcp: self.engines.tcp.clone(),
+            udp: self.engines.udp.clone(),
             tracker: self.tracker.clone(),
             table: self.table.current(),
             bound_ports: self.bound_ports.clone(),
             caps: self.caps.clone(),
+            slots: self.transfers.slots.clone(),
+            kept: self.transfers.kept.clone(),
             release: watch::channel(Release::Held).0,
             items: 0,
             refused: Vec::new(),
+            kept_keys: Vec::new(),
         }
+    }
+
+    /// Install what applies a `transfer` message (Story 12.16): the
+    /// embedding worker's protocol. Without one, a `transfer` hands over
+    /// nothing: its channel end is closed, which the new side reads as
+    /// no transfer. Only the first driver installed counts; returns
+    /// whether this one was.
+    pub fn drive_transfers_with(&self, driver: TransferDriver) -> bool {
+        self.transfer_driver.set(driver).is_ok()
     }
 
     /// Stop the runtime and wait for its thread. Live connections are
@@ -437,6 +547,7 @@ pub struct StreamRuntime {
     bindings: HashMap<(String, u64), Binding>,
     bound_ports: BoundPorts,
     caps: CapsRegistry,
+    transfers: Transfers,
     /// The tasks closing draining UDP bindings (D-m).
     draining: Vec<JoinHandle<()>>,
     /// Turns true when the runtime ends, closing every draining binding
@@ -447,6 +558,7 @@ pub struct StreamRuntime {
     /// drain report answers it.
     upgrade_seq: Option<u64>,
     death: DeathSignal,
+    transfer_driver: Arc<OnceLock<TransferDriver>>,
 }
 
 struct Binding {
@@ -491,12 +603,14 @@ impl StreamRuntime {
         let (quiesced_tx, quiesced_rx) = watch::channel(None);
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (death, died) = DeathSignal::new();
+        let transfer_driver: Arc<OnceLock<TransferDriver>> = Arc::default();
         let counters = Arc::clone(&engines.counters);
         let (table, bound_ports, caps) = (
             SharedTable::default(),
             BoundPorts::new(),
             CapsRegistry::new(),
         );
+        let transfers = Transfers::default();
         let mut handle = StreamRuntimeHandle {
             tracker: tracker.clone(),
             counters,
@@ -505,9 +619,11 @@ impl StreamRuntime {
             table: table.clone(),
             caps: caps.clone(),
             bound_ports: bound_ports.clone(),
+            transfers: transfers.clone(),
             quiesced: quiesced_rx,
             died,
             commands: commands_tx,
+            transfer_driver: Arc::clone(&transfer_driver),
             thread: None,
         };
         let runtime = StreamRuntime {
@@ -519,11 +635,13 @@ impl StreamRuntime {
             bindings: HashMap::new(),
             bound_ports,
             caps,
+            transfers,
             draining: Vec::new(),
             ending: watch::channel(false).0,
             quiesced: quiesced_tx,
             upgrade_seq: None,
             death: death.clone(),
+            transfer_driver,
         };
         let thread = thread::Builder::new()
             .name(STREAM_THREAD_NAME.into())
@@ -686,6 +804,26 @@ impl StreamRuntime {
                 slot,
                 region,
             } => Some(self.adopt_caps(seq, &stream_id, caps_gen, slot, region)),
+            StreamCtlMsg::Transfer {
+                seq,
+                slot,
+                timeout_ms,
+                channel,
+            } => {
+                let request = TransferRequest {
+                    slot,
+                    timeout: Duration::from_millis(timeout_ms),
+                    channel,
+                };
+                // Once quiesced, nothing is left to hand over; without a
+                // driver nothing can be. Dropping the request closes the
+                // channel end, which the new side reads as no transfer.
+                let handed = match self.transfer_driver.get() {
+                    Some(drive) if self.quiesced.borrow().is_none() => drive(request).await,
+                    _ => 0,
+                };
+                Some(StreamCtlMsg::Ack { seq, count: handed })
+            }
             StreamCtlMsg::Ack { seq, .. }
             | StreamCtlMsg::Nack { seq, .. }
             | StreamCtlMsg::Drained { seq, .. }
@@ -760,7 +898,28 @@ impl StreamRuntime {
             bound_ports: self.bound_ports.clone(),
             caps: self.caps.clone(),
             death: self.death.clone(),
+            holds: self.transfers.holds.clone(),
+            kept: self.transfers.kept.clone(),
         };
+        let mut receive_buffer: Option<usize> = None;
+        for socket in &adopted {
+            if let AdoptedSocket::Udp(slot) = socket {
+                self.transfers.slots.insert(&stream_id, bind_gen, slot);
+                if let Ok(size) = receive_buffer_size(&**slot) {
+                    receive_buffer = Some(receive_buffer.map_or(size, |least| least.min(size)));
+                }
+            }
+        }
+        if let Some(size) = receive_buffer {
+            if size < 2 * SLOT_RECEIVE_BUFFER {
+                warn!(%stream_id, bind_gen, receive_buffer = size, asked = SLOT_RECEIVE_BUFFER,
+                      "UDP slot receive buffer below the size asked for (net.core.rmem_max): \
+                       datagrams that arrive while a live transfer holds the reads \
+                       overflow sooner");
+            } else {
+                debug!(%stream_id, bind_gen, receive_buffer = size, "UDP slot receive buffer");
+            }
+        }
         for socket in adopted {
             binding.loops.push(tokio::spawn(listener::run(
                 socket,

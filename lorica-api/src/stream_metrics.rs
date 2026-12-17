@@ -716,6 +716,9 @@ struct State {
     node: BTreeMap<String, NodeStreamGauges>,
     local: Option<Arc<StreamCounters>>,
     bind_states: Option<StreamBindStates>,
+    /// Per worker, per stream id, the connections a live transfer could
+    /// park now (Story 12.16), as the worker's last report said.
+    transfer_eligible: BTreeMap<u32, BTreeMap<String, u64>>,
 }
 
 impl State {
@@ -1017,6 +1020,33 @@ impl StreamMetricsCollector {
         if let Some(old) = state.sources.remove(&Source::Worker(worker_id)) {
             state.retire(&old, None);
         }
+        state.transfer_eligible.remove(&worker_id);
+    }
+
+    /// Record, per stream id, the connections worker `worker_id` could
+    /// hand to the next generation now (Story 12.16), replacing what its
+    /// previous report said.
+    pub fn apply_worker_transfer_eligible(&self, worker_id: u32, eligible: BTreeMap<String, u64>) {
+        self.inner
+            .state
+            .lock()
+            .transfer_eligible
+            .insert(worker_id, eligible);
+    }
+
+    /// Per stream id, the connections the node's workers could hand to
+    /// the next generation as of their last reports, the upgrade
+    /// preview's eligible count before the stream's own rules.
+    pub fn transfer_eligible(&self) -> BTreeMap<String, u64> {
+        let state = self.inner.state.lock();
+        let mut total: BTreeMap<String, u64> = BTreeMap::new();
+        for per_stream in state.transfer_eligible.values() {
+            for (stream_id, count) in per_stream {
+                let sum = total.entry(stream_id.clone()).or_default();
+                *sum = sum.saturating_add(*count);
+            }
+        }
+        total
     }
 
     /// Single process: read `counters` at every scrape, as the only

@@ -12,44 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The new generation's side: each received connection is registered,
-//! admitted in this generation's caps region and handed to the TCP
-//! engine, whose task holds it unforwarded until the caller commits or
-//! aborts the whole transfer.
+//! The new generation's side: each received connection or session is
+//! registered, admitted in this generation's caps region and handed to
+//! its engine, whose task holds it unforwarded until the caller commits
+//! or aborts the whole transfer.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use lorica_config::models::{StreamProtocol, StreamRefusal};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
-use super::frame::{Frame, TcpConnectionState};
+use super::frame::{Frame, TcpConnectionState, UdpSessionKey, UdpSessionState};
+use super::slots::{KeptRegistry, KeptSessions, SlotRegistry};
 use crate::caps::CapsRegistry;
-use crate::handler::StreamHandler;
+use crate::handler::{DatagramHandler, StreamHandler};
 use crate::local::BoundPorts;
 use crate::table::StreamTable;
 use crate::tracker::{ConnectionTracker, TrackedConnection};
 
-/// Why the new generation refused one connection in `READY`. A refused
-/// connection stays with the old generation, which resumes and drains
-/// it.
+/// Why the new generation refused one item in `READY`. A refused
+/// connection or session stays with the old generation, which resumes
+/// and drains it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TransferRefusal {
     /// The frame did not decode, or carried no connection this side
     /// reads.
     #[error("the item could not be read")]
     Unreadable,
-    /// The item did not arrive with its two descriptors.
-    #[error("the item came without its two sockets")]
+    /// The item did not arrive with its descriptors: two for a
+    /// connection, one for a session.
+    #[error("the item came without its sockets")]
     Descriptors,
     /// This generation's table does not hold the stream.
     #[error("the stream is not in this generation's table")]
     StreamGone,
-    /// This generation's stream would not forward the connection as it
-    /// stands: not TCP any more, or it terminates or originates TLS.
-    #[error("the stream no longer forwards plain TCP")]
+    /// This generation's stream would not forward the item as it stands:
+    /// another protocol now, or it terminates or originates TLS.
+    #[error("the stream no longer forwards the item as it stands")]
     NotEligible,
     /// The stream no longer links the connection's backend.
     #[error("the backend is no longer linked to the stream")]
@@ -61,12 +63,17 @@ pub enum TransferRefusal {
     /// The backend link is at its `max_active` in this generation.
     #[error("the backend link is at its cap")]
     BackendAtCap,
-    /// No TCP engine runs here.
-    #[error("no TCP engine runs in this generation")]
+    /// No engine of the item's protocol runs here.
+    #[error("no engine of the item's protocol runs in this generation")]
     NoEngine,
     /// A socket could not be registered with this runtime.
     #[error("a socket could not be registered")]
     Socket,
+    /// This worker holds no slot socket of the session's binding with
+    /// the address it answers from: its binding was not attached here,
+    /// or is gone.
+    #[error("no slot socket of the session's binding is attached here")]
+    SlotGone,
 }
 
 /// What every adopted connection's task waits for before it forwards.
@@ -94,20 +101,41 @@ pub struct AdoptedTcp {
     pub(crate) release: watch::Receiver<Release>,
 }
 
+/// One received session, registered and on this runtime, handed to
+/// [`DatagramHandler::adopt`]. Its fields are the engine's.
+#[derive(Debug)]
+pub struct AdoptedUdp {
+    pub(crate) state: UdpSessionState,
+    /// The upstream socket, connected to the session's backend.
+    pub(crate) upstream: UdpSocket,
+    /// This worker's handle on the slot socket the session answers from.
+    pub(crate) slot: Arc<UdpSocket>,
+    pub(crate) tracked: TrackedConnection,
+    pub(crate) table: Arc<StreamTable>,
+    pub(crate) caps: CapsRegistry,
+    pub(crate) release: watch::Receiver<Release>,
+}
+
 /// One incoming transfer on the new generation: built by
 /// [`crate::StreamRuntimeHandle::adoption`], fed every item frame in the
 /// order they arrive, then committed or aborted as a whole. Dropping it
 /// undecided aborts.
 pub struct Adoption {
     pub(crate) runtime: Handle,
-    pub(crate) engine: Option<Arc<dyn StreamHandler>>,
+    pub(crate) tcp: Option<Arc<dyn StreamHandler>>,
+    pub(crate) udp: Option<Arc<dyn DatagramHandler>>,
     pub(crate) tracker: ConnectionTracker,
     pub(crate) table: Arc<StreamTable>,
     pub(crate) bound_ports: BoundPorts,
     pub(crate) caps: CapsRegistry,
+    pub(crate) slots: SlotRegistry,
+    pub(crate) kept: KeptRegistry,
     pub(crate) release: watch::Sender<Release>,
     pub(crate) items: u32,
     pub(crate) refused: Vec<u32>,
+    /// The sessions refused after their frame was read, which the old
+    /// generation keeps.
+    pub(crate) kept_keys: Vec<UdpSessionKey>,
 }
 
 impl std::fmt::Debug for Adoption {
@@ -115,6 +143,7 @@ impl std::fmt::Debug for Adoption {
         f.debug_struct("Adoption")
             .field("items", &self.items)
             .field("refused", &self.refused)
+            .field("kept", &self.kept_keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -147,9 +176,50 @@ impl Adoption {
         adopted
     }
 
+    /// Adopt one received session, `fds` its upstream socket: registered
+    /// in this worker's tracker under the binding generation it carries,
+    /// admitted in this generation's caps region as a connection is (no
+    /// open charged to any rate), its backend link's slot claimed, its
+    /// upstream socket registered with the stream runtime as it came,
+    /// still connected to the backend that knows its source port. It
+    /// answers its client from this worker's slot socket of the address
+    /// its frame names. Its task sends nothing until
+    /// [`Adoption::commit`], then its datagrams in hand before any datagram
+    /// read from the slot socket.
+    ///
+    /// # Errors
+    ///
+    /// [`TransferRefusal`]: the item is counted refused, its descriptor
+    /// closed, its index goes in `READY`, and the old generation keeps
+    /// the session: [`Adoption::commit`] routes its client's datagrams to
+    /// the [`KeptSessions`] queue.
+    pub fn offer_udp(
+        &mut self,
+        state: Box<UdpSessionState>,
+        fds: Vec<OwnedFd>,
+    ) -> Result<(), TransferRefusal> {
+        let index = self.items;
+        self.items = self.items.saturating_add(1);
+        let record = &state.record;
+        let key = UdpSessionKey {
+            stream_id: record.stream_id.clone(),
+            bind_gen: record.bind_gen,
+            local: record.local,
+            client: record.client,
+        };
+        let adopted = self.adopt_udp(*state, fds);
+        if adopted.is_err() {
+            self.refused.push(index);
+            self.kept_keys.push(key);
+        }
+        adopted
+    }
+
     /// Count one item refused without reading it: a frame that did not
     /// decode, or a kind this side does not adopt. Its descriptors are
-    /// the caller's to drop.
+    /// the caller's to drop. A session refused here is not known by its
+    /// key, so its client's next datagram opens a session on this side
+    /// while the old generation's still runs.
     pub fn refuse_item(&mut self) {
         self.refused.push(self.items);
         self.items = self.items.saturating_add(1);
@@ -174,9 +244,16 @@ impl Adoption {
     }
 
     /// `COMMIT` received (or a bare EOF after `READY`): every adopted
-    /// connection writes what it holds, then forwards.
-    pub fn commit(self) {
+    /// connection writes what it holds, then forwards; every adopted
+    /// session sends its datagrams in hand, then forwards. Returns the
+    /// sessions refused after their frame was read, which the old
+    /// generation keeps: from now on their clients' datagrams go to its
+    /// queue, never to a backend from here (Story 12.16 AC #10). Call it
+    /// before releasing this side's [`super::SlotReadHold`].
+    pub fn commit(mut self) -> KeptSessions {
+        let kept = KeptSessions::new(self.kept.clone(), std::mem::take(&mut self.kept_keys));
         self.release.send_replace(Release::Commit);
+        kept
     }
 
     /// `ABORT` received: every adopted connection is let go without a
@@ -195,7 +272,7 @@ impl Adoption {
         if stream.protocol != StreamProtocol::Tcp || stream.drains_on_upgrade() {
             return Err(TransferRefusal::NotEligible);
         }
-        let engine = self.engine.as_ref().ok_or(TransferRefusal::NoEngine)?;
+        let engine = self.tcp.as_ref().ok_or(TransferRefusal::NoEngine)?;
         let (client, backend) = {
             let _runtime = self.runtime.enter();
             let register = |fd: OwnedFd| TcpStream::from_std(std::net::TcpStream::from(fd)).ok();
@@ -212,6 +289,40 @@ impl Adoption {
             tracked,
             table: Arc::clone(&self.table),
             bound_ports: self.bound_ports.clone(),
+            caps: self.caps.clone(),
+            release: self.release.subscribe(),
+        })?;
+        self.runtime.spawn(task);
+        Ok(())
+    }
+
+    fn adopt_udp(&self, state: UdpSessionState, fds: Vec<OwnedFd>) -> Result<(), TransferRefusal> {
+        let [upstream]: [OwnedFd; 1] = fds.try_into().map_err(|_| TransferRefusal::Descriptors)?;
+        let record = &state.record;
+        let stream = self
+            .table
+            .stream(&record.stream_id)
+            .ok_or(TransferRefusal::StreamGone)?;
+        if stream.protocol != StreamProtocol::Udp || stream.drains_on_upgrade() {
+            return Err(TransferRefusal::NotEligible);
+        }
+        let engine = self.udp.as_ref().ok_or(TransferRefusal::NoEngine)?;
+        let slot = self
+            .slots
+            .find(&stream.id, record.bind_gen, state.slot)
+            .ok_or(TransferRefusal::SlotGone)?;
+        let upstream = {
+            let _runtime = self.runtime.enter();
+            UdpSocket::from_std(std::net::UdpSocket::from(upstream))
+                .map_err(|_| TransferRefusal::Socket)?
+        };
+        let tracked = self.tracker.register(record.bind_gen, stream);
+        let task = engine.adopt(AdoptedUdp {
+            state,
+            upstream,
+            slot,
+            tracked,
+            table: Arc::clone(&self.table),
             caps: self.caps.clone(),
             release: self.release.subscribe(),
         })?;

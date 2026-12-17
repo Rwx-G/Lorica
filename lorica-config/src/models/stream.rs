@@ -3408,6 +3408,14 @@ pub enum DatagramDropReason {
     BindingDraining,
     /// A send that found the socket's buffer full or failed.
     SendFailed,
+    /// Dropped by the kernel on a full slot socket receive queue
+    /// (`SO_RXQ_OVFL`), counted by the generation that read the next
+    /// datagram on that socket (Story 12.16).
+    SlotOverflow,
+    /// A datagram for a session the previous generation kept after a
+    /// live transfer, dropped because the bounded queue towards it was
+    /// full (Story 12.16 AC #10).
+    ForwardQueueFull,
 }
 
 impl DatagramDropReason {

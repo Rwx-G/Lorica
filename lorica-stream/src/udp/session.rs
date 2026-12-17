@@ -82,6 +82,11 @@ impl Bounds {
         }
     }
 
+    /// The largest client datagram a session takes.
+    pub(crate) fn max_datagram(&self) -> usize {
+        self.max_datagram
+    }
+
     /// Whether a session must hear back: a silent backend is then a
     /// `no_response` failure of its link at the idle timeout, never a
     /// breaker failure (D-i as amended). The settings' own
@@ -138,6 +143,10 @@ enum Phase {
     Opening(Vec<Box<[u8]>>),
     /// Datagrams go out on the upstream socket.
     Open(Arc<UdpSocket>),
+    /// The task handed the upstream socket over for a transfer (Story
+    /// 12.16); a client datagram waits here, as while opening, until the
+    /// socket comes back.
+    Parked(Vec<Box<[u8]>>),
     /// The task has ended the session: a datagram of its key opens a new
     /// one.
     Ended,
@@ -183,6 +192,23 @@ pub(crate) struct Response {
     pub(crate) first: bool,
     /// The session ends with this reason.
     pub(crate) end: Option<StreamEndReason>,
+}
+
+/// What a session counted so far, as it crosses a transfer (Story
+/// 12.16): its bounds read these, so the next generation goes on from
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carried {
+    /// Client datagrams taken, forwarded or not.
+    pub(crate) taken: u64,
+    /// Backend datagrams received, forwarded or not.
+    pub(crate) received: u64,
+    /// What it forwarded each way.
+    pub(crate) forwarded: Forwarded,
+    /// It took its last request.
+    pub(crate) retired: bool,
+    /// Its last activity.
+    pub(crate) last_activity: Instant,
 }
 
 /// What a session forwarded, for its record.
@@ -250,6 +276,50 @@ impl Session {
         }
     }
 
+    /// A session the previous generation transferred (Story 12.16),
+    /// going on from `carried`. Its client datagrams in hand wait as a
+    /// new session's first ones do, and [`Session::opened`] sends them
+    /// first once the transfer commits.
+    #[allow(clippy::too_many_arguments)] // `new`'s parts, plus what crossed
+    pub(crate) fn adopted(
+        key: SessionKey,
+        bounds: Bounds,
+        header: Option<Box<[u8]>>,
+        rates: Arc<StreamCapsRegion>,
+        source: SourceKey,
+        limits: RateLimits,
+        stats: Arc<StreamStats>,
+        carried: Carried,
+        in_hand: Vec<Box<[u8]>>,
+    ) -> Self {
+        let f = carried.forwarded;
+        Session {
+            key,
+            bounds,
+            header,
+            rates,
+            source,
+            limits,
+            stats,
+            state: Mutex::new(State {
+                phase: Phase::Opening(in_hand),
+                counts: Counts {
+                    taken: carried.taken,
+                    q: f.datagrams_upload,
+                    qb: f.bytes_upload,
+                    r: f.datagrams_download,
+                    rb: f.bytes_download,
+                    received: carried.received,
+                },
+                retired: carried.retired,
+                last_activity: carried.last_activity,
+                pending_end: None,
+                link: None,
+            }),
+            wake: Notify::new(),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // Every critical section leaves the counts consistent, so a
         // poisoned lock is still a usable one.
@@ -299,14 +369,15 @@ impl Session {
             self.stats.dropped(DatagramDropReason::RequestOversize);
             return Offer::Taken { retired: false };
         }
-        if matches!(&st.phase, Phase::Opening(queue) if queue.len() >= OPENING_QUEUE_DATAGRAMS) {
+        if matches!(&st.phase, Phase::Opening(queue) | Phase::Parked(queue) if queue.len() >= OPENING_QUEUE_DATAGRAMS)
+        {
             self.stats.dropped(DatagramDropReason::SendFailed);
             return Offer::Taken { retired: false };
         }
         st.counts.taken += 1;
         st.retired = self.bounds.requests.is_some_and(|r| st.counts.taken >= r);
         let open = match &mut st.phase {
-            Phase::Opening(queue) => {
+            Phase::Opening(queue) | Phase::Parked(queue) => {
                 queue.push(Box::from(payload));
                 None
             }
@@ -467,6 +538,56 @@ impl Session {
     /// Drops the session's own handle on the upstream socket.
     pub(crate) fn end(&self) {
         self.lock().phase = Phase::Ended;
+    }
+
+    /// What crosses a transfer, taken while the session is open with no
+    /// ending decided; `None` otherwise, when it cannot park.
+    pub(crate) fn carried(&self) -> Option<Carried> {
+        let st = self.lock();
+        if !matches!(st.phase, Phase::Open(_)) || st.pending_end.is_some() {
+            return None;
+        }
+        let c = st.counts;
+        Some(Carried {
+            taken: c.taken,
+            received: c.received,
+            forwarded: Forwarded {
+                datagrams_upload: c.q,
+                bytes_upload: c.qb,
+                datagrams_download: c.r,
+                bytes_download: c.rb,
+            },
+            retired: st.retired,
+            last_activity: st.last_activity,
+        })
+    }
+
+    /// The upstream socket leaves for a transfer: the session drops its
+    /// handle on it, and holds a client datagram until it comes back. The
+    /// slot reads of its stream are held by then, so only a datagram the
+    /// next generation forwards here after a refusal can arrive.
+    pub(crate) fn park(&self) {
+        let mut st = self.lock();
+        if matches!(st.phase, Phase::Open(_)) {
+            st.phase = Phase::Parked(Vec::new());
+        }
+    }
+
+    /// The upstream socket is back: send what waited, then forward at
+    /// once again.
+    pub(crate) fn reopen(&self, socket: &Arc<UdpSocket>) {
+        let mut st = self.lock();
+        let held = match std::mem::replace(&mut st.phase, Phase::Open(Arc::clone(socket))) {
+            Phase::Parked(held) => held,
+            other => {
+                st.phase = other;
+                return;
+            }
+        };
+        for payload in &held {
+            self.forward_request(&mut st, socket, payload);
+        }
+        self.end_if_last_request(&mut st);
     }
 
     /// What it forwarded.

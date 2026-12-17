@@ -1277,6 +1277,11 @@ pub fn build_router(
             "/api/v1/system/upgrade/preview",
             get(crate::upgrade::get_upgrade_preview),
         )
+        // Story 12.16: what the last upgrade did, transfer included.
+        .route(
+            "/api/v1/system/upgrade/report",
+            get(crate::upgrade::get_upgrade_report),
+        )
         .route("/api/v1/workers", get(crate::workers::get_workers))
         .route("/api/v1/config/export", post(crate::config::export_config))
         .route(

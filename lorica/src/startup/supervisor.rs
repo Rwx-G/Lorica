@@ -165,6 +165,17 @@ pub(crate) fn run_supervisor(cli: Cli) {
 
     let worker_count = cli.workers.resolved();
 
+    // Hot upgrade, NEW side (Story 12.16): one live-transfer channel per
+    // worker, pulled from the outgoing supervisor right after the
+    // listeners and handed to each worker in its fork bundle. None when
+    // the outgoing binary offers none or runs another worker count:
+    // its connections then drain, as every earlier upgrade did.
+    let inbound_transfer: Vec<std::os::fd::OwnedFd> = if cli.hot_upgrade && worker_count > 0 {
+        hot_upgrade::pull_transfer_channels(&data_dir_path, worker_count)
+    } else {
+        Vec::new()
+    };
+
     // The ports this node's listeners hold, for the workers' stream
     // engines, which never connect to them (Story 12.3 D-m). Workers are
     // forked before the cluster plane starts, so its binds are read the
@@ -288,6 +299,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         use std::os::fd::AsRawFd;
         manager.set_shmem_fd(Some(shmem_fd.as_raw_fd()));
     }
+    manager.set_inbound_transfer_channels(inbound_transfer);
     // On a hot upgrade, build workers from the inherited listening
     // sockets (same kernel sockets the old workers accept on); otherwise
     // bind fresh ones. Either path captures long-lived handoff dups so
@@ -1785,6 +1797,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                         // (Story 12.11 D-e).
                         stream_fds: stream_plane.handoff_fds().await,
                         child_argv,
+                        transfer_slots: worker_count,
                     })
                     .await;
 
@@ -1827,6 +1840,45 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             // 3. Read once: the drain an operator previewed
                             // is the one applied.
                             let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
+                            // 3b. Live transfer (Story 12.16), before the
+                            // quiesce, so the drain finds only what
+                            // stayed. Unused channels close here, which
+                            // each new worker reads as no transfer.
+                            let channels = match run.transfer {
+                                Some(brokering) => brokering.finish().await,
+                                None => None,
+                            };
+                            let (node_transfers, transfer_timeout_ms) =
+                                hot_upgrade::stored_transfer_settings(&*store.lock().await);
+                            let transfer = hot_upgrade::decide_transfer(
+                                node_transfers,
+                                channels.is_some(),
+                                transfer_timeout_ms,
+                            );
+                            match channels {
+                                Some(channels) if transfer.applied => {
+                                    let handed = stream_plane
+                                        .transfer_for_upgrade(
+                                            channels
+                                                .into_iter()
+                                                .map(lorica_worker::transfer::TransferChannel::into_fd)
+                                                .collect(),
+                                            std::time::Duration::from_millis(u64::from(
+                                                transfer_timeout_ms,
+                                            )),
+                                        )
+                                        .await;
+                                    info!(
+                                        workers = handed.len(),
+                                        transferred = handed.values().map(|n| u64::from(*n)).sum::<u64>(),
+                                        "hot upgrade: live transfer done; draining what stayed"
+                                    );
+                                }
+                                _ => info!(
+                                    skipped = transfer.skipped.map_or("", |s| s.as_str()),
+                                    "hot upgrade: no live transfer; every stream connection drains"
+                                ),
+                            }
                             // 4 and 5. Quiesce for the upgrade, then
                             // SIGTERM and wait up to the drain plus the
                             // kill margin. Until each old worker exits,
@@ -1850,7 +1902,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             let end = drained.end();
                             match run.child.and_then(|child| u32::try_from(child.as_raw()).ok()) {
                                 Some(new_pid) => {
-                                    let report = drained.report(std::process::id(), new_pid, drain);
+                                    let report =
+                                        drained.report(std::process::id(), new_pid, drain, transfer);
                                     match hot_upgrade::write_drain_report(&data_dir_path, &report) {
                                         Ok(path) => info!(path = %path.display(), "hot upgrade: drain report written"),
                                         Err(e) => warn!(error = %e,
@@ -1887,6 +1940,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             // explains WHY the new side never connected
                             // (audit L6).
                             run.serve_task.abort();
+                            // No transfer on a rollback: the channels
+                            // close, and the broker socket goes with them.
+                            if let Some(brokering) = run.transfer {
+                                drop(brokering.finish().await);
+                            }
                             match run.serve_task.await {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => warn!(
@@ -2024,18 +2082,21 @@ async fn record_received_drain_report(
     let recorded = crate::startup::hot_upgrade::record_drain_report(report, |id| {
         held.as_ref().is_none_or(|held| held.contains(id))
     });
+    lorica_api::upgrade::record_last_drain_report(report.clone());
     for stream_id in &recorded.skipped {
         info!(%stream_id, "hot upgrade: the drain report names a stream this node no longer holds; not recorded");
     }
-    let (closed, finished) = report
-        .streams
-        .values()
-        .fold((0u64, 0u64), |(c, f), counts| {
-            (
-                c.saturating_add(counts.closed),
-                f.saturating_add(counts.finished),
-            )
-        });
+    let (closed, finished, transferred) =
+        report
+            .streams
+            .values()
+            .fold((0u64, 0u64, 0u64), |(c, f, t), counts| {
+                (
+                    c.saturating_add(counts.closed),
+                    f.saturating_add(counts.finished),
+                    t.saturating_add(counts.transferred),
+                )
+            });
     info!(
         previous_pid = report.old_pid,
         drain_timeout_s = report.drain_timeout_s,
@@ -2046,6 +2107,8 @@ async fn record_received_drain_report(
         streams = report.streams.len(),
         closed,
         finished,
+        transferred,
+        transfer_applied = report.transfer.is_some_and(|t| t.applied),
         "hot upgrade: the previous generation drained"
     );
 }

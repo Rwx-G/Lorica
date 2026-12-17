@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Live transfer of established TCP connections across a hot upgrade
-//! (Story 12.16): the old generation parks its eligible connections and
-//! hands their sockets and state to the new one, which forwards them
-//! from where they stood.
+//! Live transfer of established TCP connections and UDP sessions across
+//! a hot upgrade (Story 12.16): the old generation parks its eligible
+//! connections and sessions and hands their sockets and state to the new
+//! one, which forwards them from where they stood.
 //!
 //! This module is the engine side. The channel between the two
 //! generations, its `SCM_RIGHTS` I/O and the timeout on `READY` belong
@@ -23,25 +23,48 @@
 //!
 //! | Step | Old generation | New generation |
 //! |---|---|---|
+//! | hold | | [`crate::StreamRuntimeHandle::hold_slot_reads`] before the first slot socket of a transferring UDP stream is attached, kept as a [`SlotReadHold`] |
 //! | `HELLO` | | sends [`Frame::Hello`] |
-//! | park | [`crate::StreamRuntimeHandle::park_for_transfer`] gives a [`ParkedBatch`] | |
-//! | items | each [`ParkedItem`]: its frame bytes, its two descriptors beside them | [`decode`], then [`Adoption::offer_tcp`] (or [`Adoption::refuse_item`] for an item it cannot read) |
+//! | park | [`crate::StreamRuntimeHandle::park_for_transfer`] gives a [`ParkedBatch`]; it stopped this worker's slot reads first | |
+//! | items | each [`ParkedItem`]: its frame bytes, its descriptors beside them | [`decode`], then [`Adoption::offer_tcp`] or [`Adoption::offer_udp`] (or [`Adoption::refuse_item`] for an item it cannot read) |
 //! | `END` | [`ParkedBatch::end_frame`] | |
 //! | `READY` | | [`Adoption::ready_frame`]; nothing is forwarded yet |
 //! | refused | [`ParkedBatch::resume`] with the ids `READY` lists | |
 //! | `COMMIT` | sent | |
-//! | `COMMITTED` | | sent after [`Adoption::commit`] |
-//! | release | [`ParkedBatch::commit`] once `COMMITTED` is read | |
+//! | `COMMITTED` | | sent after [`Adoption::commit`], which gives the [`KeptSessions`] |
+//! | release | [`ParkedBatch::commit`] once `COMMITTED` is read | the [`SlotReadHold`] released |
+//! | kept sessions | each [`Frame::Datagram`] read to [`crate::StreamRuntimeHandle::inject_datagram`]; [`Injection::SessionGone`] answered by [`Frame::SessionEnded`] | each [`KeptSessions::recv`] sent as [`Frame::Datagram`]; each [`Frame::SessionEnded`] read to [`KeptSessions::ended`] |
 //!
 //! On `ABORT`, or on EOF before `COMMITTED`, the old side drops (or
-//! [`ParkedBatch::abort`]s) the batch: every parked connection resumes
-//! its forwarding loop where it stopped, and the upgrade quiesce that
-//! follows drains it with `drained_by_upgrade` as any connection that did
-//! not transfer. The new side drops (or [`Adoption::abort`]s) its
-//! adoption: every adopted connection is let go without a row, its
-//! sockets closed without `shutdown(2)`, which the old generation's
-//! descriptors keep open. A bare EOF after `READY` is a commit on the new
-//! side.
+//! [`ParkedBatch::abort`]s) the batch: every parked item resumes its
+//! loop where it stopped, this worker reads its slot sockets again, and
+//! the upgrade quiesce that follows drains what is left with
+//! `drained_by_upgrade` as anything that did not transfer. The new side
+//! drops (or [`Adoption::abort`]s) its adoption: every adopted item is
+//! let go without a row, its sockets closed without `shutdown(2)`, which
+//! the old generation's descriptors keep open; then it releases its
+//! [`SlotReadHold`]. A bare EOF after `READY` is a commit on the new
+//! side. A timeout on the new side is an abort.
+//!
+//! **UDP sessions.** A session parks while it is open; one still
+//! selecting its backend, or with its end decided, is not asked or
+//! declines, and drains. Its upstream socket crosses, the one its backend
+//! knows, so the backend sees one source port per client across the
+//! handover. Its slot socket does not: both generations hold the
+//! binding's slot sockets, and the adopted session answers from the one
+//! with the address its frame names. Neither generation reads a slot
+//! socket of a transferring stream while the transfer runs, so no client
+//! datagram reaches a session after its state was taken; datagrams wait
+//! in the socket's queue
+//! ([`lorica_worker::stream_sockets::SLOT_RECEIVE_BUFFER`]), and
+//! what the kernel drops on a full queue is counted `slot_overflow` by
+//! the next generation that reads it. A session refused in `READY` stays
+//! with the old generation, which no longer reads its slot socket: the
+//! new generation routes its client's datagrams to the [`KeptSessions`]
+//! queue, never to a new backend session, until the old one says it has
+//! ended or the queue is dropped, at the end of the old generation's
+//! drain. A datagram past the queue's [`FORWARD_QUEUE_DATAGRAMS`] is
+//! dropped and counted `forward_queue_full`.
 //!
 //! A connection parks at once, at any point of its forwarding loop: the
 //! unwritten part of each direction's buffer crosses with it and the new
@@ -57,17 +80,21 @@ use tokio::time::Instant;
 mod adopt;
 pub mod frame;
 mod park;
+mod slots;
 
-pub use adopt::{AdoptedTcp, Adoption, TransferRefusal};
+pub use adopt::{AdoptedTcp, AdoptedUdp, Adoption, TransferRefusal};
 pub use frame::{
-    decode, BucketState, DirectionPhase, DirectionSnapshot, ForwardState, Frame, FrameError,
-    FrameType, TcpConnectionState, MAX_FDS_PER_FRAME, MAX_FRAME_LEN, MAX_TRANSFER_ITEMS,
-    TRANSFER_PROTOCOL_VERSION,
+    decode, BucketState, DirectionPhase, DirectionSnapshot, ForwardState, ForwardedDatagram, Frame,
+    FrameError, FrameType, TcpConnectionState, UdpSessionKey, UdpSessionState,
+    MAX_DATAGRAMS_IN_HAND, MAX_DATAGRAM_LEN, MAX_FDS_PER_FRAME, MAX_FRAME_LEN, MAX_IN_HAND_BYTES,
+    MAX_TRANSFER_ITEMS, TRANSFER_PROTOCOL_VERSION,
 };
 pub use park::{ParkedBatch, ParkedItem};
+pub use slots::{Injection, KeptSessions, SlotReadHold, FORWARD_QUEUE_DATAGRAMS};
 
 pub(crate) use adopt::Release;
-pub(crate) use park::{park, Decision, ParkArm, ParkSignal, ParkedTcp};
+pub(crate) use park::{park, AnyParked, Decision, ParkArm, ParkSignal, ParkedTcp, ParkedUdp};
+pub(crate) use slots::{session_key, KeptRegistry, Routed, SlotHolds, SlotRegistry, SlotWatch};
 
 /// `at` as an absolute `CLOCK_MONOTONIC` value in nanoseconds, the clock
 /// both generations read under one unit (Story 12.16 AC #3).

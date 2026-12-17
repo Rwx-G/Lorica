@@ -53,6 +53,7 @@ pub mod stream_alerts;
 pub mod stream_engine;
 pub mod stream_log;
 pub mod stream_report;
+pub mod stream_transfer;
 
 pub use lorica_core::*;
 
