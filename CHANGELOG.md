@@ -11,6 +11,20 @@ Author: Rwx-G
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.11.3] - 2026-12-17
+
+OCSP stapling works for a certificate an AD CS root signs directly, and every staple is verified before it is served. Schema migration 85: upgrade followers before the control plane, and roll the control plane back before any follower (see `docs/hot-upgrade.md`).
+
+### Added
+
 - **`lorica_ocsp_refresh_total` counts a revoked answer as `result="revoked"`**, apart from `ok`: a certificate its CA revoked while Lorica still serves it is the most actionable thing the OCSP loop sees, and it was counted as a success.
 
 ### Changed
