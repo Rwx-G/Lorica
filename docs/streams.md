@@ -2263,7 +2263,10 @@ sees the same source port, and neither side sees a reconnect. What
 does not move, the old generation serves for `worker_drain_timeout_s`,
 read at the handoff, then closes with `drained_by_upgrade`. HTTP gets
 the same delay. [Live transfer](hot-upgrade.md#live-transfer) has what
-moves and what drains, why, the protocol and its fallbacks.
+moves and what drains, why, the protocol and its fallbacks. A
+`proxy_protocol_accept` stream's direct client whose first bytes are
+still being checked against a PROXY signature crosses too, and the new
+generation finishes the check.
 
 Live transfer needs both binaries to have it: **an upgrade from 1.11.x
 to 1.12.0, and a hot rollback from 1.12.0 to 1.11.x, drain every
@@ -2305,9 +2308,11 @@ session on the backend, so the new workers hold their reads of the
 stream's sockets until their transfer is over, and the old workers stop
 reading them before they hand their sessions over. Datagrams that
 arrive meanwhile wait in the socket's receive queue, sized by
-`SO_RCVBUF` and capped by the host's `net.core.rmem_max`; what the
-kernel drops on a full queue is counted `slot_overflow` on
-`lorica_stream_datagrams_dropped_total`.
+`SO_RCVBUF` and capped by the host's `net.core.rmem_max` (the size in
+force is `lorica_stream_udp_slot_rcvbuf_bytes`); what the kernel drops
+on a full queue is counted `slot_overflow` on
+`lorica_stream_datagrams_dropped_total`, by one generation at a time
+when the transfer reaches the park.
 [Live transfer](hot-upgrade.md#udp-slot-reads-overflow-and-kept-sessions)
 says when to raise `net.core.rmem_max`, and how a session the old
 generation keeps goes on being served.

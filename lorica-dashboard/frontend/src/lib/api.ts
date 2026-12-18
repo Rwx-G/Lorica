@@ -1391,8 +1391,9 @@ export interface UpgradePreviewStream {
   /// `transfer` is `transfer`.
   transfer_eligible: number;
   /// Of `established`, those the old generation would drain: all of them
-  /// on a stream that does not transfer, and on one that does, those
-  /// still in their first reads or already draining.
+  /// on a stream that does not transfer, and on one that does, those not
+  /// forwarding yet (first reads, backend connect, a UDP session still
+  /// opening), those to the HTTPS hairpin, and those already draining.
   draining: number;
   drains_on_upgrade: boolean;
 }
@@ -1420,16 +1421,50 @@ export type GenerationDrainEnd = (typeof GENERATION_DRAIN_ENDS)[number];
 export const TRANSFER_SKIPS = ['node_switch', 'not_pulled'] as const;
 export type TransferSkip = (typeof TRANSFER_SKIPS)[number];
 
-/// Whether an outgoing generation handed connections over (Story 12.16).
+/// Why one worker pair's live transfer kept everything on the old side.
+/// `DrainReport.transfer.pair_aborts[].reason` in `openapi.yaml` defines
+/// each word; a test pins this list to it.
+export const PAIR_ABORTS = [
+  'no_peer',
+  'send_failed',
+  'no_ready',
+  'ready_mismatch',
+  'not_committed',
+  'too_many_kept',
+  'violation',
+  'not_run',
+  'no_answer',
+] as const;
+export type PairAbort = (typeof PAIR_ABORTS)[number];
+
+/// The worker pairs a live transfer aborted for one reason.
+export interface PairAborts {
+  reason: PairAbort;
+  pairs: number;
+}
+
+/// Whether an outgoing generation handed connections over (Story 12.16),
+/// and how each of its worker pairs ended.
 export interface GenerationTransfer {
   /// The node switch was on and the new generation took its channels.
-  /// A stream's own setting or its TLS still kept its connections out:
-  /// its `transferred` says.
+  /// How far it went is the pair counts; a stream's own setting or its
+  /// TLS still kept its connections out: its `transferred` says.
   applied: boolean;
   /// What decided against it, `null` when it ran.
   skipped: TransferSkip | null;
   /// `stream_transfer_timeout_ms` as read at the handoff.
   timeout_ms: number;
+  /// Worker pairs the transfer ran on, one per worker slot: the sum of
+  /// the three counts below. 0 when it did not run.
+  worker_pairs: number;
+  /// Pairs whose new worker took what crossed.
+  pairs_committed: number;
+  /// Pairs whose old worker had nothing to hand over.
+  pairs_idle: number;
+  /// Pairs that kept everything on the old side, to drain.
+  pairs_aborted: number;
+  /// The aborted pairs per reason, only reasons with a pair.
+  pair_aborts: PairAborts[];
 }
 
 /// One stream's counts in a drain report, summed over the workers.

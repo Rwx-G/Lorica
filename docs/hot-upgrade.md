@@ -121,9 +121,17 @@ not concerned: HTTP connections drain as before.
 - **A TCP connection in its forwarding loop between two plain sockets**:
   its backend connected, its client side and its backend side both
   plain TCP. It parks at once, wherever its loop stands, and the bytes
-  its two forwarding buffers still hold (at most one buffer per
-  direction) travel with it; the new generation writes them first, in
-  each direction, before reading anything new. With it go its
+  its two forwarding buffers still hold travel with it, at most
+  `MAX_HELD_BYTES` per direction (`lorica-stream/src/transfer/frame.rs`:
+  one forwarding buffer, or a whole replayed preamble such as a
+  ClientHello read for SNI routing, whichever is larger); the new
+  generation writes them first, in each direction, before reading
+  anything new. A connection whose client's first bytes are still being
+  checked against a PROXY signature (a direct client, outside
+  `proxy_protocol_trusted_cidrs`, of a stream with
+  `proxy_protocol_accept`) crosses too: the new generation
+  goes on checking them, and refuses or forwards them exactly as the
+  old one would have. With it go its
   connection record (the client a trusted PROXY header carried, the
   protocol a `detect` stream recognised, the connect attempts, the
   cumulative byte counts, when it was accepted and connected), each
@@ -145,8 +153,8 @@ generations already hold them from the handoff.
 |---|---|
 | A stream whose TLS Lorica terminates or originates (`drains_on_upgrade`) | The session keys live in the old process, and no other process can take a TLS session over. |
 | A TCP connection still in its first reads (a PROXY header, a ClientHello, protocol detection) or still connecting to its backend | Its state is half-built; it is cheaper and safer to finish it where it started. |
-| A TCP connection whose client has not yet sent enough bytes to rule out a PROXY signature (a client of a server-first protocol that has not spoken yet) | Those bytes are still being judged, which the new generation would have to redo. |
 | A connection to the HTTPS hairpin backend ([streams.md](streams.md#the-https-hairpin)) | Its other side is an HTTP connection of the old process, which drains with HTTP. |
+| A UDP session still selecting its backend when its stream parks | It has no upstream socket to hand over yet. The old generation keeps it and goes on serving its client through the new one ([below](#udp-slot-reads-overflow-and-kept-sessions)). |
 | A connection or session already draining (a configuration change reached it first) | It keeps the drain it is in, and its `config_removed`. |
 | An item the new generation refuses: its stream is gone or changed shape there, its backend is no longer linked, or the new generation's caps have no room for it | Refused per item; the others still cross. |
 | A stream with `transfer_on_upgrade` off, a node with `stream_transfer_on_upgrade` off | The operator asked for a drain. |
@@ -179,7 +187,8 @@ Then, per stream: the stream's own `transfer_on_upgrade` is on, and the
 stream does not drain on upgrade (no TLS terminated or originated).
 And per worker slot: a new worker that the supervisor restarted before
 the handover gets no channel, and the old worker of that slot drains
-everything it holds, while the other slots transfer. A worker that
+everything it holds, while the other slots transfer; the report counts
+that pair aborted, `no_peer`. A worker that
 exits never hands anything over; what it held died with it.
 
 ### The settings
@@ -187,7 +196,7 @@ exits never hands anything over; what it held died with it.
 | Setting | Where | Default | What it does |
 |---|---|---|---|
 | `stream_transfer_on_upgrade` | global, Settings, replicated fleet policy | on | The node-wide switch. Off, every stream connection drains as in 1.11.x. |
-| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | 1,000 ms, from 100 to 10,000 (`GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, `STREAM_TRANSFER_TIMEOUT_MS_MIN`, `STREAM_TRANSFER_TIMEOUT_MS_MAX`) | How long the old generation waits on each step of the handover, the new generation's `READY` above all; a step that takes longer aborts that worker's transfer, and its connections drain. |
+| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | 1,000 ms, from 100 to 10,000 (`GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, `STREAM_TRANSFER_TIMEOUT_MS_MIN`, `STREAM_TRANSFER_TIMEOUT_MS_MAX`) | The bound on each step of an old worker's handover, `GlobalSettings::STREAM_TRANSFER_STEPS` of them (the wait for the new worker's hello, the park, the handing over up to the new worker's `READY`, the commit or the abort, the wait for `COMMITTED`); a step that takes longer aborts that worker's transfer, and its connections drain. It bounds each step, not the handover: one worker's part takes at most `STREAM_TRANSFER_STEPS` times the setting, and what it parked forwards nothing for at most one step fewer, the park being the second step. The old supervisor waits for each worker's answer that long plus its acknowledgement timeout. |
 | `transfer_on_upgrade` | per stream, the stream form's "Hot upgrade" section | on | Off, that stream's connections drain while the others transfer: a sensitive stream during the first upgrades with transfer, or long-lived connections that should reconnect to pick up new backends or weights. Accepted on every stream; on one that drains on upgrade it changes nothing, and the dashboard hides it there. |
 
 Both global settings are read once, at the handoff, so a change applies
@@ -202,14 +211,15 @@ automation token and the MCP admin tier cannot change any of the three
 Each pair of workers runs its own handover, independently of the
 others, over a channel of its own. The new worker says hello as soon as
 it starts. When the old supervisor reaches its drain, it gives each old
-worker its channel; the worker parks what can cross, sends each
-connection or session with its sockets, one at a time, and says how
-many it sent. The new worker takes each one into its own tables and
-caps without forwarding anything yet, and answers which ones it
-refuses. The old worker takes the refused ones back and confirms; the
-new worker acknowledges, and only then forwards. The old worker lets go
-of a connection's descriptors only once it has read that
-acknowledgement.
+worker its channel; the worker parks what can cross, sends the overflow
+count of each UDP slot socket it held (below), then each connection or
+session with its sockets, one at a time, and says how many it sent.
+The new worker takes each one into its own tables and caps without
+forwarding anything yet, and answers which ones it refuses. The old
+worker takes the refused ones back, declares every UDP session it
+keeps, and confirms; the new worker acknowledges, and only then
+forwards. The old worker lets go of a connection's descriptors only
+once it has read that acknowledgement.
 
 **All or fallback, per item.** A connection or session is served by
 exactly one generation at every moment, never by both and never by
@@ -217,9 +227,11 @@ neither:
 
 - an item the new worker refuses goes back to the old one, which drains
   it; the rest of the batch still crosses;
-- a handover that fails before the acknowledgement (a new worker too
-  slow for `stream_transfer_timeout_ms`, one that dies, a count that
-  does not match) is aborted as a whole for that pair: the new worker
+- a handover that fails before the acknowledgement (a new worker that
+  never says hello, one too slow for `stream_transfer_timeout_ms` on a
+  step, one that dies, a count that does not match, more kept UDP
+  sessions than one transfer can declare) is aborted as a whole for
+  that pair: the new worker
   closes what it received without touching the shared sockets, and the
   old worker resumes every parked connection where it stood, then
   drains it. Other pairs are not affected;
@@ -233,17 +245,23 @@ ends on its own or at the drain deadline with `drained_by_upgrade`, as
 in 1.11.x. In the logs and the report:
 
 - the old supervisor logs `hot upgrade: live transfer done; draining
-  what stayed` with the count that crossed, or `hot upgrade: no live
-  transfer; every stream connection drains` with why (`node_switch`,
-  `not_pulled`); the brokering logs another worker count, or a binary
-  that offered no channel, in its own line;
+  what stayed` with the worker pairs the transfer ran on and how many
+  committed and aborted, or `hot upgrade: no live transfer; every
+  stream connection drains` with why (`node_switch`, `not_pulled`); the
+  brokering logs another worker count in its own line, and warns of a
+  connection to its socket (`<data_dir>/upgrade/xfer.sock`) from any
+  other process than the new supervisor, which it closes by its
+  credentials (`SO_PEERCRED`: same user, the pid it forked); the new
+  supervisor logs a binary that offered no channel;
 - each worker logs `live transfer: outgoing side done` (old) or
   `live transfer: incoming side done` (new) with its slot and how the
   handover ended: committed with its count, aborted with the reason,
   no peer, or nothing to hand over;
-- the [drain report](#the-drain-report) and
-  `lorica_hot_upgrade_stream_connections_total` count, per stream,
-  what was transferred, what was drained and what finished on its own;
+- the [drain report](#the-drain-report) says how many worker pairs
+  committed, had nothing to hand over or aborted, and why each aborted;
+  it and `lorica_hot_upgrade_stream_connections_total` count, per
+  stream, what was transferred, what was drained and what finished on
+  its own;
 - the stream log carries a `transferred` row for every item that
   crossed, and none for one that fell back.
 
@@ -253,8 +271,9 @@ in 1.11.x. In the logs and the report:
 handover.** Both generations hold the same slot sockets, one kernel
 receive queue each. A client datagram the new generation read before
 its session crossed would open a second session on the backend, so for
-a UDP stream that transfers: the new worker starts with its reads of
-those slot sockets held, and releases them once its transfer has ended
+a UDP stream that transfers: a new worker given a channel starts with
+its reads of those slot sockets held, before any receive loop runs, and
+releases them once its transfer has ended
 (committed, aborted, timed out, or none came); the old worker stops
 reading them just before it parks its sessions, and on a commit never
 reads them again. Between the two, datagrams wait in the kernel's
@@ -263,13 +282,16 @@ both generations reading the group until the old one quiesces
 ([What the drain does](#what-the-drain-does)).
 
 **The queue is sized by `SO_RCVBUF`.** Every UDP slot socket asks for
-`SLOT_RECEIVE_BUFFER` (4 MiB, `lorica-worker/src/stream_sockets.rs`)
-when it is bound, and the kernel caps the request at
-`net.core.rmem_max` without an error. Most distributions ship a
-`rmem_max` far below 4 MiB, so the request is cut: the stream runtime
-then logs `UDP slot receive buffer below the size asked for
-(net.core.rmem_max)` with the size in force, each time it attaches the
-stream. What the queue must hold is the handover's pause times the
+`SLOT_RECEIVE_BUFFER` (4 MiB, `lorica-worker/src/stream_sockets.rs`),
+and the kernel caps the request at `net.core.rmem_max` without an
+error. The size in force is the gauge
+`lorica_stream_udp_slot_rcvbuf_bytes{stream_id}`, the least over the
+node's workers (the worker whose queue fills first). Most distributions
+ship a `rmem_max` far below 4 MiB, so the request is cut: the stream
+runtime then logs `UDP slot receive buffer below the size asked for
+(net.core.rmem_max)` with the size in force, once per process (a
+default `rmem_max` cuts every UDP stream alike; the gauge names each
+one). What the queue must hold is the handover's pause times the
 stream's client datagram rate, and the kernel charges each queued
 datagram its own bookkeeping beside its payload, so small datagrams
 fill it sooner than their bytes suggest. Raise `net.core.rmem_max` when
@@ -281,26 +303,56 @@ echo 'net.core.rmem_max = 4194304' | sudo tee /etc/sysctl.d/90-lorica-udp.conf
 sudo sysctl --system
 ```
 
-The option is set when a slot socket is bound and never changed after,
-since both generations share the socket, so a new `rmem_max` applies
-to a UDP stream bound after it: at the next restart, or when the
-stream is bound again (disabled and enabled, or moved). A hot upgrade
-keeps the sockets it inherits as they are. That includes the first
-upgrade from 1.11.x: slot sockets a 1.11.x generation bound carry
-neither the larger buffer nor the overflow count until they are bound
-again.
+Both options, the buffer and the overflow count (`SO_RXQ_OVFL`), are
+applied each time a worker is given a slot socket: when the stream is
+bound, and when a new generation inherits the socket at a hot upgrade.
+Slot sockets a 1.11.x generation bound get them at the first upgrade to
+1.12.0, and a new `rmem_max` reaches a stream at its next upgrade,
+restart, or bind (disabled and enabled, or moved). Changing them on a
+socket the other generation still reads is safe both ways: a 1.11.x
+binary taking the sockets back at a hot rollback reads no control data
+on a slot bound to one address, and on a wildcard slot its control
+buffer has room for the overflow count beside the packet information,
+so nothing it reads is truncated (a test replays that buffer against a
+slot with both options on).
 
-**Overflow is counted.** Slot sockets report the kernel's drop count
-with every datagram (`SO_RXQ_OVFL`), and a datagram the kernel dropped
-on a full queue is counted once, with no gap across the handover, on
-`lorica_stream_datagrams_dropped_total{reason="slot_overflow"}`. The
-kernel's `UdpRcvbufErrors` counts the same drops host-wide.
+**Overflow is counted.** Every datagram read from a slot socket
+carries the socket's drop count (`SO_RXQ_OVFL`), and a worker counts
+what that count moved by since the previous datagram it read on
+`lorica_stream_datagrams_dropped_total{reason="slot_overflow"}`; the
+first datagram a worker reads on a socket only sets where it counts
+from. Both generations hold the same sockets, so who counts at an
+upgrade is decided per worker pair (`lorica-stream/src/transfer/slots.rs`):
+
+- **When the transfer reaches the park**, the old worker counts until
+  it parks, then counts nothing on any slot socket for the rest of its
+  life and hands each socket's last count to the new worker, which
+  counts nothing until its transfer is over and then counts from that
+  count. Every drop is counted once, by one generation, with no gap,
+  whether or not the transfer then commits.
+- **When it does not** (the node's switch off, no channel, no hello
+  from the new worker in time), no count is handed over: the new worker
+  counts from the first datagram it reads, and the old one goes on
+  counting until its quiesce, so between the two both count the drops
+  of a socket they both read.
+
+Only the new process's metrics are served once it took over: the old
+supervisor stops serving its API at the handoff. So without a
+transfer, the served `slot_overflow` counts each drop from the new
+worker's first datagram on, once, and a drop before that datagram is
+on no served metric. With one, what the old worker counted between the
+handoff and its park is on no served metric either, though a slot it
+still read normally drops nothing then unless it was already
+overloaded. The kernel's `UdpRcvbufErrors` counts every drop host-wide,
+whatever the generation.
 
 **A session the old generation keeps is still served, and never opened
 twice.** A session that cannot cross stays with the old worker: one the
 new worker refused, one whose state the new worker could not read, one
 still selecting its backend when its stream parked. The old worker
-declares it, and from the commit on the new worker sends that client's
+declares each one before it commits (at most `MAX_KEPT_SESSIONS`,
+`lorica-stream/src/transfer/frame.rs`; past it, that pair's transfer
+aborts), and from the commit on the new worker sends that client's
 datagrams over the channel to the old one, which forwards them on the
 session's own upstream socket and relays the answers as before. The
 new generation never opens a second backend session for such a client.
@@ -469,9 +521,10 @@ server) answers what an upgrade started now would do on **this node**:
     over now, in their forwarding loop over two plain sockets (0 when
     `transfer` is not `transfer`);
   - `draining`: the rest of `established`, which the old generation
-    would drain: every connection of a stream that does not transfer,
-    and on one that does, those still in their first reads or already
-    draining;
+    would keep: every connection of a stream that does not transfer,
+    and on one that does, those not forwarding yet (first reads,
+    backend connect, a UDP session still opening), those to the HTTPS
+    hairpin, and those already draining;
   - `drains_on_upgrade`: the stream terminates or originates TLS, so it
     drains whatever the transfer settings say;
 - `as_of`: when the figures were read.
@@ -496,12 +549,22 @@ ended (`idle`, `deadline`, or `killed` when a worker had to be
 stream the connections `closed` by the upgrade, those `finished` on
 their own during it and, since 1.12.0, those `transferred` to the new
 generation. Since 1.12.0 it also carries `transfer`: `applied`
-(whether the transfer ran), `skipped` (`node_switch` or `not_pulled`,
-the new binary took no channel: a 1.11.x binary, another worker count,
-a brokering that failed; `TransferSkip` in `lorica-api/src/upgrade.rs`)
-and `timeout_ms`, the
-`stream_transfer_timeout_ms` read at the handoff. A report a 1.11.x
-generation wrote has neither, and is read as no transfer. The new
+(the node's switch was on and the new binary took its channels, so the
+transfer ran, however far each pair went), `skipped` (`node_switch`
+or `not_pulled`, the new binary took no channel: a 1.11.x binary,
+another worker count, a brokering that failed; `TransferSkip` in
+`lorica-api/src/upgrade.rs`), `timeout_ms`, the
+`stream_transfer_timeout_ms` read at the handoff, and how each worker
+pair ended: `worker_pairs` (one per worker slot, 0 when the transfer
+did not run), split into `pairs_committed` (the new worker took what
+crossed), `pairs_idle` (the old worker had nothing to hand over) and
+`pairs_aborted` (everything stayed on the old side, to drain), with
+`pair_aborts`, the aborted pairs per reason (`PairAbort` in
+`lorica-api/src/upgrade.rs` lists the reasons; the OpenAPI document
+describes each). `applied` alone does not say anything crossed: a
+transfer whose every pair aborted is still `applied`, and the
+per-stream `transferred` counts say what did. A report a 1.11.x
+generation wrote has no `transfer`, and is read as no transfer. The new
 supervisor polls for its own report every
 second, records the metrics below from it, logs one summary line
 (`hot upgrade: the previous generation drained`, with the `closed`,
@@ -518,8 +581,10 @@ when no hot upgrade started this process. It is kept in memory, so a
 restart forgets it. `lorica upgrade --preview` prints it after the
 preview: when the previous generation drained and how it ended, whether
 the live transfer ran (or why not, or that the previous binary had
-none), and per stream the transferred, closed and finished counts. The
-dashboard's binary upgrade panel shows it too.
+none) with "N of M worker pairs committed" and the idle and aborted
+pairs by reason, and per stream the transferred, closed and finished
+counts. The dashboard's binary upgrade panel shows the same, each abort
+reason in words.
 
 ## Chained upgrades and stops
 
@@ -989,7 +1054,13 @@ the reasons, the way out and the upgrade order.
   kernel dropped on a full slot socket queue (during a transfer's held
   reads above all, see [Live transfer](#udp-slot-reads-overflow-and-kept-sessions)),
   and `forward_queue_full`, datagrams for a session the old generation
-  kept that the bounded queue towards it could not take.
+  kept that the bounded queue towards it could not take. Who counts
+  `slot_overflow` across an upgrade, and what the served counter then
+  holds, is in [Live transfer](#udp-slot-reads-overflow-and-kept-sessions).
+- `lorica_stream_udp_slot_rcvbuf_bytes{stream_id}` (since 1.12.0) - a
+  UDP stream's slot socket receive buffer in force, the least over the
+  node's workers: below what a transfer's pause times the stream's
+  datagram rate needs, raise `net.core.rmem_max`.
 
 The drain metrics are recorded by the **new** process, from the old
 generation's drain report, so they appear on the `/metrics` that is

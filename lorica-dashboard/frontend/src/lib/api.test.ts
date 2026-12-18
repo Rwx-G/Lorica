@@ -401,13 +401,23 @@ describe('api.getUpgradeReport', () => {
           workers_unreported: 0,
           http_cut: 0,
           streams: { 's-1': { closed: 0, finished: 1, transferred: 4 } },
-          transfer: { applied: true, skipped: null, timeout_ms: 1000 },
+          transfer: {
+            applied: true,
+            skipped: null,
+            timeout_ms: 1000,
+            worker_pairs: 2,
+            pairs_committed: 1,
+            pairs_idle: 0,
+            pairs_aborted: 1,
+            pair_aborts: [{ reason: 'no_ready', pairs: 1 }],
+          },
         },
       },
     });
     const res = await api.getUpgradeReport();
     expect(res.data?.last?.report.streams['s-1'].transferred).toBe(4);
     expect(res.data?.last?.report.transfer?.applied).toBe(true);
+    expect(res.data?.last?.report.transfer?.pair_aborts).toEqual([{ reason: 'no_ready', pairs: 1 }]);
     expect(fetch).toHaveBeenCalledWith(
       '/api/v1/system/upgrade/report',
       expect.objectContaining({ method: 'GET' }),

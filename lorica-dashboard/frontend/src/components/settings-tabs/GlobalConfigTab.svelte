@@ -421,7 +421,7 @@
         </div>
         <input id="stream-transfer-timeout" type="number" bind:value={settingsForm.stream_transfer_timeout_ms} min={c.transferTimeout.min} max={c.transferTimeout.max} />
         {#if transferTimeoutErr}<span class="field-error" role="alert">{transferTimeoutErr}</span>{/if}
-        <span class="hint">How long an outgoing worker waits for the new generation to accept what it hands over before it takes every connection back and drains it{#if d.transferTimeout !== null}, default {d.transferTimeout}{/if}{#if c.transferTimeout.min !== null && c.transferTimeout.max !== null}, {c.transferTimeout.min} to {c.transferTimeout.max}{/if}. The connections being handed over forward nothing meanwhile, so this bounds the pause their clients can see.</span>
+        <span class="hint">The bound on each step of an outgoing worker's handover (waiting for the new worker, parking, handing over, committing): a step that takes longer makes it take every connection back and drain it{#if d.transferTimeout !== null}, default {d.transferTimeout}{/if}{#if c.transferTimeout.min !== null && c.transferTimeout.max !== null}, {c.transferTimeout.min} to {c.transferTimeout.max}{/if}. It bounds each step, not the whole handover, and the connections being handed over forward nothing from the park to the commit, so the pause their clients can see is a few times this value at most.</span>
       </div>
 
       <h3 class="settings-subheading">Probes and load tests</h3>

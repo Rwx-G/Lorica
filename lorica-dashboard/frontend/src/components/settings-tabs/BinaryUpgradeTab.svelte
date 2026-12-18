@@ -11,6 +11,7 @@
     isValidUpgradeSignatureHex,
     type DrainReport,
     type GenerationTransfer,
+    type PairAbort,
     type ProxyInfo,
     type TransferDecision,
     type UpgradePolicy,
@@ -118,7 +119,7 @@
       return 'No live transfer: the previous binary was a 1.11.x release, which has none, so every connection drained.';
     }
     if (transfer.applied) {
-      return 'Live transfer ran: eligible stream connections were handed to this process. A stream with TLS or with transfer turned off kept draining; its Transferred count says.';
+      return 'Live transfer ran: each committed worker pair handed its eligible stream connections and sessions to this process. A stream with TLS or with transfer turned off kept draining, and so did everything an aborted pair held; the Transferred counts say what crossed.';
     }
     switch (transfer.skipped) {
       case 'node_switch':
@@ -127,6 +128,36 @@
         return 'No live transfer: the new binary took no transfer channel (a 1.11.x release, or another worker count), so every connection drained.';
       case null:
         return 'No live transfer: every connection drained.';
+    }
+  }
+
+  function pairsLabel(transfer: GenerationTransfer): string {
+    let label = `${transfer.pairs_committed} of ${transfer.worker_pairs} worker pairs committed`;
+    if (transfer.pairs_idle > 0) label += `, ${transfer.pairs_idle} with nothing to hand over`;
+    if (transfer.pairs_aborted > 0) label += `, ${transfer.pairs_aborted} aborted`;
+    return label;
+  }
+
+  function pairAbortLabel(reason: PairAbort): string {
+    switch (reason) {
+      case 'no_peer':
+        return 'the new worker never said hello, or spoke another version of the transfer';
+      case 'send_failed':
+        return 'a connection, a session or the end of the batch could not be sent in time';
+      case 'no_ready':
+        return 'the new worker did not say in time which items it takes';
+      case 'ready_mismatch':
+        return 'the new worker answered for another number of items than were sent';
+      case 'not_committed':
+        return 'the commit did not complete: it could not be sent, or the new worker never confirmed it';
+      case 'too_many_kept':
+        return 'more UDP sessions to keep on the old process than one transfer can declare';
+      case 'violation':
+        return 'the new worker broke the transfer protocol';
+      case 'not_run':
+        return 'the old worker did not run it: it was already stopping, or its run failed';
+      case 'no_answer':
+        return 'the old worker did not answer in time, or its slot had no worker';
     }
   }
 
@@ -293,6 +324,17 @@
           </div>
           <p class="hint" data-testid="upgrade-report-drain">{drainEndLabel(last.report)}.</p>
           <p class="hint" data-testid="upgrade-report-transfer">{transferSummary(last.report.transfer)}</p>
+          {#if last.report.transfer !== null && last.report.transfer.applied}
+            {@const transfer = last.report.transfer}
+            <p class="hint" data-testid="upgrade-report-pairs">{pairsLabel(transfer)}.</p>
+            {#if transfer.pair_aborts.length > 0}
+              <ul class="pair-aborts" data-testid="upgrade-report-pair-aborts">
+                {#each transfer.pair_aborts as aborts (aborts.reason)}
+                  <li>{aborts.pairs} aborted: {pairAbortLabel(aborts.reason)}</li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
           {#if last.report.workers_unreported > 0}
             <p class="upgrade-warning" role="note" data-testid="upgrade-report-unreported">
               {last.report.workers_unreported} worker(s) sent no end of
@@ -636,6 +678,12 @@
   }
   :global(.upgrade-confirm) td {
     font-size: var(--text-sm);
+  }
+  .pair-aborts {
+    margin: 0 0 0.75rem;
+    padding-left: 1.25rem;
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
   }
   .protocol {
     font-size: var(--text-xs);

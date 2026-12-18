@@ -5,8 +5,10 @@ import { auth } from '../../lib/auth';
 import { clusterStatus } from '../../lib/cluster';
 import {
   api,
+  PAIR_ABORTS,
   TRANSFER_DECISIONS,
   type DrainReport,
+  type GenerationTransfer,
   type SystemResponse,
   type UpgradePreview,
   type UpgradePreviewStream,
@@ -31,6 +33,25 @@ function stream(overrides: Partial<UpgradePreviewStream> = {}): UpgradePreviewSt
   };
 }
 
+function generationTransfer(overrides: Partial<GenerationTransfer> = {}): GenerationTransfer {
+  return {
+    applied: true,
+    skipped: null,
+    timeout_ms: 1000,
+    worker_pairs: 2,
+    pairs_committed: 2,
+    pairs_idle: 0,
+    pairs_aborted: 0,
+    pair_aborts: [],
+    ...overrides,
+  };
+}
+
+/** What a transfer that did not run reports. */
+function skippedTransfer(skipped: GenerationTransfer['skipped']): GenerationTransfer {
+  return generationTransfer({ applied: false, skipped, worker_pairs: 0, pairs_committed: 0 });
+}
+
 function drainReport(overrides: Partial<DrainReport> = {}): DrainReport {
   return {
     old_pid: 4100,
@@ -41,7 +62,7 @@ function drainReport(overrides: Partial<DrainReport> = {}): DrainReport {
     workers_unreported: 0,
     http_cut: 0,
     streams: {},
-    transfer: { applied: true, skipped: null, timeout_ms: 1000 },
+    transfer: generationTransfer(),
     ...overrides,
   };
 }
@@ -290,6 +311,8 @@ describe('BinaryUpgradeTab last upgrade report', () => {
     ]);
     expect(screen.getByTestId('upgrade-report')).toHaveTextContent('4100 to 4200');
     expect(screen.getByTestId('upgrade-report-transfer')).toHaveTextContent(/Live transfer ran/);
+    expect(screen.getByTestId('upgrade-report-pairs')).toHaveTextContent('2 of 2 worker pairs committed.');
+    expect(screen.queryByTestId('upgrade-report-pair-aborts')).not.toBeInTheDocument();
     expect(screen.getByTestId('upgrade-report-drain')).toHaveTextContent('ran out of traffic after 2.5 s');
   });
 
@@ -300,8 +323,62 @@ describe('BinaryUpgradeTab last upgrade report', () => {
     expect(bodyCells(await screen.findByTestId('upgrade-report-streams'))).toEqual([['ssh-id', '2', '0', '0']]);
   });
 
+  it('says how many worker pairs committed, sat idle or aborted, and why each aborted', async () => {
+    reportServed(
+      lastReport({
+        transfer: generationTransfer({
+          worker_pairs: 6,
+          pairs_committed: 2,
+          pairs_idle: 1,
+          pairs_aborted: 3,
+          pair_aborts: [
+            { reason: 'no_ready', pairs: 2 },
+            { reason: 'no_answer', pairs: 1 },
+          ],
+        }),
+      }),
+    );
+    renderTab();
+    expect(await screen.findByTestId('upgrade-report-pairs')).toHaveTextContent(
+      '2 of 6 worker pairs committed, 1 with nothing to hand over, 3 aborted.',
+    );
+    const reasons = within(screen.getByTestId('upgrade-report-pair-aborts')).getAllByRole('listitem');
+    expect(reasons.map((li) => li.textContent)).toEqual([
+      '2 aborted: the new worker did not say in time which items it takes',
+      '1 aborted: the old worker did not answer in time, or its slot had no worker',
+    ]);
+  });
+
+  it('says why in distinct words for every abort reason the server answers', async () => {
+    reportServed(
+      lastReport({
+        transfer: generationTransfer({
+          worker_pairs: PAIR_ABORTS.length,
+          pairs_committed: 0,
+          pairs_aborted: PAIR_ABORTS.length,
+          pair_aborts: PAIR_ABORTS.map((reason) => ({ reason, pairs: 1 })),
+        }),
+      }),
+    );
+    renderTab();
+    const list = await screen.findByTestId('upgrade-report-pair-aborts');
+    const labels = within(list)
+      .getAllByRole('listitem')
+      .map((li) => (li.textContent ?? '').replace(/^1 aborted: /, ''));
+    expect(labels).toHaveLength(PAIR_ABORTS.length);
+    expect(labels.every((label) => label.trim() !== '' && !(PAIR_ABORTS as readonly string[]).includes(label))).toBe(true);
+    expect(new Set(labels).size).toBe(PAIR_ABORTS.length);
+  });
+
+  it('shows no pair counts when the transfer did not run', async () => {
+    reportServed(lastReport({ transfer: skippedTransfer('node_switch') }));
+    renderTab();
+    await screen.findByTestId('upgrade-report-transfer');
+    expect(screen.queryByTestId('upgrade-report-pairs')).not.toBeInTheDocument();
+  });
+
   it('names the switch that skipped the transfer', async () => {
-    reportServed(lastReport({ transfer: { applied: false, skipped: 'node_switch', timeout_ms: 1000 } }));
+    reportServed(lastReport({ transfer: skippedTransfer('node_switch') }));
     renderTab();
     expect(await screen.findByTestId('upgrade-report-transfer')).toHaveTextContent(
       /turned off on this node.*every connection drained/,
@@ -309,7 +386,7 @@ describe('BinaryUpgradeTab last upgrade report', () => {
   });
 
   it('says a new binary that took no channel drained everything', async () => {
-    reportServed(lastReport({ transfer: { applied: false, skipped: 'not_pulled', timeout_ms: 1000 } }));
+    reportServed(lastReport({ transfer: skippedTransfer('not_pulled') }));
     renderTab();
     expect(await screen.findByTestId('upgrade-report-transfer')).toHaveTextContent(
       /took no transfer channel.*every connection drained/,

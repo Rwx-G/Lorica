@@ -6,10 +6,12 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
   GENERATION_DRAIN_ENDS,
+  PAIR_ABORTS,
   TRANSFER_DECISIONS,
   TRANSFER_SKIPS,
   type DrainReport,
   type GenerationTransfer,
+  type PairAborts,
   type StreamDrainCounts,
   type UpgradePreviewStream,
   type UpgradeReport,
@@ -63,7 +65,17 @@ const previewStream: UpgradePreviewStream = {
 };
 
 const counts: StreamDrainCounts = { closed: 0, finished: 1, transferred: 2 };
-const transfer: GenerationTransfer = { applied: true, skipped: null, timeout_ms: 1000 };
+const pairAborts: PairAborts = { reason: 'no_ready', pairs: 1 };
+const transfer: GenerationTransfer = {
+  applied: true,
+  skipped: null,
+  timeout_ms: 1000,
+  worker_pairs: 3,
+  pairs_committed: 1,
+  pairs_idle: 1,
+  pairs_aborted: 1,
+  pair_aborts: [pairAborts],
+};
 const drainReport: DrainReport = {
   old_pid: 1,
   new_pid: 2,
@@ -88,11 +100,14 @@ describe('upgrade preview and report types', () => {
     expect(last).toEqual(keysOf(report.last ?? {}));
   });
 
-  it('carry exactly the fields openapi.yaml requires of a drain report, its counts and its transfer', () => {
-    const [own, streamCounts, generationTransfer] = requiredLists(schemaBlock('DrainReport'));
+  it('carry exactly the fields openapi.yaml requires of a drain report, its counts, its transfer and its pair aborts', () => {
+    const lists = requiredLists(schemaBlock('DrainReport'));
+    expect(lists).toHaveLength(4);
+    const [own, streamCounts, generationTransfer, aborts] = lists;
     expect(own).toEqual(keysOf(drainReport));
     expect(streamCounts).toEqual(keysOf(counts));
     expect(generationTransfer).toEqual(keysOf(transfer));
+    expect(aborts).toEqual(keysOf(pairAborts));
   });
 
   it('name the transfer decisions openapi.yaml documents', () => {
@@ -105,5 +120,9 @@ describe('upgrade preview and report types', () => {
 
   it('name the transfer skips openapi.yaml documents', () => {
     expect(enumAfter(schemaBlock('DrainReport'), '            skipped:')).toEqual([...TRANSFER_SKIPS]);
+  });
+
+  it('name the pair abort reasons openapi.yaml documents', () => {
+    expect(enumAfter(schemaBlock('DrainReport'), '                  reason:')).toEqual([...PAIR_ABORTS]);
   });
 });
