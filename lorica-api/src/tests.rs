@@ -8921,7 +8921,8 @@ fn a_transfer_decision_says_transfer_exactly_when_the_policy_does() {
 #[tokio::test]
 async fn the_upgrade_report_serves_the_last_drain_report_received() {
     use crate::upgrade::{
-        DrainReport, GenerationDrainEnd, GenerationTransfer, StreamDrainCounts, TransferSkip,
+        DrainReport, GenerationDrainEnd, GenerationTransfer, PairAbort, PairEnd, StreamDrainCounts,
+        TransferSkip,
     };
 
     let (state, sessions, limiter) = test_state().await;
@@ -8961,6 +8962,17 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
     let (status, _) = get(operator).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    let mut transfer = GenerationTransfer {
+        applied: true,
+        timeout_ms: 1_000,
+        ..GenerationTransfer::default()
+    };
+    transfer.record_pairs([
+        PairEnd::Committed,
+        PairEnd::Idle,
+        PairEnd::Aborted(PairAbort::NoReady),
+        PairEnd::Committed,
+    ]);
     let report = DrainReport {
         old_pid: 10,
         new_pid: 20,
@@ -8977,18 +8989,33 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
                 transferred: 3,
             },
         )]),
-        transfer: Some(GenerationTransfer {
-            applied: false,
-            skipped: Some(TransferSkip::NotPulled),
-            timeout_ms: 1_000,
-        }),
+        transfer: Some(transfer),
     };
     crate::upgrade::record_last_drain_report(report.clone());
     let (status, answer) = get(admin).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let last = &answer["data"]["last"];
     assert_eq!(last["report"]["streams"]["s1"]["transferred"], 3);
-    assert_eq!(last["report"]["transfer"]["skipped"], "not_pulled");
+    let served = &last["report"]["transfer"];
+    assert_eq!(served["skipped"], serde_json::Value::Null);
+    assert_eq!(
+        (
+            &served["worker_pairs"],
+            &served["pairs_committed"],
+            &served["pairs_idle"],
+            &served["pairs_aborted"]
+        ),
+        (
+            &serde_json::json!(4),
+            &serde_json::json!(2),
+            &serde_json::json!(1),
+            &serde_json::json!(1)
+        )
+    );
+    assert_eq!(
+        served["pair_aborts"],
+        serde_json::json!([{ "reason": "no_ready", "pairs": 1 }])
+    );
 
     let schema = openapi_schema("DrainReport");
     let body = serde_json::to_value(&report).expect("serialises");
@@ -9006,10 +9033,67 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
         .position(|l| l.trim_end() == "            skipped:")
         .expect("a skipped property");
     assert_eq!(openapi_list(&schema[at..], "              ", "enum"), skips);
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        transfer:")
+        .expect("a transfer property");
+    assert_eq!(
+        openapi_list(&schema[at..], "          ", "required"),
+        json_keys(&body["transfer"])
+    );
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "                  reason:")
+        .expect("a pair abort reason");
+    let reasons: std::collections::BTreeSet<String> = PairAbort::ALL
+        .iter()
+        .map(|r| r.as_str().to_string())
+        .collect();
+    assert_eq!(
+        openapi_list(&schema[at..], "                    ", "enum"),
+        reasons
+    );
+    for reason in PairAbort::ALL {
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            reason.as_str(),
+            "the served word is the published one"
+        );
+    }
+    assert!(
+        TransferSkip::ALL
+            .iter()
+            .all(|s| serde_json::to_value(s).unwrap() == s.as_str()),
+        "the served skip words are the published ones"
+    );
     assert_eq!(
         openapi_list(&openapi_schema("UpgradeReport"), "      ", "required"),
         json_keys(&serde_json::to_value(crate::upgrade::UpgradeReport { last: None }).unwrap())
     );
+}
+
+/// The published worst case of a live transfer is the step count the
+/// outgoing side runs, not a figure typed beside it.
+#[test]
+fn the_transfer_timeout_description_states_the_step_bound() {
+    let steps = lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS;
+    let schema = openapi_schema("UpdateSettingsRequest");
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        stream_transfer_timeout_ms:")
+        .expect("the timeout property");
+    let description: String = schema[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("          "))
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for bound in [
+        format!("at most {steps} times this value"),
+        format!("at most {} times it", steps - 1),
+    ] {
+        assert!(description.contains(&bound), "{bound}: {description}");
+    }
 }
 
 #[tokio::test]

@@ -29,18 +29,14 @@
 //! (Story 12.16 AC #9, [`crate::transfer::SlotReadHold`]): the check
 //! runs before each read, on the runtime's thread. It reads the kernel's
 //! overflow count (`SO_RXQ_OVFL`) with every datagram and counts what
-//! the count moved by since the first datagram it read
-//! (`slot_overflow`). Each datagram carries the count as it stood when
-//! the datagram was queued, so drops during a held read are counted by
-//! the generation that reads the queue next, once it reads a datagram
-//! queued after them. Not counted: drops that fell between the last
-//! datagram one generation read and the first the next one read, which
-//! means an overload already running at the handover; and on a stream
-//! two generations read at once (one that does not transfer, until the
-//! upgrade quiesce) a drop is counted by both. Before the engine, a
-//! datagram whose client has a session the previous generation kept
-//! goes to that session's queue ([`crate::transfer::KeptSessions`]),
-//! never to a new session (AC #10).
+//! the count moved by (`slot_overflow`). Each datagram carries the count
+//! as it stood when the datagram was queued, so drops during a held read
+//! are counted once a datagram queued after them is read. Across a hot
+//! upgrade one generation counts a slot socket at a time, the count
+//! handed over at the park (the rule is in `transfer::slots`). Before
+//! the engine, a datagram whose client has a session the previous
+//! generation kept goes to that session's queue
+//! ([`crate::transfer::KeptSessions`]), never to a new session (AC #10).
 //!
 //! A loop that panics, which on UDP includes a panic of the engine it
 //! runs inline, or that ends without being told to, raises the runtime's
@@ -72,7 +68,7 @@ use crate::local::BoundPorts;
 use crate::runtime::{panic_message, DeathSignal, StreamDeath};
 use crate::table::SharedTable;
 use crate::tracker::ConnectionTracker;
-use crate::transfer::{KeptRegistry, Routed, SlotHolds, SlotWatch};
+use crate::transfer::{KeptRegistry, Routed, SlotHolds, SlotOverflow, SlotWatch};
 use crate::udp::SessionKey;
 
 /// Pause after an accept or receive error, so a full fd table
@@ -212,8 +208,15 @@ pub(crate) fn adopt(proto: StreamProto, fd: OwnedFd) -> io::Result<AdoptedSocket
 /// Serve `socket` until `mode` stops it or its sender goes away. The
 /// socket is closed when this returns. A panic of the loop is caught
 /// here, at the loop, so that it and an end nobody asked for raise the
-/// runtime's death rather than leave the socket unread.
-pub(crate) async fn run(socket: AdoptedSocket, ctx: LoopContext, mode: watch::Receiver<LoopMode>) {
+/// runtime's death rather than leave the socket unread. A UDP socket's
+/// overflow count is followed in `overflow`, shared with the runtime's
+/// slot registry for the transfer's hand-over.
+pub(crate) async fn run(
+    socket: AdoptedSocket,
+    ctx: LoopContext,
+    mode: watch::Receiver<LoopMode>,
+    overflow: Option<Arc<SlotOverflow>>,
+) {
     let proto = socket.proto();
     let death = ctx.death.clone();
     let stream_id = ctx.stream_id.clone();
@@ -221,7 +224,9 @@ pub(crate) async fn run(socket: AdoptedSocket, ctx: LoopContext, mode: watch::Re
     let mut serving = Box::pin(async move {
         match socket {
             AdoptedSocket::Tcp(listener) => accept_loop(listener, ctx, mode).await,
-            AdoptedSocket::Udp(socket) => receive_loop(socket, ctx, mode).await,
+            AdoptedSocket::Udp(socket) => {
+                receive_loop(socket, ctx, mode, overflow.unwrap_or_default()).await
+            }
         }
     });
     let end = std::future::poll_fn(|cx| {
@@ -304,6 +309,7 @@ async fn receive_loop(
     socket: Arc<UdpSocket>,
     ctx: LoopContext,
     mut mode: watch::Receiver<LoopMode>,
+    overflow: Arc<SlotOverflow>,
 ) -> LoopEnd {
     let bound = match socket.local_addr() {
         Ok(addr) => addr,
@@ -314,7 +320,6 @@ async fn receive_loop(
     let wildcard = bound.ip().is_unspecified();
     let mut holds = ctx.holds.watch();
     let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::in_pktinfo, u32);
-    let mut overflow = Overflow::default();
     loop {
         if ctx.held(&mut holds) {
             tokio::select! {
@@ -344,7 +349,13 @@ async fn receive_loop(
             let received = socket.try_io(Interest::READABLE, || {
                 receive(&socket, wildcard, bound, buf, &mut cmsg)
             })?;
-            overflow.observe(&ctx, received.dropped);
+            let dropped = overflow.observe(received.dropped, holds.counting());
+            if dropped > 0 {
+                ctx.engines
+                    .counters
+                    .stream(&ctx.stream_id)
+                    .dropped_many(DatagramDropReason::SlotOverflow, u64::from(dropped));
+            }
             deliver(
                 &ctx,
                 &socket,
@@ -373,34 +384,6 @@ async fn receive_loop(
             io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
         ) {
             tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
-        }
-    }
-}
-
-/// The slot socket's overflow count as one loop follows it.
-#[derive(Debug, Default)]
-struct Overflow {
-    /// The count the last datagram carried; `None` before the first.
-    last: Option<u32>,
-}
-
-impl Overflow {
-    /// Count what the kernel dropped since the last datagram this loop
-    /// read: the first one only sets the base, its count belonging to
-    /// whoever read the socket before.
-    fn observe(&mut self, ctx: &LoopContext, carried: u32) {
-        let Some(last) = self.last.replace(carried) else {
-            return;
-        };
-        // The count is a wrapping `u32`; a datagram queued before the
-        // previous one would read as a huge step and never arrives
-        // after it on one socket.
-        let dropped = carried.wrapping_sub(last);
-        if dropped > 0 && dropped < u32::MAX / 2 {
-            ctx.engines
-                .counters
-                .stream(&ctx.stream_id)
-                .dropped_many(DatagramDropReason::SlotOverflow, u64::from(dropped));
         }
     }
 }

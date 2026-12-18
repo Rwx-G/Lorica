@@ -33,12 +33,18 @@
 //! | `READY` | items received `u32`, then one bit per item, set when refused | 0 |
 //! | `COMMIT`, `COMMITTED`, `ABORT` | empty | 0 |
 //! | `DATAGRAM` | a [`ForwardedDatagram`]: a session's key, then the payload | 0 |
-//! | `SESSION_ENDED` | a [`UdpSessionKey`] | 0 |
+//! | `SESSION_ENDED` | a [`ForwardedDatagram`]: the datagram no session took | 0 |
+//! | `SESSION_KEPT` | a [`UdpSessionKey`] | 0 |
+//! | `SLOT_DROPS` | a [`SlotDrops`]: a slot socket and its overflow count | 0 |
 //!
-//! `DATAGRAM` and `SESSION_ENDED` follow `COMMITTED`, for the UDP sessions
-//! the old generation kept (Story 12.16 AC #10): the new generation sends
-//! a kept session's client datagrams, the old one says when such a
-//! session has ended.
+//! `SLOT_DROPS` precede the items: the old generation's overflow count of
+//! each slot socket where it stopped counting, which the new one counts
+//! from. `SESSION_KEPT` comes between `READY` and `COMMIT`, one per UDP
+//! session the old generation keeps, at most [`MAX_KEPT_SESSIONS`].
+//! `DATAGRAM` and `SESSION_ENDED` follow `COMMITTED`, for those sessions
+//! (Story 12.16 AC #10): the new generation sends a kept session's client
+//! datagrams, the old one hands back each datagram that found its session
+//! ended, so the new one serves it.
 //!
 //! Text fields carry a one-byte length, so none is longer than
 //! [`MAX_TEXT_LEN`]; a connection whose record holds a longer one, more
@@ -58,6 +64,7 @@ use crate::handler::{ClientCertificateOutcome, ConnectionRecord, TlsRecord};
 use crate::listener::RECEIVE_BUFFER_SIZE;
 use crate::tcp::forward::Side;
 use crate::tcp::FORWARD_BUFFER_SIZE;
+use crate::tls::client_hello::CLIENTHELLO_BUFFER;
 
 /// The protocol version a `HELLO` carries. Both sides of a transfer
 /// must speak the same one; a different one means no transfer.
@@ -73,8 +80,10 @@ pub const MAX_TEXT_LEN: usize = u8::MAX as usize;
 pub const MAX_ALPN_PROTOCOLS: usize = 16;
 
 /// The most bytes one direction of a connection carries across: the
-/// unwritten part of its forwarding buffer.
-pub const MAX_HELD_BYTES: usize = FORWARD_BUFFER_SIZE;
+/// unwritten part of its forwarding buffer, which is one buffer, or the
+/// ClientHello buffer a replayed preamble was read into when that is
+/// larger.
+pub const MAX_HELD_BYTES: usize = larger(FORWARD_BUFFER_SIZE, CLIENTHELLO_BUFFER);
 
 /// The most items (connections and sessions) one transfer carries, so
 /// a `READY` fits one frame. Connections past it drain.
@@ -94,6 +103,11 @@ pub const MAX_IN_HAND_BYTES: usize = 65_536;
 /// buffer, which no datagram read from a slot socket exceeds.
 pub const MAX_DATAGRAM_LEN: usize = RECEIVE_BUFFER_SIZE;
 
+/// The most UDP sessions one transfer declares kept: past it the old
+/// generation aborts the transfer, and the new one refuses the
+/// declaration. It bounds what the new generation holds for them.
+pub const MAX_KEPT_SESSIONS: usize = 262_144;
+
 /// Bytes of an encoded socket address at most: an IPv6 one (tag,
 /// address, port, flow info, scope id).
 const MAX_ADDR_LEN: usize = 1 + 16 + 2 + 4 + 4;
@@ -104,8 +118,9 @@ const TIME_LEN: usize = 8 + 4;
 /// Bytes of a text field at most: its length, then the text.
 const MAX_TEXT_FIELD: usize = 1 + MAX_TEXT_LEN;
 /// Bytes of an encoded direction, held bytes excluded: phase, the
-/// FIN flag, a bucket (tag, rate, tokens, refill instant), held length.
-const DIRECTION_LEN: usize = 1 + 1 + (1 + 8 + 8 + 8) + 4;
+/// FIN flag, the classify flag, a bucket (tag, rate, tokens, refill
+/// instant), held length.
+const DIRECTION_LEN: usize = 1 + 1 + 1 + (1 + 8 + 8 + 8) + 4;
 
 /// The longest encoded [`ConnectionRecord`], the part both item frames
 /// share, every field at its maximum.
@@ -169,11 +184,16 @@ pub const MAX_UDP_BODY_LEN: usize = MAX_UDP_STATE_LEN + MAX_IN_HAND_BYTES;
 /// The longest `READY` body: the item count, then one bit per item.
 pub const MAX_READY_BODY_LEN: usize = 4 + (MAX_TRANSFER_ITEMS as usize).div_ceil(8);
 
-/// The longest encoded [`UdpSessionKey`], the `SESSION_ENDED` body.
+/// The longest encoded [`UdpSessionKey`], the `SESSION_KEPT` body.
 pub const MAX_SESSION_KEY_LEN: usize = MAX_TEXT_FIELD + 8 + 2 * MAX_ADDR_LEN;
 
-/// The longest `DATAGRAM` body: a key, then a payload at its maximum.
+/// The longest `DATAGRAM` or `SESSION_ENDED` body: a key, then a payload
+/// at its maximum.
 pub const MAX_DATAGRAM_BODY_LEN: usize = MAX_SESSION_KEY_LEN + 4 + MAX_DATAGRAM_LEN;
+
+/// The longest `SLOT_DROPS` body: the stream id, the binding, the slot
+/// socket's address, the count.
+pub const MAX_SLOT_DROPS_LEN: usize = MAX_TEXT_FIELD + 8 + MAX_ADDR_LEN + 4;
 
 const fn larger(a: usize, b: usize) -> usize {
     if a > b {
@@ -216,14 +236,21 @@ pub enum FrameType {
     /// New side to old, after `COMMITTED`: a client datagram for a
     /// session the old side kept.
     Datagram = 9,
-    /// Old side to new, after `COMMITTED`: a session it kept has ended;
-    /// its client's next datagram opens a session on the new side.
+    /// Old side to new, after `COMMITTED`: a session it kept has ended,
+    /// and here is the datagram it could not take; the new side serves
+    /// that client from then on.
     SessionEnded = 10,
+    /// Old side to new, between `READY` and `COMMIT`: a UDP session it
+    /// keeps, whose client's datagrams the new side sends it.
+    SessionKept = 11,
+    /// Old side to new, before the first item: a slot socket's overflow
+    /// count where the old side stopped counting it.
+    SlotDrops = 12,
 }
 
 impl FrameType {
     /// Every type, in wire order.
-    pub const ALL: [FrameType; 10] = [
+    pub const ALL: [FrameType; 12] = [
         FrameType::Hello,
         FrameType::TcpConnection,
         FrameType::UdpSession,
@@ -234,6 +261,8 @@ impl FrameType {
         FrameType::Abort,
         FrameType::Datagram,
         FrameType::SessionEnded,
+        FrameType::SessionKept,
+        FrameType::SlotDrops,
     ];
 
     /// The type a frame's first byte names.
@@ -259,8 +288,9 @@ impl FrameType {
             FrameType::End => 4 + 4,
             FrameType::Ready => MAX_READY_BODY_LEN,
             FrameType::Commit | FrameType::Committed | FrameType::Abort => 0,
-            FrameType::Datagram => MAX_DATAGRAM_BODY_LEN,
-            FrameType::SessionEnded => MAX_SESSION_KEY_LEN,
+            FrameType::Datagram | FrameType::SessionEnded => MAX_DATAGRAM_BODY_LEN,
+            FrameType::SessionKept => MAX_SESSION_KEY_LEN,
+            FrameType::SlotDrops => MAX_SLOT_DROPS_LEN,
         }
     }
 }
@@ -303,8 +333,14 @@ pub enum Frame {
     Abort,
     /// A client datagram for a session the old generation kept.
     Datagram(ForwardedDatagram),
-    /// A session the old generation kept has ended.
-    SessionEnded(UdpSessionKey),
+    /// A session the old generation kept has ended: the datagram it was
+    /// handed and could not take, back to the new generation.
+    SessionEnded(ForwardedDatagram),
+    /// A UDP session the old generation keeps.
+    SessionKept(UdpSessionKey),
+    /// A slot socket's overflow count where the old generation stopped
+    /// counting it.
+    SlotDrops(SlotDrops),
 }
 
 impl Frame {
@@ -321,6 +357,8 @@ impl Frame {
             Frame::Abort => FrameType::Abort,
             Frame::Datagram(_) => FrameType::Datagram,
             Frame::SessionEnded(_) => FrameType::SessionEnded,
+            Frame::SessionKept(_) => FrameType::SessionKept,
+            Frame::SlotDrops(_) => FrameType::SlotDrops,
         }
     }
 
@@ -348,15 +386,16 @@ impl Frame {
             }
             Frame::Ready { items, refused } => encode_ready(&mut w, *items, refused)?,
             Frame::Commit | Frame::Committed | Frame::Abort => {}
-            Frame::Datagram(datagram) => {
-                encode_key(&mut w, &datagram.key)?;
-                if datagram.payload.len() > MAX_DATAGRAM_LEN {
-                    return Err(FrameError::Invalid("datagram payload"));
-                }
-                w.u32(datagram.payload.len() as u32);
-                w.0.extend_from_slice(&datagram.payload);
+            Frame::Datagram(datagram) | Frame::SessionEnded(datagram) => {
+                encode_datagram(&mut w, datagram)?;
             }
-            Frame::SessionEnded(key) => encode_key(&mut w, key)?,
+            Frame::SessionKept(key) => encode_key(&mut w, key)?,
+            Frame::SlotDrops(drops) => {
+                w.text(&drops.stream_id)?;
+                w.u64(drops.bind_gen);
+                w.addr(drops.slot);
+                w.u32(drops.count);
+            }
         }
         let body = w.0;
         let frame_type = self.frame_type();
@@ -430,18 +469,15 @@ pub fn decode(bytes: &[u8], fds: Vec<OwnedFd>) -> Result<(Frame, Vec<OwnedFd>), 
         FrameType::Commit => Frame::Commit,
         FrameType::Committed => Frame::Committed,
         FrameType::Abort => Frame::Abort,
-        FrameType::Datagram => {
-            let key = decode_key(&mut r)?;
-            let len = r.u32()? as usize;
-            if len > MAX_DATAGRAM_LEN {
-                return Err(FrameError::Invalid("datagram payload"));
-            }
-            Frame::Datagram(ForwardedDatagram {
-                key,
-                payload: r.take(len)?.to_vec(),
-            })
-        }
-        FrameType::SessionEnded => Frame::SessionEnded(decode_key(&mut r)?),
+        FrameType::Datagram => Frame::Datagram(decode_datagram(&mut r)?),
+        FrameType::SessionEnded => Frame::SessionEnded(decode_datagram(&mut r)?),
+        FrameType::SessionKept => Frame::SessionKept(decode_key(&mut r)?),
+        FrameType::SlotDrops => Frame::SlotDrops(SlotDrops {
+            stream_id: r.text()?,
+            bind_gen: r.u64()?,
+            slot: r.addr()?,
+            count: r.u32()?,
+        }),
     };
     if !r.bytes.is_empty() {
         return Err(FrameError::TrailingBytes);
@@ -528,6 +564,9 @@ pub struct DirectionSnapshot {
     /// Once the held bytes are written, the writer is shut down: the
     /// reader's FIN arrived behind them.
     pub fin_after_write: bool,
+    /// An untrusted client's first bytes are still to be told apart from
+    /// a PROXY signature: the next generation goes on classifying them.
+    pub classify: bool,
     /// Its bandwidth bucket, on a stream with a rate.
     pub bucket: Option<BucketState>,
 }
@@ -540,6 +579,10 @@ pub enum DirectionPhase {
     /// These bytes were read and not yet written; the next step writes
     /// them, before anything new is read. Never empty.
     Writing(Vec<u8>),
+    /// An untrusted client's first bytes, held until they are known not
+    /// to open a PROXY signature; the next step reads more. Never empty,
+    /// and only with `classify`.
+    Classifying(Vec<u8>),
     /// The reader's FIN was read; the writer's shutdown is owed.
     ShuttingDown,
     /// The direction has ended.
@@ -613,13 +656,28 @@ pub struct UdpSessionKey {
 }
 
 /// A client datagram the new generation read for a session the old one
-/// kept, on its way to that session.
+/// kept, on its way to that session, or back from it once it has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForwardedDatagram {
     /// The session it belongs to.
     pub key: UdpSessionKey,
     /// The payload, at most [`MAX_DATAGRAM_LEN`] bytes.
     pub payload: Vec<u8>,
+}
+
+/// One slot socket's overflow count (`SO_RXQ_OVFL`) as the old generation
+/// last read it, where it stopped counting `slot_overflow` on it: the
+/// new generation counts what the count moves by from there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotDrops {
+    /// The stream the slot socket serves.
+    pub stream_id: String,
+    /// Its binding generation.
+    pub bind_gen: u64,
+    /// The slot socket's own address.
+    pub slot: SocketAddr,
+    /// The kernel's count, a wrapping `u32`.
+    pub count: u32,
 }
 
 fn encode_ready(w: &mut Writer, items: u32, refused: &[u32]) -> Result<(), FrameError> {
@@ -741,6 +799,28 @@ fn decode_key(r: &mut Reader<'_>) -> Result<UdpSessionKey, FrameError> {
     })
 }
 
+fn encode_datagram(w: &mut Writer, datagram: &ForwardedDatagram) -> Result<(), FrameError> {
+    encode_key(w, &datagram.key)?;
+    if datagram.payload.len() > MAX_DATAGRAM_LEN {
+        return Err(FrameError::Invalid("datagram payload"));
+    }
+    w.u32(datagram.payload.len() as u32);
+    w.0.extend_from_slice(&datagram.payload);
+    Ok(())
+}
+
+fn decode_datagram(r: &mut Reader<'_>) -> Result<ForwardedDatagram, FrameError> {
+    let key = decode_key(r)?;
+    let len = r.u32()? as usize;
+    if len > MAX_DATAGRAM_LEN {
+        return Err(FrameError::Invalid("datagram payload"));
+    }
+    Ok(ForwardedDatagram {
+        key,
+        payload: r.take(len)?.to_vec(),
+    })
+}
+
 /// The record both item frames share: a forwarding connection's or an
 /// open session's, so its backend is set.
 fn encode_record(
@@ -787,13 +867,18 @@ fn encode_direction<'a>(
     direction: &'a DirectionSnapshot,
 ) -> Result<&'a [u8], FrameError> {
     let held: &[u8] = match &direction.phase {
-        DirectionPhase::Writing(held) if held.is_empty() => {
+        DirectionPhase::Writing(held) | DirectionPhase::Classifying(held) if held.is_empty() => {
             return Err(FrameError::Invalid("an empty held buffer"))
         }
-        DirectionPhase::Writing(held) if held.len() > MAX_HELD_BYTES => {
+        DirectionPhase::Writing(held) | DirectionPhase::Classifying(held)
+            if held.len() > MAX_HELD_BYTES =>
+        {
             return Err(FrameError::Invalid("held bytes"))
         }
-        DirectionPhase::Writing(held) => held,
+        DirectionPhase::Classifying(_) if !direction.classify => {
+            return Err(FrameError::Invalid("classifying without classify"))
+        }
+        DirectionPhase::Writing(held) | DirectionPhase::Classifying(held) => held,
         _ => &[],
     };
     w.u8(match direction.phase {
@@ -801,8 +886,10 @@ fn encode_direction<'a>(
         DirectionPhase::Writing(_) => 1,
         DirectionPhase::ShuttingDown => 2,
         DirectionPhase::Closed => 3,
+        DirectionPhase::Classifying(_) => 4,
     });
     w.u8(u8::from(direction.fin_after_write));
+    w.u8(u8::from(direction.classify));
     w.opt(direction.bucket.as_ref(), |w, b| {
         w.u64(b.rate);
         w.u64(b.tokens.to_bits());
@@ -957,7 +1044,7 @@ fn decode_record(
 }
 
 fn with_held(mut direction: DirectionSnapshot, held: &[u8]) -> DirectionSnapshot {
-    if let DirectionPhase::Writing(buf) = &mut direction.phase {
+    if let DirectionPhase::Writing(buf) | DirectionPhase::Classifying(buf) = &mut direction.phase {
         buf.extend_from_slice(held);
     }
     direction
@@ -967,6 +1054,7 @@ fn with_held(mut direction: DirectionSnapshot, held: &[u8]) -> DirectionSnapshot
 fn decode_direction(r: &mut Reader<'_>) -> Result<(DirectionSnapshot, usize), FrameError> {
     let phase = r.u8()?;
     let fin_after_write = r.flag()?;
+    let classify = r.flag()?;
     let bucket = r.opt(|r| {
         Ok(BucketState {
             rate: r.u64()?,
@@ -979,8 +1067,10 @@ fn decode_direction(r: &mut Reader<'_>) -> Result<(DirectionSnapshot, usize), Fr
         return Err(FrameError::Invalid("held bytes"));
     }
     let phase = match (phase, held) {
-        (1, 0) => return Err(FrameError::Invalid("an empty held buffer")),
+        (1 | 4, 0) => return Err(FrameError::Invalid("an empty held buffer")),
         (1, _) => DirectionPhase::Writing(Vec::with_capacity(held)),
+        (4, _) if !classify => return Err(FrameError::Invalid("classifying without classify")),
+        (4, _) => DirectionPhase::Classifying(Vec::with_capacity(held)),
         (_, 1..) => return Err(FrameError::Invalid("held bytes outside a write")),
         (0, _) => DirectionPhase::Reading,
         (2, _) => DirectionPhase::ShuttingDown,
@@ -994,6 +1084,7 @@ fn decode_direction(r: &mut Reader<'_>) -> Result<(DirectionSnapshot, usize), Fr
         DirectionSnapshot {
             phase,
             fin_after_write,
+            classify,
             bucket,
         },
         held,
@@ -1221,10 +1312,12 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn record() -> ConnectionRecord {
+    /// A connection record with every field set, for the frames of this
+    /// crate's tests.
+    pub(crate) fn record() -> ConnectionRecord {
         let accepted_at = DateTime::from_timestamp(1_765_000_000, 123_456_789).unwrap();
         ConnectionRecord {
             stream_id: "ssh".into(),
@@ -1272,11 +1365,13 @@ mod tests {
                 upload: DirectionSnapshot {
                     phase: DirectionPhase::Closed,
                     fin_after_write: false,
+                    classify: false,
                     bucket: None,
                 },
                 download: DirectionSnapshot {
                     phase: DirectionPhase::Writing(b"held answer".to_vec()),
                     fin_after_write: true,
+                    classify: false,
                     bucket: Some(BucketState {
                         rate: 16_384,
                         tokens: -0.5,
@@ -1336,7 +1431,8 @@ mod tests {
         }
     }
 
-    fn round_trip(frame: &Frame, fds: usize) -> Frame {
+    /// `frame` encoded, then decoded with `fds` descriptors.
+    pub(crate) fn round_trip(frame: &Frame, fds: usize) -> Frame {
         let bytes = frame.encode().unwrap();
         let sent: Vec<OwnedFd> = (0..fds).map(|_| fd()).collect();
         let (decoded, received) = decode(&bytes, sent).unwrap();
@@ -1373,7 +1469,17 @@ mod tests {
                 key: key(),
                 payload: b"query".to_vec(),
             }),
-            Frame::SessionEnded(key()),
+            Frame::SessionEnded(ForwardedDatagram {
+                key: key(),
+                payload: Vec::new(),
+            }),
+            Frame::SessionKept(key()),
+            Frame::SlotDrops(SlotDrops {
+                stream_id: "dns".into(),
+                bind_gen: 4,
+                slot: "[::]:53".parse().unwrap(),
+                count: u32::MAX,
+            }),
         ];
         let written: Vec<FrameType> = frames.iter().map(Frame::frame_type).collect();
         for frame_type in FrameType::ALL {
@@ -1401,8 +1507,10 @@ mod tests {
             DirectionPhase::ShuttingDown,
             DirectionPhase::Closed,
             DirectionPhase::Writing(vec![1]),
+            DirectionPhase::Classifying(b"PROX".to_vec()),
         ] {
             let mut s = state();
+            s.forward.upload.classify = true;
             s.record.tls = None;
             s.record.proxied_from = None;
             s.record.connected_at = None;
@@ -1413,6 +1521,31 @@ mod tests {
             let frame = Frame::TcpConnection(Box::new(s));
             assert_eq!(round_trip(&frame, 2), frame);
         }
+    }
+
+    /// Held client bytes still being classified only make sense on a
+    /// direction that classifies: neither side takes them otherwise.
+    #[test]
+    fn classifying_bytes_without_classify_are_refused_both_ways() {
+        let mut s = state();
+        s.forward.upload.phase = DirectionPhase::Classifying(b"PROX".to_vec());
+        s.forward.upload.classify = false;
+        assert!(Frame::TcpConnection(Box::new(s.clone())).encode().is_err());
+
+        let mut w = Writer::default();
+        s.forward.upload.classify = true;
+        encode_direction(&mut w, &s.forward.upload).unwrap();
+        let classifying = w.0;
+        let mut r = Reader {
+            bytes: &classifying,
+        };
+        assert!(decode_direction(&mut r).is_ok());
+
+        // The classify flag follows the phase and the FIN flag.
+        let mut unflagged = classifying.clone();
+        unflagged[2] = 0;
+        let mut r = Reader { bytes: &unflagged };
+        assert!(decode_direction(&mut r).is_err());
     }
 
     /// The largest connection frame: every text at its maximum, every
@@ -1445,11 +1578,13 @@ mod tests {
         s.forward.upload = DirectionSnapshot {
             phase: DirectionPhase::Writing(vec![0xAB; MAX_HELD_BYTES]),
             fin_after_write: true,
+            classify: false,
             bucket,
         };
         s.forward.download = DirectionSnapshot {
             phase: DirectionPhase::Writing(vec![0xCD; MAX_HELD_BYTES]),
             fin_after_write: false,
+            classify: false,
             bucket,
         };
         // The TLS mode's own text is the one field below its maximum.
@@ -1515,14 +1650,16 @@ mod tests {
             ));
         }
         let payload = vec![0; MAX_DATAGRAM_LEN + 1];
-        assert!(matches!(
-            Frame::Datagram(ForwardedDatagram {
-                key: key(),
-                payload
-            })
-            .encode(),
-            Err(FrameError::Invalid(_))
-        ));
+        let oversized = ForwardedDatagram {
+            key: key(),
+            payload,
+        };
+        for frame in [
+            Frame::Datagram(oversized.clone()),
+            Frame::SessionEnded(oversized),
+        ] {
+            assert!(matches!(frame.encode(), Err(FrameError::Invalid(_))));
+        }
         // A count past the cap, written over an honest frame's.
         let mut s = session();
         s.in_hand.clear();
@@ -1571,6 +1708,17 @@ mod tests {
             Frame::Datagram(ForwardedDatagram {
                 key: key(),
                 payload: b"query".to_vec(),
+            }),
+            Frame::SessionEnded(ForwardedDatagram {
+                key: key(),
+                payload: b"late".to_vec(),
+            }),
+            Frame::SessionKept(key()),
+            Frame::SlotDrops(SlotDrops {
+                stream_id: "dns".into(),
+                bind_gen: 4,
+                slot: "192.0.2.1:53".parse().unwrap(),
+                count: 7,
             }),
         ] {
             let fds = || (0..frame.frame_type().fds()).map(|_| fd()).collect();
@@ -1691,8 +1839,9 @@ mod tests {
             FrameError::Invalid("held bytes outside a write")
         );
         // The upload direction has no bucket: its held count follows the
-        // phase, the pending-FIN flag and the bucket's absent marker.
-        let count = at + 3;
+        // phase, the pending-FIN flag, the classify flag and the bucket's
+        // absent marker.
+        let count = at + 4;
         assert_eq!(bytes[count..count + 4], 1u32.to_be_bytes());
         let mut past = bytes;
         past[count..count + 4].copy_from_slice(&(MAX_HELD_BYTES as u32 + 1).to_be_bytes());

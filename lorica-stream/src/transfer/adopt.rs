@@ -17,20 +17,23 @@
 //! its engine, whose task holds it unforwarded until the caller commits
 //! or aborts the whole transfer.
 
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
-use lorica_config::models::{StreamProtocol, StreamRefusal};
+use lorica_config::models::{DatagramDropReason, StreamProtocol, StreamRefusal};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, watch};
+use tracing::debug;
 
-use super::frame::{Frame, TcpConnectionState, UdpSessionKey, UdpSessionState};
-use super::slots::{KeptRegistry, KeptSessions, SlotRegistry};
+use super::frame::{ForwardedDatagram, Frame, TcpConnectionState, UdpSessionKey, UdpSessionState};
+use super::slots::{KeptRegistry, KeptSessions, SlotRegistry, FORWARD_QUEUE_DATAGRAMS};
 use crate::caps::CapsRegistry;
-use crate::handler::{DatagramHandler, StreamHandler};
+use crate::handler::{Datagram, DatagramHandler, Engines, StreamHandler};
 use crate::local::BoundPorts;
-use crate::table::StreamTable;
+use crate::table::{SharedTable, StreamTable};
 use crate::tracker::{ConnectionTracker, TrackedConnection};
 
 /// Why the new generation refused one item in `READY`. A refused
@@ -133,9 +136,9 @@ pub struct Adoption {
     pub(crate) release: watch::Sender<Release>,
     pub(crate) items: u32,
     pub(crate) refused: Vec<u32>,
-    /// The sessions refused after their frame was read, which the old
-    /// generation keeps.
-    pub(crate) kept_keys: Vec<UdpSessionKey>,
+    /// What serves a datagram the old generation hands back after the
+    /// commit.
+    pub(crate) returning: Returning,
 }
 
 impl std::fmt::Debug for Adoption {
@@ -143,7 +146,6 @@ impl std::fmt::Debug for Adoption {
         f.debug_struct("Adoption")
             .field("items", &self.items)
             .field("refused", &self.refused)
-            .field("kept", &self.kept_keys.len())
             .finish_non_exhaustive()
     }
 }
@@ -191,8 +193,7 @@ impl Adoption {
     ///
     /// [`TransferRefusal`]: the item is counted refused, its descriptor
     /// closed, its index goes in `READY`, and the old generation keeps
-    /// the session: [`Adoption::commit`] routes its client's datagrams to
-    /// the [`KeptSessions`] queue.
+    /// the session, which it declares before `COMMIT`.
     pub fn offer_udp(
         &mut self,
         state: Box<UdpSessionState>,
@@ -200,26 +201,17 @@ impl Adoption {
     ) -> Result<(), TransferRefusal> {
         let index = self.items;
         self.items = self.items.saturating_add(1);
-        let record = &state.record;
-        let key = UdpSessionKey {
-            stream_id: record.stream_id.clone(),
-            bind_gen: record.bind_gen,
-            local: record.local,
-            client: record.client,
-        };
         let adopted = self.adopt_udp(*state, fds);
         if adopted.is_err() {
             self.refused.push(index);
-            self.kept_keys.push(key);
         }
         adopted
     }
 
     /// Count one item refused without reading it: a frame that did not
     /// decode, or a kind this side does not adopt. Its descriptors are
-    /// the caller's to drop. A session refused here is not known by its
-    /// key, so its client's next datagram opens a session on this side
-    /// while the old generation's still runs.
+    /// the caller's to drop. A session refused here is kept by the old
+    /// generation, which declares it by its key before `COMMIT`.
     pub fn refuse_item(&mut self) {
         self.refused.push(self.items);
         self.items = self.items.saturating_add(1);
@@ -245,13 +237,18 @@ impl Adoption {
 
     /// `COMMIT` received (or a bare EOF after `READY`): every adopted
     /// connection writes what it holds, then forwards; every adopted
-    /// session sends its datagrams in hand, then forwards. Returns the
-    /// sessions refused after their frame was read, which the old
-    /// generation keeps: from now on their clients' datagrams go to its
-    /// queue, never to a backend from here (Story 12.16 AC #10). Call it
-    /// before releasing this side's [`super::SlotReadHold`].
-    pub fn commit(mut self) -> KeptSessions {
-        let kept = KeptSessions::new(self.kept.clone(), std::mem::take(&mut self.kept_keys));
+    /// session sends its datagrams in hand, then forwards. `kept` is
+    /// what the old generation declared it keeps
+    /// ([`super::Frame::SessionKept`]; none on a bare EOF, its worker
+    /// gone with them): from now on their clients' datagrams go to the
+    /// returned queue, never to a backend from here (Story 12.16 AC #10).
+    /// Call it before releasing this side's [`super::SlotReadHold`].
+    pub fn commit(self, kept: Vec<UdpSessionKey>) -> KeptSessions {
+        let kept = KeptSessions::new(
+            self.kept.clone(),
+            kept,
+            Some(Returns::new(self.returning.clone())),
+        );
         self.release.send_replace(Release::Commit);
         kept
     }
@@ -328,6 +325,119 @@ impl Adoption {
         })?;
         self.runtime.spawn(task);
         Ok(())
+    }
+}
+
+/// What serves, on the new generation, a client datagram the old one
+/// handed back once the kept session it was for had ended: the parts a
+/// receive loop hands the engine.
+#[derive(Clone)]
+pub(crate) struct Returning {
+    pub(crate) runtime: Handle,
+    pub(crate) engines: Engines,
+    pub(crate) table: SharedTable,
+    pub(crate) tracker: ConnectionTracker,
+    pub(crate) bound_ports: BoundPorts,
+    pub(crate) caps: CapsRegistry,
+    pub(crate) slots: SlotRegistry,
+}
+
+impl Returning {
+    /// Hand `returned` to the UDP engine as if read from the slot socket
+    /// its key reaches, on the runtime's thread. Dropped at debug when
+    /// this worker no longer holds that socket or serves the stream, as
+    /// a receive loop drops a datagram of a stream that left.
+    fn serve(&self, returned: &ForwardedDatagram) {
+        let key = &returned.key;
+        let Some((socket, draining)) = self.slots.reaching(&key.stream_id, key.bind_gen, key.local)
+        else {
+            debug!(stream_id = %key.stream_id, client = %key.client,
+                   "a datagram handed back reaches no slot socket here: dropped");
+            return;
+        };
+        let (Some(handler), Ok(slot)) = (self.engines.udp.as_ref(), socket.local_addr()) else {
+            return;
+        };
+        let table = self.table.current();
+        let Some(snapshot) = table.stream(&key.stream_id) else {
+            debug!(stream_id = %key.stream_id, client = %key.client,
+                   "a datagram handed back for a stream not in the table: dropped");
+            return;
+        };
+        // The key is canonical; a dual-stack slot socket reports an IPv4
+        // peer IPv4-mapped, and answers it that way.
+        let as_read = |addr: SocketAddr| match (slot, addr) {
+            (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
+                SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+            }
+            _ => addr,
+        };
+        handler.handle(Datagram {
+            payload: &returned.payload,
+            source: as_read(key.client),
+            local: as_read(key.local),
+            wildcard: slot.ip().is_unspecified(),
+            socket: &socket,
+            bind_gen: key.bind_gen,
+            snapshot: &snapshot,
+            table: &table,
+            tracker: &self.tracker,
+            bound_ports: &self.bound_ports,
+            caps: &self.caps,
+            draining,
+        });
+    }
+}
+
+/// The datagrams the old generation handed back, served in the order
+/// they came by one task on the stream runtime, started at the first.
+/// At most [`FORWARD_QUEUE_DATAGRAMS`] wait; past it one is dropped and
+/// counted `forward_queue_full`.
+pub(crate) struct Returns {
+    returning: Returning,
+    queue: Option<mpsc::Sender<ForwardedDatagram>>,
+}
+
+impl std::fmt::Debug for Returns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Returns")
+            .field("started", &self.queue.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Returns {
+    pub(crate) fn new(returning: Returning) -> Returns {
+        Returns {
+            returning,
+            queue: None,
+        }
+    }
+
+    /// Serve `returned` after every datagram given before it.
+    pub(crate) fn give(&mut self, returned: ForwardedDatagram) {
+        let returning = &self.returning;
+        let queue = self.queue.get_or_insert_with(|| {
+            let (queue, mut given) = mpsc::channel::<ForwardedDatagram>(FORWARD_QUEUE_DATAGRAMS);
+            let serving = returning.clone();
+            returning.runtime.spawn(async move {
+                while let Some(returned) = given.recv().await {
+                    serving.serve(&returned);
+                }
+            });
+            queue
+        });
+        match queue.try_send(returned) {
+            Ok(()) => {}
+            Err(TrySendError::Full(returned)) => self
+                .returning
+                .engines
+                .counters
+                .stream(&returned.key.stream_id)
+                .dropped(DatagramDropReason::ForwardQueueFull),
+            // The runtime is gone, and the stream with it.
+            Err(TrySendError::Closed(_)) => {}
+        }
     }
 }
 

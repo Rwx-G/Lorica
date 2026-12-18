@@ -93,8 +93,9 @@
 //! the supervisor's `transfer` message carries the old side's channel
 //! end, and the runtime applies it by awaiting the
 //! [`TransferDriver`] the worker installed
-//! ([`StreamRuntimeHandle::drive_transfers_with`]), answering `ack` with
-//! the count handed over once it is done.
+//! ([`StreamRuntimeHandle::drive_transfers_with`]), answering
+//! `transferred` with what it handed over and how it ended once it is
+//! done.
 //!
 //! Nothing restarts a part of the runtime that dies (Story 12.2 D-b, as
 //! amended on 2026-11-21): when the control thread panics, or a TCP
@@ -122,9 +123,9 @@ use lorica_shmem::StreamCapsRegion;
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{
     DrainEnd, DrainReport, DrainedEntry, NackReason, QuiesceReason, ReportSent, StreamCtlError,
-    StreamCtlMsg, StreamSocket,
+    StreamCtlMsg, StreamSocket, TransferEnd,
 };
-use lorica_worker::stream_sockets::{receive_buffer_size, SLOT_RECEIVE_BUFFER};
+use lorica_worker::stream_sockets::{apply_slot_options, receive_buffer_size, SLOT_RECEIVE_BUFFER};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -138,8 +139,8 @@ use crate::local::BoundPorts;
 use crate::table::{SharedTable, StreamTable, StreamTableSource};
 use crate::tracker::ConnectionTracker;
 use crate::transfer::{
-    self, Adoption, ForwardedDatagram, Injection, KeptRegistry, ParkedBatch, Release, SlotHolds,
-    SlotReadHold, SlotRegistry,
+    self, Adoption, ForwardedDatagram, Injection, KeptRegistry, ParkedBatch, Release, Returning,
+    SlotDrops, SlotHolds, SlotReadHold, SlotRegistry,
 };
 use crate::transport::{ActiveTransport, ControlTransport, TransportError};
 
@@ -275,12 +276,23 @@ pub struct TransferRequest {
     pub channel: OwnedFd,
 }
 
+/// How the old side of one live transfer ended, as the `transferred`
+/// answer carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferDone {
+    /// How it ended.
+    pub end: TransferEnd,
+    /// Connections and sessions handed over.
+    pub transferred: u32,
+}
+
 /// What drives the old side of a live transfer: the embedding worker's
-/// protocol, which resolves with the count it handed over. The runtime
-/// applies the `transfer` message by awaiting it, so the `quiesce
-/// reason=upgrade` that follows finds only what stayed.
-pub type TransferDriver =
-    Arc<dyn Fn(TransferRequest) -> Pin<Box<dyn Future<Output = u32> + Send>> + Send + Sync>;
+/// protocol, which resolves with how it ended. The runtime applies the
+/// `transfer` message by awaiting it, so the `quiesce reason=upgrade`
+/// that follows finds only what stayed.
+pub type TransferDriver = Arc<
+    dyn Fn(TransferRequest) -> Pin<Box<dyn Future<Output = TransferDone> + Send>> + Send + Sync,
+>;
 
 enum Command {
     Terminate(Duration),
@@ -437,7 +449,11 @@ impl StreamRuntimeHandle {
     /// Before asking anything it stops this worker's reads of the slot
     /// sockets of those UDP streams: the batch holds them stopped until
     /// it is dropped or aborted (reads resume) or committed (they stay
-    /// stopped: the next generation reads them).
+    /// stopped: the next generation reads them). It also stops counting
+    /// `slot_overflow` on every slot socket for good, and the batch
+    /// carries each one's count for the next generation
+    /// ([`ParkedBatch::slot_drops`]) and the sessions that stay here
+    /// ([`ParkedBatch::kept_sessions`]).
     ///
     /// Each parked item has left the runtime and holds its permit until
     /// [`ParkedBatch::commit`]; dropping the batch resumes them all.
@@ -448,6 +464,8 @@ impl StreamRuntimeHandle {
             self.tracker.clone(),
             self.table.current(),
             self.transfers.holds.clone(),
+            self.transfers.slots.clone(),
+            self.engines.udp.clone(),
             node_transfers,
             wait,
         ));
@@ -469,17 +487,23 @@ impl StreamRuntimeHandle {
         }
     }
 
-    /// New generation, live transfer (Story 12.16 AC #9): stop this
-    /// worker's reads of the slot sockets of every UDP stream that
-    /// transfers on an upgrade ([`Stream::transfers_on_upgrade`] with
-    /// the node's transfer on), as each receive loop reads its stream's
-    /// current snapshot, streams attached later included. Call it before
-    /// the runtime gets its first `attach`, so no datagram of a session
-    /// about to cross is read here first; keep the hold until the
-    /// transfer ends (after [`Adoption::commit`], an abort, or the
-    /// timeout, or at once when no transfer comes), then release it.
+    /// Stop this worker's reads of the slot sockets of every UDP stream
+    /// that transfers on an upgrade ([`Stream::transfers_on_upgrade`]
+    /// with the node's transfer on), as each receive loop reads its
+    /// stream's current snapshot, streams attached later included, until
+    /// the hold is released. A worker started by a hot upgrade takes its
+    /// hold at spawn instead ([`StreamRuntime::spawn_held`]), so that no
+    /// `attach` can come first.
     pub fn hold_slot_reads(&self) -> SlotReadHold {
         self.transfers.holds.hold_transferring()
+    }
+
+    /// New generation, live transfer (Story 12.16 AC #9): count each
+    /// slot socket's overflow from the count the old generation handed
+    /// over ([`transfer::Frame::SlotDrops`]). A slot socket this worker
+    /// does not hold is skipped.
+    pub fn carry_slot_drops(&self, drops: &SlotDrops) {
+        self.transfers.slots.carry(drops);
     }
 
     /// New generation, live transfer (Story 12.16): an [`Adoption`] for
@@ -500,7 +524,15 @@ impl StreamRuntimeHandle {
             release: watch::channel(Release::Held).0,
             items: 0,
             refused: Vec::new(),
-            kept_keys: Vec::new(),
+            returning: Returning {
+                runtime: self.runtime.clone(),
+                engines: self.engines.clone(),
+                table: self.table.clone(),
+                tracker: self.tracker.clone(),
+                bound_ports: self.bound_ports.clone(),
+                caps: self.caps.clone(),
+                slots: self.transfers.slots.clone(),
+            },
         }
     }
 
@@ -589,6 +621,38 @@ impl StreamRuntime {
         engines: Engines,
         source: Arc<dyn StreamTableSource>,
     ) -> Result<StreamRuntimeHandle, StreamRuntimeError> {
+        StreamRuntime::start(transport, engines, source, &Transfers::default())
+    }
+
+    /// [`StreamRuntime::spawn`] for a worker a hot upgrade started with a
+    /// live-transfer channel (Story 12.16 AC #9): the reads of the slot
+    /// sockets of every UDP stream that transfers, and the count of
+    /// `slot_overflow` on every slot socket, are held before the runtime
+    /// reads its first control message, so no `attach` can let a receive
+    /// loop read first. Release the returned hold once the transfer is
+    /// over, whichever way it ended; the count then goes on from what the
+    /// old generation handed over ([`StreamRuntimeHandle::carry_slot_drops`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`StreamRuntime::spawn`]; the hold is released then.
+    pub fn spawn_held(
+        transport: ControlTransport,
+        engines: Engines,
+        source: Arc<dyn StreamTableSource>,
+    ) -> Result<(StreamRuntimeHandle, SlotReadHold), StreamRuntimeError> {
+        let transfers = Transfers::default();
+        let hold = transfers.holds.hold_incoming();
+        let handle = StreamRuntime::start(transport, engines, source, &transfers)?;
+        Ok((handle, hold))
+    }
+
+    fn start(
+        transport: ControlTransport,
+        engines: Engines,
+        source: Arc<dyn StreamTableSource>,
+        transfers: &Transfers,
+    ) -> Result<StreamRuntimeHandle, StreamRuntimeError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name(STREAM_THREAD_NAME)
@@ -610,7 +674,7 @@ impl StreamRuntime {
             BoundPorts::new(),
             CapsRegistry::new(),
         );
-        let transfers = Transfers::default();
+        let transfers = transfers.clone();
         let mut handle = StreamRuntimeHandle {
             tracker: tracker.clone(),
             counters,
@@ -818,13 +882,21 @@ impl StreamRuntime {
                 // Once quiesced, nothing is left to hand over; without a
                 // driver nothing can be. Dropping the request closes the
                 // channel end, which the new side reads as no transfer.
-                let handed = match self.transfer_driver.get() {
+                let done = match self.transfer_driver.get() {
                     Some(drive) if self.quiesced.borrow().is_none() => drive(request).await,
-                    _ => 0,
+                    _ => TransferDone {
+                        end: TransferEnd::NotRun,
+                        transferred: 0,
+                    },
                 };
-                Some(StreamCtlMsg::Ack { seq, count: handed })
+                Some(StreamCtlMsg::Transferred {
+                    seq,
+                    transferred: done.transferred,
+                    end: done.end,
+                })
             }
             StreamCtlMsg::Ack { seq, .. }
+            | StreamCtlMsg::Transferred { seq, .. }
             | StreamCtlMsg::Nack { seq, .. }
             | StreamCtlMsg::Drained { seq, .. }
             | StreamCtlMsg::DrainedEnd { seq, .. } => {
@@ -902,30 +974,55 @@ impl StreamRuntime {
             kept: self.transfers.kept.clone(),
         };
         let mut receive_buffer: Option<usize> = None;
-        for socket in &adopted {
-            if let AdoptedSocket::Udp(slot) = socket {
-                self.transfers.slots.insert(&stream_id, bind_gen, slot);
-                if let Ok(size) = receive_buffer_size(&**slot) {
-                    receive_buffer = Some(receive_buffer.map_or(size, |least| least.min(size)));
-                }
-            }
-        }
-        if let Some(size) = receive_buffer {
-            if size < 2 * SLOT_RECEIVE_BUFFER {
-                warn!(%stream_id, bind_gen, receive_buffer = size, asked = SLOT_RECEIVE_BUFFER,
-                      "UDP slot receive buffer below the size asked for (net.core.rmem_max): \
-                       datagrams that arrive while a live transfer holds the reads \
-                       overflow sooner");
-            } else {
-                debug!(%stream_id, bind_gen, receive_buffer = size, "UDP slot receive buffer");
-            }
-        }
         for socket in adopted {
+            let overflow = match &socket {
+                AdoptedSocket::Udp(slot) => {
+                    // Again on every attach: a slot a 1.11 generation bound
+                    // and handed over has neither option.
+                    if let Err(e) = apply_slot_options(&**slot) {
+                        warn!(%stream_id, bind_gen, error = %e,
+                              "UDP slot options not applied: overflow may go uncounted");
+                    }
+                    if let Ok(size) = receive_buffer_size(&**slot) {
+                        receive_buffer = Some(receive_buffer.map_or(size, |least| least.min(size)));
+                    }
+                    Some(self.transfers.slots.insert(
+                        &stream_id,
+                        bind_gen,
+                        slot,
+                        binding.mode.subscribe(),
+                    ))
+                }
+                AdoptedSocket::Tcp(_) => None,
+            };
             binding.loops.push(tokio::spawn(listener::run(
                 socket,
                 ctx.clone(),
                 binding.mode.subscribe(),
+                overflow,
             )));
+        }
+        if let Some(size) = receive_buffer {
+            self.engines
+                .counters
+                .stream(&stream_id)
+                .slot_receive_buffer(u64::try_from(size).unwrap_or(u64::MAX));
+            // Once per process: on a default `net.core.rmem_max` every UDP
+            // stream is clamped alike, and the gauge names each one.
+            static CLAMP_LOGGED: std::sync::Once = std::sync::Once::new();
+            if size < 2 * SLOT_RECEIVE_BUFFER {
+                CLAMP_LOGGED.call_once(|| {
+                    warn!(
+                        receive_buffer = size,
+                        asked = SLOT_RECEIVE_BUFFER,
+                        "UDP slot receive buffer below the size asked for (net.core.rmem_max): \
+                           datagrams that arrive while a live transfer holds the reads \
+                           overflow sooner; lorica_stream_udp_slot_rcvbuf_bytes has each \
+                           stream's size"
+                    );
+                });
+            }
+            debug!(%stream_id, bind_gen, receive_buffer = size, "UDP slot receive buffer");
         }
         debug!(%stream_id, bind_gen, sockets = n, "stream sockets attached");
         StreamCtlMsg::Ack {

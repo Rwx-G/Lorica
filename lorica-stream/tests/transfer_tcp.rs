@@ -407,7 +407,7 @@ impl Transfer {
         assert_eq!(items as usize, batch.len());
         batch.resume(&refused);
         assert_eq!(carried(&Frame::Commit), Frame::Commit);
-        adoption.commit();
+        adoption.commit(Vec::new());
         assert_eq!(carried(&Frame::Committed), Frame::Committed);
         batch.commit().await
     }

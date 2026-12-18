@@ -275,12 +275,22 @@ pub(crate) fn run_worker(
     );
     // Every metrics report carries these counters to the supervisor.
     lorica::stream_report::install_worker_counters(Arc::clone(&stream_engines.counters));
-    let stream_runtime = match lorica_stream::StreamRuntime::spawn(
-        lorica_stream::ControlTransport::Seqpacket(stream_ctl_fd),
-        stream_engines,
-        Arc::clone(&stream_source) as Arc<dyn lorica_stream::StreamTableSource>,
-    ) {
-        Ok(handle) => Arc::new(handle),
+    // A worker given a live-transfer channel (Story 12.16) starts with
+    // its slot reads and overflow count held, so no `attach` the
+    // supervisor already queued lets a receive loop read first; the
+    // incoming side releases the hold when its transfer ends, whichever
+    // way.
+    let transport = lorica_stream::ControlTransport::Seqpacket(stream_ctl_fd);
+    let table_source = Arc::clone(&stream_source) as Arc<dyn lorica_stream::StreamTableSource>;
+    let spawned = if inbound_transfer.is_some() {
+        lorica_stream::StreamRuntime::spawn_held(transport, stream_engines, table_source)
+            .map(|(handle, hold)| (handle, Some(hold)))
+    } else {
+        lorica_stream::StreamRuntime::spawn(transport, stream_engines, table_source)
+            .map(|handle| (handle, None))
+    };
+    let (stream_runtime, slot_reads) = match spawned {
+        Ok((handle, hold)) => (Arc::new(handle), hold),
         Err(e) => {
             error!(worker_id = id, error = %e, "worker failed to start the stream runtime");
             std::process::exit(1);
@@ -291,12 +301,7 @@ pub(crate) fn run_worker(
     // it was started by a hot upgrade that brokered it a channel.
     lorica::stream_report::install_worker_tracker(stream_runtime.tracker().clone());
     lorica::stream_transfer::drive_outgoing_transfers(&stream_runtime);
-    if let Some(channel) = inbound_transfer {
-        // Taken before the supervisor's first `attach` reaches the
-        // runtime, so no datagram of a session about to cross is read
-        // here first; the incoming side releases it when its transfer
-        // ends, whichever way.
-        let slot_reads = stream_runtime.hold_slot_reads();
+    if let (Some(channel), Some(slot_reads)) = (inbound_transfer, slot_reads) {
         if let Err(e) = lorica::stream_transfer::spawn_incoming_transfer(
             &stream_runtime,
             channel,

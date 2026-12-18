@@ -658,9 +658,10 @@ pub struct GlobalSettings {
     /// Off, every upgrade drains as 1.11 did. Replicated fleet policy.
     #[serde(default = "default_true")]
     pub stream_transfer_on_upgrade: bool,
-    /// How long (milliseconds) an outgoing worker waits for its
-    /// successor to answer a transfer before it takes everything back
-    /// and drains it. Default [`Self::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`],
+    /// The bound (milliseconds) on each step of an outgoing worker's
+    /// live transfer ([`Self::STREAM_TRANSFER_STEPS`]). A worker that
+    /// reaches it on any step takes everything back and drains it.
+    /// Default [`Self::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`],
     /// bounded [`Self::STREAM_TRANSFER_TIMEOUT_MS_MIN`] to
     /// [`Self::STREAM_TRANSFER_TIMEOUT_MS_MAX`]. Replicated fleet policy.
     #[serde(default = "default_stream_transfer_timeout_ms")]
@@ -716,6 +717,15 @@ impl GlobalSettings {
     /// accepts. The connections a worker parks forward nothing while it
     /// waits, so the bound is a pause every client of the stream sees.
     pub const STREAM_TRANSFER_TIMEOUT_MS_MAX: u32 = 10_000;
+
+    /// The steps of an outgoing worker's live transfer that
+    /// [`GlobalSettings::stream_transfer_timeout_ms`] bounds one by one:
+    /// the wait for its successor's hello, the park, the hand-over up to
+    /// the successor's ready, the commit (or the abort), and the wait for
+    /// the successor's commit. A transfer takes at most this many times
+    /// the setting, and what it parks forwards nothing for at most one
+    /// step less, the park being the second step.
+    pub const STREAM_TRANSFER_STEPS: u32 = 5;
 
     /// The shipped [`GlobalSettings::stream_access_log_retention`], in
     /// rows: the HTTP access log's default.

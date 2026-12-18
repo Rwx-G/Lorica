@@ -35,7 +35,9 @@
 //! prune then a re-creation), or the worker dies, its last value is folded
 //! into `retired` first. **Gauges** are a sum over the live sources, so a
 //! dead worker's connections leave at once, except where the supervisor
-//! knows the node's exact value ([`NodeStreamGauges`]).
+//! knows the node's exact value ([`NodeStreamGauges`]), and except a size
+//! every source holds its own copy of, which is the least over them
+//! ([`StreamFamily::aggregate`]).
 //!
 //! **Series of a deleted stream, link or backend are removed** on the
 //! table change that removes it ([`StreamMetricsCollector::retain`]),
@@ -109,6 +111,8 @@ pub enum StreamFamily {
     CeilingReached,
     /// Clients the stream's GeoIP list could not place.
     GeoipUnknown,
+    /// The receive buffer in force on a UDP stream's slot sockets.
+    UdpSlotRcvbuf,
     /// Connections of a transparent stream that left from the node's own
     /// address, their PROXY header having carried no client.
     TransparentFallback,
@@ -166,6 +170,7 @@ impl StreamFamily {
             Self::ProxyHeader => "stream_proxy_header_total",
             Self::CeilingReached => "stream_ceiling_reached_total",
             Self::GeoipUnknown => "stream_geoip_unknown_total",
+            Self::UdpSlotRcvbuf => "stream_udp_slot_rcvbuf_bytes",
             Self::TransparentFallback => "stream_transparent_fallback_total",
             Self::ClientHello => "stream_clienthello_total",
             Self::TlsHandshakes => "stream_tls_handshakes_total",
@@ -193,11 +198,24 @@ impl StreamFamily {
     /// How Prometheus types the family.
     pub fn family_type(self) -> FamilyType {
         match self {
-            Self::Info | Self::ListenerUp | Self::Active | Self::Pending | Self::BackendActive => {
-                FamilyType::Gauge
-            }
+            Self::Info
+            | Self::ListenerUp
+            | Self::Active
+            | Self::Pending
+            | Self::BackendActive
+            | Self::UdpSlotRcvbuf => FamilyType::Gauge,
             Self::BackendConnectSeconds => FamilyType::Histogram,
             _ => FamilyType::Counter,
+        }
+    }
+
+    /// How a gauge's live sources make the node's value: the sum, but for
+    /// a size each worker reads on its own copy of the same sockets, where
+    /// the least is the one in force for the clients it serves.
+    pub fn aggregate(self) -> GaugeAggregate {
+        match self {
+            Self::UdpSlotRcvbuf => GaugeAggregate::Least,
+            _ => GaugeAggregate::Sum,
         }
     }
 
@@ -231,6 +249,7 @@ impl StreamFamily {
             | Self::BreakerDenied
             | Self::CeilingReached
             | Self::GeoipUnknown
+            | Self::UdpSlotRcvbuf
             | Self::TransparentFallback
             | Self::NoSniMatched
             | Self::SilentClientMatched
@@ -262,6 +281,10 @@ impl StreamFamily {
                 "Times a UDP stream reached its session ceiling, per process edge"
             }
             Self::GeoipUnknown => "Clients a stream's GeoIP list could not place, let through",
+            Self::UdpSlotRcvbuf => {
+                "Receive buffer in force on a UDP stream's slot sockets, the least over the \
+                 workers, in bytes as the kernel reports it (twice the size granted)"
+            }
             Self::TransparentFallback => {
                 "Transparent stream connections that left from the node's address, no client carried"
             }
@@ -293,6 +316,15 @@ impl StreamFamily {
             }
         }
     }
+}
+
+/// How the live sources of a gauge series make its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaugeAggregate {
+    /// Their sum.
+    Sum,
+    /// The least of them.
+    Least,
 }
 
 /// The direction label of the byte and datagram families, per stream and
@@ -571,9 +603,13 @@ impl Flat {
             sni_mismatch,
             pending,
             geoip_unknown,
+            slot_receive_buffer,
         } = stream;
         self.gauge(F::Active, &[id], *active);
         self.gauge(F::Pending, &[id], *pending);
+        if *slot_receive_buffer > 0 {
+            self.gauge(F::UdpSlotRcvbuf, &[id], *slot_receive_buffer);
+        }
         self.counter(F::Accepted, &[id], *accepted);
         for (kind, n) in ended {
             self.counter(F::Ended, &[id, kind.as_str()], *n);
@@ -772,15 +808,22 @@ impl State {
         counters
     }
 
-    /// Every gauge series as a scrape renders it: the sum over the live
-    /// sources, where the node's exact value of a stream the table holds
-    /// replaces it.
+    /// Every gauge series as a scrape renders it: its family's aggregate
+    /// over the live sources, where the node's exact value of a stream
+    /// the table holds replaces it.
     fn gauge_values(&self) -> BTreeMap<Series, u64> {
         let mut gauges: BTreeMap<Series, u64> = BTreeMap::new();
         for flat in self.sources.values() {
             for (series, value) in &flat.gauges {
-                let total = gauges.entry(series.clone()).or_default();
-                *total = total.saturating_add(*value);
+                gauges
+                    .entry(series.clone())
+                    .and_modify(|node| {
+                        *node = match series.family.aggregate() {
+                            GaugeAggregate::Sum => node.saturating_add(*value),
+                            GaugeAggregate::Least => (*node).min(*value),
+                        }
+                    })
+                    .or_insert(*value);
             }
         }
         for (stream_id, node) in &self.node {
@@ -1274,6 +1317,7 @@ mod tests {
         }
         stats.datagram_upload(40);
         stats.datagram_download(400);
+        stats.slot_receive_buffer(4096);
         let link = counters.link(STREAM, BACKEND);
         for kind in ConnectFailureKind::ALL {
             link.connect_failed(kind);
@@ -1588,6 +1632,32 @@ mod tests {
             Some(2.0),
             "a TCP stream's active is the workers' sum"
         );
+    }
+
+    /// Each worker reads its own copy of the slot sockets: the node's
+    /// size is the least of theirs, not their sum, and a worker holding
+    /// none has no say.
+    #[test]
+    fn the_slot_receive_buffer_is_the_least_over_the_workers() {
+        let collector = StreamMetricsCollector::new();
+        let size = || {
+            sample(
+                &collector,
+                StreamFamily::UdpSlotRcvbuf,
+                &[("stream_id", STREAM)],
+            )
+        };
+        assert_eq!(StreamFamily::UdpSlotRcvbuf.family_type(), FamilyType::Gauge);
+        for (worker, bytes) in [(1, 425_984), (2, 212_992), (3, 0)] {
+            let counters = StreamCounters::new();
+            counters.stream(STREAM).slot_receive_buffer(bytes);
+            collector.apply_worker(worker, &counters.snapshot());
+        }
+        assert_eq!(size(), Some(212_992.0));
+        collector.forget_worker(2);
+        assert_eq!(size(), Some(425_984.0));
+        collector.forget_worker(1);
+        assert_eq!(size(), None, "no worker holds a slot");
     }
 
     #[test]

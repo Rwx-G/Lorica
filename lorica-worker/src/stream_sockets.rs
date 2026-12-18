@@ -30,7 +30,7 @@
 //!   for [`SLOT_RECEIVE_BUFFER`] and reports the kernel's overflow count
 //!   with every datagram (`SO_RXQ_OVFL`), so a datagram lost on a full
 //!   queue is counted, during a live transfer's held reads (Story 12.16)
-//!   as at any other time.
+//!   as at any other time ([`apply_slot_options`]).
 //! - **IPv6:** `IPV6_V6ONLY` is set explicitly on every IPv6 socket, never
 //!   left to `net.ipv6.bindv6only`: off for the unspecified address `[::]`,
 //!   which then takes IPv4 too, on for every other IPv6 literal.
@@ -230,15 +230,35 @@ fn apply_pktinfo_rule(socket: &Socket, addr: &SocketAddr) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
+/// Ask for [`SLOT_RECEIVE_BUFFER`] and turn `SO_RXQ_OVFL` on, on a UDP
+/// slot socket.
+///
+/// A worker applies them again to every slot it is attached, because a
+/// slot inherited across a hot upgrade keeps the options of the
+/// generation that bound it, and a 1.11 generation set neither. Doing so
+/// on a socket that generation still reads, or hands a rollback back to,
+/// is safe: its receive path reads no control message on a slot bound to
+/// a specific address, and on a wildcard slot its control buffer, sized
+/// for one packet-info message of either family, still has room for the
+/// overflow count beside the packet info, so nothing it reads is
+/// truncated. `a_1_11_receive_path_reads_a_slot_with_the_options_on`
+/// replays that buffer against a slot with both options on.
+///
+/// # Errors
+///
+/// The `setsockopt` failure.
+pub fn apply_slot_options(socket: &impl AsFd) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    SockRef::from(socket).set_recv_buffer_size(SLOT_RECEIVE_BUFFER)?;
+    setsockopt(socket, sockopt::RxqOvfl, &1).map_err(io::Error::from)
+}
+
 /// Bind a UDP `SO_REUSEPORT` group of `slots` sockets on `addr`, one per
 /// worker slot, all or none: a failure closes the slots already bound.
 /// On the unspecified address every slot also reports each datagram's
-/// destination address ([`apply_pktinfo_rule`]). Every slot asks for
-/// [`SLOT_RECEIVE_BUFFER`] and turns `SO_RXQ_OVFL` on, before `bind`:
-/// a slot is set up once, here, and no option is changed after it
-/// reaches a worker, which may hand it on across a hot upgrade.
+/// destination address ([`apply_pktinfo_rule`]). Every slot gets
+/// [`apply_slot_options`] before `bind`.
 pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, BindError> {
-    use nix::sys::socket::{setsockopt, sockopt};
     let fail = |e: io::Error| BindError::new(StreamProto::Udp, addr, e);
     let mut group = Vec::with_capacity(slots);
     for _ in 0..slots {
@@ -247,10 +267,7 @@ pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, Bi
         socket.set_reuse_port(true).map_err(fail)?;
         apply_v6_rule(&socket, &addr).map_err(fail)?;
         apply_pktinfo_rule(&socket, &addr).map_err(fail)?;
-        socket
-            .set_recv_buffer_size(SLOT_RECEIVE_BUFFER)
-            .map_err(fail)?;
-        setsockopt(&socket, sockopt::RxqOvfl, &1).map_err(|e| fail(io::Error::from(e)))?;
+        apply_slot_options(&socket).map_err(fail)?;
         socket.bind(&addr.into()).map_err(fail)?;
         group.push(OwnedFd::from(socket));
     }
@@ -692,6 +709,96 @@ mod tests {
                 2 * SLOT_RECEIVE_BUFFER.min(rmem_max)
             );
         }
+    }
+
+    /// A slot inherited from a 1.11 generation: bound with that version's
+    /// options (the packet-info rule only), then given the slot options
+    /// as a worker of this version does at attach.
+    fn inherited_slot(addr: SocketAddr) -> Socket {
+        let socket =
+            Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        apply_v6_rule(&socket, &addr).unwrap();
+        apply_pktinfo_rule(&socket, &addr).unwrap();
+        socket.bind(&addr.into()).unwrap();
+        apply_slot_options(&socket).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    }
+
+    /// Read every datagram queued on `socket`.
+    fn drain(socket: &Socket) {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
+        while socket.recv(&mut buf).is_ok() {}
+    }
+
+    /// The control buffer of the 1.11 receive path, as every 1.11 tag
+    /// sizes it (`lorica-stream/src/listener.rs`), against a wildcard slot
+    /// with the slot options on whose queue overflowed: the overflow
+    /// count arrives beside the packet info, and nothing is truncated.
+    #[test]
+    fn a_1_11_receive_path_reads_a_slot_with_the_options_on() {
+        use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrStorage};
+        use std::io::IoSliceMut;
+        use std::os::fd::AsRawFd;
+
+        let cases: [(SocketAddr, SocketAddr); 2] = [
+            ("0.0.0.0:0".parse().unwrap(), "127.0.0.1:0".parse().unwrap()),
+            ("[::]:0".parse().unwrap(), "127.0.0.1:0".parse().unwrap()),
+        ];
+        for (wildcard, client_addr) in cases {
+            let slot = inherited_slot(wildcard);
+            let port = slot.local_addr().unwrap().as_socket().unwrap().port();
+            // A queue small enough to overflow at once.
+            slot.set_recv_buffer_size(4096).unwrap();
+            let client = std::net::UdpSocket::bind(client_addr).unwrap();
+            let target = SocketAddr::new(client_addr.ip(), port);
+            for _ in 0..64 {
+                client.send_to(&[0x5A; 512], target).unwrap();
+            }
+            drain(&slot);
+            client.send_to(b"after", target).unwrap();
+
+            let mut payload = [0u8; 64];
+            let mut iov = [IoSliceMut::new(&mut payload)];
+            let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::in_pktinfo);
+            let msg = recvmsg::<SockaddrStorage>(
+                slot.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg),
+                MsgFlags::empty(),
+            )
+            .unwrap();
+            assert!(!msg.flags.contains(MsgFlags::MSG_CTRUNC), "{wildcard}");
+            let (mut overflow, mut packet_info) = (None, false);
+            for c in msg.cmsgs().unwrap() {
+                match c {
+                    ControlMessageOwned::RxqOvfl(count) => overflow = Some(count),
+                    ControlMessageOwned::Ipv4PacketInfo(_)
+                    | ControlMessageOwned::Ipv6PacketInfo(_) => packet_info = true,
+                    _ => {}
+                }
+            }
+            assert!(packet_info, "{wildcard}: the destination still read");
+            assert!(
+                overflow.is_some_and(|count| count > 0),
+                "{wildcard}: the overflow count carried"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_slot_gets_the_slot_options() {
+        use nix::sys::socket::{getsockopt, sockopt::RxqOvfl};
+        let slot = inherited_slot("127.0.0.1:0".parse().unwrap());
+        assert_eq!(getsockopt(&slot, RxqOvfl).unwrap(), 1);
+        let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(SLOT_RECEIVE_BUFFER);
+        assert_eq!(
+            receive_buffer_size(&slot).unwrap(),
+            2 * SLOT_RECEIVE_BUFFER.min(rmem_max)
+        );
     }
 
     #[test]

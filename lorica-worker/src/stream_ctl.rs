@@ -37,13 +37,14 @@
 //!   `SCM_RIGHTS` fd: the worker's end of the live-transfer channel to
 //!   the next generation's worker `k` ([`crate::transfer`], Story 12.16),
 //!   sent on a hot upgrade before the `quiesce reason=upgrade`. The
-//!   worker hands over what it can, bounded by `timeout_ms` on the new
-//!   side's `READY`, and answers `ack <seq> <transferred>` once the
-//!   transfer is over, so the quiesce that follows drains only what
-//!   stayed.
+//!   worker hands over what it can, bounded by `timeout_ms` on each of
+//!   its steps, and answers `transferred <seq> <count> <end>` once the
+//!   transfer is over, `end` a [`TransferEnd`] token, so the quiesce that
+//!   follows drains only what stayed.
 //!
 //! Worker to supervisor: `ack <seq> <count>` or `nack <seq> <reason>`,
-//! where `reason` is a [`NackReason`] token, never free text. At the end
+//! where `reason` is a [`NackReason`] token, never free text; a
+//! `transfer` is answered by `transferred` instead. At the end
 //! of an upgrade drain (Story 12.11 D-g), the worker's drain report,
 //! under the seq of the `quiesce reason=upgrade` it answers:
 //!
@@ -244,6 +245,71 @@ impl DrainEnd {
     }
 }
 
+/// How a worker's side of a live transfer ended (Story 12.16), the `end`
+/// of a `transferred`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferEnd {
+    /// The next generation's worker took what crossed.
+    Committed,
+    /// Nothing to hand over: nothing parked and no UDP session kept.
+    NothingToHand,
+    /// The next generation's worker never said `HELLO`, or one this
+    /// worker does not speak.
+    NoPeer,
+    /// The transfer did not run: the worker was already quiesced, had no
+    /// protocol to drive it with, or its run failed.
+    NotRun,
+    /// An item or `END` could not be sent in time.
+    SendFailed,
+    /// No `READY` in time.
+    NoReady,
+    /// `READY` counted other items than were sent.
+    ReadyMismatch,
+    /// A kept session or `COMMIT` could not be sent, or no `COMMITTED`
+    /// was read.
+    NotCommitted,
+    /// More UDP sessions to declare kept than the protocol allows.
+    TooManyKept,
+    /// The next generation's worker broke the protocol.
+    Violation,
+}
+
+impl TransferEnd {
+    /// Every end, in wire order.
+    pub const ALL: [TransferEnd; 10] = [
+        TransferEnd::Committed,
+        TransferEnd::NothingToHand,
+        TransferEnd::NoPeer,
+        TransferEnd::NotRun,
+        TransferEnd::SendFailed,
+        TransferEnd::NoReady,
+        TransferEnd::ReadyMismatch,
+        TransferEnd::NotCommitted,
+        TransferEnd::TooManyKept,
+        TransferEnd::Violation,
+    ];
+
+    /// The wire token.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransferEnd::Committed => "committed",
+            TransferEnd::NothingToHand => "nothing_to_hand",
+            TransferEnd::NoPeer => "no_peer",
+            TransferEnd::NotRun => "not_run",
+            TransferEnd::SendFailed => "send_failed",
+            TransferEnd::NoReady => "no_ready",
+            TransferEnd::ReadyMismatch => "ready_mismatch",
+            TransferEnd::NotCommitted => "not_committed",
+            TransferEnd::TooManyKept => "too_many_kept",
+            TransferEnd::Violation => "violation",
+        }
+    }
+
+    fn from_wire(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+}
+
 /// One stream's line of a worker's drain report (Story 12.11 D-g).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DrainedEntry {
@@ -399,9 +465,9 @@ pub enum StreamCtlMsg {
     },
     /// Hot upgrade, live transfer (Story 12.16): hand what can cross to
     /// the next generation's worker `slot` over `channel`, the worker's
-    /// end of their transfer channel, waiting at most `timeout_ms` for
-    /// its `READY`. Answered once the transfer is over, with the count
-    /// of connections and sessions it handed over.
+    /// end of their transfer channel, waiting at most `timeout_ms` on
+    /// each step. Answered by [`StreamCtlMsg::Transferred`] once the
+    /// transfer is over.
     Transfer {
         seq: u64,
         slot: u32,
@@ -409,9 +475,16 @@ pub enum StreamCtlMsg {
         channel: OwnedFd,
     },
     /// The worker applied message `seq`; `count` is what it applied (the
-    /// number of sockets adopted for an `attach`, the connections and
-    /// sessions handed over for a `transfer`).
+    /// number of sockets adopted for an `attach`).
     Ack { seq: u64, count: u32 },
+    /// The worker's side of the live transfer `transfer` `seq` asked for
+    /// is over: `transferred` connections and sessions crossed, and it
+    /// ended as `end`.
+    Transferred {
+        seq: u64,
+        transferred: u32,
+        end: TransferEnd,
+    },
     /// The worker refused message `seq`.
     Nack { seq: u64, reason: NackReason },
     /// Part of the drain report answering upgrade quiesce `seq`: one or
@@ -442,6 +515,7 @@ impl StreamCtlMsg {
             | StreamCtlMsg::Caps { seq, .. }
             | StreamCtlMsg::Transfer { seq, .. }
             | StreamCtlMsg::Ack { seq, .. }
+            | StreamCtlMsg::Transferred { seq, .. }
             | StreamCtlMsg::Nack { seq, .. }
             | StreamCtlMsg::Drained { seq, .. }
             | StreamCtlMsg::DrainedEnd { seq, .. } => *seq,
@@ -533,6 +607,14 @@ impl StreamCtlMsg {
                 vec![channel.as_raw_fd()],
             )),
             StreamCtlMsg::Ack { seq, count } => Ok((format!("ack {seq} {count}"), Vec::new())),
+            StreamCtlMsg::Transferred {
+                seq,
+                transferred,
+                end,
+            } => Ok((
+                format!("transferred {seq} {transferred} {}", end.as_str()),
+                Vec::new(),
+            )),
             StreamCtlMsg::Nack { seq, reason } => {
                 Ok((format!("nack {seq} {}", reason.as_str()), Vec::new()))
             }
@@ -690,6 +772,13 @@ impl StreamCtlMsg {
                 seq: parse_u64(seq)?,
                 count: u32::try_from(parse_u64(count)?)
                     .map_err(|_| StreamCtlError::Malformed("ack count out of range"))?,
+            }),
+            ("transferred", [seq, transferred, end]) => Ok(StreamCtlMsg::Transferred {
+                seq: parse_u64(seq)?,
+                transferred: u32::try_from(parse_u64(transferred)?)
+                    .map_err(|_| StreamCtlError::Malformed("transferred count out of range"))?,
+                end: TransferEnd::from_wire(end)
+                    .ok_or(StreamCtlError::Malformed("unknown transfer end"))?,
             }),
             ("nack", [seq, reason]) => Ok(StreamCtlMsg::Nack {
                 seq: parse_u64(seq)?,
@@ -1008,6 +1097,20 @@ mod tests {
             roundtrip(StreamCtlMsg::Ack { seq: 4, count: 32 }),
             StreamCtlMsg::Ack { seq: 4, count: 32 }
         ));
+        for end in TransferEnd::ALL {
+            match roundtrip(StreamCtlMsg::Transferred {
+                seq: 6,
+                transferred: 7,
+                end,
+            }) {
+                StreamCtlMsg::Transferred {
+                    seq: 6,
+                    transferred: 7,
+                    end: e,
+                } => assert_eq!(e, end),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
         for reason in [
             NackReason::Malformed,
             NackReason::UnknownBinding,

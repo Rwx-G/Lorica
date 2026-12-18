@@ -104,7 +104,7 @@ use crate::table::StreamTable;
 use crate::tracker::TrackedConnection;
 use crate::transfer::{
     instant_at, monotonic_ns, session_key, AdoptedUdp, AnyParked, Decision, ForwardedDatagram,
-    Frame, Injection, ParkArm, ParkedUdp, Release, TransferRefusal, UdpSessionState,
+    Frame, Injection, ParkArm, ParkedUdp, Release, TransferRefusal, UdpSessionKey, UdpSessionState,
 };
 use crate::{canonical, sleep_until_opt};
 
@@ -204,6 +204,20 @@ impl DatagramHandler for UdpEngine {
 
     fn inject(&self, datagram: &ForwardedDatagram) -> Injection {
         self.inner.inject(datagram)
+    }
+
+    fn sessions_on(&self, streams: &HashSet<String>) -> Vec<UdpSessionKey> {
+        self.inner
+            .sessions()
+            .values()
+            .filter(|session| streams.contains(&session.stream_id))
+            .map(|session| UdpSessionKey {
+                stream_id: session.stream_id.clone(),
+                bind_gen: session.key.bind_gen,
+                local: session.key.local,
+                client: session.key.client,
+            })
+            .collect()
     }
 }
 
@@ -455,6 +469,7 @@ impl Inner {
         );
 
         let session = Arc::new(Session::new(
+            snapshot.id.clone(),
             key,
             Bounds::of(udp),
             header,
@@ -667,12 +682,17 @@ impl Inner {
                 }
             };
             let (decided, decision) = oneshot::channel();
-            arm.hand_off(AnyParked::Udp(ParkedUdp::new(
-                s.stream_id.to_string(),
-                frame,
-                socket,
-                decided,
-            )));
+            let key = s.session.key;
+            arm.hand_off(AnyParked::Udp(
+                ParkedUdp::new(s.stream_id.to_string(), frame, socket, decided).of_session(
+                    UdpSessionKey {
+                        stream_id: s.stream_id.to_string(),
+                        bind_gen: key.bind_gen,
+                        local: key.local,
+                        client: key.client,
+                    },
+                ),
+            ));
             match decision.await {
                 Ok(Decision::Resume(socket)) => {
                     arm.resumed();
@@ -786,6 +806,7 @@ impl Inner {
             last_activity: instant_at(last_activity_ns),
         };
         let session = Arc::new(Session::adopted(
+            snapshot.id.clone(),
             key,
             Bounds::of(udp),
             proxy_header(&snapshot, key),

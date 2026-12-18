@@ -210,19 +210,138 @@ impl TransferSkip {
     }
 }
 
-/// Whether an outgoing generation handed connections over (Story 12.16
-/// AC #11).
+/// Why one worker pair's live transfer kept everything on the old side
+/// (Story 12.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairAbort {
+    /// The new worker never said `HELLO`, or one the old does not speak.
+    NoPeer,
+    /// An item or `END` could not be sent in time.
+    SendFailed,
+    /// No `READY` in time.
+    NoReady,
+    /// `READY` counted other items than were sent.
+    ReadyMismatch,
+    /// A kept session or `COMMIT` could not be sent, or no `COMMITTED`
+    /// was read.
+    NotCommitted,
+    /// More UDP sessions to declare kept than the protocol allows.
+    TooManyKept,
+    /// The new worker broke the protocol.
+    Violation,
+    /// The old worker did not run it: already quiesced, or its run
+    /// failed.
+    NotRun,
+    /// The old worker did not answer in time, or its slot had none.
+    NoAnswer,
+}
+
+impl PairAbort {
+    /// Every reason, for the published schema's test.
+    pub const ALL: [PairAbort; 9] = [
+        PairAbort::NoPeer,
+        PairAbort::SendFailed,
+        PairAbort::NoReady,
+        PairAbort::ReadyMismatch,
+        PairAbort::NotCommitted,
+        PairAbort::TooManyKept,
+        PairAbort::Violation,
+        PairAbort::NotRun,
+        PairAbort::NoAnswer,
+    ];
+
+    /// The serialized word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PairAbort::NoPeer => "no_peer",
+            PairAbort::SendFailed => "send_failed",
+            PairAbort::NoReady => "no_ready",
+            PairAbort::ReadyMismatch => "ready_mismatch",
+            PairAbort::NotCommitted => "not_committed",
+            PairAbort::TooManyKept => "too_many_kept",
+            PairAbort::Violation => "violation",
+            PairAbort::NotRun => "not_run",
+            PairAbort::NoAnswer => "no_answer",
+        }
+    }
+}
+
+/// How one worker pair's live transfer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairEnd {
+    /// The new worker took what crossed.
+    Committed,
+    /// The old worker had nothing to hand over.
+    Idle,
+    /// Everything stayed on the old side, to drain.
+    Aborted(PairAbort),
+}
+
+/// The worker pairs a live transfer aborted for one reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairAborts {
+    /// Why.
+    pub reason: PairAbort,
+    /// How many pairs.
+    pub pairs: u32,
+}
+
+/// Whether an outgoing generation handed connections over (Story 12.16
+/// AC #11), and how each of its worker pairs ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationTransfer {
     /// The transfer ran: the node switch was on and the new generation
-    /// took its channels. What each stream handed over is its
-    /// `transferred`; a stream's own setting or its TLS kept its
-    /// connections out.
+    /// took its channels. How far it went is the pair counts; what each
+    /// stream handed over is its `transferred`, a stream's own setting
+    /// or its TLS keeping its connections out.
     pub applied: bool,
     /// What decided against it, when it did not run.
     pub skipped: Option<TransferSkip>,
     /// `stream_transfer_timeout_ms` as read at the handoff.
     pub timeout_ms: u32,
+    /// Worker pairs the transfer ran on, one per worker slot: the sum of
+    /// the three counts after it. 0 when it did not run.
+    #[serde(default)]
+    pub worker_pairs: u32,
+    /// Pairs whose new worker took what crossed.
+    #[serde(default)]
+    pub pairs_committed: u32,
+    /// Pairs whose old worker had nothing to hand over.
+    #[serde(default)]
+    pub pairs_idle: u32,
+    /// Pairs that kept everything on the old side, to drain.
+    #[serde(default)]
+    pub pairs_aborted: u32,
+    /// The aborted pairs per reason, reasons in [`PairAbort`] order, only
+    /// those with a pair.
+    #[serde(default)]
+    pub pair_aborts: Vec<PairAborts>,
+}
+
+impl GenerationTransfer {
+    /// Count how each worker pair of the transfer ended.
+    pub fn record_pairs(&mut self, ends: impl IntoIterator<Item = PairEnd>) {
+        let mut aborts: BTreeMap<PairAbort, u32> = BTreeMap::new();
+        for end in ends {
+            self.worker_pairs = self.worker_pairs.saturating_add(1);
+            match end {
+                PairEnd::Committed => self.pairs_committed = self.pairs_committed.saturating_add(1),
+                PairEnd::Idle => self.pairs_idle = self.pairs_idle.saturating_add(1),
+                PairEnd::Aborted(reason) => {
+                    self.pairs_aborted = self.pairs_aborted.saturating_add(1);
+                    *aborts.entry(reason).or_default() += 1;
+                }
+            }
+        }
+        for existing in std::mem::take(&mut self.pair_aborts) {
+            *aborts.entry(existing.reason).or_default() += existing.pairs;
+        }
+        self.pair_aborts = aborts
+            .into_iter()
+            .map(|(reason, pairs)| PairAborts { reason, pairs })
+            .collect();
+    }
 }
 
 /// What an outgoing generation's drain did, as its supervisor writes it

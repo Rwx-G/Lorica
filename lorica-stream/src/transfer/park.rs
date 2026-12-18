@@ -30,6 +30,7 @@
 //! - `DRAIN` never parks again in this generation, and `ENDED` is a loop
 //!   that has stopped.
 
+use std::collections::HashSet;
 use std::net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -42,8 +43,9 @@ use tokio::time::Instant;
 
 use lorica_config::models::StreamProtocol;
 
-use super::frame::{Frame, MAX_TRANSFER_ITEMS};
-use super::slots::{SlotHolds, SlotReadHold};
+use super::frame::{Frame, SlotDrops, UdpSessionKey, MAX_TRANSFER_ITEMS};
+use super::slots::{SlotHolds, SlotReadHold, SlotRegistry};
+use crate::handler::DatagramHandler;
 use crate::table::StreamTable;
 use crate::tracker::ConnectionTracker;
 
@@ -226,6 +228,8 @@ impl Crossing for StdUdpSocket {
 #[derive(Debug)]
 pub(crate) struct Parked<S: Crossing> {
     stream_id: String,
+    /// A UDP session's key, which it is declared kept by when refused.
+    session: Option<UdpSessionKey>,
     frame: Vec<u8>,
     sockets: Option<S>,
     decision: Option<oneshot::Sender<Decision<S>>>,
@@ -274,6 +278,13 @@ impl AnyParked {
         }
     }
 
+    fn session(&self) -> Option<&UdpSessionKey> {
+        match self {
+            AnyParked::Tcp(_) => None,
+            AnyParked::Udp(p) => p.session.as_ref(),
+        }
+    }
+
     fn commit(&mut self, at: DateTime<Utc>) -> Option<oneshot::Receiver<()>> {
         match self {
             AnyParked::Tcp(p) => p.commit(at),
@@ -291,10 +302,17 @@ impl<S: Crossing> Parked<S> {
     ) -> Self {
         Parked {
             stream_id,
+            session: None,
             frame,
             sockets: Some(sockets),
             decision: Some(decision),
         }
+    }
+
+    /// This item is the UDP session `key`.
+    pub(crate) fn of_session(mut self, key: UdpSessionKey) -> Self {
+        self.session = Some(key);
+        self
     }
 
     fn resume(&mut self) {
@@ -350,11 +368,17 @@ pub struct ParkedItem<'a> {
 /// every UDP stream that transfers, stopped before any session was
 /// asked to park: dropping or aborting the batch resumes them, a commit
 /// keeps them stopped for the rest of this generation, the new one
-/// reading those sockets from then on.
+/// reading those sockets from then on. It carries what the new
+/// generation must learn beside the items: each slot socket's overflow
+/// count ([`ParkedBatch::slot_drops`]) and the UDP sessions this
+/// generation keeps ([`ParkedBatch::kept_sessions`]).
 #[derive(Debug, Default)]
 pub struct ParkedBatch {
     items: Vec<Option<AnyParked>>,
     slot_reads: Option<SlotReadHold>,
+    /// The sessions of the held streams that stay here.
+    kept: Vec<UdpSessionKey>,
+    drops: Vec<SlotDrops>,
 }
 
 impl ParkedBatch {
@@ -366,6 +390,26 @@ impl ParkedBatch {
     /// Whether nothing parked.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Each slot socket's overflow count where this worker stopped
+    /// counting it at the park, for every slot socket it holds whose
+    /// count it knows: send each as [`Frame::SlotDrops`] before the
+    /// items, so the new generation counts on from there (see
+    /// [`crate::transfer`]'s rule, in `slots`).
+    pub fn slot_drops(&self) -> &[SlotDrops] {
+        &self.drops
+    }
+
+    /// The UDP sessions of the streams whose reads this batch holds that
+    /// stay in this generation: those not parked (still selecting their
+    /// backend, declining, or past the deadline) and, once
+    /// [`ParkedBatch::resume`] has run, those `READY` refused. Send each
+    /// as [`Frame::SessionKept`] between `READY` and `COMMIT`: their
+    /// clients' datagrams reach this worker only through
+    /// [`crate::StreamRuntimeHandle::inject_datagram`] after a commit.
+    pub fn kept_sessions(&self) -> &[UdpSessionKey] {
+        &self.kept
     }
 
     /// The parked items not resumed yet, in index order.
@@ -404,8 +448,11 @@ impl ParkedBatch {
     /// worker no longer reads its slot socket.
     pub fn resume(&mut self, refused: &[u32]) {
         for &index in refused {
-            if let Some(slot) = self.items.get_mut(index as usize) {
-                drop(slot.take());
+            let Some(item) = self.items.get_mut(index as usize).and_then(Option::take) else {
+                continue;
+            };
+            if let Some(key) = item.session() {
+                self.kept.push(key.clone());
             }
         }
     }
@@ -445,29 +492,38 @@ impl ParkedBatch {
 }
 
 /// Stop this worker's reads of the slot sockets of every UDP stream that
-/// transfers, then ask every eligible item of `tracker` to park, and
-/// collect those that do by `wait` from now. Eligible: a TCP connection
-/// in a forwarding loop over two plain sockets, or an open UDP session,
-/// not draining, on a stream `table` holds and that transfers under
-/// `node_transfers` ([`lorica_config::models::Stream::transfers_on_upgrade`]).
-/// At most [`MAX_TRANSFER_ITEMS`] are asked.
+/// transfers, and its count of their overflow on every slot socket, then
+/// ask every eligible item of `tracker` to park, and collect those that
+/// do by `wait` from now. Eligible: a TCP connection in a forwarding loop
+/// over two plain sockets, or an open UDP session, not draining, on a
+/// stream `table` holds and that transfers under `node_transfers`
+/// ([`lorica_config::models::Stream::transfers_on_upgrade`]). At most
+/// [`MAX_TRANSFER_ITEMS`] are asked. The batch carries each slot
+/// socket's count from `slots`, and the sessions of those streams `udp`
+/// still holds that did not park.
 pub(crate) async fn park(
     tracker: ConnectionTracker,
     table: Arc<StreamTable>,
     holds: SlotHolds,
+    slots: SlotRegistry,
+    udp: Option<Arc<dyn DatagramHandler>>,
     node_transfers: bool,
     wait: Duration,
 ) -> ParkedBatch {
     let deadline = Instant::now() + wait;
+    let held: Vec<String> = table
+        .streams()
+        .filter(|s| s.protocol == StreamProtocol::Udp && s.transfers_on_upgrade(node_transfers))
+        .map(|s| s.id.clone())
+        .collect();
+    let held_streams: HashSet<String> = held.iter().cloned().collect();
     // Before any session is asked: no client datagram reaches a session
-    // after its state was taken.
-    let slot_reads = holds.hold(
-        table
-            .streams()
-            .filter(|s| s.protocol == StreamProtocol::Udp && s.transfers_on_upgrade(node_transfers))
-            .map(|s| s.id.clone())
-            .collect(),
-    );
+    // after its state was taken. Every loop is between two datagrams
+    // here, on the runtime's one thread, so the counts read next are
+    // where each slot socket's count stopped.
+    let slot_reads = holds.hold(held);
+    holds.hand_counting_over();
+    let drops = slots.drops();
     let requests = tracker.request_parks(
         |entry| {
             table
@@ -485,9 +541,24 @@ pub(crate) async fn park(
         };
         items.extend(parked.map(Some));
     }
+    // The reads are held, so no session of these streams opens from now
+    // on; one that parked crosses unless `READY` refuses it.
+    let crossing: HashSet<&UdpSessionKey> = items
+        .iter()
+        .flatten()
+        .filter_map(AnyParked::session)
+        .collect();
+    let kept = udp
+        .map(|udp| udp.sessions_on(&held_streams))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|key| !crossing.contains(key))
+        .collect();
     ParkedBatch {
         items,
         slot_reads: Some(slot_reads),
+        kept,
+        drops,
     }
 }
 
@@ -499,6 +570,15 @@ mod tests {
         let signal = Arc::new(ParkSignal::default());
         let arm = ParkArm::new(Arc::clone(&signal));
         (signal, arm)
+    }
+
+    fn session(port: u16) -> UdpSessionKey {
+        UdpSessionKey {
+            stream_id: "u".into(),
+            bind_gen: 1,
+            local: "192.0.2.1:53".parse().unwrap(),
+            client: std::net::SocketAddr::new("192.0.2.10".parse().unwrap(), port),
+        }
     }
 
     fn socket_pair() -> (StdTcpStream, StdTcpStream) {
@@ -598,16 +678,15 @@ mod tests {
         }
         let (decided, udp_decision) = oneshot::channel();
         let upstream = StdUdpSocket::bind("127.0.0.1:0").unwrap();
-        items.push(Some(AnyParked::Udp(ParkedUdp::new(
-            "u".into(),
-            vec![2],
-            upstream,
-            decided,
-        ))));
+        items.push(Some(AnyParked::Udp(
+            ParkedUdp::new("u".into(), vec![2], upstream, decided).of_session(session(1000)),
+        )));
         let holds = SlotHolds::default();
         let mut batch = ParkedBatch {
             items,
             slot_reads: Some(holds.hold(vec!["u".into()])),
+            kept: vec![session(2000)],
+            drops: Vec::new(),
         };
         assert_eq!(batch.end_frame(), Frame::End { tcp: 3, udp: 1 });
         let fds: Vec<usize> = batch.items().map(|item| item.fds.len()).collect();
@@ -625,6 +704,11 @@ mod tests {
         assert_eq!(
             batch.items().map(|item| item.index).collect::<Vec<_>>(),
             vec![0, 2, 3]
+        );
+        assert_eq!(
+            batch.kept_sessions(),
+            [session(2000)],
+            "a refused connection is no kept session"
         );
         let tasks: Vec<_> = decisions
             .into_iter()
@@ -653,12 +737,29 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_refused_session_is_declared_kept() {
+        let (decided, decision) = oneshot::channel();
+        let upstream = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut batch = ParkedBatch {
+            items: vec![Some(AnyParked::Udp(
+                ParkedUdp::new("u".into(), vec![2], upstream, decided).of_session(session(1000)),
+            ))],
+            ..ParkedBatch::default()
+        };
+        assert!(batch.kept_sessions().is_empty());
+        batch.resume(&[0]);
+        assert_eq!(batch.kept_sessions(), [session(1000)]);
+        assert!(matches!(decision.await, Ok(Decision::Resume(_))));
+    }
+
     #[test]
     fn an_aborted_batch_resumes_its_slot_reads() {
         let holds = SlotHolds::default();
         let batch = ParkedBatch {
             items: Vec::new(),
             slot_reads: Some(holds.hold(vec!["u".into()])),
+            ..ParkedBatch::default()
         };
         assert!(holds.is_held("u", || false));
         batch.abort();

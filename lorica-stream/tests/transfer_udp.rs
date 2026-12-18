@@ -31,15 +31,17 @@ use std::time::Duration;
 
 use chrono::Utc;
 use lorica_config::models::{
-    DatagramDropReason, Stream, StreamBackend, StreamEndReason, StreamProtocol,
+    Backend, DatagramDropReason, Stream, StreamBackend, StreamEndReason, StreamProtocol,
 };
+use lorica_stream::seams::SeamFuture;
 use lorica_stream::transfer::{
-    decode, ForwardedDatagram, Frame, UdpSessionState, FORWARD_QUEUE_DATAGRAMS,
+    decode, ForwardedDatagram, Frame, UdpSessionKey, UdpSessionState, FORWARD_QUEUE_DATAGRAMS,
 };
 use lorica_stream::{
-    Adoption, ControlTransport, Engines, InProcessPeer, Injection, KeptSessions, NodeCapsRegions,
-    ParkedBatch, ResolverCache, StreamCounters, StreamRuntime, StreamRuntimeHandle, StreamTable,
-    StreamTableSource, TransferRefusal, UdpEngine, UdpEngineParts,
+    Admission, Adoption, BreakerGate, ControlTransport, Engines, InProcessPeer, Injection,
+    KeptSessions, NodeCapsRegions, ParkedBatch, ResolverCache, SlotReadHold, StreamCounters,
+    StreamRuntime, StreamRuntimeHandle, StreamTable, StreamTableSource, TransferRefusal, UdpEngine,
+    UdpEngineParts,
 };
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{StreamCtlMsg, StreamSocket};
@@ -166,6 +168,54 @@ async fn reply(client: &UdpSocket) -> Vec<u8> {
     buf
 }
 
+/// Whether nothing waits in `slot`'s receive queue. The descriptors of
+/// one slot socket share its non-blocking flag, which the runtimes set.
+fn queue_empty(slot: &Slot) -> bool {
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 1];
+    matches!(
+        socket2::SockRef::from(&slot.fd).peek(&mut buf),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// Admits every backend once its gate opens: a session opened while it
+/// is shut stays selecting its backend.
+struct GatedBreaker(tokio::sync::watch::Sender<bool>);
+
+impl GatedBreaker {
+    fn shut() -> Arc<GatedBreaker> {
+        Arc::new(GatedBreaker(tokio::sync::watch::channel(false).0))
+    }
+
+    fn open(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl BreakerGate for GatedBreaker {
+    fn admit<'a>(
+        &'a self,
+        _stream_id: &'a str,
+        _backend: &'a Backend,
+    ) -> SeamFuture<'a, Admission> {
+        let mut open = self.0.subscribe();
+        Box::pin(async move {
+            let _ = open.wait_for(|open| *open).await;
+            Admission::Allow
+        })
+    }
+
+    fn record<'a>(
+        &'a self,
+        _stream_id: &'a str,
+        _backend: &'a Backend,
+        _success: bool,
+        _was_probe: bool,
+    ) -> SeamFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
 /// Nothing reaches `client` for [`QUIET`].
 async fn assert_silent(client: &UdpSocket) {
     let mut buf = [0u8; 2048];
@@ -224,35 +274,107 @@ struct Generation {
     seq: u64,
 }
 
+/// What one generation's runtime is built from.
+struct Parts {
+    source: Arc<Source>,
+    engines: Engines,
+    selector: Arc<Selector>,
+    observed: Observed,
+}
+
+/// A UDP engine serving `streams`, linked to `backend_id` at `backend`,
+/// admitted by `breaker`.
+fn parts(
+    streams: Vec<Stream>,
+    backend_id: &str,
+    backend: SocketAddr,
+    breaker: Arc<dyn BreakerGate>,
+) -> Parts {
+    let source = Arc::new(Source::default());
+    *source.0.lock().unwrap() = table(streams, backend_id, backend);
+    let counters = Arc::new(StreamCounters::new());
+    let (observer, observed) = common::observer();
+    let selector = Arc::new(Selector::first());
+    let engine = UdpEngine::new(UdpEngineParts {
+        selector: Arc::clone(&selector) as _,
+        breaker,
+        resolver: ResolverCache::new(Arc::new(Dns::default()), Arc::clone(&counters)),
+        counters: Arc::clone(&counters),
+        observer,
+        reserved_ports: None,
+        source_gate: Arc::new(Gate::default()),
+    });
+    Parts {
+        source,
+        engines: Engines {
+            udp: Some(Arc::new(engine)),
+            counters,
+            ..Engines::default()
+        },
+        selector,
+        observed,
+    }
+}
+
 impl Generation {
     /// A runtime serving `streams`, linked to `backend_id` at `backend`,
     /// with a caps region for each stream.
     async fn start(streams: Vec<Stream>, backend_id: &str, backend: SocketAddr) -> Generation {
-        let source = Arc::new(Source::default());
-        *source.0.lock().unwrap() = table(streams.clone(), backend_id, backend);
-        let counters = Arc::new(StreamCounters::new());
-        let (observer, observed) = common::observer();
-        let selector = Arc::new(Selector::first());
-        let engine = UdpEngine::new(UdpEngineParts {
-            selector: Arc::clone(&selector) as _,
-            breaker: Arc::new(Breaker::default()),
-            resolver: ResolverCache::new(Arc::new(Dns::default()), Arc::clone(&counters)),
-            counters: Arc::clone(&counters),
-            observer,
-            reserved_ports: None,
-            source_gate: Arc::new(Gate::default()),
-        });
+        let breaker = Arc::new(Breaker::default());
+        Generation::spawn(streams, backend_id, backend, breaker, false)
+            .await
+            .0
+    }
+
+    /// [`Generation::start`], its backends admitted by `breaker`.
+    async fn start_with(
+        streams: Vec<Stream>,
+        backend_id: &str,
+        backend: SocketAddr,
+        breaker: Arc<dyn BreakerGate>,
+    ) -> Generation {
+        Generation::spawn(streams, backend_id, backend, breaker, false)
+            .await
+            .0
+    }
+
+    /// [`Generation::start`] as a worker a hot upgrade started with a
+    /// transfer channel: its slot reads and overflow count held.
+    async fn start_held(
+        streams: Vec<Stream>,
+        backend_id: &str,
+        backend: SocketAddr,
+    ) -> (Generation, SlotReadHold) {
+        let breaker = Arc::new(Breaker::default());
+        let (generation, hold) =
+            Generation::spawn(streams, backend_id, backend, breaker, true).await;
+        (generation, hold.expect("a held start"))
+    }
+
+    async fn spawn(
+        streams: Vec<Stream>,
+        backend_id: &str,
+        backend: SocketAddr,
+        breaker: Arc<dyn BreakerGate>,
+        held: bool,
+    ) -> (Generation, Option<SlotReadHold>) {
+        let Parts {
+            source,
+            engines,
+            selector,
+            observed,
+        } = parts(streams.clone(), backend_id, backend, breaker);
         let (peer, transport) = ControlTransport::in_process_pair(8);
-        let handle = StreamRuntime::spawn(
-            transport,
-            Engines {
-                udp: Some(Arc::new(engine)),
-                counters,
-                ..Engines::default()
-            },
-            source as Arc<dyn StreamTableSource>,
-        )
-        .unwrap();
+        let source = source as Arc<dyn StreamTableSource>;
+        let (handle, hold) = if held {
+            let (handle, hold) = StreamRuntime::spawn_held(transport, engines, source).unwrap();
+            (handle, Some(hold))
+        } else {
+            (
+                StreamRuntime::spawn(transport, engines, source).unwrap(),
+                None,
+            )
+        };
         let mut generation = Generation {
             handle,
             peer,
@@ -264,7 +386,7 @@ impl Generation {
         for stream in &streams {
             generation.caps(stream).await;
         }
-        generation
+        (generation, hold)
     }
 
     async fn send(&mut self, msg: StreamCtlMsg) -> StreamCtlMsg {
@@ -362,6 +484,12 @@ impl Transfer {
         mut edit: impl FnMut(&mut UdpSessionState),
     ) -> Transfer {
         let batch = old.handle.park_for_transfer(true, PARK_WAIT).await;
+        for drops in batch.slot_drops() {
+            let Frame::SlotDrops(drops) = carried(&Frame::SlotDrops(drops.clone())) else {
+                panic!("a SLOT_DROPS frame");
+            };
+            new.handle.carry_slot_drops(&drops);
+        }
         let mut adoption = new.handle.adoption();
         let mut states = Vec::new();
         let mut adopted = Vec::new();
@@ -399,9 +527,9 @@ impl Transfer {
         Transfer::start_with(old, new, |_| {}).await
     }
 
-    /// `READY`, the refused items resumed, `COMMIT`, `COMMITTED`, then the
-    /// old side's release. Returns how many transferred and the sessions
-    /// the old generation kept.
+    /// `READY`, the refused items resumed, the kept sessions declared,
+    /// `COMMIT`, `COMMITTED`, then the old side's release. Returns how
+    /// many transferred and the sessions the old generation kept.
     async fn commit(self) -> (usize, KeptSessions) {
         let Transfer {
             mut batch,
@@ -413,7 +541,15 @@ impl Transfer {
         };
         assert_eq!(items as usize, batch.len());
         batch.resume(&refused);
-        let kept = adoption.commit();
+        let declared: Vec<UdpSessionKey> = batch
+            .kept_sessions()
+            .iter()
+            .map(|key| match carried(&Frame::SessionKept(key.clone())) {
+                Frame::SessionKept(key) => key,
+                other => panic!("a SESSION_KEPT frame, got {other:?}"),
+            })
+            .collect();
+        let kept = adoption.commit(declared);
         assert_eq!(carried(&Frame::Committed), Frame::Committed);
         (batch.commit().await, kept)
     }
@@ -557,8 +693,8 @@ async fn datagrams_in_hand_are_forwarded_first() {
 /// A session `READY` refuses stays with the old generation: the new one
 /// queues its client's datagrams, the old one takes them as if read from
 /// the slot, and no second backend session opens. Once the old session
-/// ended, the old side says so and the client's next datagram opens a
-/// session on the new side.
+/// ended, the old side hands the datagram it could not take back, and
+/// the new side opens the client's session with it: nothing is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_session_is_served_through_the_forwarding_path() {
     let backend = Echo::spawn().await;
@@ -598,22 +734,29 @@ async fn a_refused_session_is_served_through_the_forwarding_path() {
     client.send_to(b"q3", slot.addr).await.unwrap();
     let late = forwarded(&mut kept).await;
     assert_eq!(old.handle.inject_datagram(&late), Injection::SessionGone);
-    assert_eq!(
-        carried(&Frame::SessionEnded(key.clone())),
-        Frame::SessionEnded(key.clone())
-    );
-    assert!(kept.ended(&key));
-    assert!(kept.is_empty());
     assert!(
         other.received().is_empty(),
         "no second backend session meanwhile"
     );
     assert_eq!(new.accepted("u"), 0);
+    let Frame::SessionEnded(returned) = carried(&Frame::SessionEnded(late.clone())) else {
+        panic!("a SESSION_ENDED frame");
+    };
+    assert_eq!(returned, late);
+    assert!(kept.ended(returned));
+    assert!(kept.is_empty());
+    assert_eq!(
+        reply(&client).await,
+        b"q3",
+        "the datagram handed back is served"
+    );
+    assert_eq!(other.received(), vec![b"q3".to_vec()]);
+    assert_eq!(new.accepted("u"), 1);
 
     client.send_to(b"q4", slot.addr).await.unwrap();
     assert_eq!(reply(&client).await, b"q4");
-    assert_eq!(other.received(), vec![b"q4".to_vec()]);
-    assert_eq!(new.accepted("u"), 1);
+    assert_eq!(other.received(), vec![b"q3".to_vec(), b"q4".to_vec()]);
+    assert_eq!(new.accepted("u"), 1, "one session on the new side");
     assert_eq!(
         backend.received(),
         vec![b"q1".to_vec(), b"q2".to_vec()],
@@ -741,4 +884,157 @@ async fn a_slot_flooded_while_held_counts_its_overflow() {
     let overflow = generation.dropped("u", DatagramDropReason::SlotOverflow);
     assert!(overflow <= flood as u64, "{overflow} of {flood}");
     generation.handle.stop();
+}
+
+/// A session still selecting its backend at the park does not cross: the
+/// old generation declares it kept, so after the commit the new one sends
+/// its client's datagrams there, and one backend session only ever opens
+/// for that client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_opening_at_the_park_is_kept_and_opens_one_backend_session() {
+    let backend = Echo::spawn().await;
+    let gate = GatedBreaker::shut();
+    let streams = vec![stream("u", None)];
+    let mut old =
+        Generation::start_with(streams.clone(), "b", backend.addr, Arc::clone(&gate) as _).await;
+    let mut new = Generation::start(streams, "b", backend.addr).await;
+    let slot = Slot::bind();
+    old.attach("u", slot.addr, slot.duplicate()).await;
+    let hold = new.handle.hold_slot_reads();
+    new.attach("u", slot.addr, slot.duplicate()).await;
+
+    let client = reserved_socket().await;
+    client.send_to(b"q1", slot.addr).await.unwrap();
+    until("the old session opening", || old.accepted("u") == 1).await;
+
+    let transfer = Transfer::start(&old, &new).await;
+    assert!(
+        transfer.states.is_empty(),
+        "an opening session does not park"
+    );
+    let declared = transfer.batch.kept_sessions().to_vec();
+    assert_eq!(declared.len(), 1);
+    assert_eq!(declared[0].client, client.local_addr().unwrap());
+    let (transferred, mut kept) = transfer.commit().await;
+    assert_eq!(transferred, 0);
+    assert_eq!(kept.keys().cloned().collect::<Vec<_>>(), declared);
+    hold.release();
+
+    client.send_to(b"q2", slot.addr).await.unwrap();
+    let datagram = forwarded(&mut kept).await;
+    assert_eq!(datagram.payload, b"q2");
+    assert_eq!(old.handle.inject_datagram(&datagram), Injection::Delivered);
+    gate.open();
+    assert_eq!(reply(&client).await, b"q1");
+    assert_eq!(reply(&client).await, b"q2");
+    assert_eq!(backend.received(), vec![b"q1".to_vec(), b"q2".to_vec()]);
+    assert_eq!(backend.peers().len(), 1, "one backend session");
+    assert_eq!(new.accepted("u"), 0, "no session opened on the new side");
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// A runtime started held reads no slot socket of a transferring stream,
+/// even for an `attach` queued before it started: the hold is in place
+/// before its first control message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_started_held_reads_nothing_before_its_release() {
+    let backend = Echo::spawn().await;
+    let streams = vec![stream("u", None)];
+    let Parts {
+        source, engines, ..
+    } = parts(
+        streams.clone(),
+        "b",
+        backend.addr,
+        Arc::new(Breaker::default()),
+    );
+    let (mut peer, transport) = ControlTransport::in_process_pair(8);
+    let mut node = NodeCapsRegions::new(1);
+    let max_sessions = u64::from(streams[0].udp.as_ref().unwrap().max_sessions);
+    node.ensure("u", max_sessions, 0).unwrap();
+    let caps = node.caps_message("u", 1, 0).unwrap().expect("a region");
+    let slot = Slot::bind();
+    peer.to_runtime.send(caps).await.unwrap();
+    peer.to_runtime
+        .send(StreamCtlMsg::Attach {
+            seq: 2,
+            stream_id: "u".into(),
+            bind_gen: 1,
+            sockets: vec![StreamSocket {
+                proto: StreamProto::Udp,
+                addr: slot.addr,
+                fd: slot.duplicate(),
+            }],
+        })
+        .await
+        .unwrap();
+    let client = reserved_socket().await;
+    client.send_to(b"q1", slot.addr).await.unwrap();
+
+    let (handle, hold) =
+        StreamRuntime::spawn_held(transport, engines, source as Arc<dyn StreamTableSource>)
+            .unwrap();
+    for _ in 0..2 {
+        let answer = tokio::time::timeout(EVENT_WAIT, peer.from_runtime.recv())
+            .await
+            .expect("the runtime answers");
+        assert!(matches!(answer, Some(StreamCtlMsg::Ack { count: 1, .. })));
+    }
+    assert_silent(&client).await;
+    assert!(!queue_empty(&slot), "the datagram still waits in the queue");
+    hold.release();
+    assert_eq!(reply(&client).await, b"q1");
+    handle.stop();
+}
+
+/// The overflow count crosses the handover with no gap: drops that no
+/// datagram the old generation read showed yet are counted by the new
+/// one, from the count the old one handed over at its park, and the old
+/// one counts nothing from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_overflow_count_is_handed_over_with_no_gap() {
+    let backend = Echo::spawn().await;
+    let streams = vec![stream("u", None)];
+    let mut old = Generation::start(streams.clone(), "b", backend.addr).await;
+    let (mut new, hold) = Generation::start_held(streams, "b", backend.addr).await;
+    let slot = Slot::bind();
+    let buffer = receive_buffer_size(&slot.fd).unwrap();
+    old.attach("u", slot.addr, slot.duplicate()).await;
+    new.attach("u", slot.addr, slot.duplicate()).await;
+
+    // The old generation stalls while a flood overflows the queue, then
+    // reads every datagram queued before the drops: none of them shows
+    // the drops, so the old generation counts none.
+    let client = reserved_socket().await;
+    let stall = old.handle.hold_slot_reads();
+    let payload = vec![0x5A; 1_200];
+    let flood = buffer / payload.len() + 100;
+    for _ in 0..flood {
+        client.send_to(&payload, slot.addr).await.unwrap();
+    }
+    stall.release();
+    until("the old generation read the queue", || queue_empty(&slot)).await;
+    assert_eq!(old.dropped("u", DatagramDropReason::SlotOverflow), 0);
+
+    let transfer = Transfer::start(&old, &new).await;
+    let (_, _kept) = transfer.commit().await;
+    hold.release();
+    // Queued after the drops, so it carries them; read by the new
+    // generation only.
+    let deadline = Instant::now() + EVENT_WAIT;
+    while new.dropped("u", DatagramDropReason::SlotOverflow) == 0 {
+        assert!(Instant::now() < deadline, "the overflow counted in time");
+        client.send_to(b"tick", slot.addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let counted = new.dropped("u", DatagramDropReason::SlotOverflow);
+    assert!(counted <= flood as u64, "{counted} of {flood}");
+    assert_eq!(
+        old.dropped("u", DatagramDropReason::SlotOverflow),
+        0,
+        "the old generation counts nothing after its park"
+    );
+    old.handle.stop();
+    new.handle.stop();
 }

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use lorica_stream::BindState;
-use lorica_worker::stream_ctl::{NackReason, StreamCtlMsg};
+use lorica_worker::stream_ctl::{NackReason, StreamCtlMsg, TransferEnd};
 use tracing::{debug, warn};
 
 use super::{LinkError, StreamPlane, WorkerLink};
@@ -56,6 +56,11 @@ impl Pending {
 pub(super) enum Answer {
     /// Acknowledged, with the count the worker applied.
     Ack(u32),
+    /// A `transfer` is over: what crossed, and how it ended.
+    Transferred {
+        count: u32,
+        end: TransferEnd,
+    },
     Nack(NackReason),
     Timeout,
     Lost,
@@ -153,10 +158,23 @@ impl<L: WorkerLink> WorkerSlot<L> {
                 Ok(Ok(StreamCtlMsg::Ack { seq: s, count })) if s == seq => {
                     return Answer::Ack(count)
                 }
+                Ok(Ok(StreamCtlMsg::Transferred {
+                    seq: s,
+                    transferred,
+                    end,
+                })) if s == seq => {
+                    return Answer::Transferred {
+                        count: transferred,
+                        end,
+                    }
+                }
                 Ok(Ok(StreamCtlMsg::Nack { seq: s, reason })) if s == seq => {
                     return Answer::Nack(reason)
                 }
-                Ok(Ok(StreamCtlMsg::Ack { seq: late, .. })) => stale.push(Stale::Answer {
+                Ok(Ok(
+                    StreamCtlMsg::Ack { seq: late, .. }
+                    | StreamCtlMsg::Transferred { seq: late, .. },
+                )) => stale.push(Stale::Answer {
                     seq: late,
                     acked: true,
                 }),
@@ -209,7 +227,9 @@ impl<L: WorkerLink> StreamPlane<L> {
             }
             for sent in run.sent {
                 match sent.answer {
-                    Answer::Ack(_) => self.credit(worker, &sent.pending),
+                    Answer::Ack(_) | Answer::Transferred { .. } => {
+                        self.credit(worker, &sent.pending)
+                    }
                     Answer::Nack(reason) => {
                         self.caps_not_adopted(worker, &sent.pending);
                         if let Pending::Caps { stream_id } = &sent.pending {

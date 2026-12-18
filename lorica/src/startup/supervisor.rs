@@ -1850,14 +1850,14 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             };
                             let (node_transfers, transfer_timeout_ms) =
                                 hot_upgrade::stored_transfer_settings(&*store.lock().await);
-                            let transfer = hot_upgrade::decide_transfer(
+                            let mut transfer = hot_upgrade::decide_transfer(
                                 node_transfers,
                                 channels.is_some(),
                                 transfer_timeout_ms,
                             );
                             match channels {
                                 Some(channels) if transfer.applied => {
-                                    let handed = stream_plane
+                                    let pairs = stream_plane
                                         .transfer_for_upgrade(
                                             channels
                                                 .into_iter()
@@ -1868,9 +1868,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                             )),
                                         )
                                         .await;
+                                    transfer.record_pairs(pairs);
                                     info!(
-                                        workers = handed.len(),
-                                        transferred = handed.values().map(|n| u64::from(*n)).sum::<u64>(),
+                                        worker_pairs = transfer.worker_pairs,
+                                        committed = transfer.pairs_committed,
+                                        aborted = transfer.pairs_aborted,
                                         "hot upgrade: live transfer done; draining what stayed"
                                     );
                                 }
@@ -2108,7 +2110,7 @@ async fn record_received_drain_report(
         closed,
         finished,
         transferred,
-        transfer_applied = report.transfer.is_some_and(|t| t.applied),
+        transfer_applied = report.transfer.as_ref().is_some_and(|t| t.applied),
         "hot upgrade: the previous generation drained"
     );
 }

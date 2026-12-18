@@ -1397,9 +1397,26 @@ fn render_upgrade_report(report: &lorica_api::upgrade::UpgradeReport) -> String 
         r.drain_secs,
         r.end.as_str()
     );
-    let transfer = match r.transfer {
+    let transfer = match &r.transfer {
         None => "not available in the previous binary".to_string(),
-        Some(t) if t.applied => format!("applied (timeout {} ms)", t.timeout_ms),
+        Some(t) if t.applied => {
+            let mut ran = format!(
+                "applied (timeout {} ms), {} of {} worker pairs committed",
+                t.timeout_ms, t.pairs_committed, t.worker_pairs
+            );
+            if t.pairs_idle > 0 {
+                let _ = write!(ran, ", {} with nothing to hand over", t.pairs_idle);
+            }
+            for aborts in &t.pair_aborts {
+                let _ = write!(
+                    ran,
+                    ", {} aborted ({})",
+                    aborts.pairs,
+                    aborts.reason.as_str()
+                );
+            }
+            ran
+        }
         Some(t) => format!(
             "not applied ({})",
             t.skipped.map_or("unknown", |s| s.as_str())
@@ -2135,6 +2152,29 @@ mod tests {
         let printed = render_upgrade_report(&report);
         assert!(printed.contains("from pid 100"), "{printed}");
         assert!(printed.contains("not applied (node_switch)"), "{printed}");
+
+        let mut ran = report.clone();
+        if let Some(last) = &mut ran.last {
+            let mut transfer = lorica_api::upgrade::GenerationTransfer {
+                applied: true,
+                timeout_ms: 1000,
+                ..Default::default()
+            };
+            transfer.record_pairs([
+                lorica_api::upgrade::PairEnd::Committed,
+                lorica_api::upgrade::PairEnd::Idle,
+                lorica_api::upgrade::PairEnd::Aborted(lorica_api::upgrade::PairAbort::NoReady),
+            ]);
+            last.report.transfer = Some(transfer);
+        }
+        let printed_ran = render_upgrade_report(&ran);
+        assert!(
+            printed_ran.contains(
+                "applied (timeout 1000 ms), 1 of 3 worker pairs committed, \
+                 1 with nothing to hand over, 1 aborted (no_ready)"
+            ),
+            "{printed_ran}"
+        );
         let rows: Vec<Vec<&str>> = printed
             .lines()
             .skip_while(|line| !line.trim_start().starts_with("STREAM ID"))

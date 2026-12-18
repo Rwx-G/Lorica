@@ -44,6 +44,12 @@
 //! pre-forwarding reads, and counts `geoip_unknown`: clients a stream's
 //! GeoIP list could not place, which pass.
 //!
+//! A UDP stream also reports, as a gauge, the receive buffer in force on
+//! its slot sockets in this process (`slot_receive_buffer`, Story 12.16):
+//! the kernel clamps the size asked for to `net.core.rmem_max` without an
+//! error, and the queue is what holds a client's datagrams while a live
+//! transfer holds the reads.
+//!
 //! A transparent stream (Story 12.13) counts `transparent_fallback`: its
 //! connections that left from the node's own address because their PROXY
 //! header carried no client. A failed transparent bind is a
@@ -407,6 +413,7 @@ pub struct StreamStats {
     sni_mismatch: AtomicU64,
     pending: Arc<AtomicU64>,
     geoip_unknown: AtomicU64,
+    slot_receive_buffer: AtomicU64,
 }
 
 impl StreamStats {
@@ -576,6 +583,13 @@ impl StreamStats {
         bump(&self.geoip_unknown);
     }
 
+    /// The receive buffer in force on the stream's UDP slot sockets in
+    /// this process, the least of them, as the kernel reports it (twice
+    /// the size granted).
+    pub fn slot_receive_buffer(&self, bytes: u64) {
+        self.slot_receive_buffer.store(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> StreamCountersSnapshot {
         StreamCountersSnapshot {
             clienthello: self.clienthello.snapshot(),
@@ -604,6 +618,7 @@ impl StreamStats {
             ceiling_reached: get(&self.ceiling_reached),
             pending: get(&self.pending),
             geoip_unknown: get(&self.geoip_unknown),
+            slot_receive_buffer: get(&self.slot_receive_buffer),
         }
     }
 }
@@ -1028,6 +1043,10 @@ pub struct StreamCountersSnapshot {
     pub pending: u64,
     /// Clients the stream's GeoIP list could not place, let through.
     pub geoip_unknown: u64,
+    /// UDP: the receive buffer in force on the stream's slot sockets in
+    /// this process, the least of them, in bytes as the kernel reports
+    /// it (a gauge); 0 before any is attached.
+    pub slot_receive_buffer: u64,
 }
 
 /// The cumulative counts of a latency histogram.

@@ -328,13 +328,13 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
 
     /// Story 12.16, a hot upgrade's old side before the quiesce: have
     /// each worker hand what it can over its channel to the new
-    /// generation ([`StreamPlane::transfer_for_upgrade`]). Returns the
-    /// count each worker handed over.
+    /// generation ([`StreamPlane::transfer_for_upgrade`]). Returns how
+    /// each worker pair ended.
     pub(crate) async fn transfer_for_upgrade(
         &self,
         channels: Vec<std::os::fd::OwnedFd>,
         timeout: Duration,
-    ) -> std::collections::BTreeMap<u32, u32> {
+    ) -> Vec<lorica_api::upgrade::PairEnd> {
         self.plane
             .lock()
             .await

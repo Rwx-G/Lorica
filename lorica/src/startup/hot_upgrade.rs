@@ -63,7 +63,9 @@ use std::time::{Duration, Instant};
 
 use lorica_config::models::GlobalSettings;
 use lorica_core::server::Fds;
-use lorica_worker::transfer::{Brokered, TransferBroker, TransferChannel, TransferChannelError};
+use lorica_worker::transfer::{
+    BrokerPeer, Brokered, TransferBroker, TransferChannel, TransferChannelError,
+};
 
 use super::fd_transfer;
 
@@ -355,6 +357,7 @@ pub fn pull_transfer_channels(data_dir: &Path, workers: usize) -> Vec<OwnedFd> {
 /// supervisor until [`TransferBrokering::finish`].
 pub struct TransferBrokering {
     give_up: Arc<AtomicBool>,
+    peer: BrokerPeer,
     task: tokio::task::JoinHandle<Result<Brokered, TransferChannelError>>,
 }
 
@@ -376,15 +379,28 @@ impl TransferBrokering {
         };
         let give_up = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&give_up);
+        let peer = BrokerPeer::new();
+        let served = peer.clone();
         let task = tokio::task::spawn_blocking(move || {
             broker.serve(
                 slots,
+                &served,
                 &stop,
                 Instant::now() + READY_DEADLINE,
                 XFER_IO_TIMEOUT,
             )
         });
-        Some(TransferBrokering { give_up, task })
+        Some(TransferBrokering {
+            give_up,
+            peer,
+            task,
+        })
+    }
+
+    /// The new supervisor was forked as `child`: the only process the
+    /// broker serves.
+    pub fn expect_peer(&self, child: lorica_worker::Pid) {
+        self.peer.expect(child);
     }
 
     /// Stop waiting for the new supervisor and say what the brokering
@@ -449,6 +465,7 @@ pub fn decide_transfer(node_on: bool, pulled: bool, timeout_ms: u32) -> Generati
         applied: skipped.is_none(),
         skipped,
         timeout_ms,
+        ..GenerationTransfer::default()
     }
 }
 
@@ -1063,6 +1080,9 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
         child_pid = child.as_raw(),
         "hot upgrade: forked new supervisor, awaiting readiness"
     );
+    if let Some(transfer) = &transfer {
+        transfer.expect_peer(child);
+    }
 
     let ack_target = ack_sock_path(&args.data_dir);
     let decision = wait_for_new_ready(&ready_listener, &ack_target, child, READY_DEADLINE).await;
@@ -1326,6 +1346,8 @@ mod tests {
         let data_dir = tempfile::tempdir().expect("test data dir");
         std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
         let brokering = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        // This process plays the child the supervisor forked.
+        brokering.expect_peer(lorica_worker::Pid::this());
         let path = data_dir.path().to_path_buf();
         let theirs = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 2))
             .await
@@ -1334,6 +1356,7 @@ mod tests {
         assert_eq!((ours.len(), theirs.len()), (2, 2));
 
         let refused = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        refused.expect_peer(lorica_worker::Pid::this());
         let path = data_dir.path().to_path_buf();
         let none = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 3))
             .await
@@ -1944,6 +1967,7 @@ mod tests {
                 applied: true,
                 skipped: None,
                 timeout_ms: 1_000,
+                ..GenerationTransfer::default()
             }),
         }
     }

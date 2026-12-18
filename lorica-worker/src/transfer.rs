@@ -56,19 +56,29 @@
 //! outgoing side keeps no end, transfers nothing and waits for nothing.
 //! Each end crosses in a frame of its own, stop-and-wait like the
 //! transfer itself.
+//!
+//! The socket file is owner-only, but that keeps out neither root nor
+//! another process of the same user. So the broker serves one peer only:
+//! the kernel's credentials of the connecting process (`SO_PEERCRED`)
+//! must carry this process's effective uid and the pid of the supervisor
+//! this one forked ([`BrokerPeer`]). Any other connection is closed
+//! without a byte and the broker goes on waiting for its own child.
 
 use std::io::IoSlice;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::socket::{
-    self, AddressFamily, Backlog, ControlMessage, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr,
+    self, sockopt, AddressFamily, Backlog, ControlMessage, MsgFlags, Shutdown, SockFlag, SockType,
+    UnixAddr,
 };
+use nix::unistd::Pid;
 
 use crate::fd_passing::{self, recv_with_rights};
 
@@ -412,6 +422,50 @@ pub enum Brokered {
     NotPulled,
 }
 
+/// The one process a [`TransferBroker`] serves: the incoming supervisor
+/// the outgoing one forked, known by its pid once the fork returned.
+/// Clones share the pid.
+#[derive(Debug, Clone, Default)]
+pub struct BrokerPeer {
+    /// The child's pid; 0 until [`BrokerPeer::expect`].
+    pid: Arc<AtomicI32>,
+}
+
+impl BrokerPeer {
+    /// A peer whose pid is not known yet: the broker serves nobody until
+    /// [`BrokerPeer::expect`].
+    pub fn new() -> BrokerPeer {
+        BrokerPeer::default()
+    }
+
+    /// Serve the process `pid`, the incoming supervisor just forked.
+    pub fn expect(&self, pid: Pid) {
+        self.pid.store(pid.as_raw(), Ordering::Release);
+    }
+
+    fn expected(&self) -> Option<i32> {
+        Some(self.pid.load(Ordering::Acquire)).filter(|pid| *pid > 0)
+    }
+
+    /// Whether a connection made by `peer_pid` running as `peer_uid` is
+    /// the expected peer of a broker running as `own_uid`.
+    fn admits(&self, peer_uid: u32, peer_pid: i32, own_uid: u32) -> bool {
+        peer_uid == own_uid && self.expected() == Some(peer_pid)
+    }
+
+    /// Wait, by `deadline`, for the pid to be known: the child can
+    /// connect before the fork's return reached [`BrokerPeer::expect`].
+    fn known_by(&self, deadline: Instant) -> bool {
+        while self.expected().is_none() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(BROKER_ACCEPT_POLL);
+        }
+        true
+    }
+}
+
 /// The outgoing supervisor's broker socket. Its path is removed when it
 /// drops.
 #[derive(Debug)]
@@ -451,9 +505,10 @@ impl TransferBroker {
         Ok(broker)
     }
 
-    /// Wait for the incoming supervisor until `give_up` is set or
+    /// Wait for the incoming supervisor `peer` until `give_up` is set or
     /// `accept_deadline` passes, then broker one pair per slot, each
-    /// exchange bounded by `io_timeout` (BLOCKING).
+    /// exchange bounded by `io_timeout` (BLOCKING). A connection from any
+    /// other process is closed unanswered and the wait goes on.
     ///
     /// # Errors
     ///
@@ -462,13 +517,29 @@ impl TransferBroker {
     pub fn serve(
         &self,
         slots: usize,
+        peer: &BrokerPeer,
         give_up: &AtomicBool,
         accept_deadline: Instant,
         io_timeout: Duration,
     ) -> Result<Brokered, TransferChannelError> {
+        // SAFETY: `geteuid` has no precondition and cannot fail.
+        let own_uid = unsafe { libc::geteuid() };
         let conn = loop {
             match socket::accept4(&self.listener, SockFlag::SOCK_CLOEXEC) {
-                Ok(conn) => break TransferChannel::from(conn),
+                Ok(conn) => {
+                    let creds = socket::getsockopt(&conn, sockopt::PeerCredentials)
+                        .map_err(TransferChannelError::Socket)?;
+                    if peer.known_by(Instant::now() + io_timeout)
+                        && peer.admits(creds.uid(), creds.pid(), own_uid)
+                    {
+                        break TransferChannel::from(conn);
+                    }
+                    tracing::warn!(
+                        peer_pid = creds.pid(),
+                        peer_uid = creds.uid(),
+                        "live-transfer broker: a connection from another process than the new supervisor; closed"
+                    );
+                }
                 Err(Errno::EAGAIN | Errno::EINTR | Errno::ECONNABORTED) => {
                     if give_up.load(Ordering::Acquire) || Instant::now() >= accept_deadline {
                         return Ok(Brokered::NotPulled);
@@ -746,6 +817,66 @@ mod tests {
         std::env::temp_dir().join(format!("lorica-xfer-{}-{name}.sock", std::process::id()))
     }
 
+    /// The test process, which pulls in these tests, as the expected peer.
+    fn this_process() -> BrokerPeer {
+        let peer = BrokerPeer::new();
+        peer.expect(Pid::this());
+        peer
+    }
+
+    #[test]
+    fn the_broker_admits_its_own_child_running_as_itself_only() {
+        let peer = BrokerPeer::new();
+        assert!(!peer.admits(1000, 4242, 1000), "no pid known yet");
+        peer.expect(Pid::from_raw(4242));
+        assert!(peer.admits(1000, 4242, 1000));
+        assert!(!peer.admits(1000, 4243, 1000), "another process");
+        assert!(!peer.admits(0, 4242, 1000), "another uid, root included");
+        assert!(!peer.admits(1001, 4242, 1000), "another uid");
+    }
+
+    #[test]
+    fn a_pid_expected_late_is_waited_for_within_the_bound() {
+        let peer = BrokerPeer::new();
+        assert!(!peer.known_by(Instant::now() + Duration::from_millis(30)));
+        let later = peer.clone();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            later.expect(Pid::from_raw(4242));
+        });
+        assert!(peer.known_by(soon()));
+        setter.join().unwrap();
+    }
+
+    /// Another process than the expected child is closed unanswered,
+    /// and the broker still serves its own child afterwards.
+    #[test]
+    fn a_connection_from_another_process_is_closed_and_the_child_still_served() {
+        let path = broker_path("stranger");
+        let broker = TransferBroker::bind(&path).unwrap();
+        let peer = BrokerPeer::new();
+        // Someone else's pid: this process is a stranger to the broker.
+        peer.expect(Pid::from_raw(i32::MAX));
+        let expected = peer.clone();
+        let server = std::thread::spawn(move || {
+            let give_up = AtomicBool::new(false);
+            broker.serve(2, &expected, &give_up, soon(), Duration::from_secs(5))
+        });
+        assert!(
+            pull_transfer_channels(&path, 2, soon()).is_err(),
+            "a stranger gets no end"
+        );
+        peer.expect(Pid::this());
+        let theirs = pull_transfer_channels(&path, 2, soon())
+            .unwrap()
+            .expect("the child is served");
+        assert_eq!(theirs.len(), 2);
+        assert!(matches!(
+            server.join().unwrap(),
+            Ok(Brokered::Taken(ours)) if ours.len() == 2
+        ));
+    }
+
     #[test]
     fn the_broker_hands_one_end_per_slot_and_the_pairs_connect() {
         let path = broker_path("round-trip");
@@ -754,7 +885,7 @@ mod tests {
         assert_eq!(mode, 0o600);
         let server = std::thread::spawn(move || {
             let give_up = AtomicBool::new(false);
-            broker.serve(3, &give_up, soon(), Duration::from_secs(5))
+            broker.serve(3, &this_process(), &give_up, soon(), Duration::from_secs(5))
         });
         let theirs = pull_transfer_channels(&path, 3, soon())
             .unwrap()
@@ -792,8 +923,9 @@ mod tests {
         let give_up = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&give_up);
         let started = Instant::now();
-        let server =
-            std::thread::spawn(move || broker.serve(2, &flag, soon(), Duration::from_secs(5)));
+        let server = std::thread::spawn(move || {
+            broker.serve(2, &this_process(), &flag, soon(), Duration::from_secs(5))
+        });
         std::thread::sleep(Duration::from_millis(50));
         give_up.store(true, Ordering::Release);
         assert!(matches!(server.join().unwrap(), Ok(Brokered::NotPulled)));
@@ -806,7 +938,7 @@ mod tests {
         let broker = TransferBroker::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
             let give_up = AtomicBool::new(false);
-            broker.serve(2, &give_up, soon(), Duration::from_secs(5))
+            broker.serve(2, &this_process(), &give_up, soon(), Duration::from_secs(5))
         });
         assert!(pull_transfer_channels(&path, 4, soon()).unwrap().is_none());
         assert!(matches!(

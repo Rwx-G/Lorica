@@ -24,6 +24,7 @@
 //! close an accepted TCP connection at once and drop a datagram, both
 //! logged at debug (D-b; no release carries that interim).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -42,7 +43,9 @@ use crate::counters::StreamCounters;
 use crate::local::BoundPorts;
 use crate::table::StreamTable;
 use crate::tracker::{ConnectionTracker, TrackedConnection};
-use crate::transfer::{AdoptedTcp, AdoptedUdp, ForwardedDatagram, Injection, TransferRefusal};
+use crate::transfer::{
+    AdoptedTcp, AdoptedUdp, ForwardedDatagram, Injection, TransferRefusal, UdpSessionKey,
+};
 
 /// The future a TCP handler returns; the runtime spawns it.
 pub type HandlerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -183,6 +186,13 @@ pub trait DatagramHandler: Send + Sync + 'static {
     /// it.
     fn inject(&self, _datagram: &ForwardedDatagram) -> Injection {
         Injection::SessionGone
+    }
+
+    /// Old generation, at a transfer's park (Story 12.16 AC #10): the
+    /// sessions that take requests here on the streams `streams` names,
+    /// opening ones included, by key. The default has none.
+    fn sessions_on(&self, _streams: &HashSet<String>) -> Vec<UdpSessionKey> {
+        Vec::new()
     }
 }
 

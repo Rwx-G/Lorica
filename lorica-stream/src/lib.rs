@@ -93,7 +93,7 @@ pub use refusal_log::{RefusalLogDecision, RefusalLogLimiter, REFUSAL_LOG_WINDOW}
 pub use resolver::ResolverCache;
 pub use runtime::{
     quiesce_end_reason, DrainReportError, Quiesced, StreamDeath, StreamRuntime, StreamRuntimeError,
-    StreamRuntimeHandle, TransferDriver, TransferRequest,
+    StreamRuntimeHandle, TransferDone, TransferDriver, TransferRequest,
 };
 pub use seams::{
     Admission, BackendSelector, BreakerGate, Candidate, Resolve, ResolveError, Resolved,

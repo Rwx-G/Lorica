@@ -21,11 +21,16 @@
 //! |---|---|---|
 //! | 1 | | `HELLO`, its protocol version and slot, at start |
 //! | 2 | reads `HELLO` within the timeout, parks what transfers | |
-//! | 3 | each item, its descriptors beside it, stop-and-wait; then `END` | offers each item to its engine |
-//! | 4 | | `READY`, the items it refused listed |
-//! | 5 | resumes the refused ones, sends `COMMIT` | |
-//! | 6 | | `COMMITTED`, then forwards |
-//! | 7 | releases what crossed once `COMMITTED` is read | |
+//! | 3 | `SLOT_DROPS` for each slot socket whose overflow count it stopped at the park | counts each slot socket on from there |
+//! | 4 | each item, its descriptors beside it, stop-and-wait; then `END` | offers each item to its engine |
+//! | 5 | | `READY`, the items it refused listed |
+//! | 6 | resumes the refused ones, `SESSION_KEPT` for each UDP session it keeps, then `COMMIT` | |
+//! | 7 | | `COMMITTED`, then forwards, routing the kept sessions' clients to the outgoing side |
+//! | 8 | releases what crossed once `COMMITTED` is read | |
+//!
+//! Step 3 runs whatever parked, and the outgoing side stops at step 3,
+//! closing the channel, when it has neither an item nor a kept session
+//! to hand over.
 //!
 //! Every way out before step 7 keeps or gives back every connection on
 //! exactly one side, never both:
@@ -52,15 +57,17 @@
 //!
 //! # After the commit
 //!
-//! A UDP session `READY` refused stays with the outgoing generation
-//! (Story 12.16 AC #10), but its client's datagrams now reach the
-//! incoming worker, which reads the slot sockets from then on. The
-//! channel stays open for them: the incoming side sends each one as a
-//! `DATAGRAM` frame, the outgoing side hands it to the session, and
-//! answers `SESSION_ENDED` once no session of that key takes datagrams
-//! there, after which the incoming side serves that client itself. The
-//! incoming side closes the channel once no session is kept; the
-//! outgoing side's exit closes it otherwise.
+//! A UDP session the outgoing generation keeps (one `READY` refused, or
+//! one that did not park: still selecting its backend, or declining)
+//! stays there (Story 12.16 AC #10), but its client's datagrams now
+//! reach the incoming worker, which reads the slot sockets from then on.
+//! The outgoing side declared each one, so the channel stays open for
+//! them: the incoming side sends each datagram as a `DATAGRAM` frame,
+//! the outgoing side hands it to the session, and once no session of
+//! that key takes datagrams there it hands the datagram back in
+//! `SESSION_ENDED`; the incoming side then serves that client itself,
+//! that datagram first. The incoming side closes the channel once no
+//! session is kept; the outgoing side's exit closes it otherwise.
 //!
 //! # Fault injection (IV3)
 //!
@@ -79,13 +86,14 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lorica_stream::transfer::{
-    decode, ForwardedDatagram, Frame, FrameType, UdpSessionKey, MAX_FDS_PER_FRAME, MAX_FRAME_LEN,
-    TRANSFER_PROTOCOL_VERSION,
+    decode, ForwardedDatagram, Frame, FrameType, SlotDrops, UdpSessionKey, MAX_FDS_PER_FRAME,
+    MAX_FRAME_LEN, MAX_KEPT_SESSIONS, TRANSFER_PROTOCOL_VERSION,
 };
 use lorica_stream::{
     Adoption, Injection, KeptSessions, ParkedBatch, SlotReadHold, StreamRuntimeHandle,
-    TransferRequest,
+    TransferDone, TransferRequest,
 };
+use lorica_worker::stream_ctl::TransferEnd;
 use lorica_worker::transfer::{TransferChannel, TransferChannelError};
 
 /// How long one relayed frame may wait for room on the channel before
@@ -147,8 +155,15 @@ pub fn injected_fault() -> Option<TransferFault> {
 
 /// What the outgoing side parked, as the protocol drives it.
 pub trait OutgoingBatch {
-    /// Whether nothing parked.
+    /// Whether there is nothing to hand over: nothing parked and no UDP
+    /// session kept.
     fn is_empty(&self) -> bool;
+    /// Each slot socket's overflow count where the park stopped it, sent
+    /// before any item.
+    fn slot_drops(&self) -> Vec<SlotDrops>;
+    /// The UDP sessions this side keeps, once [`OutgoingBatch::resume`]
+    /// has run: declared between `READY` and `COMMIT`.
+    fn kept_sessions(&self) -> Vec<UdpSessionKey>;
     /// Hand every item not resumed, in index order, to `send`: its
     /// encoded frame and the descriptors beside it. Stops at the first
     /// error, which it returns.
@@ -185,8 +200,9 @@ pub trait IncomingAdoption {
     /// What a commit leaves to relay: the sessions the outgoing side
     /// kept.
     type Committed;
-    /// Forward what was adopted.
-    fn commit(self) -> Self::Committed;
+    /// Forward what was adopted; `kept` is what the outgoing side
+    /// declared it keeps.
+    fn commit(self, kept: Vec<UdpSessionKey>) -> Self::Committed;
     /// Let go of what was adopted.
     fn abort(self);
 }
@@ -200,8 +216,12 @@ pub enum OutgoingAbort {
     NoReady,
     /// `READY` counted other items than were sent.
     ReadyMismatch,
-    /// `COMMIT` could not be sent, or no `COMMITTED` was read.
+    /// A kept session or `COMMIT` could not be sent, or no `COMMITTED`
+    /// was read.
     NotCommitted,
+    /// More UDP sessions to declare kept than
+    /// [`MAX_KEPT_SESSIONS`]: the incoming side would refuse them.
+    TooManyKept,
     /// The incoming side sent a frame out of turn.
     Violation,
 }
@@ -224,11 +244,32 @@ pub enum OutgoingOutcome {
 }
 
 impl OutgoingOutcome {
-    /// What crossed, the count the `transfer` message's `ack` carries.
+    /// What crossed.
     pub fn transferred(self) -> usize {
         match self {
             OutgoingOutcome::Committed { transferred } => transferred,
             _ => 0,
+        }
+    }
+
+    /// The `transferred` answer to the `transfer` message.
+    pub fn done(self) -> TransferDone {
+        let end = match self {
+            OutgoingOutcome::NoPeer => TransferEnd::NoPeer,
+            OutgoingOutcome::NothingParked => TransferEnd::NothingToHand,
+            OutgoingOutcome::Committed { .. } => TransferEnd::Committed,
+            OutgoingOutcome::Aborted(cause) => match cause {
+                OutgoingAbort::SendFailed => TransferEnd::SendFailed,
+                OutgoingAbort::NoReady => TransferEnd::NoReady,
+                OutgoingAbort::ReadyMismatch => TransferEnd::ReadyMismatch,
+                OutgoingAbort::NotCommitted => TransferEnd::NotCommitted,
+                OutgoingAbort::TooManyKept => TransferEnd::TooManyKept,
+                OutgoingAbort::Violation => TransferEnd::Violation,
+            },
+        };
+        TransferDone {
+            end,
+            transferred: u32::try_from(self.transferred()).unwrap_or(u32::MAX),
         }
     }
 }
@@ -248,7 +289,8 @@ pub enum IncomingAbort {
     NoDecision,
     /// `COMMITTED` could not be sent: the outgoing side gave up first.
     CommittedNotSent,
-    /// The outgoing side sent a frame out of turn.
+    /// The outgoing side sent a frame out of turn, or declared more kept
+    /// sessions than [`MAX_KEPT_SESSIONS`].
     Violation,
     /// An injected fault (IV3).
     Injected,
@@ -330,7 +372,15 @@ fn receive(channel: &TransferChannel, deadline: Instant) -> Result<Received, Tra
 /// Run the outgoing side of one transfer (BLOCKING): wait for the
 /// incoming worker's `HELLO` on `channel` for `slot`, `park` what
 /// transfers, hand it over, and release it once `COMMITTED` is read.
-/// `timeout` bounds each wait, `stream_transfer_timeout_ms`.
+///
+/// `timeout`, `stream_transfer_timeout_ms`, bounds each of its steps
+/// apart: the wait for `HELLO`; the park, which `park` bounds with it;
+/// the slot counts, the items and `END` sent and `READY` read; the kept
+/// sessions and `COMMIT` sent, or `ABORT` instead; and the wait for
+/// `COMMITTED`: the steps of
+/// [`lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS`], so the whole run takes at
+/// most that many times `timeout`, and what parked forwards nothing for
+/// at most one step less.
 pub fn run_outgoing<B: OutgoingBatch>(
     channel: &TransferChannel,
     slot: u32,
@@ -357,9 +407,7 @@ pub fn run_outgoing<B: OutgoingBatch>(
         Ok(_) | Err(_) => return OutgoingOutcome::NoPeer,
     }
     let mut batch = park();
-    if batch.is_empty() {
-        return OutgoingOutcome::NothingParked;
-    }
+    let ready_deadline = Instant::now() + timeout;
     let abort = |batch: B, cause: OutgoingAbort| {
         // The incoming side reads ABORT before the close; a channel
         // already gone has nobody left to tell.
@@ -368,8 +416,17 @@ pub fn run_outgoing<B: OutgoingBatch>(
         batch.abort();
         OutgoingOutcome::Aborted(cause)
     };
+    // Whatever parked: this side stopped counting at the park, so the
+    // incoming side counts on from here.
+    for drops in batch.slot_drops() {
+        if send(channel, &Frame::SlotDrops(drops), ready_deadline).is_err() {
+            return abort(batch, OutgoingAbort::SendFailed);
+        }
+    }
+    if batch.is_empty() {
+        return OutgoingOutcome::NothingParked;
+    }
 
-    let ready_deadline = Instant::now() + timeout;
     let mut sent: u32 = 0;
     let sending = batch.send_each(&mut |frame, fds| {
         channel.send_frame(frame, fds, ready_deadline)?;
@@ -388,7 +445,17 @@ pub fn run_outgoing<B: OutgoingBatch>(
         Err(_) => return abort(batch, OutgoingAbort::NoReady),
     };
     batch.resume(&refused);
-    if send(channel, &Frame::Commit, Instant::now() + timeout).is_err() {
+    let kept = batch.kept_sessions();
+    if kept.len() > MAX_KEPT_SESSIONS {
+        return abort(batch, OutgoingAbort::TooManyKept);
+    }
+    let commit_deadline = Instant::now() + timeout;
+    for key in kept {
+        if send(channel, &Frame::SessionKept(key), commit_deadline).is_err() {
+            return abort(batch, OutgoingAbort::NotCommitted);
+        }
+    }
+    if send(channel, &Frame::Commit, commit_deadline).is_err() {
         return abort(batch, OutgoingAbort::NotCommitted);
     }
     let committed = match receive(channel, Instant::now() + timeout) {
@@ -415,19 +482,30 @@ pub fn run_outgoing<B: OutgoingBatch>(
 }
 
 /// Run the incoming side of one transfer (BLOCKING): send `HELLO` for
-/// `slot` on `channel`, offer every item to the adoption `adopt` builds
-/// at the first one, answer `READY`, and forward or let go as the
-/// outgoing side decides. `fault` is [`injected_fault`] outside tests.
-/// Returns, beside the outcome, what the commit left to relay.
+/// `slot` on `channel`, hand each `SLOT_DROPS` to `carry`, offer every
+/// item to the adoption `adopt` builds at the first one (or at `END`),
+/// answer `READY`, collect the sessions the outgoing side keeps, and
+/// forward or let go as it decides. `fault` is [`injected_fault`]
+/// outside tests. Returns, beside the outcome, what the commit left to
+/// relay.
 pub fn run_incoming<A: IncomingAdoption>(
     channel: &TransferChannel,
     slot: u32,
     bounds: IncomingBounds,
     fault: Option<TransferFault>,
     adopt: impl FnOnce() -> A,
+    mut carry: impl FnMut(&SlotDrops),
 ) -> (IncomingOutcome, Option<A::Committed>) {
     let mut committed = None;
-    let outcome = incoming(channel, slot, bounds, fault, adopt, &mut committed);
+    let outcome = incoming(
+        channel,
+        slot,
+        bounds,
+        fault,
+        adopt,
+        &mut carry,
+        &mut committed,
+    );
     (outcome, committed)
 }
 
@@ -437,6 +515,7 @@ fn incoming<A: IncomingAdoption>(
     bounds: IncomingBounds,
     fault: Option<TransferFault>,
     adopt: impl FnOnce() -> A,
+    carry: &mut dyn FnMut(&SlotDrops),
     committed: &mut Option<A::Committed>,
 ) -> IncomingOutcome {
     let hello = Frame::Hello {
@@ -464,6 +543,14 @@ fn incoming<A: IncomingAdoption>(
             Err(_) => return aborted(adoption, IncomingAbort::LostBeforeEnd),
         };
         deadline = Instant::now() + bounds.step;
+        if let Received::Control(Frame::SlotDrops(drops)) = &received {
+            // Counts come before the first item, never among them.
+            if adoption.is_some() {
+                return aborted(adoption, IncomingAbort::Violation);
+            }
+            carry(drops);
+            continue;
+        }
         if adoption.is_none() {
             adoption = adopt.take().map(|build| build());
         }
@@ -507,29 +594,43 @@ fn incoming<A: IncomingAdoption>(
         return aborted(Some(adoption), IncomingAbort::ReadyNotSent);
     }
     let items = adoption.items();
-    match receive(channel, Instant::now() + bounds.decision) {
-        Ok(Received::Control(Frame::Commit)) => {
-            // Sent before forwarding: a COMMITTED the outgoing side can
-            // no longer read fails here, and nothing forwards twice.
-            if send(channel, &Frame::Committed, Instant::now() + bounds.step).is_err() {
-                return aborted(Some(adoption), IncomingAbort::CommittedNotSent);
+    let mut kept = Vec::new();
+    let mut deadline = Instant::now() + bounds.decision;
+    loop {
+        match receive(channel, deadline) {
+            Ok(Received::Control(Frame::SessionKept(key))) if kept.len() < MAX_KEPT_SESSIONS => {
+                kept.push(key);
+                deadline = Instant::now() + bounds.step;
             }
-            *committed = Some(adoption.commit());
-            IncomingOutcome::Committed {
-                items,
-                presumed: false,
+            Ok(Received::Control(Frame::Commit)) => {
+                // Sent before forwarding: a COMMITTED the outgoing side
+                // can no longer read fails here, and nothing forwards
+                // twice.
+                if send(channel, &Frame::Committed, Instant::now() + bounds.step).is_err() {
+                    return aborted(Some(adoption), IncomingAbort::CommittedNotSent);
+                }
+                *committed = Some(adoption.commit(kept));
+                return IncomingOutcome::Committed {
+                    items,
+                    presumed: false,
+                };
             }
+            Err(TransferChannelError::Closed) => {
+                // The outgoing worker is gone, and what it kept with it.
+                *committed = Some(adoption.commit(Vec::new()));
+                return IncomingOutcome::Committed {
+                    items,
+                    presumed: true,
+                };
+            }
+            Ok(Received::Control(Frame::Abort)) => {
+                return aborted(Some(adoption), IncomingAbort::Aborted)
+            }
+            Err(TransferChannelError::Timeout) => {
+                return aborted(Some(adoption), IncomingAbort::NoDecision)
+            }
+            Ok(_) | Err(_) => return aborted(Some(adoption), IncomingAbort::Violation),
         }
-        Err(TransferChannelError::Closed) => {
-            *committed = Some(adoption.commit());
-            IncomingOutcome::Committed {
-                items,
-                presumed: true,
-            }
-        }
-        Ok(Received::Control(Frame::Abort)) => aborted(Some(adoption), IncomingAbort::Aborted),
-        Err(TransferChannelError::Timeout) => aborted(Some(adoption), IncomingAbort::NoDecision),
-        Ok(_) | Err(_) => aborted(Some(adoption), IncomingAbort::Violation),
     }
 }
 
@@ -542,7 +643,15 @@ pub struct ParkedOnRuntime {
 
 impl OutgoingBatch for ParkedOnRuntime {
     fn is_empty(&self) -> bool {
-        self.batch.is_empty()
+        self.batch.is_empty() && self.batch.kept_sessions().is_empty()
+    }
+
+    fn slot_drops(&self) -> Vec<SlotDrops> {
+        self.batch.slot_drops().to_vec()
+    }
+
+    fn kept_sessions(&self) -> Vec<UdpSessionKey> {
+        self.batch.kept_sessions().to_vec()
     }
 
     fn send_each(
@@ -620,8 +729,8 @@ impl IncomingAdoption for Adoption {
 
     type Committed = KeptSessions;
 
-    fn commit(self) -> KeptSessions {
-        Adoption::commit(self)
+    fn commit(self, kept: Vec<UdpSessionKey>) -> KeptSessions {
+        Adoption::commit(self, kept)
     }
 
     fn abort(self) {
@@ -664,9 +773,19 @@ pub fn drive_outgoing_transfers(handle: &Arc<StreamRuntimeHandle>) {
                 outcome
             })
             .await;
-            let outcome = ran.unwrap_or(OutgoingOutcome::NoPeer);
-            tracing::info!(slot, ?outcome, "live transfer: outgoing side done");
-            u32::try_from(outcome.transferred()).unwrap_or(u32::MAX)
+            match ran {
+                Ok(outcome) => {
+                    tracing::info!(slot, ?outcome, "live transfer: outgoing side done");
+                    outcome.done()
+                }
+                Err(e) => {
+                    tracing::warn!(slot, error = %e, "live transfer: the outgoing side failed; what it parked stays parked until the drain");
+                    TransferDone {
+                        end: TransferEnd::NotRun,
+                        transferred: 0,
+                    }
+                }
+            }
         })
     }));
 }
@@ -677,9 +796,9 @@ pub trait KeptRoutes {
     /// The next datagram to relay; `None` once no session is kept and
     /// nothing is queued.
     fn recv(&mut self) -> impl std::future::Future<Output = Option<ForwardedDatagram>> + Send;
-    /// The outgoing side said this session ended. Returns whether it was
-    /// kept.
-    fn ended(&mut self, key: &UdpSessionKey) -> bool;
+    /// The outgoing side said this session ended, handing `returned`
+    /// back: serve it here. Returns whether the session was kept.
+    fn ended(&mut self, returned: ForwardedDatagram) -> bool;
 }
 
 impl KeptRoutes for KeptSessions {
@@ -687,14 +806,14 @@ impl KeptRoutes for KeptSessions {
         KeptSessions::recv(self)
     }
 
-    fn ended(&mut self, key: &UdpSessionKey) -> bool {
-        KeptSessions::ended(self, key)
+    fn ended(&mut self, returned: ForwardedDatagram) -> bool {
+        KeptSessions::ended(self, returned)
     }
 }
 
 /// The outgoing side after a commit (BLOCKING): hand each `DATAGRAM` the
-/// incoming worker relays to the session it belongs to here, and answer
-/// `SESSION_ENDED` for one no session takes any more. Ends when the
+/// incoming worker relays to the session it belongs to here, and hand one
+/// no session takes any more back in `SESSION_ENDED`. Ends when the
 /// incoming side closes the channel (no session kept), at a frame out of
 /// turn, or once the stream runtime is gone.
 pub fn relay_to_kept_sessions(channel: &TransferChannel, handle: &Weak<StreamRuntimeHandle>) {
@@ -736,7 +855,7 @@ fn relay_outgoing(
         match inject(&datagram) {
             Some(Injection::Delivered) => {}
             Some(Injection::SessionGone) => {
-                let ended = Frame::SessionEnded(datagram.key);
+                let ended = Frame::SessionEnded(datagram);
                 if send(channel, &ended, Instant::now() + RELAY_SEND_TIMEOUT).is_err() {
                     return;
                 }
@@ -772,9 +891,14 @@ pub fn spawn_incoming_transfer(
         .name("stream-transfer-in".to_string())
         .spawn(move || {
             let channel = TransferChannel::from(channel);
-            let (outcome, kept) = run_incoming(&channel, slot, bounds, injected_fault(), || {
-                handle.adoption()
-            });
+            let (outcome, kept) = run_incoming(
+                &channel,
+                slot,
+                bounds,
+                injected_fault(),
+                || handle.adoption(),
+                |drops| handle.carry_slot_drops(drops),
+            );
             drop(handle);
             slot_reads.release();
             tracing::info!(slot, ?outcome, "live transfer: incoming side done");
@@ -794,8 +918,9 @@ pub fn spawn_incoming_transfer(
 
 /// The incoming side after a commit: send each client datagram the
 /// receive loops queued for a session the outgoing side kept to it as a
-/// `DATAGRAM` frame, and stop routing a session's datagrams there once
-/// the outgoing side answers `SESSION_ENDED`. Ends, closing the channel,
+/// `DATAGRAM` frame, and once the outgoing side hands one back in
+/// `SESSION_ENDED`, stop routing that session's datagrams there and serve
+/// the one handed back here. Ends, closing the channel,
 /// once no session is kept and the queue is drained, when the outgoing
 /// side is gone, or at a frame out of turn; dropping `kept` then hands
 /// every remaining client to this worker.
@@ -830,8 +955,8 @@ pub async fn relay_kept_datagrams<K: KeptRoutes>(
                 // Never waits: the deadline is now.
                 match ready.get_inner().recv_frame(MAX_FRAME_LEN, 0, Instant::now()) {
                     Ok(frame) => match decode(&frame.bytes, frame.fds) {
-                        Ok((Frame::SessionEnded(key), _)) => {
-                            kept.ended(&key);
+                        Ok((Frame::SessionEnded(returned), _)) => {
+                            kept.ended(returned);
                         }
                         _ => {
                             tracing::warn!("live transfer: the previous generation sent a frame out of turn; its kept sessions are served here");
@@ -854,6 +979,8 @@ mod tests {
     use std::sync::Mutex;
     use std::thread;
 
+    use lorica_config::models::GlobalSettings;
+
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(200);
@@ -872,6 +999,8 @@ mod tests {
         committed: bool,
         aborted: bool,
         offered: Vec<u8>,
+        /// What the incoming side committed with as kept.
+        kept: Vec<UdpSessionKey>,
     }
 
     type SharedLog = Arc<Mutex<Log>>;
@@ -896,6 +1025,8 @@ mod tests {
 
     struct FakeBatch {
         items: Vec<(Vec<u8>, [OwnedFd; 2])>,
+        kept: Vec<UdpSessionKey>,
+        drops: Vec<SlotDrops>,
         log: SharedLog,
     }
 
@@ -912,6 +1043,8 @@ mod tests {
         (
             FakeBatch {
                 items,
+                kept: Vec::new(),
+                drops: Vec::new(),
                 log: Arc::clone(log),
             },
             kept,
@@ -920,7 +1053,15 @@ mod tests {
 
     impl OutgoingBatch for FakeBatch {
         fn is_empty(&self) -> bool {
-            self.items.is_empty()
+            self.items.is_empty() && self.kept.is_empty()
+        }
+
+        fn slot_drops(&self) -> Vec<SlotDrops> {
+            self.drops.clone()
+        }
+
+        fn kept_sessions(&self) -> Vec<UdpSessionKey> {
+            self.kept.clone()
         }
 
         fn send_each(
@@ -1007,9 +1148,10 @@ mod tests {
 
         type Committed = ();
 
-        fn commit(self) {
+        fn commit(self, kept: Vec<UdpSessionKey>) {
             let mut log = self.log.lock().unwrap();
             log.committed = true;
+            log.kept = kept;
             // What forwarding would do: write through the adopted sockets.
             // A test whose far ends are already gone only checks the
             // outcome, so a failed write is no failure.
@@ -1068,7 +1210,7 @@ mod tests {
         let peer = thread::spawn(move || peer(theirs));
         let log = log();
         let fake = adoption(refuse, &log);
-        let (outcome, _) = run_incoming(&ours, 3, BOUNDS, fault, || fake);
+        let (outcome, _) = run_incoming(&ours, 3, BOUNDS, fault, || fake, |_| {});
         drop(ours);
         peer.join().unwrap();
         (outcome, log)
@@ -1080,7 +1222,15 @@ mod tests {
         let new_log = log();
         let incoming_log = Arc::clone(&new_log);
         let incoming = thread::spawn(move || {
-            run_incoming(&new, 3, BOUNDS, None, || adoption(&[1], &incoming_log)).0
+            run_incoming(
+                &new,
+                3,
+                BOUNDS,
+                None,
+                || adoption(&[1], &incoming_log),
+                |_| {},
+            )
+            .0
         });
         let old_log = log();
         let (fake, mut kept) = batch(3, &old_log);
@@ -1144,7 +1294,7 @@ mod tests {
         let (old, new) = TransferChannel::pair().unwrap();
         let incoming = thread::spawn(move || {
             let log = log();
-            run_incoming(&new, 3, BOUNDS, None, || adoption(&[], &log)).0
+            run_incoming(&new, 3, BOUNDS, None, || adoption(&[], &log), |_| {}).0
         });
         let log = log();
         let (fake, _) = batch(0, &log);
@@ -1365,9 +1515,14 @@ mod tests {
         let (old, new) = TransferChannel::pair().unwrap();
         let incoming = thread::spawn(move || {
             let log = log();
-            run_incoming(&new, 3, BOUNDS, Some(TransferFault::FailMidWay), || {
-                adoption(&[], &log)
-            })
+            run_incoming(
+                &new,
+                3,
+                BOUNDS,
+                Some(TransferFault::FailMidWay),
+                || adoption(&[], &log),
+                |_| {},
+            )
             .0
         });
         let log = log();
@@ -1467,8 +1622,8 @@ mod tests {
         send_raw(&new, Frame::Datagram(datagram("192.0.2.7:1000", b"kept")));
         send_raw(&new, Frame::Datagram(datagram("192.0.2.7:2000", b"late")));
         match receive_raw(&new) {
-            Received::Control(Frame::SessionEnded(key)) => {
-                assert_eq!(key, session("192.0.2.7:2000"))
+            Received::Control(Frame::SessionEnded(returned)) => {
+                assert_eq!(returned, datagram("192.0.2.7:2000", b"late"))
             }
             _ => panic!("expected SESSION_ENDED"),
         }
@@ -1498,7 +1653,7 @@ mod tests {
 
     struct FakeKept {
         queue: tokio::sync::mpsc::Receiver<ForwardedDatagram>,
-        ended: Arc<Mutex<Vec<UdpSessionKey>>>,
+        ended: Arc<Mutex<Vec<ForwardedDatagram>>>,
     }
 
     impl KeptRoutes for FakeKept {
@@ -1506,8 +1661,8 @@ mod tests {
             self.queue.recv()
         }
 
-        fn ended(&mut self, key: &UdpSessionKey) -> bool {
-            self.ended.lock().unwrap().push(key.clone());
+        fn ended(&mut self, returned: ForwardedDatagram) -> bool {
+            self.ended.lock().unwrap().push(returned);
             true
         }
     }
@@ -1534,7 +1689,10 @@ mod tests {
                 }
                 _ => panic!("expected DATAGRAM"),
             }
-            send_raw(&old, Frame::SessionEnded(session("192.0.2.7:1000")));
+            send_raw(
+                &old,
+                Frame::SessionEnded(datagram("192.0.2.7:1000", b"back")),
+            );
             old
         })
         .await
@@ -1542,7 +1700,10 @@ mod tests {
         while ended.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(*ended.lock().unwrap(), vec![session("192.0.2.7:1000")]);
+        assert_eq!(
+            *ended.lock().unwrap(),
+            vec![datagram("192.0.2.7:1000", b"back")]
+        );
 
         drop(queue);
         relay.await.unwrap().unwrap();
@@ -1570,6 +1731,251 @@ mod tests {
             .await
             .expect("the relay ends")
             .unwrap();
+    }
+
+    /// `channel` with its reading side shut down: its peer's next send
+    /// fails, while this end still sends.
+    fn stop_reading(channel: TransferChannel) -> TransferChannel {
+        let socket = std::os::unix::net::UnixDatagram::from(channel.into_fd());
+        socket.shutdown(std::net::Shutdown::Read).unwrap();
+        TransferChannel::from(OwnedFd::from(socket))
+    }
+
+    fn slot_drops() -> SlotDrops {
+        SlotDrops {
+            stream_id: "dns".into(),
+            bind_gen: 1,
+            slot: "192.0.2.1:53".parse().unwrap(),
+            count: 7,
+        }
+    }
+
+    /// The `COMMITTED` the incoming side sends before it forwards anything
+    /// fails when the outgoing side no longer reads: the incoming side then
+    /// lets go of every item it adopted without forwarding a byte.
+    #[test]
+    fn a_committed_that_cannot_be_sent_lets_go_without_forwarding_a_byte() {
+        let kept: Arc<Mutex<Vec<UnixStream>>> = Arc::default();
+        let peer_kept = Arc::clone(&kept);
+        let (outcome, log) = incoming_against(&[], None, move |peer| {
+            *peer_kept.lock().unwrap() = send_items(&peer, 2, 2);
+            assert!(matches!(
+                receive_raw(&peer),
+                Received::Control(Frame::Ready { items: 2, .. })
+            ));
+            // Stopped reading before COMMIT is sent, so the COMMITTED that
+            // answers it is refused whatever the timing.
+            let peer = stop_reading(peer);
+            send_raw(&peer, Frame::Commit);
+        });
+        assert_eq!(
+            outcome,
+            IncomingOutcome::Aborted(IncomingAbort::CommittedNotSent)
+        );
+        let log = log.lock().unwrap();
+        assert!(log.aborted && !log.committed);
+        let mut kept = kept.lock().unwrap();
+        assert_eq!(kept.len(), 4);
+        for socket in kept.iter_mut() {
+            socket.set_read_timeout(Some(BOUNDS.step)).unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(
+                socket.read(&mut byte).unwrap(),
+                0,
+                "closed, nothing written"
+            );
+        }
+    }
+
+    /// The slot counts go before the items, the kept sessions between
+    /// `READY` and `COMMIT`, and the incoming side commits with exactly
+    /// the sessions declared.
+    #[test]
+    fn the_slot_counts_and_the_kept_sessions_reach_the_incoming_side() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let new_log = log();
+        let incoming_log = Arc::clone(&new_log);
+        let carried: Arc<Mutex<Vec<SlotDrops>>> = Arc::default();
+        let seen = Arc::clone(&carried);
+        let incoming = thread::spawn(move || {
+            run_incoming(
+                &new,
+                3,
+                BOUNDS,
+                None,
+                || {
+                    assert_eq!(
+                        *seen.lock().unwrap(),
+                        vec![slot_drops()],
+                        "the counts arrive before the first item"
+                    );
+                    adoption(&[0], &incoming_log)
+                },
+                |drops| seen.lock().unwrap().push(drops.clone()),
+            )
+            .0
+        });
+        let old_log = log();
+        let (mut fake, _kept) = batch(2, &old_log);
+        fake.kept = vec![session("192.0.2.7:1000"), session("192.0.2.7:2000")];
+        fake.drops = vec![slot_drops()];
+        let outgoing = run_outgoing(&old, 3, Duration::from_secs(2), || fake);
+        assert_eq!(outgoing, OutgoingOutcome::Committed { transferred: 1 });
+        assert_eq!(
+            incoming.join().unwrap(),
+            IncomingOutcome::Committed {
+                items: 2,
+                presumed: false
+            }
+        );
+        assert_eq!(*carried.lock().unwrap(), vec![slot_drops()]);
+        assert_eq!(
+            new_log.lock().unwrap().kept,
+            vec![session("192.0.2.7:1000"), session("192.0.2.7:2000")]
+        );
+    }
+
+    /// Nothing parked but a session kept (one still selecting its
+    /// backend): the transfer still runs to its commit, so the incoming
+    /// side routes that client to the outgoing side. Nothing at all: the
+    /// counts still go over before the channel closes.
+    #[test]
+    fn a_kept_session_alone_still_commits_and_nothing_at_all_still_hands_the_counts() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let new_log = log();
+        let incoming_log = Arc::clone(&new_log);
+        let incoming = thread::spawn(move || {
+            run_incoming(
+                &new,
+                3,
+                BOUNDS,
+                None,
+                || adoption(&[], &incoming_log),
+                |_| {},
+            )
+            .0
+        });
+        let old_log = log();
+        let (mut fake, _) = batch(0, &old_log);
+        fake.kept = vec![session("192.0.2.7:1000")];
+        assert_eq!(
+            run_outgoing(&old, 3, Duration::from_secs(2), || fake),
+            OutgoingOutcome::Committed { transferred: 0 }
+        );
+        assert_eq!(
+            incoming.join().unwrap(),
+            IncomingOutcome::Committed {
+                items: 0,
+                presumed: false
+            }
+        );
+        assert_eq!(
+            new_log.lock().unwrap().kept,
+            vec![session("192.0.2.7:1000")]
+        );
+
+        let (old, new) = TransferChannel::pair().unwrap();
+        let carried: Arc<Mutex<Vec<SlotDrops>>> = Arc::default();
+        let seen = Arc::clone(&carried);
+        let incoming = thread::spawn(move || {
+            let log = log();
+            run_incoming(
+                &new,
+                3,
+                BOUNDS,
+                None,
+                || adoption(&[], &log),
+                |drops| seen.lock().unwrap().push(drops.clone()),
+            )
+            .0
+        });
+        let (mut fake, _) = batch(0, &old_log);
+        fake.drops = vec![slot_drops()];
+        assert_eq!(
+            run_outgoing(&old, 3, SHORT, || fake),
+            OutgoingOutcome::NothingParked
+        );
+        drop(old);
+        assert_eq!(incoming.join().unwrap(), IncomingOutcome::NoTransfer);
+        assert_eq!(*carried.lock().unwrap(), vec![slot_drops()]);
+    }
+
+    #[test]
+    fn more_kept_sessions_than_the_bound_abort_before_commit() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let incoming = thread::spawn(move || {
+            let log = log();
+            run_incoming(&new, 3, BOUNDS, None, || adoption(&[], &log), |_| {}).0
+        });
+        let log = log();
+        let (mut fake, _) = batch(1, &log);
+        fake.kept = vec![session("192.0.2.7:1000"); MAX_KEPT_SESSIONS + 1];
+        assert_eq!(
+            run_outgoing(&old, 3, Duration::from_secs(2), || fake),
+            OutgoingOutcome::Aborted(OutgoingAbort::TooManyKept)
+        );
+        assert!(log.lock().unwrap().aborted);
+        assert_eq!(
+            incoming.join().unwrap(),
+            IncomingOutcome::Aborted(IncomingAbort::Aborted)
+        );
+    }
+
+    /// Each step gets the whole timeout: a peer and a park that each
+    /// take most of it still commit, so a run lasts several timeouts,
+    /// within [`GlobalSettings::STREAM_TRANSFER_STEPS`] of them.
+    #[test]
+    fn each_outgoing_step_has_the_whole_timeout() {
+        let timeout = Duration::from_millis(300);
+        let lag = Duration::from_millis(200);
+        let (old, new) = TransferChannel::pair().unwrap();
+        let peer = thread::spawn(move || {
+            thread::sleep(lag);
+            send_raw(
+                &new,
+                Frame::Hello {
+                    version: TRANSFER_PROTOCOL_VERSION,
+                    slot: 3,
+                },
+            );
+            let Received::Item { fds, .. } = receive_raw(&new) else {
+                panic!("an item");
+            };
+            drop(fds);
+            assert!(matches!(
+                receive_raw(&new),
+                Received::Control(Frame::End { .. })
+            ));
+            thread::sleep(lag);
+            send_raw(
+                &new,
+                Frame::Ready {
+                    items: 1,
+                    refused: Vec::new(),
+                },
+            );
+            assert!(matches!(
+                receive_raw(&new),
+                Received::Control(Frame::Commit)
+            ));
+            thread::sleep(lag);
+            send_raw(&new, Frame::Committed);
+        });
+        let log = log();
+        let (fake, _kept) = batch(1, &log);
+        let started = Instant::now();
+        let outcome = run_outgoing(&old, 3, timeout, || {
+            thread::sleep(lag);
+            fake
+        });
+        let took = started.elapsed();
+        peer.join().unwrap();
+        assert_eq!(outcome, OutgoingOutcome::Committed { transferred: 1 });
+        assert!(took > timeout * 2, "{took:?}: longer than any two timeouts");
+        assert!(
+            took < timeout * GlobalSettings::STREAM_TRANSFER_STEPS,
+            "{took:?}"
+        );
     }
 
     #[test]

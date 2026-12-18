@@ -223,6 +223,8 @@ pub(crate) struct Forwarded {
 /// One session, shared by the receive loop and its task.
 #[derive(Debug)]
 pub(crate) struct Session {
+    /// The stream it serves.
+    pub(crate) stream_id: String,
     pub(crate) key: SessionKey,
     bounds: Bounds,
     /// The PROXY v2 header, encoded once (D-j).
@@ -243,6 +245,7 @@ impl Session {
     /// already charged and admitted.
     #[allow(clippy::too_many_arguments)] // one call site, each argument a distinct part of D-a
     pub(crate) fn new(
+        stream_id: String,
         key: SessionKey,
         bounds: Bounds,
         header: Option<Box<[u8]>>,
@@ -257,6 +260,7 @@ impl Session {
             ..Counts::default()
         };
         Session {
+            stream_id,
             key,
             bounds,
             header,
@@ -282,6 +286,7 @@ impl Session {
     /// first once the transfer commits.
     #[allow(clippy::too_many_arguments)] // `new`'s parts, plus what crossed
     pub(crate) fn adopted(
+        stream_id: String,
         key: SessionKey,
         bounds: Bounds,
         header: Option<Box<[u8]>>,
@@ -294,6 +299,7 @@ impl Session {
     ) -> Self {
         let f = carried.forwarded;
         Session {
+            stream_id,
             key,
             bounds,
             header,
@@ -675,6 +681,7 @@ mod tests {
     fn session(udp: &UdpSettings, first: &[u8]) -> Session {
         let (region, _fd) = StreamCapsRegion::create(64, 1, 1).unwrap();
         Session::new(
+            "s".into(),
             SessionKey {
                 bind_gen: 1,
                 local: "192.0.2.1:53".parse().unwrap(),

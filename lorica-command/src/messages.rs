@@ -640,6 +640,11 @@ pub struct StreamCountersEntry {
     /// worker's tracker, not its counters.
     #[prost(uint64, tag = "28")]
     pub transfer_eligible: u64,
+    /// A gauge: the receive buffer in force on the stream's UDP slot
+    /// sockets in the reporting process, the least of them, in bytes as
+    /// the kernel reports it; 0 when it holds none.
+    #[prost(uint64, tag = "29")]
+    pub udp_slot_rcvbuf_bytes: u64,
 }
 
 /// One (stream, backend)'s counters, the connect latency histogram
@@ -1256,6 +1261,7 @@ mod tests {
                 transparent_fallback: 47,
                 silent_client_matched: 48,
                 transfer_eligible: 49,
+                udp_slot_rcvbuf_bytes: 50,
             }],
             links: vec![StreamLinkCountersEntry {
                 stream_id: "s1".into(),

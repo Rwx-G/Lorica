@@ -13148,14 +13148,15 @@ components:
           description: >-
             Whether the generation ran a live transfer; `null` in a report
             a 1.11.x generation wrote, which never transfers.
-          required: [applied, skipped, timeout_ms]
+          required: [applied, skipped, timeout_ms, worker_pairs, pairs_committed, pairs_idle, pairs_aborted, pair_aborts]
           properties:
             applied:
               type: boolean
               description: >-
                 The node switch was on and the new generation took its
-                channels. A stream's own setting or its TLS still kept its
-                connections out: its `transferred` says.
+                channels. How far it went is the pair counts; a stream's
+                own setting or its TLS still kept its connections out:
+                its `transferred` says.
             skipped:
               type: string
               nullable: true
@@ -13168,6 +13169,40 @@ components:
             timeout_ms:
               type: integer
               description: "`stream_transfer_timeout_ms` as read at the handoff."
+            worker_pairs:
+              type: integer
+              description: >-
+                Worker pairs the transfer ran on, one per worker slot:
+                `pairs_committed + pairs_idle + pairs_aborted`. 0 when it
+                did not run.
+            pairs_committed:
+              type: integer
+              description: Pairs whose new worker took what crossed.
+            pairs_idle:
+              type: integer
+              description: Pairs whose old worker had nothing to hand over.
+            pairs_aborted:
+              type: integer
+              description: Pairs that kept everything on the old side, to drain.
+            pair_aborts:
+              type: array
+              description: The aborted pairs per reason, only reasons with a pair.
+              items:
+                type: object
+                required: [reason, pairs]
+                properties:
+                  reason:
+                    type: string
+                    enum: [no_peer, send_failed, no_ready, ready_mismatch, not_committed, too_many_kept, violation, not_run, no_answer]
+                    description: >-
+                      `no_peer`, the new worker never said hello;
+                      `send_failed`, `no_ready`, `ready_mismatch`,
+                      `not_committed`, `too_many_kept` and `violation`, the
+                      protocol step that failed; `not_run`, the old worker
+                      did not run it; `no_answer`, the old worker did not
+                      answer in time, or its slot had none.
+                  pairs:
+                    type: integer
 
     StreamNodeState:
       type: object
@@ -14916,11 +14951,15 @@ components:
           maximum: 10000
           default: 1000
           description: >-
-            Milliseconds an outgoing worker waits for its successor
-            to accept a live transfer before it takes every parked
-            connection back and drains it (Story 12.16). Parked
-            connections forward nothing while it waits. Replicated to
-            every node.
+            Milliseconds that bound each step of an outgoing worker's
+            live transfer (Story 12.16): the wait for its successor's
+            hello, the park, the hand-over up to the successor's ready,
+            the commit (or the abort), and the wait for the successor's
+            commit. A worker that reaches it on any step takes every
+            parked connection back and drains it. A transfer takes at
+            most 5 times this value, and parked connections forward
+            nothing for at most 4 times it. Replicated to every
+            node.
         max_active_probes:
           type: integer
           description: >-

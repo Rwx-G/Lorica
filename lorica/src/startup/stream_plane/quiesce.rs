@@ -20,8 +20,9 @@ use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use lorica_api::upgrade::{PairAbort, PairEnd};
 use lorica_stream::ReleaseCause;
-use lorica_worker::stream_ctl::{DrainEnd, DrainedEntry, QuiesceReason, StreamCtlMsg};
+use lorica_worker::stream_ctl::{DrainEnd, DrainedEntry, QuiesceReason, StreamCtlMsg, TransferEnd};
 use tracing::{info, warn};
 
 use super::exchange::{Answer, WorkerSlot};
@@ -180,12 +181,31 @@ impl UpgradeDrainReports {
     }
 }
 
+/// How a worker pair ended, from its worker's `transferred` answer.
+fn pair_end(end: TransferEnd) -> PairEnd {
+    let abort = match end {
+        TransferEnd::Committed => return PairEnd::Committed,
+        TransferEnd::NothingToHand => return PairEnd::Idle,
+        TransferEnd::NoPeer => PairAbort::NoPeer,
+        TransferEnd::NotRun => PairAbort::NotRun,
+        TransferEnd::SendFailed => PairAbort::SendFailed,
+        TransferEnd::NoReady => PairAbort::NoReady,
+        TransferEnd::ReadyMismatch => PairAbort::ReadyMismatch,
+        TransferEnd::NotCommitted => PairAbort::NotCommitted,
+        TransferEnd::TooManyKept => PairAbort::TooManyKept,
+        TransferEnd::Violation => PairAbort::Violation,
+    };
+    PairEnd::Aborted(abort)
+}
+
 /// The longest a worker takes to answer its `transfer` under `timeout`:
-/// the `HELLO` it waits for, the park, the items with `READY`, and the
-/// `COMMITTED`, each bounded by `timeout`, then the release and the
-/// answer itself within `ack_timeout`.
+/// its steps, each bounded by `timeout`
+/// ([`lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS`]),
+/// then the release and the answer itself within `ack_timeout`.
 pub(crate) fn transfer_answer_bound(timeout: Duration, ack_timeout: Duration) -> Duration {
-    timeout.saturating_mul(4).saturating_add(ack_timeout)
+    timeout
+        .saturating_mul(lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS)
+        .saturating_add(ack_timeout)
 }
 
 /// What an old generation's upgrade drain did, as its supervisor saw it
@@ -267,21 +287,28 @@ impl<L: WorkerLink> StreamPlane<L> {
     /// Story 12.16, before the upgrade quiesce: send worker `k` a
     /// `transfer` carrying `channels[k]`, its end of the channel to the
     /// new generation's worker `k`, every worker at once. Each answers
-    /// once its transfer is over, with the count it handed over; the
-    /// wait for it is bounded by what the protocol's steps take at most
-    /// under `timeout`. A channel with no worker of its slot here is
-    /// closed, which the new worker reads as no transfer. Returns the
-    /// count each worker that answered in time handed over.
+    /// once its transfer is over, with what it handed over and how it
+    /// ended; the wait for it is bounded by what the protocol's steps
+    /// take at most under `timeout`. A channel with no worker of its slot
+    /// here is closed, which the new worker reads as no transfer. Returns
+    /// how each pair ended, one per channel: a slot without a worker, or
+    /// whose worker did not answer in time, is `no_answer`.
     pub(crate) async fn transfer_for_upgrade(
         &mut self,
         channels: Vec<OwnedFd>,
         timeout: Duration,
-    ) -> BTreeMap<u32, u32> {
+    ) -> Vec<PairEnd> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         let bound = transfer_answer_bound(timeout, self.ack_timeout);
         let mut msgs: BTreeMap<u32, StreamCtlMsg> = BTreeMap::new();
+        let mut ends = Vec::new();
         for (slot, channel) in (0u32..).zip(channels) {
             if !self.workers.contains_key(&slot) {
+                warn!(
+                    slot,
+                    "live transfer: no worker in this slot; its channel is closed"
+                );
+                ends.push(PairEnd::Aborted(PairAbort::NoAnswer));
                 continue;
             }
             let seq = self.seq();
@@ -304,28 +331,31 @@ impl<L: WorkerLink> StreamPlane<L> {
             })
         }))
         .await;
-        let mut handed = BTreeMap::new();
         for (worker, answer, stale) in answers {
             match answer {
-                Answer::Ack(count) => {
+                Answer::Transferred { count, end } => {
                     info!(
                         worker_id = worker,
                         transferred = count,
-                        "live transfer: the worker handed over"
+                        end = end.as_str(),
+                        "live transfer: the worker's side is over"
                     );
-                    handed.insert(worker, count);
+                    ends.push(pair_end(end));
                 }
-                other => warn!(
-                    worker_id = worker,
-                    answer = ?other,
-                    "live transfer: the worker did not answer its transfer; what it kept drains"
-                ),
+                other => {
+                    warn!(
+                        worker_id = worker,
+                        answer = ?other,
+                        "live transfer: the worker did not answer its transfer; what it kept drains"
+                    );
+                    ends.push(PairEnd::Aborted(PairAbort::NoAnswer));
+                }
             }
             for msg in stale {
                 self.late_answer(worker, msg);
             }
         }
-        handed
+        ends
     }
 
     /// D-b step 4 of a hot upgrade (Story 12.11): quiesce every worker
@@ -418,6 +448,11 @@ mod tests {
         applied: true,
         skipped: None,
         timeout_ms: 1_000,
+        worker_pairs: 0,
+        pairs_committed: 0,
+        pairs_idle: 0,
+        pairs_aborted: 0,
+        pair_aborts: Vec::new(),
     };
 
     #[tokio::test]
@@ -455,6 +490,30 @@ mod tests {
             }]
         ));
         assert!(states.snapshot().is_empty());
+    }
+
+    #[test]
+    fn every_transfer_end_is_one_pair_end() {
+        let mut aborts = std::collections::BTreeSet::new();
+        for end in TransferEnd::ALL {
+            match pair_end(end) {
+                PairEnd::Committed => assert_eq!(end, TransferEnd::Committed),
+                PairEnd::Idle => assert_eq!(end, TransferEnd::NothingToHand),
+                PairEnd::Aborted(reason) => {
+                    assert!(aborts.insert(reason), "{end:?} shares its reason");
+                    assert_eq!(reason.as_str(), end.as_str(), "the same word on both sides");
+                }
+            }
+        }
+        let unreachable: Vec<PairAbort> = PairAbort::ALL
+            .into_iter()
+            .filter(|r| !aborts.contains(r))
+            .collect();
+        assert_eq!(
+            unreachable,
+            vec![PairAbort::NoAnswer],
+            "only the supervisor's own reason has no worker end"
+        );
     }
 
     fn plane_handle(plane: StreamPlane<FakeLink>) -> StreamPlaneHandle<FakeLink> {
@@ -656,7 +715,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transfer_reaches_each_worker_with_its_own_slot_and_counts_what_each_handed() {
+    async fn a_transfer_reaches_each_worker_with_its_own_slot_and_says_how_each_pair_ended() {
         let (w0, seen0) = FakeLink::new(&[]);
         let (w1, seen1) = FakeLink::new(&[Reply::Silent]);
         let (mut plane, _) = plane(vec![w0, w1]);
@@ -667,7 +726,7 @@ mod tests {
             })
             .collect();
 
-        let handed = plane
+        let ends = plane
             .transfer_for_upgrade(channels, Duration::from_millis(1))
             .await;
 
@@ -685,10 +744,16 @@ mod tests {
                 timeout_ms: 1
             }]
         );
+        let mut ends = ends;
+        ends.sort_by_key(|end| format!("{end:?}"));
         assert_eq!(
-            handed,
-            BTreeMap::from([(0, 1)]),
-            "the silent worker counts nothing; the channel past the workers is closed"
+            ends,
+            vec![
+                PairEnd::Aborted(PairAbort::NoAnswer),
+                PairEnd::Aborted(PairAbort::NoAnswer),
+                PairEnd::Committed,
+            ],
+            "the silent worker and the slot past the workers did not answer"
         );
     }
 }

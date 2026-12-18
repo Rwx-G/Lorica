@@ -297,7 +297,8 @@ pub struct UpdateSettingsRequest {
     /// Whether a hot upgrade transfers established stream connections
     /// and sessions to the new generation (Story 12.16).
     pub stream_transfer_on_upgrade: Option<bool>,
-    /// Bound (ms) on a live transfer's READY (Story 12.16).
+    /// Bound (ms) on each step of a live transfer's outgoing side (Story
+    /// 12.16).
     pub stream_transfer_timeout_ms: Option<u32>,
     /// Cap on concurrent synthetic probes (backlog #89).
     pub max_active_probes: Option<i32>,

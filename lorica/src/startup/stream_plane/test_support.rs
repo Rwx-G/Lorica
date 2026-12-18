@@ -191,8 +191,15 @@ impl WorkerLink for FakeLink {
             } => Seen::Transfer { slot, timeout_ms },
             other => panic!("a driver never sends {other:?}"),
         };
+        let answer = match seen {
+            Seen::Transfer { .. } => StreamCtlMsg::Transferred {
+                seq,
+                transferred: 1,
+                end: lorica_worker::stream_ctl::TransferEnd::Committed,
+            },
+            _ => StreamCtlMsg::Ack { seq, count: 1 },
+        };
         self.seen.lock().unwrap().push(seen);
-        let answer = StreamCtlMsg::Ack { seq, count: 1 };
         match self.script.pop_front().unwrap_or(Reply::Ack) {
             Reply::Ack => self.outbox.push_back(answer),
             Reply::Silent => {}

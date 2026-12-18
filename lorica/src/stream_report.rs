@@ -198,6 +198,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         sni_mismatch,
         pending,
         geoip_unknown,
+        slot_receive_buffer,
     } = s;
     StreamCountersEntry {
         stream_id: id.to_string(),
@@ -229,6 +230,7 @@ fn stream_entry(id: &str, s: &StreamCountersSnapshot) -> StreamCountersEntry {
         silent_client_matched: *silent_client_matched,
         // Not a counter: [`worker_report`] sets it from the tracker.
         transfer_eligible: 0,
+        udp_slot_rcvbuf_bytes: *slot_receive_buffer,
     }
 }
 
@@ -353,6 +355,7 @@ fn stream_snapshot(s: &StreamCountersEntry) -> StreamCountersSnapshot {
         sni_mismatch: s.sni_mismatch,
         pending: s.pending,
         geoip_unknown: s.geoip_unknown,
+        slot_receive_buffer: s.udp_slot_rcvbuf_bytes,
     }
 }
 
@@ -398,6 +401,7 @@ mod tests {
             sni_mismatch: 16,
             pending: 17,
             geoip_unknown: 18,
+            slot_receive_buffer: 30,
         };
         let link = LinkCountersSnapshot {
             active: 19,
