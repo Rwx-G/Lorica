@@ -616,7 +616,7 @@ fn transfer_hands_the_worker_a_channel_end_that_still_reaches_its_pair() {
         },
     )
     .unwrap();
-    assert_eq!(open_fds_on(ino), 1, "the received copy is the only one");
+    assert_eq!(open_fds_on(ino), 0, "in flight, the sender's copy closed");
     let StreamCtlMsg::Transfer {
         seq,
         slot,
@@ -628,6 +628,7 @@ fn transfer_hands_the_worker_a_channel_end_that_still_reaches_its_pair() {
     };
     assert_eq!((seq, slot, timeout_ms), (21, 2, 1_500));
     assert_eq!(inode(&channel), ino, "same socket, fresh descriptor");
+    assert_eq!(open_fds_on(ino), 1, "the received copy is the only one");
     let flags = FdFlag::from_bits_truncate(fcntl(&channel, FcntlArg::F_GETFD).unwrap());
     assert!(flags.contains(FdFlag::FD_CLOEXEC), "MSG_CMSG_CLOEXEC");
 

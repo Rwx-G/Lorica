@@ -292,11 +292,17 @@ pub(crate) fn run_worker(
     lorica::stream_report::install_worker_tracker(stream_runtime.tracker().clone());
     lorica::stream_transfer::drive_outgoing_transfers(&stream_runtime);
     if let Some(channel) = inbound_transfer {
+        // Taken before the supervisor's first `attach` reaches the
+        // runtime, so no datagram of a session about to cross is read
+        // here first; the incoming side releases it when its transfer
+        // ends, whichever way.
+        let slot_reads = stream_runtime.hold_slot_reads();
         if let Err(e) = lorica::stream_transfer::spawn_incoming_transfer(
             &stream_runtime,
             channel,
             id,
             crate::startup::hot_upgrade::incoming_transfer_bounds(),
+            slot_reads,
         ) {
             warn!(worker_id = id, error = %e, "live transfer: the incoming side did not start; nothing is adopted");
         }

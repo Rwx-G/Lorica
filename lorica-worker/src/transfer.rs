@@ -175,6 +175,16 @@ impl AsFd for TransferChannel {
     }
 }
 
+/// For a readiness registration (`tokio::io::unix::AsyncFd`): every read
+/// and write still goes through [`TransferChannel::recv_frame`] and
+/// [`TransferChannel::send_frame`], which never block past their
+/// deadline.
+impl AsRawFd for TransferChannel {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
 impl TransferChannel {
     /// A connected pair: `AF_UNIX`, `SOCK_SEQPACKET`, both ends
     /// `SOCK_CLOEXEC`. The outgoing supervisor creates one per worker

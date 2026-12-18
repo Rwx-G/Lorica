@@ -50,25 +50,51 @@
 //! Both sides run blocking on a thread of their own, the channel's waits
 //! bounded by deadlines.
 //!
+//! # After the commit
+//!
+//! A UDP session `READY` refused stays with the outgoing generation
+//! (Story 12.16 AC #10), but its client's datagrams now reach the
+//! incoming worker, which reads the slot sockets from then on. The
+//! channel stays open for them: the incoming side sends each one as a
+//! `DATAGRAM` frame, the outgoing side hands it to the session, and
+//! answers `SESSION_ENDED` once no session of that key takes datagrams
+//! there, after which the incoming side serves that client itself. The
+//! incoming side closes the channel once no session is kept; the
+//! outgoing side's exit closes it otherwise.
+//!
 //! # Fault injection (IV3)
 //!
 //! A build with the `transfer-fault-injection` feature, or a test build,
 //! reads [`TRANSFER_FAULT_ENV`] in each incoming worker and fails its
 //! side of the transfer on purpose: `fail-mid-way` closes the channel
-//! after the first item, before `READY`; `refuse-first-udp` refuses the
-//! first UDP session offered. A release build compiles the read out, so
-//! the variable does nothing there. The end-to-end image enables the
-//! feature to check that a failed transfer drains what it held.
+//! after the first item, before `READY`; `refuse-first-udp` fails the
+//! adoption of the first UDP session, its descriptor withheld, so the
+//! outgoing generation keeps it and its datagrams are relayed. A release
+//! build compiles the read out, so the variable does nothing there. The
+//! end-to-end image enables the feature to check that a failed transfer
+//! drains what it held.
 
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lorica_stream::transfer::{
-    decode, Frame, FrameType, MAX_FDS_PER_FRAME, MAX_FRAME_LEN, TRANSFER_PROTOCOL_VERSION,
+    decode, ForwardedDatagram, Frame, FrameType, UdpSessionKey, MAX_FDS_PER_FRAME, MAX_FRAME_LEN,
+    TRANSFER_PROTOCOL_VERSION,
 };
-use lorica_stream::{Adoption, ParkedBatch, StreamRuntimeHandle, TransferRequest};
+use lorica_stream::{
+    Adoption, Injection, KeptSessions, ParkedBatch, SlotReadHold, StreamRuntimeHandle,
+    TransferRequest,
+};
 use lorica_worker::transfer::{TransferChannel, TransferChannelError};
+
+/// How long one relayed frame may wait for room on the channel before
+/// the relay gives up: the peer stopped reading.
+const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the outgoing relay waits for a frame before it checks that
+/// its stream runtime is still there.
+const RELAY_IDLE: Duration = Duration::from_secs(1);
 
 /// The variable a fault-injection build reads for the fault its incoming
 /// workers inject.
@@ -146,14 +172,21 @@ pub trait IncomingAdoption {
     /// with it. An item it cannot adopt is counted refused, its
     /// descriptors closed.
     fn offer(&mut self, frame: &[u8], fds: Vec<OwnedFd>);
+    /// Offer one item whose adoption fails on purpose (IV3): its
+    /// descriptors are closed and withheld, so it is refused the way a
+    /// real adoption failure refuses it.
+    fn offer_failing(&mut self, frame: &[u8], fds: Vec<OwnedFd>);
     /// Count one item refused without offering it.
     fn refuse_item(&mut self);
     /// Items received so far, refused ones included.
     fn items(&self) -> u32;
     /// The `READY` frame.
     fn ready_frame(&self) -> Frame;
+    /// What a commit leaves to relay: the sessions the outgoing side
+    /// kept.
+    type Committed;
     /// Forward what was adopted.
-    fn commit(self);
+    fn commit(self) -> Self::Committed;
     /// Let go of what was adopted.
     fn abort(self);
 }
@@ -385,12 +418,26 @@ pub fn run_outgoing<B: OutgoingBatch>(
 /// `slot` on `channel`, offer every item to the adoption `adopt` builds
 /// at the first one, answer `READY`, and forward or let go as the
 /// outgoing side decides. `fault` is [`injected_fault`] outside tests.
+/// Returns, beside the outcome, what the commit left to relay.
 pub fn run_incoming<A: IncomingAdoption>(
     channel: &TransferChannel,
     slot: u32,
     bounds: IncomingBounds,
     fault: Option<TransferFault>,
     adopt: impl FnOnce() -> A,
+) -> (IncomingOutcome, Option<A::Committed>) {
+    let mut committed = None;
+    let outcome = incoming(channel, slot, bounds, fault, adopt, &mut committed);
+    (outcome, committed)
+}
+
+fn incoming<A: IncomingAdoption>(
+    channel: &TransferChannel,
+    slot: u32,
+    bounds: IncomingBounds,
+    fault: Option<TransferFault>,
+    adopt: impl FnOnce() -> A,
+    committed: &mut Option<A::Committed>,
 ) -> IncomingOutcome {
     let hello = Frame::Hello {
         version: TRANSFER_PROTOCOL_VERSION,
@@ -429,7 +476,7 @@ pub fn run_incoming<A: IncomingAdoption>(
                     bytes.first().and_then(|b| FrameType::of(*b)) == Some(FrameType::UdpSession);
                 if udp && !udp_refused && fault == Some(TransferFault::RefuseFirstUdp) {
                     udp_refused = true;
-                    current.refuse_item();
+                    current.offer_failing(&bytes, fds);
                 } else {
                     current.offer(&bytes, fds);
                 }
@@ -467,14 +514,14 @@ pub fn run_incoming<A: IncomingAdoption>(
             if send(channel, &Frame::Committed, Instant::now() + bounds.step).is_err() {
                 return aborted(Some(adoption), IncomingAbort::CommittedNotSent);
             }
-            adoption.commit();
+            *committed = Some(adoption.commit());
             IncomingOutcome::Committed {
                 items,
                 presumed: false,
             }
         }
         Err(TransferChannelError::Closed) => {
-            adoption.commit();
+            *committed = Some(adoption.commit());
             IncomingOutcome::Committed {
                 items,
                 presumed: true,
@@ -527,15 +574,35 @@ impl OutgoingBatch for ParkedOnRuntime {
 
 impl IncomingAdoption for Adoption {
     fn offer(&mut self, frame: &[u8], fds: Vec<OwnedFd>) {
-        match decode(frame, fds) {
-            Ok((Frame::TcpConnection(state), fds)) => {
-                if let Err(refusal) = self.offer_tcp(state, fds) {
-                    tracing::debug!(?refusal, "live transfer: a connection was refused");
-                }
+        let offered = match decode(frame, fds) {
+            Ok((Frame::TcpConnection(state), fds)) => self.offer_tcp(state, fds),
+            Ok((Frame::UdpSession(state), fds)) => self.offer_udp(state, fds),
+            // A frame that does not decode: refused, its descriptors
+            // closed here.
+            Ok(_) | Err(_) => {
+                Adoption::refuse_item(self);
+                return;
             }
-            // A kind this side does not adopt, or a frame that does not
-            // decode: refused, its descriptors closed here.
-            Ok(_) | Err(_) => Adoption::refuse_item(self),
+        };
+        if let Err(refusal) = offered {
+            tracing::debug!(?refusal, "live transfer: an item was refused");
+        }
+    }
+
+    fn offer_failing(&mut self, frame: &[u8], fds: Vec<OwnedFd>) {
+        let offered = match decode(frame, fds) {
+            Ok((Frame::TcpConnection(state), _)) => self.offer_tcp(state, Vec::new()),
+            Ok((Frame::UdpSession(state), _)) => self.offer_udp(state, Vec::new()),
+            Ok(_) | Err(_) => {
+                Adoption::refuse_item(self);
+                return;
+            }
+        };
+        if let Err(refusal) = offered {
+            tracing::info!(
+                ?refusal,
+                "live transfer: an item was refused on purpose (fault injection)"
+            );
         }
     }
 
@@ -551,8 +618,10 @@ impl IncomingAdoption for Adoption {
         Adoption::ready_frame(self)
     }
 
-    fn commit(self) {
-        Adoption::commit(self);
+    type Committed = KeptSessions;
+
+    fn commit(self) -> KeptSessions {
+        Adoption::commit(self)
     }
 
     fn abort(self) {
@@ -574,7 +643,8 @@ pub fn drive_outgoing_transfers(handle: &Arc<StreamRuntimeHandle>) {
             let slot = request.slot;
             let ran = tokio::task::spawn_blocking(move || {
                 let channel = TransferChannel::from(request.channel);
-                run_outgoing(&channel, request.slot, request.timeout, || {
+                let relay = weak.clone();
+                let outcome = run_outgoing(&channel, request.slot, request.timeout, || {
                     let batch = weak
                         .upgrade()
                         .map(|handle| {
@@ -582,7 +652,16 @@ pub fn drive_outgoing_transfers(handle: &Arc<StreamRuntimeHandle>) {
                         })
                         .unwrap_or_default();
                     ParkedOnRuntime { batch, runtime }
-                })
+                });
+                if matches!(outcome, OutgoingOutcome::Committed { .. }) {
+                    let spawned = std::thread::Builder::new()
+                        .name("stream-transfer-relay".to_string())
+                        .spawn(move || relay_to_kept_sessions(&channel, &relay));
+                    if let Err(e) = spawned {
+                        tracing::warn!(error = %e, "live transfer: the relay to the sessions kept here did not start; their clients' datagrams are lost until each ends");
+                    }
+                }
+                outcome
             })
             .await;
             let outcome = ran.unwrap_or(OutgoingOutcome::NoPeer);
@@ -592,32 +671,179 @@ pub fn drive_outgoing_transfers(handle: &Arc<StreamRuntimeHandle>) {
     }));
 }
 
+/// The routes towards the sessions the outgoing side kept, as the
+/// incoming relay drives them ([`KeptSessions`] in a worker).
+pub trait KeptRoutes {
+    /// The next datagram to relay; `None` once no session is kept and
+    /// nothing is queued.
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<ForwardedDatagram>> + Send;
+    /// The outgoing side said this session ended. Returns whether it was
+    /// kept.
+    fn ended(&mut self, key: &UdpSessionKey) -> bool;
+}
+
+impl KeptRoutes for KeptSessions {
+    fn recv(&mut self) -> impl std::future::Future<Output = Option<ForwardedDatagram>> + Send {
+        KeptSessions::recv(self)
+    }
+
+    fn ended(&mut self, key: &UdpSessionKey) -> bool {
+        KeptSessions::ended(self, key)
+    }
+}
+
+/// The outgoing side after a commit (BLOCKING): hand each `DATAGRAM` the
+/// incoming worker relays to the session it belongs to here, and answer
+/// `SESSION_ENDED` for one no session takes any more. Ends when the
+/// incoming side closes the channel (no session kept), at a frame out of
+/// turn, or once the stream runtime is gone.
+pub fn relay_to_kept_sessions(channel: &TransferChannel, handle: &Weak<StreamRuntimeHandle>) {
+    relay_outgoing(
+        channel,
+        || handle.strong_count() == 0,
+        |datagram| {
+            handle
+                .upgrade()
+                .map(|handle| handle.inject_datagram(datagram))
+        },
+    );
+}
+
+/// [`relay_to_kept_sessions`] with the runtime as two functions: `gone`
+/// whether it has stopped, `inject` the handover, `None` when there is no
+/// runtime left to inject into.
+fn relay_outgoing(
+    channel: &TransferChannel,
+    gone: impl Fn() -> bool,
+    mut inject: impl FnMut(&ForwardedDatagram) -> Option<Injection>,
+) {
+    loop {
+        let frame = match channel.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + RELAY_IDLE) {
+            Ok(frame) => frame,
+            Err(TransferChannelError::Timeout) if gone() => return,
+            Err(TransferChannelError::Timeout) => continue,
+            Err(_) => return,
+        };
+        let datagram = match decode(&frame.bytes, frame.fds) {
+            Ok((Frame::Datagram(datagram), _)) => datagram,
+            _ => {
+                tracing::warn!(
+                    "live transfer: a relayed frame was not a datagram; the relay stops"
+                );
+                return;
+            }
+        };
+        match inject(&datagram) {
+            Some(Injection::Delivered) => {}
+            Some(Injection::SessionGone) => {
+                let ended = Frame::SessionEnded(datagram.key);
+                if send(channel, &ended, Instant::now() + RELAY_SEND_TIMEOUT).is_err() {
+                    return;
+                }
+            }
+            None => return,
+        }
+    }
+}
+
 /// Run the incoming side of this protocol on a thread of its own, over
 /// `channel`, the end the outgoing generation's worker `slot` holds the
 /// other of. The adoption is built at the first item, once the
 /// supervisor has given this worker its table and caps regions.
+/// `slot_reads` is this worker's hold on the slot sockets of the UDP
+/// streams that transfer, released once the transfer is over, after the
+/// commit when there is one. After a commit the thread relays the
+/// datagrams of the sessions the outgoing side kept
+/// ([`relay_kept_datagrams`]).
 ///
 /// # Errors
 ///
-/// The thread could not be spawned: nothing is adopted, and the
-/// channel's close tells the outgoing worker so.
+/// The thread could not be spawned: nothing is adopted, the hold is
+/// released, and the channel's close tells the outgoing worker so.
 pub fn spawn_incoming_transfer(
     handle: &Arc<StreamRuntimeHandle>,
     channel: OwnedFd,
     slot: u32,
     bounds: IncomingBounds,
+    slot_reads: SlotReadHold,
 ) -> std::io::Result<()> {
     let handle = Arc::clone(handle);
     std::thread::Builder::new()
         .name("stream-transfer-in".to_string())
         .spawn(move || {
             let channel = TransferChannel::from(channel);
-            let outcome = run_incoming(&channel, slot, bounds, injected_fault(), || {
+            let (outcome, kept) = run_incoming(&channel, slot, bounds, injected_fault(), || {
                 handle.adoption()
             });
+            drop(handle);
+            slot_reads.release();
             tracing::info!(slot, ?outcome, "live transfer: incoming side done");
+            let Some(kept) = kept.filter(|kept| !kept.is_empty()) else {
+                return;
+            };
+            let relay = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+                .and_then(|runtime| runtime.block_on(relay_kept_datagrams(channel, kept)));
+            if let Err(e) = relay {
+                tracing::warn!(slot, error = %e, "live transfer: the relay to the sessions the previous generation kept failed; their clients are served here from now on");
+            }
         })
         .map(|_| ())
+}
+
+/// The incoming side after a commit: send each client datagram the
+/// receive loops queued for a session the outgoing side kept to it as a
+/// `DATAGRAM` frame, and stop routing a session's datagrams there once
+/// the outgoing side answers `SESSION_ENDED`. Ends, closing the channel,
+/// once no session is kept and the queue is drained, when the outgoing
+/// side is gone, or at a frame out of turn; dropping `kept` then hands
+/// every remaining client to this worker.
+///
+/// # Errors
+///
+/// The channel could not be registered with the runtime.
+pub async fn relay_kept_datagrams<K: KeptRoutes>(
+    channel: TransferChannel,
+    mut kept: K,
+) -> std::io::Result<()> {
+    // SAFETY: a `TransferChannel` owns its descriptor for its whole life
+    // and never replaces it, so every `as_raw_fd` while the `AsyncFd`
+    // owns it is the same open descriptor.
+    let channel = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(channel, tokio::io::Interest::READABLE)
+    }
+    .map_err(|e| e.into_parts().1)?;
+    loop {
+        tokio::select! {
+            datagram = kept.recv() => {
+                let Some(datagram) = datagram else {
+                    return Ok(());
+                };
+                let frame = Frame::Datagram(datagram);
+                if send(channel.get_ref(), &frame, Instant::now() + RELAY_SEND_TIMEOUT).is_err() {
+                    return Ok(());
+                }
+            }
+            ready = channel.readable() => {
+                let mut ready = ready?;
+                // Never waits: the deadline is now.
+                match ready.get_inner().recv_frame(MAX_FRAME_LEN, 0, Instant::now()) {
+                    Ok(frame) => match decode(&frame.bytes, frame.fds) {
+                        Ok((Frame::SessionEnded(key), _)) => {
+                            kept.ended(&key);
+                        }
+                        _ => {
+                            tracing::warn!("live transfer: the previous generation sent a frame out of turn; its kept sessions are served here");
+                            return Ok(());
+                        }
+                    },
+                    Err(TransferChannelError::Timeout) => ready.clear_ready(),
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -758,6 +984,11 @@ mod tests {
             self.items += 1;
         }
 
+        fn offer_failing(&mut self, _frame: &[u8], _fds: Vec<OwnedFd>) {
+            self.refused.push(self.items);
+            self.items += 1;
+        }
+
         fn refuse_item(&mut self) {
             self.refused.push(self.items);
             self.items += 1;
@@ -773,6 +1004,8 @@ mod tests {
                 refused: self.refused.clone(),
             }
         }
+
+        type Committed = ();
 
         fn commit(self) {
             let mut log = self.log.lock().unwrap();
@@ -835,7 +1068,7 @@ mod tests {
         let peer = thread::spawn(move || peer(theirs));
         let log = log();
         let fake = adoption(refuse, &log);
-        let outcome = run_incoming(&ours, 3, BOUNDS, fault, || fake);
+        let (outcome, _) = run_incoming(&ours, 3, BOUNDS, fault, || fake);
         drop(ours);
         peer.join().unwrap();
         (outcome, log)
@@ -847,7 +1080,7 @@ mod tests {
         let new_log = log();
         let incoming_log = Arc::clone(&new_log);
         let incoming = thread::spawn(move || {
-            run_incoming(&new, 3, BOUNDS, None, || adoption(&[1], &incoming_log))
+            run_incoming(&new, 3, BOUNDS, None, || adoption(&[1], &incoming_log)).0
         });
         let old_log = log();
         let (fake, mut kept) = batch(3, &old_log);
@@ -911,7 +1144,7 @@ mod tests {
         let (old, new) = TransferChannel::pair().unwrap();
         let incoming = thread::spawn(move || {
             let log = log();
-            run_incoming(&new, 3, BOUNDS, None, || adoption(&[], &log))
+            run_incoming(&new, 3, BOUNDS, None, || adoption(&[], &log)).0
         });
         let log = log();
         let (fake, _) = batch(0, &log);
@@ -1135,6 +1368,7 @@ mod tests {
             run_incoming(&new, 3, BOUNDS, Some(TransferFault::FailMidWay), || {
                 adoption(&[], &log)
             })
+            .0
         });
         let log = log();
         let (fake, _) = batch(3, &log);
@@ -1193,6 +1427,149 @@ mod tests {
             vec![FrameType::UdpSession as u8],
             "the first session was refused without being offered"
         );
+    }
+
+    fn session(client: &str) -> UdpSessionKey {
+        UdpSessionKey {
+            stream_id: "dns".into(),
+            bind_gen: 1,
+            local: "192.0.2.1:53".parse().unwrap(),
+            client: client.parse().unwrap(),
+        }
+    }
+
+    fn datagram(client: &str, payload: &[u8]) -> ForwardedDatagram {
+        ForwardedDatagram {
+            key: session(client),
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_outgoing_relay_injects_each_datagram_and_names_a_gone_session() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let injected = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&injected);
+        let relay = thread::spawn(move || {
+            relay_outgoing(
+                &old,
+                || false,
+                |datagram| {
+                    seen.lock().unwrap().push(datagram.clone());
+                    Some(if datagram.key.client.port() == 1000 {
+                        Injection::Delivered
+                    } else {
+                        Injection::SessionGone
+                    })
+                },
+            )
+        });
+        send_raw(&new, Frame::Datagram(datagram("192.0.2.7:1000", b"kept")));
+        send_raw(&new, Frame::Datagram(datagram("192.0.2.7:2000", b"late")));
+        match receive_raw(&new) {
+            Received::Control(Frame::SessionEnded(key)) => {
+                assert_eq!(key, session("192.0.2.7:2000"))
+            }
+            _ => panic!("expected SESSION_ENDED"),
+        }
+        drop(new);
+        relay.join().unwrap();
+        assert_eq!(
+            *injected.lock().unwrap(),
+            vec![
+                datagram("192.0.2.7:1000", b"kept"),
+                datagram("192.0.2.7:2000", b"late")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_outgoing_relay_stops_at_a_frame_out_of_turn_or_without_a_runtime() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let relay = thread::spawn(move || relay_outgoing(&old, || false, |_| None));
+        send_raw(&new, Frame::Commit);
+        relay.join().unwrap();
+
+        let (old, _new) = TransferChannel::pair().unwrap();
+        let started = Instant::now();
+        relay_outgoing(&old, || true, |_| Some(Injection::Delivered));
+        assert!(started.elapsed() < RELAY_IDLE * 3);
+    }
+
+    struct FakeKept {
+        queue: tokio::sync::mpsc::Receiver<ForwardedDatagram>,
+        ended: Arc<Mutex<Vec<UdpSessionKey>>>,
+    }
+
+    impl KeptRoutes for FakeKept {
+        fn recv(&mut self) -> impl std::future::Future<Output = Option<ForwardedDatagram>> + Send {
+            self.queue.recv()
+        }
+
+        fn ended(&mut self, key: &UdpSessionKey) -> bool {
+            self.ended.lock().unwrap().push(key.clone());
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn the_incoming_relay_sends_each_queued_datagram_and_ends_with_the_queue() {
+        let (new, old) = TransferChannel::pair().unwrap();
+        let (queue, routes) = tokio::sync::mpsc::channel(4);
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let kept = FakeKept {
+            queue: routes,
+            ended: Arc::clone(&ended),
+        };
+        let relay = tokio::spawn(relay_kept_datagrams(new, kept));
+
+        queue
+            .send(datagram("192.0.2.7:1000", b"one"))
+            .await
+            .unwrap();
+        let old = tokio::task::spawn_blocking(move || {
+            match receive_raw(&old) {
+                Received::Control(Frame::Datagram(got)) => {
+                    assert_eq!(got, datagram("192.0.2.7:1000", b"one"))
+                }
+                _ => panic!("expected DATAGRAM"),
+            }
+            send_raw(&old, Frame::SessionEnded(session("192.0.2.7:1000")));
+            old
+        })
+        .await
+        .unwrap();
+        while ended.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*ended.lock().unwrap(), vec![session("192.0.2.7:1000")]);
+
+        drop(queue);
+        relay.await.unwrap().unwrap();
+        let closed = tokio::task::spawn_blocking(move || {
+            old.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + BOUNDS.step)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(closed, Err(TransferChannelError::Closed)),
+            "{closed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_incoming_relay_ends_when_the_previous_generation_is_gone() {
+        let (new, old) = TransferChannel::pair().unwrap();
+        let (_queue, routes) = tokio::sync::mpsc::channel(4);
+        let kept = FakeKept {
+            queue: routes,
+            ended: Arc::default(),
+        };
+        drop(old);
+        tokio::time::timeout(BOUNDS.step, relay_kept_datagrams(new, kept))
+            .await
+            .expect("the relay ends")
+            .unwrap();
     }
 
     #[test]
