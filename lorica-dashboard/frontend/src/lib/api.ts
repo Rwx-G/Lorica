@@ -1475,6 +1475,10 @@ export interface StreamDrainCounts {
   finished: number;
   /// Handed to the new generation.
   transferred: number;
+  /// Datagrams dropped on the stream's full slot sockets that the replaced
+  /// generation counted over its life; 0 in a report written before the
+  /// field.
+  slot_overflow: number;
 }
 
 /// What an outgoing generation's drain did, as it wrote it for the new one.

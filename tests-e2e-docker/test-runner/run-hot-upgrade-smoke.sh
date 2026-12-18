@@ -1552,7 +1552,7 @@ x_iv5_switch_off() {
 
 # ---- IV4: 50 upgrades under netem ----------------------------------------
 x_iv4() {
-    local tcp_sid udp_sid dev p i t pid o ovf=0 done_n=0 bad="" tt tu ct cu sum_t=0 sum_u=0
+    local tcp_sid udp_sid dev p i t pid o m ovf=0 done_n=0 bad="" tt tu ct cu sum_t=0 sum_u=0
     local code_t code_u missing secs=() stats rows_t rows_u rcvbuf
     x_setting worker_drain_timeout_s 30 || { k_fail "$X_IV4" "worker_drain_timeout_s could not be set to 30"; return; }
     if ! tcp_sid=$(x_tcp_stream x-iv4-tcp "$X_IV4_TCP_PORT" "$X_TCP_BID"); then
@@ -1593,14 +1593,14 @@ x_iv4() {
         && k_ok "$X_IV4" "preview: the tcp stream ${p}" \
         || k_fail "$X_IV4" "preview of the tcp stream: ${p}"
 
-    # Each upgrade starts once the previous one's old generation is gone,
-    # so the slot overflow read just before it is the outgoing
-    # generation's whole count (the drops of a handover are counted by the
-    # generation that reads the next datagram, the incoming one).
+    # Each generation's slot overflow count over its life arrives in the
+    # drain report its successor receives (StreamDrainCounts.slot_overflow),
+    # drops counted after its last scrape included; the last generation's
+    # is its served counter. Every drop is counted by one generation (the
+    # old one until its park, the new one from its transfer's end), so the
+    # sum is every drop of the run.
     for ((i = 1; i <= X_UPGRADES; i++)); do
         pid=$(system_pid)
-        o=$(x_metric lorica_stream_datagrams_dropped_total "$udp_sid" 'reason="slot_overflow"')
-        ovf=$((ovf + ${o:-0}))
         t=$(k_now)
         if ! x_upgrade none; then
             bad="upgrade ${i}: HTTP ${X_UPGRADE_CODE}, new pid '${X_PID}'"
@@ -1617,6 +1617,15 @@ x_iv4() {
         cu=$(x_rep "$udp_sid" closed)
         sum_t=$((sum_t + tt))
         sum_u=$((sum_u + tu))
+        o=$(x_rep "$udp_sid" slot_overflow)
+        ovf=$((ovf + ${o:-0}))
+        # The new process serves the report's count, as a series only
+        # once its predecessor counted a drop.
+        m=$(x_metric lorica_hot_upgrade_stream_slot_overflow_total "$udp_sid" "")
+        if [ "${m:-0}" != "${o:-0}" ]; then
+            bad="upgrade ${i} (${pid} -> ${X_PID}): report slot_overflow ${o:-0} but lorica_hot_upgrade_stream_slot_overflow_total ${m:-absent}"
+            break
+        fi
         if [ "$ct" != 0 ] || [ "$cu" != 0 ] || [ "$tt" = 0 ] || [ "$tu" = 0 ] \
             || ! x_rep_transfer | jq -e '.applied and .pairs_aborted == 0' >/dev/null 2>&1; then
             bad="upgrade ${i} (${pid} -> ${X_PID}): tcp transferred ${tt} closed ${ct}, udp transferred ${tu} closed ${cu}, transfer $(x_rep_transfer)"
@@ -1653,9 +1662,11 @@ x_iv4() {
         k_fail "$X_IV4" "the UDP client: $(xfer_summary iv4u) $(xfer_failures iv4u | head -n 5 | tr '\n' ' ')"
     fi
     # Every unanswered request must be one Lorica counted on a full slot
-    # queue: lorica_stream_datagrams_dropped_total{reason="slot_overflow"}
+    # queue: the slot_overflow of each replaced generation's drain report
+    # plus the last generation's
+    # lorica_stream_datagrams_dropped_total{reason="slot_overflow"}
     # (DatagramDropReason::SlotOverflow, published through
-    # lorica-api/src/stream_metrics.rs), summed over the 51 generations.
+    # lorica-api/src/stream_metrics.rs).
     missing=$(xfer_field iv4u missing)
     if [ "${missing:-x}" = "$ovf" ]; then
         k_ok "$X_IV4" "UDP: ${missing} requests unanswered, ${ovf} counted as slot_overflow"

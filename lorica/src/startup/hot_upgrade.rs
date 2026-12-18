@@ -1228,13 +1228,15 @@ pub struct RecordedDrain {
 
 /// Record `report` in this process's registry, the new generation's:
 /// `lorica_hot_upgrade_stream_connections_total` for every stream `held`
-/// accepts, `lorica_hot_upgrade_drain_seconds`, and
+/// accepts, `lorica_hot_upgrade_stream_slot_overflow_total` for those of
+/// them whose replaced generation counted a drop,
+/// `lorica_hot_upgrade_drain_seconds`, and
 /// `lorica_hot_upgrade_total{outcome="drain_timeout"}` when the drain
 /// reached the deadline.
 pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) -> RecordedDrain {
     use lorica_api::metrics::{
         observe_hot_upgrade_drain, record_hot_upgrade, record_hot_upgrade_stream_connections,
-        HotUpgradeStreamOutcome,
+        record_hot_upgrade_stream_slot_overflow, HotUpgradeStreamOutcome,
     };
 
     let mut out = RecordedDrain::default();
@@ -1250,6 +1252,10 @@ pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) ->
                 HotUpgradeStreamOutcome::Transferred => counts.transferred,
             };
             record_hot_upgrade_stream_connections(stream_id, outcome, connections);
+        }
+        // A TCP stream never overflows: no series for it.
+        if counts.slot_overflow > 0 {
+            record_hot_upgrade_stream_slot_overflow(stream_id, counts.slot_overflow);
         }
         out.recorded.push(stream_id.clone());
     }
@@ -1952,6 +1958,7 @@ mod tests {
                         closed: 2,
                         finished: 5,
                         transferred: 9,
+                        slot_overflow: 11,
                     },
                 ),
                 (
@@ -1960,6 +1967,7 @@ mod tests {
                         closed: 1,
                         finished: 0,
                         transferred: 0,
+                        slot_overflow: 3,
                     },
                 ),
             ]),
@@ -2010,19 +2018,52 @@ mod tests {
                     StreamDrainCounts {
                         closed: 2,
                         finished: 5,
-                        transferred: 0,
+                        ..StreamDrainCounts::default()
                     },
                 ),
                 (
                     "s1211c-dns".to_string(),
                     StreamDrainCounts {
-                        closed: 0,
                         finished: 1,
-                        transferred: 0,
+                        ..StreamDrainCounts::default()
                     },
                 ),
             ])
         );
+    }
+
+    /// A drain report as a generation written before the slot overflow
+    /// count writes it: `transferred` and `transfer`, no `slot_overflow`.
+    const DRAIN_REPORT_WITHOUT_SLOT_OVERFLOW: &str = r#"{
+        "old_pid": 100,
+        "new_pid": 4242,
+        "drain_timeout_s": 30,
+        "drain_secs": 2.5,
+        "end": "idle",
+        "workers_unreported": 0,
+        "http_cut": 0,
+        "streams": {
+            "s1216-dns": {"closed": 0, "finished": 1, "transferred": 6}
+        },
+        "transfer": {"applied": true, "skipped": null, "timeout_ms": 1000}
+    }"#;
+
+    #[test]
+    fn a_report_without_slot_overflow_reads_as_none_counted() {
+        let read: DrainReport =
+            serde_json::from_str(DRAIN_REPORT_WITHOUT_SLOT_OVERFLOW).expect("reads");
+        assert_eq!(
+            read.streams,
+            BTreeMap::from([(
+                "s1216-dns".to_string(),
+                StreamDrainCounts {
+                    finished: 1,
+                    transferred: 6,
+                    ..StreamDrainCounts::default()
+                },
+            )])
+        );
+        assert!(read.transfer.is_some_and(|t| t.applied));
     }
 
     #[test]
@@ -2030,6 +2071,7 @@ mod tests {
         let sent = report(4242, GenerationDrainEnd::Idle);
         let body = serde_json::to_value(&sent).expect("serialises");
         assert_eq!(body["streams"]["s1211c-db"]["transferred"], 9);
+        assert_eq!(body["streams"]["s1211c-db"]["slot_overflow"], 11);
         assert_eq!(body["transfer"]["applied"], true);
         let read: DrainReport = serde_json::from_value(body.clone()).expect("reads back");
         assert_eq!(read, sent);
@@ -2145,7 +2187,10 @@ mod tests {
 
     #[test]
     fn a_report_records_its_streams_and_drain_timeout_follows_its_end() {
-        use lorica_api::metrics::{hot_upgrade_stream_connections_value, HotUpgradeStreamOutcome};
+        use lorica_api::metrics::{
+            hot_upgrade_stream_connections_value, hot_upgrade_stream_slot_overflow_value,
+            HotUpgradeStreamOutcome,
+        };
         // The only test of this binary that records `drain_timeout`: the
         // deltas below are this test's own.
         for (end, ticks) in [
@@ -2162,6 +2207,7 @@ mod tests {
                 HotUpgradeStreamOutcome::Finished,
             )
             .unwrap_or(0);
+            let overflow_before = hot_upgrade_stream_slot_overflow_value("s1211c-db").unwrap_or(0);
 
             let recorded = record_drain_report(&report(7, end), |id| id == "s1211c-db");
 
@@ -2180,6 +2226,16 @@ mod tests {
                 ),
                 Some(finished_before + 5),
                 "finished counts the report's finished"
+            );
+            assert_eq!(
+                hot_upgrade_stream_slot_overflow_value("s1211c-db"),
+                Some(overflow_before + 11),
+                "the slot overflow family counts the report's slot_overflow"
+            );
+            assert_eq!(
+                hot_upgrade_stream_slot_overflow_value("s1211c-gone"),
+                None,
+                "nor its slot overflow"
             );
             assert_eq!(
                 hot_upgrade_stream_connections_value(

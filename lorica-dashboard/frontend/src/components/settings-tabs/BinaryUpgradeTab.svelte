@@ -351,6 +351,7 @@
                     <th>Transferred</th>
                     <th>Finished while draining</th>
                     <th>Closed by the upgrade</th>
+                    <th>Datagrams lost to a full slot</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -360,6 +361,7 @@
                       <td>{row.transferred}</td>
                       <td>{row.finished}</td>
                       <td>{row.closed}</td>
+                      <td>{row.slot_overflow}</td>
                     </tr>
                   {/each}
                 </tbody>

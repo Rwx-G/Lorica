@@ -106,7 +106,7 @@
 //! only.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -118,7 +118,9 @@ use std::time::Duration;
 
 #[cfg(doc)]
 use lorica_config::models::Stream;
-use lorica_config::models::{GlobalSettings, HealthStatus, StreamEndReason, UpgradePolicy};
+use lorica_config::models::{
+    DatagramDropReason, GlobalSettings, HealthStatus, StreamEndReason, UpgradePolicy,
+};
 use lorica_shmem::StreamCapsRegion;
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{
@@ -137,7 +139,7 @@ use crate::handler::Engines;
 use crate::listener::{self, AdoptedSocket, LoopContext, LoopMode};
 use crate::local::BoundPorts;
 use crate::table::{SharedTable, StreamTable, StreamTableSource};
-use crate::tracker::ConnectionTracker;
+use crate::tracker::{ConnectionTracker, UpgradeDrainCounts};
 use crate::transfer::{
     self, Adoption, ForwardedDatagram, Injection, KeptRegistry, ParkedBatch, Release, Returning,
     SlotDrops, SlotHolds, SlotReadHold, SlotRegistry,
@@ -386,8 +388,9 @@ impl StreamRuntimeHandle {
 
     /// Send this worker's upgrade drain report (Story 12.11 D-g) to the
     /// supervisor, answering the `quiesce reason=upgrade` it got: the
-    /// tracker's per-stream counts, how the drain ended and the HTTP
-    /// requests it cut. Never waits on the channel, and waits at most
+    /// tracker's per-stream counts with each stream's `slot_overflow`
+    /// count over this worker's life (Story 12.16), how the drain ended
+    /// and the HTTP requests it cut. Never waits on the channel, and waits at most
     /// [`DRAIN_REPORT_TIMEOUT`] for the runtime thread.
     ///
     /// # Errors
@@ -399,17 +402,10 @@ impl StreamRuntimeHandle {
         end: DrainEnd,
         http_cut: u64,
     ) -> Result<ReportSent, DrainReportError> {
-        let entries = self
-            .tracker
-            .upgrade_drain_counts()
-            .into_iter()
-            .map(|(stream_id, counts)| DrainedEntry {
-                stream_id,
-                closed: counts.closed,
-                finished: counts.finished,
-                transferred: counts.transferred,
-            })
-            .collect();
+        let entries = drained_entries(
+            self.tracker.upgrade_drain_counts(),
+            &self.counters.snapshot(),
+        );
         let (reply, answer) = std::sync::mpsc::sync_channel(1);
         self.commands
             .send(Command::Report {
@@ -1253,6 +1249,51 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
+/// A drain report's entries: one per stream the tracker counted, each
+/// with the `slot_overflow` its counters hold, and one per stream that
+/// only overflowed, so a drop this generation counted reaches the report
+/// even when no scrape read it.
+fn drained_entries(
+    counts: BTreeMap<String, UpgradeDrainCounts>,
+    counters: &CountersSnapshot,
+) -> Vec<DrainedEntry> {
+    let overflow = |stream_id: &str| {
+        counters
+            .streams
+            .get(stream_id)
+            .and_then(|s| s.dropped.get(&DatagramDropReason::SlotOverflow))
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut entries: BTreeMap<String, DrainedEntry> = counts
+        .into_iter()
+        .map(|(stream_id, counts)| {
+            let entry = DrainedEntry {
+                slot_overflow: overflow(&stream_id),
+                stream_id: stream_id.clone(),
+                closed: counts.closed,
+                finished: counts.finished,
+                transferred: counts.transferred,
+            };
+            (stream_id, entry)
+        })
+        .collect();
+    for stream_id in counters.streams.keys() {
+        let slot_overflow = overflow(stream_id);
+        if slot_overflow > 0 && !entries.contains_key(stream_id) {
+            let entry = DrainedEntry {
+                stream_id: stream_id.clone(),
+                closed: 0,
+                finished: 0,
+                transferred: 0,
+                slot_overflow,
+            };
+            entries.insert(stream_id.clone(), entry);
+        }
+    }
+    entries.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1263,6 +1304,53 @@ mod tests {
         assert_eq!(
             drain_duration(u64::MAX),
             Duration::from_secs(u64::from(GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S))
+        );
+    }
+
+    /// Each stream's overflow count joins its tracker counts, a stream
+    /// that only overflowed has an entry of its own, and one that counted
+    /// neither has none.
+    #[test]
+    fn the_drain_report_carries_each_streams_slot_overflow() {
+        let counters = StreamCounters::new();
+        counters
+            .stream("dns")
+            .dropped_many(DatagramDropReason::SlotOverflow, 7);
+        counters
+            .stream("syslog")
+            .dropped_many(DatagramDropReason::SlotOverflow, 3);
+        counters
+            .stream("quiet")
+            .dropped(DatagramDropReason::ForwardQueueFull);
+        let counts = BTreeMap::from([(
+            "dns".to_string(),
+            UpgradeDrainCounts {
+                closed: 1,
+                finished: 2,
+                transferred: 4,
+            },
+        )]);
+
+        let entries = drained_entries(counts, &counters.snapshot());
+
+        assert_eq!(
+            entries,
+            vec![
+                DrainedEntry {
+                    stream_id: "dns".into(),
+                    closed: 1,
+                    finished: 2,
+                    transferred: 4,
+                    slot_overflow: 7,
+                },
+                DrainedEntry {
+                    stream_id: "syslog".into(),
+                    closed: 0,
+                    finished: 0,
+                    transferred: 0,
+                    slot_overflow: 3,
+                },
+            ]
         );
     }
 }

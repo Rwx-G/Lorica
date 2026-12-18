@@ -703,6 +703,7 @@ mod tests {
                     closed: 1,
                     finished: 0,
                     transferred: 0,
+                    slot_overflow: 0,
                 }]
             ),
             other => panic!("expected the report's entries, got {other:?}"),

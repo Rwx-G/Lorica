@@ -8987,6 +8987,7 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
                 closed: 1,
                 finished: 2,
                 transferred: 3,
+                slot_overflow: 4,
             },
         )]),
         transfer: Some(transfer),
@@ -8996,6 +8997,7 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     let last = &answer["data"]["last"];
     assert_eq!(last["report"]["streams"]["s1"]["transferred"], 3);
+    assert_eq!(last["report"]["streams"]["s1"]["slot_overflow"], 4);
     let served = &last["report"]["transfer"];
     assert_eq!(served["skipped"], serde_json::Value::Null);
     assert_eq!(
@@ -9035,6 +9037,14 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
     assert_eq!(openapi_list(&schema[at..], "              ", "enum"), skips);
     let at = schema
         .iter()
+        .position(|l| l.trim_end() == "        streams:")
+        .expect("a streams property");
+    assert_eq!(
+        openapi_list(&schema[at..], "            ", "required"),
+        json_keys(&body["streams"]["s1"])
+    );
+    let at = schema
+        .iter()
         .position(|l| l.trim_end() == "        transfer:")
         .expect("a transfer property");
     assert_eq!(
@@ -9069,6 +9079,55 @@ async fn the_upgrade_report_serves_the_last_drain_report_received() {
     assert_eq!(
         openapi_list(&openapi_schema("UpgradeReport"), "      ", "required"),
         json_keys(&serde_json::to_value(crate::upgrade::UpgradeReport { last: None }).unwrap())
+    );
+}
+
+/// The preview computes `draining` as `established` minus
+/// `transfer_eligible`, and the published description says so.
+#[test]
+fn the_draining_description_states_what_the_preview_computes() {
+    let schema = openapi_schema("UpgradePreviewStream");
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        draining:")
+        .expect("the draining property");
+    let description: String = schema[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("          "))
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        description.contains("`established` minus `transfer_eligible`"),
+        "{description}"
+    );
+}
+
+/// `lorica_hot_upgrade_stream_slot_overflow_total` adds what each report
+/// carries per stream, and goes with the stream on the table's prune.
+#[test]
+fn hot_upgrade_slot_overflow_counts_per_stream_and_is_pruned() {
+    use crate::metrics::{
+        hot_upgrade_stream_slot_overflow_value, record_hot_upgrade_stream_slot_overflow,
+        retain_hot_upgrade_stream_connections,
+    };
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf", 5);
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf", 7);
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf-deleted", 1);
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf"),
+        Some(12)
+    );
+    assert_eq!(hot_upgrade_stream_slot_overflow_value("s1216-never"), None);
+
+    retain_hot_upgrade_stream_connections(|id| id != "s1216-ovf-deleted");
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf-deleted"),
+        None
+    );
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf"),
+        Some(12)
     );
 }
 

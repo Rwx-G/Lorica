@@ -1435,14 +1435,14 @@ fn render_upgrade_report(report: &lorica_api::upgrade::UpgradeReport) -> String 
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {:<id_width$}  TRANSFERRED  CLOSED  FINISHED",
+        "  {:<id_width$}  TRANSFERRED  CLOSED  FINISHED  SLOT OVERFLOW",
         "STREAM ID"
     );
     for (stream_id, counts) in &r.streams {
         let _ = writeln!(
             out,
-            "  {:<id_width$}  {:<11}  {:<6}  {}",
-            stream_id, counts.transferred, counts.closed, counts.finished
+            "  {:<id_width$}  {:<11}  {:<6}  {:<8}  {}",
+            stream_id, counts.transferred, counts.closed, counts.finished, counts.slot_overflow
         );
     }
     out
@@ -2143,7 +2143,9 @@ mod tests {
                     "old_pid": 100, "new_pid": 200, "drain_timeout_s": 30,
                     "drain_secs": 2.25, "end": "idle", "workers_unreported": 0,
                     "http_cut": 0,
-                    "streams": { "s-1": { "closed": 1, "finished": 2, "transferred": 5 } },
+                    "streams": {
+                        "s-1": { "closed": 1, "finished": 2, "transferred": 5, "slot_overflow": 3 }
+                    },
                     "transfer": { "applied": false, "skipped": "node_switch", "timeout_ms": 1000 }
                 }
             }
@@ -2181,7 +2183,7 @@ mod tests {
             .skip(1)
             .map(|line| line.split_whitespace().collect())
             .collect();
-        assert_eq!(rows, vec![vec!["s-1", "5", "1", "2"]]);
+        assert_eq!(rows, vec![vec!["s-1", "5", "1", "2", "3"]]);
 
         let none = render_upgrade_report(&lorica_api::upgrade::UpgradeReport { last: None });
         assert!(none.contains("No upgrade report"), "{none}");

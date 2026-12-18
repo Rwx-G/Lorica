@@ -2564,6 +2564,65 @@ pub fn record_hot_upgrade_stream_connections(
         .inc_by(connections);
 }
 
+/// Counter: per stream, the datagrams the kernel dropped on its slot
+/// sockets that a replaced generation counted as `slot_overflow` over its
+/// life (Story 12.16), from that generation's drain report. A family of
+/// its own, not an outcome of
+/// `lorica_hot_upgrade_stream_connections_total`: that one counts
+/// connections and sessions, this one datagrams, and a sum over its
+/// outcomes must stay a number of connections.
+///
+/// Recorded by the NEW supervisor, so the drops a replaced generation
+/// counted after the last scrape of its own
+/// `lorica_stream_datagrams_dropped_total` stay visible. Each drop is
+/// counted by one generation only, so this plus the survivor's
+/// `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}` is
+/// every drop across the handover. Same cardinality and pruning as
+/// `lorica_hot_upgrade_stream_connections_total`.
+static HOT_UPGRADE_STREAM_SLOT_OVERFLOW_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    lorica_metrics::register_int_counter_vec(
+        "hot_upgrade_stream_slot_overflow_total",
+        "Datagrams dropped on a stream's full slot sockets that a replaced generation counted, from its drain report",
+        &["stream_id"],
+    )
+});
+
+/// Add `datagrams` to `stream_id`'s
+/// `lorica_hot_upgrade_stream_slot_overflow_total`.
+pub fn record_hot_upgrade_stream_slot_overflow(stream_id: &str, datagrams: u64) {
+    HOT_UPGRADE_STREAM_SLOT_OVERFLOW_TOTAL
+        .with_label_values(&[stream_id])
+        .inc_by(datagrams);
+}
+
+/// This process's `lorica_hot_upgrade_stream_slot_overflow_total` for
+/// `stream_id`, or `None` when no such series exists. Reading never
+/// creates a series.
+pub fn hot_upgrade_stream_slot_overflow_value(stream_id: &str) -> Option<u64> {
+    slot_overflow_series()
+        .into_iter()
+        .find(|(id, _)| id == stream_id)
+        .map(|(_, value)| value)
+}
+
+fn slot_overflow_series() -> Vec<(String, u64)> {
+    use lorica_metrics::prometheus::core::Collector;
+    HOT_UPGRADE_STREAM_SLOT_OVERFLOW_TOTAL
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .map(|metric| {
+            let stream_id = metric
+                .get_label()
+                .iter()
+                .find(|l| l.name() == "stream_id")
+                .map(|l| l.value().to_string())
+                .unwrap_or_default();
+            (stream_id, metric.get_counter().value() as u64)
+        })
+        .collect()
+}
+
 /// The stream ids `lorica_hot_upgrade_stream_connections_total` holds a
 /// series of, read without creating one.
 fn hot_upgrade_stream_connection_series() -> Vec<(String, String, u64)> {
@@ -2603,13 +2662,15 @@ pub fn hot_upgrade_stream_connections_value(
         .map(|(_, _, value)| value)
 }
 
-/// Remove the `lorica_hot_upgrade_stream_connections_total` series of
-/// every stream `keep` refuses: called with the node's stream table on
-/// every table change, beside the stream metrics collector's own prune.
+/// Remove the `lorica_hot_upgrade_stream_connections_total` and
+/// `lorica_hot_upgrade_stream_slot_overflow_total` series of every stream
+/// `keep` refuses: called with the node's stream table on every table
+/// change, beside the stream metrics collector's own prune.
 pub fn retain_hot_upgrade_stream_connections(keep: impl Fn(&str) -> bool) {
     let gone: std::collections::BTreeSet<String> = hot_upgrade_stream_connection_series()
         .into_iter()
         .map(|(id, _, _)| id)
+        .chain(slot_overflow_series().into_iter().map(|(id, _)| id))
         .filter(|id| !keep(id))
         .collect();
     for stream_id in gone {
@@ -2619,6 +2680,8 @@ pub fn retain_hot_upgrade_stream_connections(keep: impl Fn(&str) -> bool) {
             let _ = HOT_UPGRADE_STREAM_CONNECTIONS_TOTAL
                 .remove_label_values(&[&stream_id, outcome.as_str()]);
         }
+        // Likewise: a stream that never overflowed has no series.
+        let _ = HOT_UPGRADE_STREAM_SLOT_OVERFLOW_TOTAL.remove_label_values(&[&stream_id]);
     }
 }
 

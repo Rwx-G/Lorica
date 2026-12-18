@@ -291,9 +291,9 @@ describe('BinaryUpgradeTab last upgrade report', () => {
     reportServed(
       lastReport({
         streams: {
-          'ssh-id': { closed: 1, finished: 2, transferred: 5 },
-          'web-id': { closed: 3, finished: 0, transferred: 0 },
-          'gone-id': { closed: 0, finished: 1, transferred: 0 },
+          'ssh-id': { closed: 1, finished: 2, transferred: 5, slot_overflow: 0 },
+          'web-id': { closed: 3, finished: 0, transferred: 0, slot_overflow: 0 },
+          'gone-id': { closed: 0, finished: 1, transferred: 0, slot_overflow: 4 },
         },
       }),
     );
@@ -305,9 +305,9 @@ describe('BinaryUpgradeTab last upgrade report', () => {
     renderTab();
     const table = await screen.findByTestId('upgrade-report-streams');
     expect(bodyCells(table)).toEqual([
-      ['gone-id', '0', '1', '0'],
-      ['ssh', '5', '2', '1'],
-      ['web', '0', '0', '3'],
+      ['gone-id', '0', '1', '0', '4'],
+      ['ssh', '5', '2', '1', '0'],
+      ['web', '0', '0', '3', '0'],
     ]);
     expect(screen.getByTestId('upgrade-report')).toHaveTextContent('4100 to 4200');
     expect(screen.getByTestId('upgrade-report-transfer')).toHaveTextContent(/Live transfer ran/);
@@ -317,10 +317,12 @@ describe('BinaryUpgradeTab last upgrade report', () => {
   });
 
   it('still shows the counts by id when the stream list cannot be read', async () => {
-    reportServed(lastReport({ streams: { 'ssh-id': { closed: 0, finished: 0, transferred: 2 } } }));
+    reportServed(
+      lastReport({ streams: { 'ssh-id': { closed: 0, finished: 0, transferred: 2, slot_overflow: 0 } } }),
+    );
     vi.spyOn(api, 'listStreams').mockResolvedValue({ error: { code: 'internal', message: 'boom' } });
     renderTab();
-    expect(bodyCells(await screen.findByTestId('upgrade-report-streams'))).toEqual([['ssh-id', '2', '0', '0']]);
+    expect(bodyCells(await screen.findByTestId('upgrade-report-streams'))).toEqual([['ssh-id', '2', '0', '0', '0']]);
   });
 
   it('says how many worker pairs committed, sat idle or aborted, and why each aborted', async () => {

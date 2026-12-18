@@ -48,8 +48,8 @@
 //! of an upgrade drain (Story 12.11 D-g), the worker's drain report,
 //! under the seq of the `quiesce reason=upgrade` it answers:
 //!
-//! - `drained <seq> <closed>:<finished>:<transferred>:<stream_id>...`, as
-//!   many as the
+//! - `drained <seq> <closed>:<finished>:<transferred>:<slot_overflow>:<stream_id>...`,
+//!   as many as the
 //!   entries need, each packed to the payload buffer ([`pack_drained`]);
 //!   the stream id goes last because it is the one unvalidated string;
 //! - then `drained_end <seq> <end> http_cut=<n> entries=<n>
@@ -118,8 +118,9 @@ const _: () = assert!(
 /// Longest `drained <seq>` header.
 const DRAINED_HEADER_MAX_LEN: usize = "drained".len() + 1 + U64_MAX_DIGITS;
 
-/// Longest `<closed>:<finished>:<transferred>:<stream_id>` entry.
-const DRAINED_ENTRY_MAX_LEN: usize = 3 * (U64_MAX_DIGITS + 1) + MAX_STREAM_ID_LEN;
+/// Longest `<closed>:<finished>:<transferred>:<slot_overflow>:<stream_id>`
+/// entry.
+const DRAINED_ENTRY_MAX_LEN: usize = 4 * (U64_MAX_DIGITS + 1) + MAX_STREAM_ID_LEN;
 
 /// Longest `transfer` message, its one fd token included.
 const TRANSFER_MAX_LEN: usize = "transfer".len()
@@ -322,29 +323,38 @@ pub struct DrainedEntry {
     /// Those handed to the next generation by a live transfer (Story
     /// 12.16), which this generation neither closed nor saw end.
     pub transferred: u64,
+    /// Datagrams the kernel dropped on the stream's slot sockets that
+    /// this worker counted `slot_overflow` over its life (Story 12.16):
+    /// the part no scrape of this generation may have seen.
+    pub slot_overflow: u64,
 }
 
 impl DrainedEntry {
     fn to_token(&self) -> String {
         format!(
-            "{}:{}:{}:{}",
-            self.closed, self.finished, self.transferred, self.stream_id
+            "{}:{}:{}:{}:{}",
+            self.closed, self.finished, self.transferred, self.slot_overflow, self.stream_id
         )
     }
 
     fn from_token(tok: &str) -> Result<Self, StreamCtlError> {
-        let mut parts = tok.splitn(4, ':');
-        let (Some(closed), Some(finished), Some(transferred), Some(stream_id)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let mut parts = tok.splitn(5, ':');
+        let (Some(closed), Some(finished), Some(transferred), Some(slot_overflow), Some(stream_id)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             return Err(StreamCtlError::Malformed(
-                "a drained entry is closed:finished:transferred:stream_id",
+                "a drained entry is closed:finished:transferred:slot_overflow:stream_id",
             ));
         };
         Ok(DrainedEntry {
             closed: parse_u64(closed)?,
             finished: parse_u64(finished)?,
             transferred: parse_u64(transferred)?,
+            slot_overflow: parse_u64(slot_overflow)?,
             stream_id: parse_stream_id(stream_id)?,
         })
     }
@@ -1358,6 +1368,14 @@ mod tests {
             closed,
             finished,
             transferred: moved,
+            slot_overflow: 0,
+        }
+    }
+
+    fn overflowed(stream_id: &str, slot_overflow: u64) -> DrainedEntry {
+        DrainedEntry {
+            slot_overflow,
+            ..entry(stream_id, 0, 0)
         }
     }
 
@@ -1393,6 +1411,7 @@ mod tests {
             seq: 4,
             entries: vec![
                 transferred(&uuid(1), u64::MAX, 0, u64::MAX),
+                overflowed(&uuid(2), u64::MAX),
                 entry("a:b:c", 0, 2),
             ],
         };
@@ -1404,6 +1423,7 @@ mod tests {
             entries,
             vec![
                 transferred(&uuid(1), u64::MAX, 0, u64::MAX),
+                overflowed(&uuid(2), u64::MAX),
                 entry("a:b:c", 0, 2)
             ],
             "the stream id is last, so it may hold colons"
@@ -1441,8 +1461,10 @@ mod tests {
             truncated: true,
         };
         assert_eq!(msg.encode().unwrap().0.len(), DRAINED_END_MAX_LEN);
-        let longest_entry =
-            transferred(&"a".repeat(MAX_STREAM_ID_LEN), u64::MAX, u64::MAX, u64::MAX);
+        let longest_entry = DrainedEntry {
+            slot_overflow: u64::MAX,
+            ..transferred(&"a".repeat(MAX_STREAM_ID_LEN), u64::MAX, u64::MAX, u64::MAX)
+        };
         assert_eq!(longest_entry.to_token().len(), DRAINED_ENTRY_MAX_LEN);
         assert!(
             DrainEnd::ALL

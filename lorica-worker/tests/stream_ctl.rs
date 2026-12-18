@@ -676,12 +676,14 @@ fn a_drain_report_carries_what_each_stream_transferred() {
             closed: 1,
             finished: 2,
             transferred: 3,
+            slot_overflow: 4,
         },
         DrainedEntry {
             stream_id: "s2".into(),
             closed: 0,
             finished: 0,
             transferred: u64::MAX,
+            slot_overflow: u64::MAX,
         },
     ];
     send_msg(

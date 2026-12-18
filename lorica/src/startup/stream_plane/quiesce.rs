@@ -156,6 +156,7 @@ impl UpgradeDrainReports {
             counts.closed = counts.closed.saturating_add(entry.closed);
             counts.finished = counts.finished.saturating_add(entry.finished);
             counts.transferred = counts.transferred.saturating_add(entry.transferred);
+            counts.slot_overflow = counts.slot_overflow.saturating_add(entry.slot_overflow);
         }
         let Some(end) = report.end else {
             warn!(
@@ -441,6 +442,7 @@ mod tests {
             closed,
             finished,
             transferred,
+            slot_overflow: 0,
         }
     }
 
@@ -533,7 +535,13 @@ mod tests {
     ) {
         let (w0, seen0) = FakeLink::reporting(
             &[],
-            vec![moved("db", 2, 3, 6), entry("dns", 1, 0)],
+            vec![
+                moved("db", 2, 3, 6),
+                DrainedEntry {
+                    slot_overflow: 7,
+                    ..entry("dns", 1, 0)
+                },
+            ],
             DrainEnd::Deadline,
             4,
         );
@@ -541,7 +549,13 @@ mod tests {
         // from where the quiesce exchange set it aside.
         let (w1, seen1) = FakeLink::reporting(
             &[Reply::Ack, Reply::Ack, Reply::Ack, Reply::Silent],
-            vec![moved("db", 5, 1, 2)],
+            vec![
+                moved("db", 5, 1, 2),
+                DrainedEntry {
+                    slot_overflow: 5,
+                    ..entry("dns", 0, 0)
+                },
+            ],
             DrainEnd::Idle,
             0,
         );
@@ -598,7 +612,8 @@ mod tests {
                         StreamDrainCounts {
                             closed: 7,
                             finished: 4,
-                            transferred: 8
+                            transferred: 8,
+                            slot_overflow: 0
                         }
                     ),
                     (
@@ -606,7 +621,8 @@ mod tests {
                         StreamDrainCounts {
                             closed: 1,
                             finished: 0,
-                            transferred: 0
+                            transferred: 0,
+                            slot_overflow: 12
                         }
                     ),
                 ]),

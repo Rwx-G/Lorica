@@ -184,6 +184,14 @@ pub struct StreamDrainCounts {
     /// never transfers; a 1.11.x reader ignores the field.
     #[serde(default)]
     pub transferred: u64,
+    /// Datagrams the kernel dropped on the stream's slot sockets that the
+    /// generation counted `slot_overflow` over its life, summed over its
+    /// workers (Story 12.16). Each drop is counted by one generation
+    /// only, so this plus what the next generation serves is every drop
+    /// across the handover. Defaulted so a report written before the
+    /// field reads as none counted.
+    #[serde(default)]
+    pub slot_overflow: u64,
 }
 
 /// Why a hot upgrade ran no live transfer (Story 12.16 AC #11).
@@ -475,10 +483,10 @@ pub struct UpgradePreviewStream {
     /// forwarding loop over two plain sockets on a stream that
     /// transfers. 0 when `transfer` is not `transfer`.
     pub transfer_eligible: u64,
-    /// Of `established`, those the old generation would drain: every one
-    /// on a stream that does not transfer, and on one that does, those
-    /// still in their first reads (protocol detection, PROXY header,
-    /// ClientHello) or already draining.
+    /// Of `established`, those the old generation would drain:
+    /// `established` minus `transfer_eligible`, so every one on a stream
+    /// that does not transfer, and on one that does, every one not in a
+    /// loop that can park now.
     pub draining: u64,
     /// Whether the stream drains whatever the transfer settings say
     /// (TLS terminated or originated, [`lorica_config::models::Stream::drains_on_upgrade`]).

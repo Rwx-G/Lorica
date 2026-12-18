@@ -13064,10 +13064,15 @@ components:
         draining:
           type: integer
           description: >-
-            Of `established`, those the old generation would drain: every
-            one on a stream that does not transfer, and on one that does,
-            those still in their first reads (protocol detection, PROXY
-            header, ClientHello) or already draining.
+            Of `established`, those the old generation would drain:
+            `established` minus `transfer_eligible`. That is every one on a
+            stream that does not transfer, and on one that does, every one
+            not in a loop that can park now: a TCP connection before its
+            forwarding loop (protocol detection, PROXY header, ClientHello,
+            the backend connect in flight), one whose backend is the HTTPS
+            hairpin, a UDP session still opening (choosing or reaching its
+            backend), and any connection or session already draining or
+            that declined a park.
         drains_on_upgrade:
           type: boolean
           description: >-
@@ -13131,7 +13136,7 @@ components:
           description: Per stream id, summed over the workers.
           additionalProperties:
             type: object
-            required: [closed, finished, transferred]
+            required: [closed, finished, transferred, slot_overflow]
             properties:
               closed:
                 type: integer
@@ -13142,6 +13147,16 @@ components:
               transferred:
                 type: integer
                 description: Handed to the new generation.
+              slot_overflow:
+                type: integer
+                description: >-
+                  Datagrams the kernel dropped on the stream's slot sockets
+                  that the replaced generation counted as `slot_overflow`
+                  over its life, summed over its workers. One generation
+                  counts each drop, so this plus the new generation's
+                  `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}`
+                  is every drop across the handover. 0 in a report written
+                  before the field.
         transfer:
           type: object
           nullable: true

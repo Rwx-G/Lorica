@@ -64,7 +64,7 @@ const previewStream: UpgradePreviewStream = {
   drains_on_upgrade: false,
 };
 
-const counts: StreamDrainCounts = { closed: 0, finished: 1, transferred: 2 };
+const counts: StreamDrainCounts = { closed: 0, finished: 1, transferred: 2, slot_overflow: 3 };
 const pairAborts: PairAborts = { reason: 'no_ready', pairs: 1 };
 const transfer: GenerationTransfer = {
   applied: true,

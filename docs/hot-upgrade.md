@@ -337,14 +337,16 @@ upgrade is decided per worker pair (`lorica-stream/src/transfer/slots.rs`):
   of a socket they both read.
 
 Only the new process's metrics are served once it took over: the old
-supervisor stops serving its API at the handoff. So without a
-transfer, the served `slot_overflow` counts each drop from the new
-worker's first datagram on, once, and a drop before that datagram is
-on no served metric. With one, what the old worker counted between the
-handoff and its park is on no served metric either, though a slot it
-still read normally drops nothing then unless it was already
-overloaded. The kernel's `UdpRcvbufErrors` counts every drop host-wide,
-whatever the generation.
+supervisor stops serving its API at the handoff. So each old worker
+sends its `slot_overflow` count over its whole life, per stream, in the
+drain report (`slot_overflow` in each stream's counts), and the new
+process serves the sum as
+`lorica_hot_upgrade_stream_slot_overflow_total{stream_id}`, drops the
+old one counted after the last scrape of its own metrics included.
+With a transfer, that counter plus the served `slot_overflow` is every
+drop across the handover, each once; without one, the drops of the
+overlap above are in both. The kernel's `UdpRcvbufErrors` counts every
+drop host-wide, whatever the generation.
 
 **A session the old generation keeps is still served, and never opened
 twice.** A session that cannot cross stays with the old worker: one the
