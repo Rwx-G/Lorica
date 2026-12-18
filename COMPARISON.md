@@ -1,6 +1,6 @@
 # Lorica - Competitive Feature Comparison
 
-> Last updated: 2026-12-17 | Lorica v1.11.3
+> Last updated: 2026-12-18 | Lorica v1.11.3
 >
 > **Legend:** Y = Yes | N = No | P = Partial | Paid = Paid/Enterprise only | Plug = Plugin, third-party module or external agent (not built-in) | ? = not verified | - = not applicable
 >
@@ -71,7 +71,7 @@
 
 ### Gaps for Lorica
 
-- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices, transparent TCP streams, active UDP health checks and protocol detection on a shared port with the HTTPS hairpin are built, the rest of Epic 12 Phase 2 is planned.
+- ~~TCP/L4 and UDP proxying~~ - Implemented in v1.11.0 at parity with nginx `stream {}`: TLS passthrough with SNI and ALPN routing, layer-4 TLS termination, PROXY protocol both ways, UDP bounded by default against reflection. Going beyond parity is v1.12.0: weighted power of two choices, transparent TCP streams, active UDP health checks, protocol detection on a shared port with the HTTPS hairpin and the live transfer of stream connections across a hot upgrade are built, the rest of Epic 12 Phase 2 is planned.
 - **HTTP/3 (QUIC)** - Caddy (since 2.6), Traefik v3 and HAProxy (frontend QUIC since 2.8) have production support, BunkerWeb enables NGINX's QUIC by default, and Nginx still documents `ngx_http_v3_module` as experimental. Upstream Pingora has no QUIC code: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged. Long-term gap.
 
 ---
@@ -320,8 +320,11 @@
 | Encrypted storage (AES) | Y | N | N | N | N | N | N | N |
 | Retry with backoff | P | P | Y | P | Y | N | P | P |
 | Hot binary upgrade | Y | Y | Y | Y | N | Y | N | Y |
+| Established L4 connections and UDP sessions handed to the new binary at an upgrade | Y | N | ? | N | N | ? | N | N |
 
 ### Lorica Strengths
+
+- **Live transfer of stream connections across a hot upgrade** (v1.12.0) - in workers mode the old generation hands its established TCP connections (both sockets, with the bytes its forwarding buffers held) and its UDP sessions (the upstream socket, so the backend sees one source port per client) to the new binary, which forwards them with no reconnect; TLS that Lorica terminates or originates, connections still in their first reads, and anything a failed handover leaves behind drain as before, never served by both generations or by neither. A per-stream and a node-wide switch turn it off. Surveyed on 2026-12-12 against each project's own documentation: nginx, HAProxy, Pingora, Traefik and Caddy, `caddy-l4` included, hand over listening sockets at most and drain established connections, hence `N`; Envoy, which has no column here, also drains TCP on a hot restart, and for UDP leaves each session on the parent until its idle timeout, forwarding to it through a bounded, counted queue the datagrams the child receives for sessions it does not hold (`udp_proxy` sticky sessions), which is the model Lorica's kept sessions follow. Two systems without a column here do transfer established TCP connections: MOSN, which ships the connection's read buffer with it, and Cloudflare's internal Oxy Splicer. No surveyed system transfers UDP session state. Sozu pauses a replacement worker's ingress until it reports ready, as Lorica holds its new workers' UDP reads; whether it moves established connections was not settled, hence `?`, and BunkerWeb was not checked.
 
 - **Worker process isolation** with protobuf command channel - only Nginx, the NGINX-based BunkerWeb and Sozu have comparable models.
 - **Circuit breaker** - failure tracking per (route, backend) with a half-open probe, so two routes sharing an upstream trip independently.
@@ -388,6 +391,7 @@ These features are either unique to Lorica or extremely rare among competitors:
 | Built-in MCP server in three tiers (read, config, admin), one tier per token, each call audited | Lorica (BunkerWeb's MCP server has one read-only switch and no per-call audit; Traefik's is read-only and paid) |
 | Syslog RFC 5424 over TCP/TLS and OTLP log records | Lorica built in; HAProxy only with its out-of-tree OpenTelemetry addon (Traefik: OTLP only, experimental) |
 | AI / LLM crawler deny-list with per-vendor verification | Lorica, HAProxy Enterprise |
+| UDP session state handed to the new binary at a hot upgrade, one backend source port per client | Lorica only among the surveyed proxies (Envoy keeps sessions on the old process and forwards to it; established TCP connections also move in MOSN and Cloudflare's internal Oxy Splicer) |
 
 ---
 
@@ -398,7 +402,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, and protocol detection on a shared port with the HTTPS hairpin are built; still planned: live stream handover across a hot upgrade, full nginx `stream {}` import |
+| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, protocol detection on a shared port with the HTTPS hairpin, and the live transfer of stream connections and UDP sessions across a hot upgrade are built; still planned: full nginx `stream {}` import |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |

@@ -37,11 +37,12 @@ a shared TCP port (`tls_mode: detect`) with its "silent client" matcher,
 and the **HTTPS hairpin** that lets a stream on 443 hand TLS to Lorica's
 own HTTPS listener with the client's address (Story 12.15, see
 [Protocol detection on a shared port](#protocol-detection-on-a-shared-port)
-and [The HTTPS hairpin](#the-https-hairpin)). What is **still to come
-in 1.12.0**: live transfer of connections across a hot upgrade (Story
-12.16), and import of nginx `stream {}` blocks into streams (Story
-12.17; in 1.11.0 the importer reports each stream `server` as not
-imported, with its line).
+and [The HTTPS hairpin](#the-https-hairpin)); and the live transfer of
+established TCP connections and UDP sessions to the new binary across a
+hot upgrade (Story 12.16, see [A hot upgrade](#a-hot-upgrade)). What is
+**still to come in 1.12.0**: import of nginx `stream {}` blocks into
+streams (Story 12.17; in 1.11.0 the importer reports each stream
+`server` as not imported, with its line).
 
 **How numbers are given here.** A range or a default is the value of a
 named constant in the code, and the constant is the authority. Where a
@@ -369,6 +370,7 @@ worker process counts on its own.
 | `node_selector` | both | fleet | Empty is fleet-wide, the control plane included; a non-empty selector is never bound on the control plane. |
 | `backend_ids`, `backup_backend_ids` | both | | Empty on a TLS stream, whose links are per rule. |
 | `backend_max_active` | both | per node | The cap of each capped link (nginx `max_conns`); HTTP routes sharing the backend do not count against it. Range `Stream::MAX_ACTIVE_RANGE`. |
+| `transfer_on_upgrade` | both | | On by default (since 1.12.0). Off, a hot upgrade drains the stream's connections instead of handing them to the new binary ([A hot upgrade](#a-hot-upgrade)). Accepted on every stream; it changes nothing on one that drains on upgrade. |
 
 ### The engine (Story 12.3)
 
@@ -1374,11 +1376,13 @@ the two sides. The PROXY header sent to a backend is never counted.
 
 A TLS session Lorica terminates or originates holds keys no other
 process can take over, so these streams carry `drains_on_upgrade: true`
-and a "drains on upgrade" badge. In 1.11.0 a hot upgrade drains **every**
-stream, TLS or not (see
-[Configuration changes, stops and upgrades](#configuration-changes-stops-and-upgrades));
-the flag names the streams that will keep draining once a later release
-transfers the others. It promises nothing more in 1.11.0.
+and a "drains on upgrade" badge: a hot upgrade drains their connections
+whatever the transfer settings say, while it hands those of a
+passthrough or plain stream to the new binary (see
+[A hot upgrade](#a-hot-upgrade) and
+[Live transfer](hot-upgrade.md#live-transfer)). A passthrough stream's
+connections cross once their ClientHello is read and their backend
+connected; one still reading its ClientHello drains.
 
 ---
 
@@ -1516,8 +1520,13 @@ bound how many may wait at once.
 
 ### Upgrades and rollbacks
 
-A `detect` stream terminates no TLS, so `drains_on_upgrade` is false; in
-1.12.0 it drains on a hot upgrade like every TCP stream. A node rolled
+A `detect` stream terminates no TLS, so `drains_on_upgrade` is false: a
+hot upgrade hands its connections to the new binary once detection has
+chosen their backend and they forward, with the protocol it recognised
+(`detected_protocol`); a connection still being detected drains
+([Live transfer](hot-upgrade.md#live-transfer)). A connection to the
+HTTPS hairpin backend drains too, with the HTTP connection it feeds.
+A node rolled
 back to 1.11.x does not know the
 mode: the stream binds there and ends every connection
 `no_healthy_backend` ([hot upgrade](hot-upgrade.md), "From 1.12.0 back
@@ -1751,6 +1760,11 @@ worker closes its socket at its last session or at the drain deadline.
 listen address, same port) leaves it unserved for new clients for up to
 `worker_drain_timeout_s` plus the 10 s bind retry, and the stream shows
 `pending` meanwhile. Where UDP rebinds are common, keep the drain short.
+
+A hot upgrade is not this drain: the stream's sockets are handed to the
+new generation, which serves new clients at once, and its sessions are
+handed over with them or drained by the upgrade's own rules
+([A hot upgrade](#a-hot-upgrade)).
 
 ---
 
@@ -2237,58 +2251,98 @@ cover both.
 
 ### A hot upgrade
 
-In 1.11.0, **every stream drains on a hot upgrade**: no connection or
-session is handed to the new binary. The old generation stops accepting
-at the handoff, while the new one listens on the same ports (a TCP
-listener is passed to it; a UDP stream's sockets are handed over socket
-by socket, so the kernel keeps each client on the same slot), and the old
-generation serves what it holds for `worker_drain_timeout_s`, read at
-the handoff, then closes what is left with `drained_by_upgrade`. HTTP
-gets the same delay. What happens to a stream's connections is
-`Stream::upgrade_policy` (`lorica-config/src/models/stream.rs`), shown
-per stream in the preview as `on_upgrade`:
+The old generation stops accepting at the handoff, while the new one
+listens on the same ports (a TCP listener is passed to it; a UDP
+stream's sockets are handed over socket by socket, so the kernel keeps
+each client on the same slot). Since 1.12.0, in workers mode, the old
+generation then **hands its established connections and sessions to
+the new binary** wherever it can (live transfer): a TCP connection in
+its forwarding loop moves with both its sockets and the bytes its
+buffers held, a UDP session with its upstream socket, so the backend
+sees the same source port, and neither side sees a reconnect. What
+does not move, the old generation serves for `worker_drain_timeout_s`,
+read at the handoff, then closes with `drained_by_upgrade`. HTTP gets
+the same delay. [Live transfer](hot-upgrade.md#live-transfer) has what
+moves and what drains, why, the protocol and its fallbacks.
+
+Live transfer needs both binaries to have it: **an upgrade from 1.11.x
+to 1.12.0, and a hot rollback from 1.12.0 to 1.11.x, drain every
+stream** as 1.11.x did. It also needs the same worker count on both
+sides, the node's `stream_transfer_on_upgrade` (Settings, on by
+default) and the stream's own `transfer_on_upgrade` (on by default), and
+a stream that neither terminates nor originates TLS.
+
+What happens to a stream's connections is `Stream::upgrade_policy`
+(`lorica-config/src/models/stream.rs`), shown per stream in the preview
+as `on_upgrade`:
 
 | Stream | `on_upgrade` | What the old generation does |
 |---|---|---|
-| TCP, any TLS mode | `drain` | Keeps forwarding each connection until it ends or the deadline closes it (`drained_by_upgrade`). |
-| UDP owed responses (bounded, at least one response per request) | `relay_in_flight` | Takes no new request, relays the responses its sessions are still owed; a session ends on its bound with its own reason, or at the earlier of its idle timeout and the deadline with `drained_by_upgrade`. The client's next request reaches the new generation. |
-| UDP owed none (one-way, or `unbounded_responses`) | `close` | Ends every session at once with `drained_by_upgrade`: none is owed a response, and the client's next datagram reaches the new generation. |
+| TCP or UDP that transfers: no TLS terminated or originated, `transfer_on_upgrade` and the node's switch on | `transfer` | Hands each connection in its forwarding loop, and each open UDP session, to the new generation. What cannot cross (a connection still in its first reads, an item the new generation refuses) drains as the rows below say for its protocol; a UDP session the old generation keeps goes on receiving its client's datagrams through the new one until it ends, and the new one never opens a second backend session for that client. |
+| TCP that does not transfer | `drain` | Keeps forwarding each connection until it ends or the deadline closes it (`drained_by_upgrade`). |
+| UDP that does not transfer, owed responses (bounded, at least one response per request) | `relay_in_flight` | Takes no new request, relays the responses its sessions are still owed; a session ends on its bound with its own reason, or at the earlier of its idle timeout and the deadline with `drained_by_upgrade`. The client's next request reaches the new generation. |
+| UDP that does not transfer, owed none (one-way, or `unbounded_responses`) | `close` | Ends every session at once with `drained_by_upgrade`: none is owed a response, and the client's next datagram reaches the new generation. |
 
-**Why UDP is not drained like TCP.** A stream's UDP sockets are handed
-to the new generation, which reads every datagram from the handoff on;
-the group keeps its size, so no client is moved to another worker and no
-datagram meets an unbound port. The old generation stops reading and
-keeps each session's socket only to send back what that session is
-still owed. A UDP session with nothing owed (one-way, or unbounded
-responses, where a backend speaks unasked) would otherwise answer a
-client whose next datagrams already open a session in the new
-generation: one client flow served by two generations. So it closes at
-once. Each client datagram is read by exactly one generation, and its
-responses come back through that one. During the overlap the two
-generations count in their own caps, so a stream may hold up to twice
-`udp.max_sessions` on the node for the drain, and ephemeral ports can
-run short, which shows as `connect_failed`.
+**Why a UDP stream that does not transfer is not drained like TCP.** A
+stream's UDP sockets are handed to the new generation, which reads
+every datagram from its start on; the group keeps its size, so no
+client is moved to another worker and no datagram meets an unbound
+port. The old generation stops reading and keeps each session's socket
+only to send back what that session is still owed. A UDP session with
+nothing owed (one-way, or unbounded responses, where a backend speaks
+unasked) would otherwise answer a client whose next datagrams already
+open a session in the new generation: one client flow served by two
+generations. So it closes at once. Each client datagram is read by
+exactly one generation, and its responses come back through that one.
+During the overlap the two generations count in their own caps, so a
+stream may hold up to twice `udp.max_sessions` on the node for the
+drain, and ephemeral ports can run short, which shows as
+`connect_failed`.
+
+**A UDP stream that transfers has no overlap.** A datagram the new
+generation read before its client's session crossed would open a second
+session on the backend, so the new workers hold their reads of the
+stream's sockets until their transfer is over, and the old workers stop
+reading them before they hand their sessions over. Datagrams that
+arrive meanwhile wait in the socket's receive queue, sized by
+`SO_RCVBUF` and capped by the host's `net.core.rmem_max`; what the
+kernel drops on a full queue is counted `slot_overflow` on
+`lorica_stream_datagrams_dropped_total`.
+[Live transfer](hot-upgrade.md#udp-slot-reads-overflow-and-kept-sessions)
+says when to raise `net.core.rmem_max`, and how a session the old
+generation keeps goes on being served.
 
 **Before upgrading,** `GET /api/v1/system/upgrade/preview` (SuperAdmin)
 answers, for the node it is asked on: the drain delay that will apply,
 whether the upload starts a live handoff (not in single-process mode),
 whether an earlier generation is still draining, and per bound stream
-its established connections or sessions, its `on_upgrade` and its
-`drains_on_upgrade`. `lorica upgrade` prints it before uploading
-(`--preview` prints it and exits), and the dashboard's binary upgrade
-confirmation shows it.
+its established connections or sessions split into those a transfer
+would hand over now (`transfer_eligible`) and those the old generation
+would drain (`draining`), its `on_upgrade`, the switch that decided
+whether it transfers (`transfer`) and its `drains_on_upgrade`.
+`lorica upgrade` prints it before uploading (`--preview` prints it,
+then the last upgrade's report, and exits), and the dashboard's binary
+upgrade confirmation shows it.
 
 **After the upgrade,** the new generation reports per stream how many
-connections the old one closed at the deadline and how many finished on
-their own, in `lorica_hot_upgrade_stream_connections_total{stream_id,
-outcome}` (`drained`, `finished`), beside the unchanged
-`lorica_hot_upgrade_total`. [Hot binary upgrade](hot-upgrade.md#what-the-drain-does) describes the whole
-sequence, the report and chained upgrades.
+connections were handed to it, how many the old one closed at the
+deadline and how many finished on their own, in
+`lorica_hot_upgrade_stream_connections_total{stream_id, outcome}`
+(`transferred`, `drained`, `finished`), beside the unchanged
+`lorica_hot_upgrade_total`, and serves the whole report, with whether
+the transfer ran, at `GET /api/v1/system/upgrade/report`. Each
+connection or session that crossed has a `transferred` row in the
+stream log, written at the handover by the old generation: an event,
+not an end, with an empty end reason, so no end-reason filter, SLA
+window or end counter takes it in. Its one `ended` row comes from the
+generation that ends it, with the counts since accept.
+[Hot binary upgrade](hot-upgrade.md#the-drain-report) describes the
+whole sequence, the report and chained upgrades.
 
-`drains_on_upgrade` and its badge name the streams that will keep
-draining once a later release transfers TCP passthrough connections and
-UDP sessions to the new binary (Story 12.16, planned for 1.12.0 after a
-feasibility spike): those whose TLS Lorica terminates or originates.
+`drains_on_upgrade` and its badge name the streams whose connections
+always drain on a hot upgrade: those whose TLS Lorica terminates or
+originates. The same badge, suffixed "opted out", marks a stream that
+could transfer but has `transfer_on_upgrade` off.
 
 ### A crash of the stream runtime
 

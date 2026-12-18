@@ -215,7 +215,19 @@
 >   warning (`tls_to_columns` and `tls_from_columns` in
 >   `lorica-config/src/store/streams.rs`). The canonical blob carries the
 >   one logical `tls_mode`, `detect` included, not the columns.
->   All four are additive for 1.11.2 and 1.11.3
+>   Migration 90 (Story 12.16) adds `streams.transfer_on_upgrade`,
+>   `INTEGER NOT NULL DEFAULT 1`: whether a hot upgrade hands the
+>   stream's connections to the new generation, on for every existing
+>   row. A rolled-back 1.11.x binary never names it, so its inserts take
+>   the default. It replicates with the stream, in the canonical blob's
+>   format 4 behind a serde default of true. The same story adds two
+>   keys to the `global_settings` key-value table, no migration needed:
+>   `stream_transfer_on_upgrade` (`true` by default) and
+>   `stream_transfer_timeout_ms` (1000 by default, 100 to 10000), both
+>   replicated fleet policy in `CanonicalGlobalSettings` with serde
+>   defaults, both ignored by a 1.11.x settings reader, which skips keys
+>   it does not know.
+>   All of them are additive for 1.11.2 and 1.11.3
 >   (`migrations_after_1_11_2_and_1_11_3_are_additive`; `docs/hot-upgrade.md`,
 >   "From 1.12.0 back to 1.11.x").
 >

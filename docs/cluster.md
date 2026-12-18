@@ -1689,13 +1689,18 @@ keeps serving.
 `load_balancing_ext` column on routes and streams, and the stream's
 `transparent` flag; Story 12.14's: the backend's `health_check_port`
 and `health_check_enabled_ext`; Story 12.15's: the five `*_ext`
-detection columns of migration 89 on streams) and moves the canonical
+detection columns of migration 89 on streams; Story 12.16's: the
+stream's `transfer_on_upgrade`, migration 90) and moves the canonical
 format from version 3 to 4, once for the whole release: every Phase 2
 shape change rides that one step, starting with the `p2c` algorithm,
 which a 1.11.x decoder refuses as an unknown value, the stream's
 `transparent` field, the UDP health check kinds, the backend's
-`health_check_port`, and the `detect` mode with its matcher kinds and
-`silent_client_acknowledged`. The blob carries a backend's one logical
+`health_check_port`, the `detect` mode with its matcher kinds and
+`silent_client_acknowledged`, the stream's `transfer_on_upgrade`, and
+the two live-transfer settings, `stream_transfer_on_upgrade` and
+`stream_transfer_timeout_ms`, which replicate as fleet policy like
+`worker_drain_timeout_s` (each new field read at its shipped default
+when absent). The blob carries a backend's one logical
 `health_check_enabled`, not the two columns it is stored in, and a
 `detect` stream as `detect`, not as the columns it is stored in. The
 order is
@@ -1769,6 +1774,15 @@ stream targeted at a node without the capability is failed there with
 `transparent_capability`, which the fleet view's per-node bind state
 shows, and served on the nodes that hold it. Target such a stream with
 `node_selector` at the nodes given the hardening guide's drop-in.
+
+**Live transfer is per node, its switches are fleet policy.** A hot
+upgrade runs on one node, and so does the live transfer of its stream
+connections ([hot-upgrade.md](hot-upgrade.md#live-transfer)). The two
+settings that govern it and each stream's `transfer_on_upgrade`
+replicate, so they are set on the control plane, and each node reads
+what it last applied when its own upgrade reaches its drain. The first
+upgrade of each node from 1.11.x to 1.12.0 drains every stream
+connection whatever they say: the 1.11.x generation has no transfer.
 
 ## Failure Modes
 

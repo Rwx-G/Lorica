@@ -824,7 +824,7 @@ nothing else:
 | `/automation/v1/certificates` | `certificates:read` | Certificate metadata: domain, SANs, fingerprint, issuer, validity, ACME settings. |
 | `/automation/v1/streams` | `streams:read` | Every stream (v1.11.0) as the management list answers it: its listen address and ports, protocol, backends, every setting, and this node's bind state. Filters `?group=`, `?protocol=tcp\|udp`, `?name=` (exact). |
 | `/automation/v1/streams/status` | `streams:read` | Every stream's bind state on this node, on a control plane its state on every active node that binds it, named, and this node's live counters. Same filters. |
-| `/automation/v1/stream-logs` | `streams:read` and `logs:read` | Stream log rows (one per connection or UDP session, and the refusal rows), newest first, with the management read's filters; `before_id` walks back by keyset as on `/logs`. |
+| `/automation/v1/stream-logs` | `streams:read` and `logs:read` | Stream log rows (one per connection or UDP session at its end, the refusal rows, and since 1.12.0 one per connection or session a hot upgrade handed to the new binary), newest first, with the management read's filters; `before_id` walks back by keyset as on `/logs`. |
 
 **Streams are read here and written nowhere on this plane (v1.11.0).**
 `streams:read` is the read tier's scope for them; there is no stream
@@ -852,6 +852,22 @@ gives up is creating streams from CI. What to know about the reads:
   bytes open and refuses the bytes no rule recognises. A stream log
   row's `detected_protocol` is the kind word of the matcher that chose
   the rule, Lorica's own, not text the client sent.
+- **Some fields say what a hot upgrade does** (since 1.12.0).
+  `drains_on_upgrade` says a stream's connections drain whatever the
+  transfer settings say (TLS it terminates or originates);
+  `transfer_on_upgrade` false keeps a stream that could be handed to
+  the new binary draining too
+  ([hot-upgrade.md](hot-upgrade.md#live-transfer)). A stream log row's
+  `entry` says what kind of row it is (the words are
+  `StreamLogEntryKind` in `lorica-api/src/stream_logs.rs`, and the
+  `/automation/v1/stream-logs` description in
+  `openapi-automation.yaml` is pinned to them); since 1.12.0 one of
+  them is `transferred`, a connection or session a hot upgrade handed
+  to the new binary, with the counts it had then. A `transferred` row is not
+  an end: its `end_reason` is empty, so no `end_reason` filter selects
+  it, and the connection's one `ended` row, written by the generation
+  that ends it, carries the whole counts. Neither the transfer settings
+  nor `worker_drain_timeout_s` are writable from this plane.
 - **`streams:read` reveals node names.** The status read names the
   nodes that bind each stream without `cluster:read`, because a bind
   state per node means nothing without the node.

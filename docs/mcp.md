@@ -299,7 +299,11 @@ must notice named as such: unbounded UDP responses, a rule serving
 clients without SNI, a `silent_client` rule serving clients that send
 nothing and its `silent_client_acknowledged`, `allow_local_backend`
 (the node's own HTTPS listener included, the HTTPS hairpin, which
-always receives a PROXY `v2` header), `transparent`, `drains_on_upgrade`; and what a `detect` mode
+always receives a PROXY `v2` header), `transparent`, `drains_on_upgrade`
+(a hot upgrade drains its connections whatever the transfer settings
+say) beside `transfer_on_upgrade` (since 1.12.0; false keeps a stream
+that could be handed to the new binary draining too); and what a
+`detect` mode
 means: each client routed by the protocol its first bytes open, the
 bytes no rule recognises refused) and
 `lorica_stream_status` (on a control plane the bind state on every
@@ -308,7 +312,11 @@ counters), both paginated and
 capped like the other reads, filtered by group, protocol and name, and
 `lorica_stream_logs`, the stream log rows (since 1.12.0 with the
 protocol a `detect` stream recognised, `detected_protocol`, a word of
-Lorica's own rather than client text), which the plane answers only
+Lorica's own rather than client text, and with `transferred` rows,
+whose `entry` word says a hot upgrade handed the connection or session
+to the new binary: an event, not an end, with an empty end reason and
+the counts as they stood then, the connection's one `ended` row coming
+later with the whole counts), which the plane answers only
 to a token that also holds `logs:read` (a token minted with `--tier
 read` holds both). Nothing about a stream is withheld, and `streams:read` reveals
 the names of the nodes that bind streams. No tier has a stream
@@ -1021,6 +1029,12 @@ the story that built the tier names every field:
 - **`audit_log_retention_days`**, although it reads as retention:
   shortening it destroys the trail that tells a model's actions from a
   person's.
+- **The hot upgrade's stream settings**: `worker_drain_timeout_s` and,
+  since 1.12.0, `stream_transfer_on_upgrade` and
+  `stream_transfer_timeout_ms`. Whether the next upgrade cuts every SSH
+  session and database connection of the fleet, or hands them over, is
+  the operator's decision; neither direction is harmless, and the
+  switch replicates to every node.
 - **The IP blocklist family** (`ip_blocklist_*`, since 1.11.2): its
   source is a URL every process of every node fetches, which a model
   reading attacker-authored text must not be able to point anywhere,
