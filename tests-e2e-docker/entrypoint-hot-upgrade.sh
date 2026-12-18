@@ -26,7 +26,11 @@ socat TCP-LISTEN:9443,fork,reuseaddr TCP:127.0.0.1:19443 &
 cp /usr/local/bin/lorica /shared/.lorica-bin.tmp
 mv /shared/.lorica-bin.tmp /shared/lorica-bin
 
-LOGFILE=/tmp/lorica_boot.log
+# The log lives on the shared volume: every later generation inherits
+# this stdout, and the smoke reads the old supervisor's handoff lines
+# from it (Story 12.16: whether a live transfer ran or why it was
+# skipped). The redirection truncates what an earlier run left.
+LOGFILE=/shared/lorica-hot-upgrade.log
 lorica --data-dir /var/lib/lorica --management-port 19443 --workers 2 \
   > "$LOGFILE" 2>&1 &
 

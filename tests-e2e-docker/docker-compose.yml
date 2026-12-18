@@ -730,6 +730,13 @@ services:
     build:
       context: ..
       dockerfile: tests-e2e-docker/Dockerfile
+      # Story 12.16 IV3: the live-transfer fault hook. With the feature,
+      # each new worker reads LORICA_TRANSFER_FAULT and fails its side of
+      # the transfer on purpose; the smoke sets the variable per upgrade
+      # through the script it stages (run-hot-upgrade-smoke.sh). This
+      # image only: the release Dockerfile and dist/ build without it.
+      args:
+        LORICA_FEATURES: "transfer-fault-injection"
     entrypoint: ["/entrypoint-hot-upgrade.sh"]
     profiles: ["hot-upgrade"]
     extra_hosts:
@@ -796,6 +803,7 @@ services:
       - XFER_UDP_BACKEND_PORT=5400
       - DNS_BACKEND_HOST=hot-upgrade-dns
       - DNS_BACKEND_LOG=/shared/dnsmasq-hot-upgrade.log
+      - LORICA_LOG=/shared/lorica-hot-upgrade.log
     networks:
       - e2e
 

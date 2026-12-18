@@ -78,6 +78,13 @@ name	source	story	profiles	level	lot	state	matrix
 12.11-x-stream-new-connection-after-upgrade	12.11 Lot G	12.11	hot-upgrade	full	K	live	Hot binary upgrade
 12.11-x-udp-across-upgrade	12.11 Lot G	12.11	hot-upgrade	full	K	live	Hot binary upgrade
 12.11-x-fd-transfer-past-32	12.11 Lot G	12.11	hot-upgrade	full	K	live	-
+12.16-iv1-ssh-interactive-across-upgrade	12.16 IV1 and AC #1 and #6 (one transferred row, one cumulative ended row)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv2-dns-session-one-backend-port	12.16 IV2 and AC #1 and #5 (one backend requester port)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv3-tcp-transfer-failure-drains	12.16 IV3 (TCP, LORICA_TRANSFER_FAULT=fail-mid-way) and AC #4	12.16	hot-upgrade	full	12.16	live	-
+12.16-iv3-udp-adoption-failure-forwarded	12.16 IV3 (UDP, LORICA_TRANSFER_FAULT=refuse-first-udp) and AC #10	12.16	hot-upgrade	full	12.16	live	-
+12.16-iv4-netem-50-upgrades	12.16 IV4 and AC #9 (netem loss and reordering on TCP, UDP losses against slot_overflow)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv5-switch-off-drains	12.16 IV5 and AC #11 (stream_transfer_on_upgrade off)	12.16	hot-upgrade	full	12.16	live	Connection draining
+12.16-iv5-stream-opt-out-beside-transfer	12.16 AC #11 and I/O matrix (stream opt-out row)	12.16	hot-upgrade	full	12.16	live	-
 12.0-matrix-nginx-import-fix	not e2e: Story 12.0 Vitest suite	12.0	-	not-e2e	-	-	Import from an nginx config
 12.13-iv1-transparent-backend-sees-client	12.13 IV1	12.13	streams	full	12.13	live	-
 12.13-x-transparent-proxy-address-and-local-fallback	12.13 I/O matrix (PROXY rows)	12.13	streams	full	12.13	live	-
