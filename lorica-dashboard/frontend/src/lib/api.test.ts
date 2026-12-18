@@ -366,6 +366,9 @@ describe('api.getUpgradePreview', () => {
           protocol: 'tcp',
           established: 3,
           on_upgrade: 'drain',
+          transfer: 'node_switch',
+          transfer_eligible: 0,
+          draining: 3,
           drains_on_upgrade: false,
         },
       ],
@@ -375,10 +378,47 @@ describe('api.getUpgradePreview', () => {
     expect(res.data?.drain_timeout_s).toBe(120);
     expect(res.data?.previous_generation?.pid).toBe(4242);
     expect(res.data?.streams[0].on_upgrade).toBe('drain');
+    expect(res.data?.streams[0].transfer).toBe('node_switch');
+    expect(res.data?.streams[0].draining).toBe(3);
     expect(fetch).toHaveBeenCalledWith(
       '/api/v1/system/upgrade/preview',
       expect.objectContaining({ method: 'GET' }),
     );
+  });
+});
+
+describe('api.getUpgradeReport', () => {
+  it('calls GET /api/v1/system/upgrade/report and returns the last report', async () => {
+    mockFetch({
+      last: {
+        received_at: '2026-12-18T10:00:00Z',
+        report: {
+          old_pid: 4100,
+          new_pid: 4200,
+          drain_timeout_s: 120,
+          drain_secs: 1.5,
+          end: 'idle',
+          workers_unreported: 0,
+          http_cut: 0,
+          streams: { 's-1': { closed: 0, finished: 1, transferred: 4 } },
+          transfer: { applied: true, skipped: null, timeout_ms: 1000 },
+        },
+      },
+    });
+    const res = await api.getUpgradeReport();
+    expect(res.data?.last?.report.streams['s-1'].transferred).toBe(4);
+    expect(res.data?.last?.report.transfer?.applied).toBe(true);
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/v1/system/upgrade/report',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+
+  it('passes on the null the server answers before any upgrade report', async () => {
+    mockFetch({ last: null });
+    const res = await api.getUpgradeReport();
+    expect(res.error).toBeUndefined();
+    expect(res.data?.last).toBeNull();
   });
 });
 

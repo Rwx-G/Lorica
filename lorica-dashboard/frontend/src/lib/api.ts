@@ -1365,6 +1365,19 @@ export interface UpgradeStageResult {
 /// once.
 export type UpgradePolicy = 'transfer' | 'drain' | 'relay_in_flight' | 'close';
 
+/// What decided whether a stream's connections cross a hot upgrade
+/// (Story 12.16): the first switch that says no, `transfer` when none
+/// does. `UpgradePreviewStream.transfer` in `openapi.yaml` defines each
+/// word; a test pins this list to it.
+export const TRANSFER_DECISIONS = [
+  'transfer',
+  'single_process',
+  'node_switch',
+  'not_eligible',
+  'stream_setting',
+] as const;
+export type TransferDecision = (typeof TRANSFER_DECISIONS)[number];
+
 /// One stream this node binds, in an upgrade preview.
 export interface UpgradePreviewStream {
   stream_id: string;
@@ -1373,6 +1386,14 @@ export interface UpgradePreviewStream {
   /// Connections (TCP) or sessions (UDP) open on this node now.
   established: number;
   on_upgrade: UpgradePolicy;
+  transfer: TransferDecision;
+  /// Of `established`, those a transfer would hand over now; 0 unless
+  /// `transfer` is `transfer`.
+  transfer_eligible: number;
+  /// Of `established`, those the old generation would drain: all of them
+  /// on a stream that does not transfer, and on one that does, those
+  /// still in their first reads or already draining.
+  draining: number;
   drains_on_upgrade: boolean;
 }
 
@@ -1387,6 +1408,69 @@ export interface UpgradePreview {
   previous_generation: { pid: number } | null;
   streams: UpgradePreviewStream[];
   as_of: string;
+}
+
+/// How an outgoing generation's drain ended. `DrainReport.end` in
+/// `openapi.yaml` defines each word; a test pins this list to it.
+export const GENERATION_DRAIN_ENDS = ['idle', 'deadline', 'killed'] as const;
+export type GenerationDrainEnd = (typeof GENERATION_DRAIN_ENDS)[number];
+
+/// Why a hot upgrade ran no live transfer. `DrainReport.transfer.skipped`
+/// in `openapi.yaml` defines each word; a test pins this list to it.
+export const TRANSFER_SKIPS = ['node_switch', 'not_pulled'] as const;
+export type TransferSkip = (typeof TRANSFER_SKIPS)[number];
+
+/// Whether an outgoing generation handed connections over (Story 12.16).
+export interface GenerationTransfer {
+  /// The node switch was on and the new generation took its channels.
+  /// A stream's own setting or its TLS still kept its connections out:
+  /// its `transferred` says.
+  applied: boolean;
+  /// What decided against it, `null` when it ran.
+  skipped: TransferSkip | null;
+  /// `stream_transfer_timeout_ms` as read at the handoff.
+  timeout_ms: number;
+}
+
+/// One stream's counts in a drain report, summed over the workers.
+export interface StreamDrainCounts {
+  /// Ended by the upgrade, `drained_by_upgrade`.
+  closed: number;
+  /// Marked draining, ended on their own.
+  finished: number;
+  /// Handed to the new generation.
+  transferred: number;
+}
+
+/// What an outgoing generation's drain did, as it wrote it for the new one.
+export interface DrainReport {
+  old_pid: number;
+  new_pid: number;
+  /// `worker_drain_timeout_s` as read at the handoff.
+  drain_timeout_s: number;
+  /// From the SIGTERM to the last worker's exit.
+  drain_secs: number;
+  end: GenerationDrainEnd;
+  /// Workers that sent no end of report; their streams count what they sent.
+  workers_unreported: number;
+  /// HTTP requests in flight at the deadline.
+  http_cut: number;
+  /// Per stream id.
+  streams: Record<string, StreamDrainCounts>;
+  /// `null` in a report a 1.11.x generation wrote, which never transfers.
+  transfer: GenerationTransfer | null;
+}
+
+/// `GET /api/v1/system/upgrade/report` (Story 12.16): the drain report the
+/// previous generation of the answering node wrote for it.
+export interface UpgradeReport {
+  /// `null` until a hot upgrade started this process and its
+  /// predecessor's report arrived. Kept in memory: a restart forgets it.
+  last: {
+    /// When this process read the report.
+    received_at: string;
+    report: DrainReport;
+  } | null;
 }
 
 /// A detached Ed25519 signature is the 64-byte sig hex-encoded, i.e.
@@ -2500,6 +2584,10 @@ export const api = {
   // Story 12.11 D-f, SuperAdmin like the upload it previews.
   getUpgradePreview: () =>
     request<UpgradePreview>('GET', '/system/upgrade/preview'),
+
+  // Story 12.16, SuperAdmin like the preview beside it.
+  getUpgradeReport: () =>
+    request<UpgradeReport>('GET', '/system/upgrade/report'),
 
   // Settings
   getSettings: () =>
