@@ -229,12 +229,31 @@ stream {
     expect(out.diagnostics.map((d) => d.line).sort((a, b) => a - b)).toEqual([lineOf(config, 'set_real_ip_from'), lineOf(config, 'listen 443')].sort((a, b) => a - b));
   });
 
-  it('listen and proxy_bind addresses are read as Rust reads them: no leading zero in an octet', () => {
-    const listen = run(stream('        listen 010.0.0.1:9000;\n        proxy_pass 10.0.0.9:9000;'));
-    expect(listen.streams).toEqual([]);
-    const bind = run(stream('        listen 9000;\n        proxy_bind 010.0.0.1;\n        proxy_pass 10.0.0.9:9000;'));
-    expect(bind.streams[0].request.source_addresses).toBeUndefined();
-    expect(bind.diagnostics.map((d) => d.directive)).toEqual(['proxy_bind']);
+  it('a listen address Rust does not read is not imported, and its line says why', () => {
+    const cases: [string, string][] = [
+      ['010.0.0.1:9000', 'leading zero'],
+      ['[1::2:3:4:5:6:7:8]:9000', 'stands for no group'],
+      ['backend.example.com:9000', 'not a name'],
+      ['::1:9000', 'write it in brackets'],
+      ['[192.0.2.1]:9000', 'no IPv6 address'],
+    ];
+    for (const [spec, why] of cases) {
+      const config = stream(`        listen ${spec};\n        proxy_pass 10.0.0.9:9000;`);
+      const out = run(config);
+      expect(out.streams, spec).toEqual([]);
+      expect(out.diagnostics.map((d) => [d.directive, d.level, d.line]), spec).toEqual([['listen', 'warning', lineOf(config, 'listen')]]);
+      expect(out.diagnostics[0].message, spec).toContain(why);
+    }
+  });
+
+  it('a proxy_bind address Rust does not read is not imported, and its line says why', () => {
+    const config = stream('        listen 9000;\n        proxy_bind 010.0.0.1;\n        proxy_pass 10.0.0.9:9000;');
+    const out = run(config);
+    expect(out.streams[0].request.source_addresses).toBeUndefined();
+    expect(out.diagnostics.map((d) => [d.directive, d.line])).toEqual([['proxy_bind', lineOf(config, 'proxy_bind')]]);
+    expect(out.diagnostics[0].message).toContain('leading zero');
+    const empty = run(stream('        listen 9000;\n        proxy_bind 1::2:3:4:5:6:7:8;\n        proxy_pass [2001:db8::9]:9000;'));
+    expect(empty.diagnostics.find((d) => d.directive === 'proxy_bind')?.message).toContain('stands for no group');
   });
 
   it('PROXY: proxy_protocol v2 sends v2, on TCP and UDP', () => {

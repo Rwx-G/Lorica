@@ -21,24 +21,9 @@ export function ipv4Octets(text: string): number[] | null {
   return octets.every((octet) => octet <= 255) ? octets : null;
 }
 
-/**
- * Whether the `::` of `text` stands for at least one group, as Rust's
- * `Ipv6Addr` requires and the browser's URL parser does not: at most
- * seven groups are written beside it, an embedded IPv4 address counting
- * for two.
- */
-function compressionStandsForAGroup(text: string): boolean {
-  if (!text.includes('::')) return true;
-  const written = text
-    .split(':')
-    .filter((part) => part !== '')
-    .reduce((groups, part) => groups + (part.includes('.') ? 2 : 1), 0);
-  return written <= 7;
-}
-
 /** The eight 16-bit groups of `text` as an IPv6 address, or null. The browser's URL parser reads it, and writes it back in hex groups with one run of zero groups as `::`. */
 export function ipv6Groups(text: string): number[] | null {
-  if (!/^[0-9a-f:.]+$/i.test(text) || !text.includes(':') || !compressionStandsForAGroup(text)) return null;
+  if (!/^[0-9a-f:.]+$/i.test(text) || !text.includes(':')) return null;
   let host: string;
   try {
     host = new URL(`http://[${text}]/`).hostname;
@@ -62,6 +47,49 @@ export function readIp(text: string): IpAddress | null {
   if (v4) return { v4 };
   const v6 = ipv6Groups(text);
   return v6 ? { v6 } : null;
+}
+
+/** Why Rust's `IpAddr` reads no address in a text: the first spelling rule it breaks. */
+export type IpRefusal = 'leading_zero' | 'empty_compression' | 'not_an_address';
+
+/** Each {@link IpRefusal} as a clause about the text ("it ..."). */
+export const IP_REFUSAL_REASONS: Readonly<Record<IpRefusal, string>> = {
+  leading_zero: 'it writes an IPv4 octet with a leading zero, which Lorica does not read',
+  empty_compression: 'its `::` stands for no group, and Lorica reads `::` only for one or more',
+  not_an_address: 'it is no IP address',
+};
+
+/**
+ * Whether `text` writes eight groups or more around one `::`, each a
+ * hex group of one to four digits or, last, an IPv4 address counting
+ * for two: the `::` would then stand for no group.
+ */
+function compressesNoGroup(text: string): boolean {
+  const halves = text.split('::');
+  if (halves.length !== 2) return false;
+  const parts = halves.flatMap((half) => (half === '' ? [] : half.split(':')));
+  const wellFormed = parts.every(
+    (part, i) => /^[0-9a-f]{1,4}$/i.test(part) || (i === parts.length - 1 && ipv4Octets(part) !== null),
+  );
+  const groups = parts.reduce((count, part) => count + (part.includes('.') ? 2 : 1), 0);
+  return wellFormed && groups >= 8;
+}
+
+/**
+ * `text` read as {@link readIp} reads it, or why it reads no address.
+ * Whether it reads one is `readIp`'s answer, which the vectors hold; the
+ * reason only names the rule a refused text breaks: an IPv4 part, alone
+ * or ending an IPv6 address, of four decimal octets one of which has a
+ * leading zero, or groups that leave its `::` standing for none.
+ */
+export function readIpOrRefusal(text: string): IpAddress | IpRefusal {
+  const ip = readIp(text);
+  if (ip) return ip;
+  const octets = text.slice(text.lastIndexOf(':') + 1).split('.');
+  if (octets.length === 4 && octets.every((octet) => /^[0-9]+$/.test(octet)) && octets.some((octet) => /^0[0-9]/.test(octet))) {
+    return 'leading_zero';
+  }
+  return compressesNoGroup(text) ? 'empty_compression' : 'not_an_address';
 }
 
 /** Whether the groups of an IPv6 address are an IPv4-mapped address (`::ffff:a.b.c.d`). */

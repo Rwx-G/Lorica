@@ -47,7 +47,7 @@ import { parseNginxSize } from './nginx-parser';
 import { streamDirectiveEntry, type NginxStreamContext, type NginxStreamDirectiveEntry } from './nginx-stream-map';
 import { choicesOf, fieldsFor, type StreamField } from './stream-form';
 import { udpStreamNeedsSourceLimit } from './stream-exposure';
-import { readIp, type IpNetwork } from './ip-parse';
+import { IP_REFUSAL_REASONS, readIp, readIpOrRefusal, type IpNetwork } from './ip-parse';
 import { networksOverlap, readSourceCidr, trustedCidrRefusal } from './stream-cidrs';
 import {
   attachmentBackendOf,
@@ -244,10 +244,18 @@ function parseCount(value: string): number | null {
   return /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
 }
 
-/** The family of `text` read as Rust's `IpAddr` reads it, or null when it is no address. */
-function ipFamily(text: string): 4 | 6 | null {
-  const ip = readIp(text);
-  return ip === null ? null : 'v4' in ip ? 4 : 6;
+/**
+ * Why `text` is no address of `family` a stream takes, or null when it
+ * is one: what keeps Rust's `IpAddr` from reading it, a name, or the
+ * other family.
+ */
+function addressRefusal(text: string, family: 4 | 6): string | null {
+  const ip = readIpOrRefusal(text);
+  if (ip === 'not_an_address') return `"${text}" is no IP address: a Lorica stream listens on an address, not a name`;
+  if (typeof ip === 'string') return `"${text}" is no address Lorica reads: ${IP_REFUSAL_REASONS[ip]}`;
+  if (family === 6 && 'v4' in ip) return `"${text}" is no IPv6 address`;
+  if (family === 4 && 'v6' in ip) return `"${text}" is an IPv6 address: write it in brackets, [${text}]`;
+  return null;
 }
 
 /** Whether `text` is an unspecified address, of either family. */
@@ -293,14 +301,16 @@ function parseListen(value: string): ParsedListen | string {
     if (close === -1 || spec[close + 1] !== ':') return `"${spec}" names no port`;
     address = spec.slice(1, close);
     ports = spec.slice(close + 2);
-    if (ipFamily(address) !== 6) return `"${address}" is no IPv6 address`;
+    const refusal = addressRefusal(address, 6);
+    if (refusal) return refusal;
     ipv6 = true;
   } else if (spec.includes(':')) {
     const cut = spec.lastIndexOf(':');
     const host = spec.slice(0, cut);
     ports = spec.slice(cut + 1);
     if (host !== '*') {
-      if (ipFamily(host) !== 4) return `"${host}" is no IP address: a Lorica stream listens on an address, not a name`;
+      const refusal = addressRefusal(host, 4);
+      if (refusal) return refusal;
       address = host;
     }
   } else if (/^[\d-]+$/.test(spec)) {
@@ -995,8 +1005,10 @@ class Importer {
           if (words[1] === 'transparent') {
             if (words[0] === '$remote_addr') put('transparent', true, d);
             else bad(d, 'a transparent bind from anything but $remote_addr has no Lorica equivalent');
-          } else if (words.length === 1 && readIp(words[0]) !== null) {
-            put('source_addresses', [words[0]], d);
+          } else if (words.length === 1) {
+            const source = readIpOrRefusal(words[0]);
+            if (typeof source === 'string') bad(d, IP_REFUSAL_REASONS[source]);
+            else put('source_addresses', [words[0]], d);
           } else bad(d, 'no address');
           break;
         }
