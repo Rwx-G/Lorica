@@ -40,3 +40,14 @@ export const STREAM_MATCHER_KINDS_BY_TLS_MODE = {
   terminate: ['tls', 'no_sni'],
   detect: ['tls', 'no_sni', 'http1', 'http2', 'ssh', 'postgresql', 'rdp', 'openvpn', 'silent_client'],
 } as const;
+
+/** Whether a hot upgrade drains a stream of each shape lorica-config's `Stream::validate` accepts, from `Stream::drains_on_upgrade`: every protocol and TLS mode in their `VARIANTS` order, without then with upstream TLS. */
+export const STREAM_UPGRADE_DRAIN_VECTORS = [
+  { protocol: 'tcp', tls_mode: 'none', upstream_tls: false, drains: false },
+  { protocol: 'tcp', tls_mode: 'none', upstream_tls: true, drains: true },
+  { protocol: 'tcp', tls_mode: 'passthrough', upstream_tls: false, drains: false },
+  { protocol: 'tcp', tls_mode: 'terminate', upstream_tls: false, drains: true },
+  { protocol: 'tcp', tls_mode: 'terminate', upstream_tls: true, drains: true },
+  { protocol: 'tcp', tls_mode: 'detect', upstream_tls: false, drains: false },
+  { protocol: 'udp', tls_mode: 'none', upstream_tls: false, drains: false },
+] as const;

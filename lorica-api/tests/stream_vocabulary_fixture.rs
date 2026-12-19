@@ -26,10 +26,18 @@
 //! the matcher rules of Story 12.15 the stream form offers its kinds by:
 //! which kinds each TLS mode takes (`StreamTlsMode::accepts_matcher`) and
 //! which kinds a silent-client rule is refused beside
-//! (`StreamMatcherKind::clients_may_wait`).
+//! (`StreamMatcherKind::clients_may_wait`). And the drain rule of Story
+//! 12.16 the stream form shows its transfer toggle by: whether a hot
+//! upgrade drains a stream of each shape `Stream::validate` accepts
+//! (`Stream::drains_on_upgrade`), as a vector set the form's Vitest
+//! suite replays.
 
+use std::net::{IpAddr, Ipv4Addr};
+
+use chrono::Utc;
 use lorica_config::models::{
-    OnUdp, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamTlsMode, TCP_ENGINE_FIELDS,
+    OnUdp, Stream, StreamMatchRule, StreamMatcher, StreamMatcherKind, StreamProtocol,
+    StreamProxyProtocol, StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls, TCP_ENGINE_FIELDS,
 };
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
@@ -164,6 +172,73 @@ fn matcher_kinds_by_tls_mode() -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// One stream shape the drain rule is asked about, and its answer.
+struct DrainVector {
+    protocol: String,
+    tls_mode: String,
+    upstream_tls: bool,
+    drains: bool,
+}
+
+/// A stream of `protocol` in `mode`, with upstream TLS when `upstream`,
+/// carrying what the mode requires and nothing else: a rule every TLS
+/// mode accepts, and a certificate when it terminates. On loopback, so
+/// a UDP stream needs no source allowlist.
+fn shaped(protocol: StreamProtocol, mode: StreamTlsMode, upstream: bool) -> Stream {
+    let mut stream = Stream::new(
+        "6f1c2a3e-0000-4000-8000-000000000001".to_string(),
+        "shape".to_string(),
+        protocol,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        7000,
+        7000,
+        Utc::now(),
+    );
+    stream.tls_mode = mode;
+    if mode != StreamTlsMode::None {
+        stream.match_rules = vec![StreamMatchRule {
+            name: "web".to_string(),
+            matcher: StreamMatcher::Tls {
+                server_names: vec!["app.example.com".to_string()],
+                alpn: Vec::new(),
+            },
+        }];
+    }
+    if mode == StreamTlsMode::Terminate {
+        stream.tls_terminate = Some(StreamTlsTerminate {
+            certificate_ids: vec!["cert-1".to_string()],
+            client_auth: None,
+        });
+    }
+    if upstream {
+        stream.upstream_tls = Some(StreamUpstreamTls::default());
+    }
+    stream
+}
+
+/// Every protocol, TLS mode and upstream TLS choice in that order,
+/// `VARIANTS` order for the first two, the shapes `Stream::validate`
+/// refuses left out, each with what `Stream::drains_on_upgrade` answers.
+fn drain_vectors() -> Vec<DrainVector> {
+    let mut vectors = Vec::new();
+    for protocol in StreamProtocol::VARIANTS {
+        for mode in StreamTlsMode::VARIANTS {
+            for upstream in [false, true] {
+                let stream = shaped(*protocol, *mode, upstream);
+                if stream.validate().is_ok() {
+                    vectors.push(DrainVector {
+                        protocol: spelled(protocol),
+                        tls_mode: spelled(mode),
+                        upstream_tls: upstream,
+                        drains: stream.drains_on_upgrade(),
+                    });
+                }
+            }
+        }
+    }
+    vectors
+}
+
 /// A list of words as a TypeScript array literal.
 fn word_list(words: &[String]) -> String {
     format!(
@@ -208,7 +283,53 @@ fn rendered_module() -> String {
         out.push_str(&format!("  {mode}: {},\n", word_list(&kinds)));
     }
     out.push_str("} as const;\n");
+    out.push_str(
+        "\n/** Whether a hot upgrade drains a stream of each shape lorica-config's `Stream::validate` \
+         accepts, from `Stream::drains_on_upgrade`: every protocol and TLS mode in their `VARIANTS` \
+         order, without then with upstream TLS. */\n\
+         export const STREAM_UPGRADE_DRAIN_VECTORS = [\n",
+    );
+    for DrainVector {
+        protocol,
+        tls_mode,
+        upstream_tls,
+        drains,
+    } in drain_vectors()
+    {
+        out.push_str(&format!(
+            "  {{ protocol: '{protocol}', tls_mode: '{tls_mode}', upstream_tls: {upstream_tls}, \
+             drains: {drains} }},\n"
+        ));
+    }
+    out.push_str("] as const;\n");
     out
+}
+
+/// The vector set can only shrink by a refusal of the upstream TLS
+/// choice or of TLS on UDP: the shape `shaped` builds without upstream
+/// TLS validates for every TLS mode on TCP and for the plain mode on
+/// every protocol, so a builder that stopped satisfying a mode's
+/// requirements turns this red instead of dropping the mode's vectors.
+#[test]
+fn every_mode_without_upstream_tls_is_in_the_drain_vectors() {
+    let vectors = drain_vectors();
+    let held = |protocol: &StreamProtocol, mode: &StreamTlsMode| {
+        vectors.iter().any(|vector| {
+            vector.protocol == spelled(protocol)
+                && vector.tls_mode == spelled(mode)
+                && !vector.upstream_tls
+        })
+    };
+    for mode in StreamTlsMode::VARIANTS {
+        assert!(held(&StreamProtocol::Tcp, mode), "tcp/{}", spelled(mode));
+    }
+    for protocol in StreamProtocol::VARIANTS {
+        assert!(
+            held(protocol, &StreamTlsMode::None),
+            "{}/none",
+            spelled(protocol)
+        );
+    }
 }
 
 /// `BindFailureKind` has no serde derive: its word is `as_str`, and the
@@ -236,6 +357,10 @@ fn every_word_is_plain() {
                 vocabulary.name
             );
         }
+    }
+    for vector in drain_vectors() {
+        assert!(is_plain(&vector.protocol), "`{}`", vector.protocol);
+        assert!(is_plain(&vector.tls_mode), "`{}`", vector.tls_mode);
     }
     // A mode word is also an object key, which a plain word is as it is.
     for (mode, kinds) in matcher_kinds_by_tls_mode() {

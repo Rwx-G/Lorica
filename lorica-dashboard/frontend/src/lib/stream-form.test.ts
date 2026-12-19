@@ -45,6 +45,7 @@ import {
   STREAM_MATCHER_KINDS,
   STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT,
   STREAM_TLS_MODES,
+  STREAM_UPGRADE_DRAIN_VECTORS,
 } from './stream-vocabulary.generated';
 import { stream, udpSettings } from '../test-stream-fixtures';
 
@@ -158,24 +159,24 @@ describe('fieldsFor and the body an edit sends', () => {
 });
 
 describe('the transfer toggle (Story 12.16)', () => {
-  // `drains_on_upgrade` as the server answers it for each stored shape:
-  // the TLS-terminating stream, and the plain one `storedFor` gives an
-  // upstream TLS, drain; the others are eligible.
-  const DRAINS: Record<string, boolean> = {
-    'tcp/none': true,
-    'tcp/passthrough': false,
-    'tcp/terminate': true,
-    'tcp/detect': false,
-    'udp/none': false,
-  };
+  // Each shape the server accepts with what `Stream::drains_on_upgrade`
+  // answers for it, rendered from Rust: the form agrees on every one.
+  it.each(STREAM_UPGRADE_DRAIN_VECTORS)(
+    'is shown and sent on $protocol/$tls_mode, upstream TLS $upstream_tls, exactly when the stream does not drain on upgrade',
+    ({ protocol, tls_mode, upstream_tls, drains }) => {
+      const stored = storedFor(protocol, tls_mode);
+      const draft = draftOf({ ...stored, upstream_tls: upstream_tls ? { skip_verify: false, alpn: [] } : null });
+      expect(draftDrainsOnUpgrade(draft)).toBe(drains);
+      expect(draftFields(draft).has('transfer_on_upgrade')).toBe(!drains);
+      expect('transfer_on_upgrade' in buildBody(draft, 'edit')).toBe(!drains);
+    },
+  );
 
-  it.each(PAIRS)('is shown and sent on %s/%s exactly when the stream does not drain on upgrade', (protocol, tlsMode) => {
-    const draining = DRAINS[`${protocol}/${tlsMode}`];
-    expect(draining, `${protocol}/${tlsMode} is listed`).toBeDefined();
-    const draft = draftOf(storedFor(protocol, tlsMode));
-    expect(draftDrainsOnUpgrade(draft)).toBe(draining);
-    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(!draining);
-    expect('transfer_on_upgrade' in buildBody(draft, 'edit')).toBe(!draining);
+  it('holds a drain vector for every shape the form edits', () => {
+    for (const [protocol, tlsMode] of PAIRS) {
+      const held = STREAM_UPGRADE_DRAIN_VECTORS.some((v) => v.protocol === protocol && v.tls_mode === tlsMode);
+      expect(held, `${protocol}/${tlsMode}`).toBe(true);
+    }
   });
 
   it('follows the TLS fields the draft holds, not the stored stream', () => {
