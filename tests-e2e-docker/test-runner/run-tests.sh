@@ -4938,6 +4938,7 @@ echo "  Total:  $TOTAL"
 echo "  Passed: $PASS"
 echo "  Failed: $FAIL"
 echo "============================================"
+e2e_result_line
 
 if [ "$FAIL" -gt 0 ]; then
     exit 1

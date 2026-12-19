@@ -137,11 +137,20 @@ login() {
         "$API/api/v1/auth/login" >/dev/null 2>&1
 }
 
+# The last line of every smoke (Story 12.18), which test-runner/l4/report.py
+# reads to check and generate the CONTRIBUTING.md profile table: the
+# profile run.sh announced and passed in E2E_PROFILE, and this script's
+# own counters. A run outside run.sh has no announced profile.
+e2e_result_line() {
+    echo "E2E-RESULT ${E2E_PROFILE:-unannounced} $PASS $FAIL"
+}
+
 print_results() {
     echo ""
     echo "=============================="
     echo "  Results: $PASS passed, $FAIL failed ($TOTAL total)"
     echo "=============================="
+    e2e_result_line
     if [ "$FAIL" -gt 0 ]; then
         exit 1
     fi

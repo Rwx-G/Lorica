@@ -525,4 +525,5 @@ fi
 
 log "=== ai-bot smoke: summary ==="
 echo "Tests: $TOTAL | Passed: $PASS | Failed: $FAIL"
+e2e_result_line
 [ "$FAIL" -gt 0 ] && exit 1 || exit 0

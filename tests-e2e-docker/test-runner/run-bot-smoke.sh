@@ -606,6 +606,7 @@ if [ "${BOT_SMOKE_SKIP_METRICS:-0}" = "1" ]; then
     log "=== bot smoke: Prometheus counter check skipped (workers mode) ==="
     log "=== bot smoke: summary ==="
     echo "Tests: $TOTAL | Passed: $PASS | Failed: $FAIL"
+    e2e_result_line
     [ "$FAIL" -gt 0 ] && exit 1 || exit 0
 fi
 
@@ -641,4 +642,5 @@ fi
 
 log "=== bot smoke: summary ==="
 echo "Tests: $TOTAL | Passed: $PASS | Failed: $FAIL"
+e2e_result_line
 [ "$FAIL" -gt 0 ] && exit 1 || exit 0

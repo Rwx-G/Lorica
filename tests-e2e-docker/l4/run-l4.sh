@@ -85,8 +85,16 @@ run_scenario() {
     return "$rc"
 }
 
+# Ends a profile with its E2E-RESULT line (Story 12.18): the scenarios
+# that passed and failed under it, the node that never became ready
+# counted as one failure. test-runner/l4/report.py reads it for the
+# CONTRIBUTING.md profile table.
+e2e_result_line() {
+    echo "E2E-RESULT $1 $2 $3"
+}
+
 run_profile() {
-    local profile="$1" failed=0 row name profiles fn
+    local profile="$1" passed=0 failed=0 row name profiles fn
     echo ""
     echo "=== Lorica E2E Tests (L4, ${profile} profile) ==="
     echo ""
@@ -103,6 +111,7 @@ run_profile() {
     l4_wait_for_node
     if [ $? -ne 0 ]; then
         l4_dump_node_log "$L4_NODE"
+        e2e_result_line "$profile" 0 1
         return 1
     fi
 
@@ -123,13 +132,18 @@ run_profile() {
         # unless the row is still pending.
         declare -F "$fn" > /dev/null || continue
         run_scenario "$name" "$fn"
-        [ $? -eq 0 ] || failed=1
+        if [ $? -eq 0 ]; then
+            passed=$((passed + 1))
+        else
+            failed=$((failed + 1))
+        fi
     done
 
     if [ "$failed" -ne 0 ]; then
         l4_dump_node_log "$L4_NODE"
     fi
-    return "$failed"
+    e2e_result_line "$profile" "$passed" "$failed"
+    [ "$failed" -eq 0 ]
 }
 
 RC=0
