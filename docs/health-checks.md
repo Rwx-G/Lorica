@@ -509,11 +509,18 @@ The check runs again on re-upgrade, and an edit made under 1.11.x
 wins, with one exception: a port-checked backend whose check was
 switched off there, or on and then off again, comes back on, since
 1.11.x already reads it off and that row is identical to one it never
-touched. `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x", has the
-details.
+touched. Mind that any save of a UDP-checked backend under 1.11.x,
+whatever field it changes, is such an edit: it writes back the check
+1.11.x shows, a disabled `tcp_connect` (or the HTTP check of a probe
+path set there), so after re-upgrade the UDP check must be picked
+again. And a backend such a check had marked down before the rollback
+stays down under 1.11.x, which never probes it again.
+`docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x", has the details.
 
 More generally, a stored check of a kind or a template this binary does
-not know (written by a later release, then rolled back) reads as
-`tcp_connect`, with a warning, and is left in the database as it is:
+not know (written by a later release, then rolled back) reads by its
+probe path, with a warning: `tcp_connect`, or the HTTP check of a path
+set under the older binary (`HealthCheck::reconcile` in
+`lorica-config/src/models/health_check.rs`). It is left in the database as it is:
 the health loop never rewrites it. Editing that backend under the older
 binary saves the check that binary shows.

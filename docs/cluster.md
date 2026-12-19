@@ -1768,6 +1768,20 @@ which removes its rule links and lets replication resume, at the cost of
 relinking its rules once back on 1.12.0. A 1.12.0 control plane
 replicates `detect` streams to 1.12.0 followers as any other stream.
 
+**So does a UDP stream that sets `close_on_backend_down`.** 1.12.0
+accepts the setting on UDP; 1.11.x reads and serves such a stream as
+stored, but its `Stream::validate` requires the default on UDP, and a
+1.11.x follower's `prepare_replica` runs that validation on every
+stream of the blob, so every round aborts on the refusal, naming the
+stream. Every node keeps serving what it applied last. The way out, in
+order of preference: run 1.12.0 on the control plane again; or send the
+stream an update with `close_on_backend_down: false`, under 1.12.0
+before the rollback or through the 1.11.x API after it (the 1.11.x
+dashboard hides the field on UDP, and any other save of the stream is
+refused there for the same reason); or delete the stream under 1.11.x.
+The setting is to be set again once back on 1.12.0
+(`docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x").
+
 **Transparent streams are per node.** Each node asks its own kernel, at
 start, whether its processes may set `IP_TRANSPARENT`. A transparent
 stream targeted at a node without the capability is failed there with

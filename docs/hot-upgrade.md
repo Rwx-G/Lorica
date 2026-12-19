@@ -1080,9 +1080,8 @@ keep serving. A fleet rolled back whole to 1.11.x stops replicating too
 while a `detect` stream links backends, since every 1.11.x follower
 refuses its rule links, and while a UDP stream sets
 `close_on_backend_down`, since every 1.11.x follower refuses the stream.
-`docs/cluster.md`, "From 1.11.x to 1.12.0", has the reasons, the way out
-and the upgrade order for the `detect` case; the way out of the other
-is the update above.
+`docs/cluster.md`, "From 1.11.x to 1.12.0", has the reasons, the ways
+out and the upgrade order.
 
 ## Metrics to watch
 
