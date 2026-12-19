@@ -18,7 +18,8 @@ in 1.11.x: the old generation keeps serving it for
 `worker_drain_timeout_s` at most, then closes it with the end reason
 `drained_by_upgrade`. That is the case of a stream whose TLS Lorica
 terminates or originates, of a connection still reading its first
-bytes, of a node or a stream with transfer turned off, and of every
+bytes, of a connection to the HTTPS hairpin, of a node or a stream
+with transfer turned off, and of every
 connection of an upgrade from or to a 1.11.x binary, which has no live
 transfer.
 
@@ -129,7 +130,9 @@ not concerned: HTTP connections drain as before.
   anything new. A connection whose client's first bytes are still being
   checked against a PROXY signature (a direct client, outside
   `proxy_protocol_trusted_cidrs`, of a stream with
-  `proxy_protocol_accept`) crosses too: the new generation
+  `proxy_protocol_accept` whose `tls_mode` is `none`; on a stream that
+  reads a ClientHello or detects, that check is part of the first
+  reads, which drain) crosses too: the new generation
   goes on checking them, and refuses or forwards them exactly as the
   old one would have. With it go its
   connection record (the client a trusted PROXY header carried, the
@@ -156,7 +159,7 @@ generations already hold them from the handoff.
 | A connection to the HTTPS hairpin backend ([streams.md](streams.md#the-https-hairpin)) | Its other side is an HTTP connection of the old process, which drains with HTTP. |
 | A UDP session still selecting its backend when its stream parks | It has no upstream socket to hand over yet. The old generation keeps it and goes on serving its client through the new one ([below](#udp-slot-reads-overflow-and-kept-sessions)). |
 | A connection or session already draining (a configuration change reached it first) | It keeps the drain it is in, and its `config_removed`. |
-| An item the new generation refuses: its stream is gone or changed shape there, its backend is no longer linked, or the new generation's caps have no room for it | Refused per item; the others still cross. |
+| An item the new generation refuses: its stream is gone or changed shape there, its backend is no longer linked, the new generation's caps or the link's `max_active` have no room for it, or it serves no listener or slot socket the item came through (`TransferRefusal` in `lorica-stream/src/transfer/adopt.rs` is the closed set, whose words the new worker's warning names) | Refused per item; the others still cross. |
 | A stream with `transfer_on_upgrade` off, a node with `stream_transfer_on_upgrade` off | The operator asked for a drain. |
 
 Whatever drains, drains exactly as in 1.11.x ([What the drain does](#what-the-drain-does)).
@@ -196,14 +199,17 @@ exits never hands anything over; what it held died with it.
 | Setting | Where | Default | What it does |
 |---|---|---|---|
 | `stream_transfer_on_upgrade` | global, Settings, replicated fleet policy | on | The node-wide switch. Off, every stream connection drains as in 1.11.x. |
-| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | 1,000 ms, from 100 to 10,000 (`GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, `STREAM_TRANSFER_TIMEOUT_MS_MIN`, `STREAM_TRANSFER_TIMEOUT_MS_MAX`) | The bound on each step of an old worker's handover, `GlobalSettings::STREAM_TRANSFER_STEPS` of them (the wait for the new worker's hello, the park, the handing over up to the new worker's `READY`, the commit or the abort, the wait for `COMMITTED`); a step that takes longer aborts that worker's transfer, and its connections drain. It bounds each step, not the handover: one worker's part takes at most `STREAM_TRANSFER_STEPS` times the setting, and what it parked forwards nothing for at most one step fewer, the park being the second step. The old supervisor waits for each worker's answer that long plus its acknowledgement timeout. |
+| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | `GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, in milliseconds, within `STREAM_TRANSFER_TIMEOUT_MS_MIN` to `STREAM_TRANSFER_TIMEOUT_MS_MAX` (`lorica-config/src/models/settings.rs`) | The bound on each step of an old worker's handover, `GlobalSettings::STREAM_TRANSFER_STEPS` of them (the wait for the new worker's hello, the park, the handing over up to the new worker's `READY`, the commit or the abort, the wait for `COMMITTED`); a step that takes longer aborts that worker's transfer, and its connections drain. It bounds each step, not the handover: one worker's part takes at most `STREAM_TRANSFER_STEPS` times the setting, and what it parked forwards nothing for at most one step fewer, the park being the second step. The old supervisor waits for each worker's answer that long plus its acknowledgement timeout. A value outside the range is refused (`422`, naming the setting). |
 | `transfer_on_upgrade` | per stream, the stream form's "Hot upgrade" section | on | Off, that stream's connections drain while the others transfer: a sensitive stream during the first upgrades with transfer, or long-lived connections that should reconnect to pick up new backends or weights. Accepted on every stream; on one that drains on upgrade it changes nothing, and the dashboard hides it there. |
 
 Both global settings are read once, at the handoff, so a change applies
 to the next upgrade with no restart; an unreadable store reads as the
 switch off. Flipping a stream's `transfer_on_upgrade` neither rebinds
-nor drains it: it only decides what the next upgrade does. An
-automation token and the MCP admin tier cannot change any of the three
+nor drains it: it only decides what the next upgrade does. The two
+global settings are written with `PUT /api/v1/settings` (SuperAdmin),
+`transfer_on_upgrade` with the stream (Operator). An automation token
+and the MCP admin tier cannot change any of the three: neither global
+setting is in the admin tier's allowlist, and no scope writes a stream
 ([mcp.md](mcp.md#the-admin-tier-and-where-it-stops)).
 
 ### The handover, in operator terms
@@ -437,8 +443,10 @@ suite, never for a node that serves traffic.
 
 ## What the drain does
 
-`D` is `worker_drain_timeout_s` (global setting, default 30 s, 1 to
-3,600 s; replicated fleet policy), read by the old supervisor at the
+`D` is `worker_drain_timeout_s` (global setting, default
+`GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S`, at most
+`WORKER_DRAIN_TIMEOUT_MAX_S`, never 0; replicated fleet policy), read
+by the old supervisor at the
 handoff. The drain an operator previewed is the one applied, unless the
 setting changed in between. Each worker ends once it has had no HTTP
 request and no stream connection in flight for one second, or at `D`;
