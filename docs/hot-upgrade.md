@@ -540,6 +540,11 @@ server) answers what an upgrade started now would do on **this node**:
 The preview cannot know what the new binary will do: an upgrade from a
 1.11.x binary, a hot rollback to one, or a new worker count drains every
 connection whatever `transfer` says, and the report says so afterwards.
+Before a hot rollback to 1.11.x, the preview still answers this binary's
+own decision, `transfer` for an eligible stream; the 1.11.x process the
+rollback starts serves no report, so the record that nothing crossed is
+the 1.12.0 supervisor's log line `hot upgrade: no live transfer; every
+stream connection drains` with `skipped` `not_pulled`.
 
 The dashboard's confirmation dialog and `lorica upgrade` show the same
 answer; the CLI prints, per stream, the established, eligible and
@@ -575,7 +580,8 @@ crossed), `pairs_idle` (the old worker had nothing to hand over) and
 describes each). `applied` alone does not say anything crossed: a
 transfer whose every pair aborted is still `applied`, and the
 per-stream `transferred` counts say what did. A report a 1.11.x
-generation wrote has no `transfer`, and is read as no transfer. The new
+generation wrote has no `transfer`, and is read as no transfer (served
+as `"transfer": null`). The new
 supervisor polls for its own report every
 second, records the metrics below from it, logs one summary line
 (`hot upgrade: the previous generation drained`, with the `closed`,

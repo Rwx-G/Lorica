@@ -1797,34 +1797,61 @@ done
 
 # =========================================================================
 # Story 12.1 AC #3, the hot rollback (Story 12.12 D-h and Resolved 7,
-# Lot L), against the released 1.11.2 since Story 12.13. Last in this
-# smoke: it leaves the node on 1.11.2. With exactly one TCP stream bound,
-# on `p2c` (Story 12.13's rollback case), the released 1.11.2 binary
-# (published on the shared volume by `hot-upgrade-baseline`) is signed
-# with the smoke's key and uploaded as an upgrade, the rollback
-# docs/hot-upgrade.md describes, under sustained HTTP traffic.
+# Lot L), against the released 1.11.2 since Story 12.13, then the forward
+# upgrade from it back to this tree (Story 12.16). A TCP stream on `p2c`
+# (Story 12.13's rollback case) and two streams that transfer, one TCP
+# and one UDP, are bound; the released 1.11.2 binary (published on the
+# shared volume by `hot-upgrade-baseline`) is signed with the smoke's key
+# and uploaded as an upgrade, the rollback docs/hot-upgrade.md describes,
+# under sustained HTTP traffic.
 #
-# The outcomes Resolved 7 accepts pass, and the line says which: the
-# handoff completes (a new pid serves a stream API whose streams carry no
-# `transparent` field, so 1.11.2; no request failed; the route still
-# answers), the stream reads `least_conn` there and still forwards to its
-# backend, or 1.11.2 is refused (`exec_failed`) and the old generation
-# keeps serving the route and the stream. A crash, a failed request, a
-# `p2c` stream 1.11.2 did not load, or the stream's listener lost to
-# another use fails.
+# The handoff must complete: a new pid serves a stream API whose streams
+# carry no `transparent` field, so 1.11.2; no request failed; the route
+# still answers; the `p2c` stream reads `least_conn` there and still
+# forwards to its backend. Resolved 7 also accepted a refusal
+# (`exec_failed`, the old generation serving on) because its target was
+# then 1.10.7, which has no stream plane and must refuse a table holding
+# stream sockets (docs/hot-upgrade.md, Rollback). 1.11.2 has the stream
+# plane and reads that table, so a refusal is no longer an expected
+# outcome: it fails, as do a crash, a failed request, a `p2c` stream
+# 1.11.2 did not load, or the stream's listener lost to another use.
+# Prints one `L4-SCENARIO` line for 12.1 AC #3 (Story 12.12 D-c).
 #
-# Story 12.16: the rollback must not transfer. Whichever outcome, the
-# stream log has no `transferred` row for the stream; on a completed
-# handoff the 1.12 supervisor logged that it skipped the live transfer as
-# `not_pulled` (1.11.2 never asks for a channel). That log line is the
-# report's `transfer` as the old generation decided it: 1.11.2 serves no
-# report endpoint, and deletes the report file once read.
-# Prints exactly one `L4-SCENARIO` line (Story 12.12 D-c).
+# Story 12.16 AC 5 (`12.16-ac5-rollback-1.11.2-drains`): a checked TCP
+# connection and a UDP session, both eligible and previewed `transfer`
+# (the preview answers this binary's decision, it cannot know the
+# target's), are open across the rollback and must drain:
+# `drained_by_upgrade` rows read through 1.11.2's own API, 1.11.2's
+# metrics counting them drained, the TCP client cut, and the 1.12
+# supervisor's `no live transfer ... not_pulled` line (1.11.2 never asks
+# for a channel). That log line is the report's `transfer` as the old
+# generation decided it: 1.11.2 serves no report endpoint.
+#
+# Then the forward upgrade (`12.16-ac5-forward-from-1.11.2-drains`): from
+# 1.11.2 back to this tree's binary, with a new connection and session
+# open; they drain too, and the 1.12 side serves the 1.11.2 supervisor's
+# report with `"transfer": null` (a 1.11.x report has no `transfer`,
+# `DrainReport.transfer` is an `Option` serialized as null), the streams'
+# `closed` counts and no `transferred`, and logs the previous generation
+# drained with `transfer_applied` false. Neither upgrade may leave a
+# `transferred` row, which this tree's API reads at the end. The node ends
+# on this tree's binary.
 # =========================================================================
-log "=== 12.1 AC #3: hot rollback to 1.11.2 with a p2c TCP stream bound ==="
+log "=== 12.1 AC #3: hot rollback to 1.11.2 with a p2c TCP stream bound, and back ==="
 HR_NAME=12.1-ac3-rollback-hot-1.11.2
 HR_BIN=/shared/lorica-1.11.2
 HR_PORT=7801
+HRX_ROLL=12.16-ac5-rollback-1.11.2-drains
+HRX_FWD=12.16-ac5-forward-from-1.11.2-drains
+HRX_TCP_PORT=7811
+HRX_UDP_PORT=5811
+HRX_DRAIN=10
+# Set by hr for the Story 12.16 checks that follow it.
+HR_OUTCOME=""
+HR_LOG_MARK=0
+HRX_TCP_SID=""
+HRX_UDP_SID=""
+HRX_SETUP=""
 hr_line() {
     echo "L4-SCENARIO $HR_NAME $1 $2"
     if [ "$1" = PASS ]; then ok "$HR_NAME: $2"; else fail "$HR_NAME: $2"; fi
@@ -1865,10 +1892,11 @@ hr_generation() {
     rm -f "$HR_BODY"
     echo "${pid:--} ${streams} ${field}"
 }
-# The balancing the node reads for the stream (`-` when it cannot).
+# The balancing the node reads for stream $1 (`-` when it cannot).
 hr_stream_lb() {
     local lb=-
-    [ "$(hr_api /api/v1/streams)" = 200 ] && lb=$(jq -r '(.data.streams // [])[0].load_balancing // "-"' "$HR_BODY")
+    [ "$(hr_api /api/v1/streams)" = 200 ] \
+        && lb=$(jq -r --arg id "$1" '[(.data.streams // [])[] | select(.id == $id)][0].load_balancing // "-"' "$HR_BODY")
     rm -f "$HR_BODY"
     echo "$lb"
 }
@@ -1920,26 +1948,89 @@ hr_transferred_rows() {
 hr_transfer_not_pulled() {
     tail -n +"$(( $1 + 1 ))" "$LORICA_LOG" 2>/dev/null | grep 'no live transfer' | grep -c 'not_pulled'
 }
+# How many stream log rows of stream $1 end with reason $2, through
+# whichever binary serves the API (`-` when it does not answer). The rows
+# are filtered here too, whatever filters that binary honours.
+hrx_rows() {
+    local n=-
+    [ "$(hr_api "/api/v1/stream-logs?stream_id=$1&limit=1000")" = 200 ] \
+        && n=$(jq -r --arg id "$1" --arg r "$2" \
+            '[(.data.entries // [])[] | select(.stream_id == $id and .end_reason == $r)] | length' "$HR_BODY")
+    rm -f "$HR_BODY"
+    echo "$n"
+}
+# The value of lorica_hot_upgrade_stream_connections_total for stream $1
+# and outcome $2 on the serving binary's /metrics (0 when absent).
+hrx_outcome_metric() {
+    local v
+    if [ "$(hr_api /metrics)" = 200 ]; then
+        v=$(grep '^lorica_hot_upgrade_stream_connections_total{' "$HR_BODY" \
+            | grep "stream_id=\"$1\"" | grep "outcome=\"$2\"" | awk '{print $NF}' | head -1)
+    fi
+    rm -f "$HR_BODY"
+    echo "${v:-0}"
+}
+# How many lines of the node's log after line $1 say the new supervisor
+# received a drain report with `transfer_applied` false, ANSI codes
+# stripped, in the JSON or the text format.
+hrx_report_not_applied() {
+    tail -n +"$(( $1 + 1 ))" "$LORICA_LOG" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+        | grep 'the previous generation drained' | grep -cE 'transfer_applied("?:|=)false'
+}
+# Signs file $1 with the smoke's key and uploads it as an upgrade through
+# whichever binary serves the API; prints the status.
+hrx_upload() {
+    local sig
+    sig=$(openssl pkeyutl -sign -inkey "$PRIV_GOOD" -rawin -in "$1" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    [ "${#sig}" = 128 ] || { echo sign_failed; return; }
+    hr_api /api/v1/system >/dev/null
+    rm -f "$HR_BODY"
+    curl -sk -o /tmp/hrx_resp.json -w '%{http_code}' -b "$(cat "$HR_SESSION")" \
+        -F "binary=@${1};type=application/octet-stream" -F "signature=${sig}" \
+        "$API/api/v1/system/upgrade" 2>/dev/null || echo 000
+}
 hr() {
-    local i ids backend_ip backend stream through preview sig code exec_before before after v consec=0 \
+    local i ids backend_ip backend stream through preview expected sig code exec_before before after v consec=0 \
         outcome="" total failed after_route after_api after_unrouted after_routed exec_after after_lb \
-        log_mark moved not_pulled
+        log_mark moved not_pulled xt_backend xu_backend p
     for i in $(seq 1 60); do
         [ -s "$HR_BIN" ] && break
         sleep 1
     done
-    [ -s "$HR_BIN" ] || { hr_line FAIL "the 1.11.2 binary was not published at ${HR_BIN}"; return; }
+    [ -s "$HR_BIN" ] || { hr_line FAIL "the 1.11.2 binary was not published at ${HR_BIN}"; HRX_SETUP="the 1.11.2 binary was not published"; return; }
 
-    # Exactly one stream on the node: an earlier section's streams would
+    # Only this section's streams on the node: an earlier section's would
     # change what the handoff table carries.
     [ "$(hr_api /api/v1/streams)" = 200 ] && ids=$(jq -r '(.data.streams // [])[].id' "$HR_BODY")
     rm -f "$HR_BODY"
     for i in $ids; do api_del "/api/v1/streams/$i" >/dev/null; done
     backend_ip=$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "${BACKEND1%%:*}")
     backend=$(api_post /api/v1/backends "{\"address\":\"${backend_ip}:${BACKEND1##*:}\",\"health_check_enabled\":false}" | jq -r '.data.id // empty')
-    [ -n "$backend" ] || { hr_line FAIL "backend create refused"; return; }
+    [ -n "$backend" ] || { hr_line FAIL "backend create refused"; HRX_SETUP="the p2c stream's backend was refused"; return; }
     stream=$(api_post /api/v1/streams "{\"name\":\"hr-stream\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${HR_PORT},\"backend_ids\":[\"${backend}\"],\"load_balancing\":\"p2c\"}" | jq -r '.data.id // empty')
-    [ -n "$stream" ] || { hr_line FAIL "p2c stream create refused"; return; }
+    [ -n "$stream" ] || { hr_line FAIL "p2c stream create refused"; HRX_SETUP="the p2c stream was refused"; return; }
+
+    # Story 12.16 AC 5: two streams that transfer, to the checked backends.
+    # The UDP one keeps a session across requests (x_udp_stream says why)
+    # with an idle timeout past the drain, so the drain, not the idle
+    # timer, ends the session the old generation holds.
+    HRX_SETUP=ok
+    xt_backend=$(api_post /api/v1/backends "{\"address\":\"${X_XFER_IP}:${XFER_TCP_BACKEND_PORT}\",\"health_check_enabled\":false}" | jq -r '.data.id // empty')
+    xu_backend=$(api_post /api/v1/backends "{\"address\":\"${X_XFER_IP}:${XFER_UDP_BACKEND_PORT}\",\"health_check_enabled\":false}" | jq -r '.data.id // empty')
+    if [ -z "$xt_backend" ] || [ -z "$xu_backend" ]; then
+        HRX_SETUP="the checked backends were refused (tcp '${xt_backend}', udp '${xu_backend}')"
+    else
+        HRX_TCP_SID=$(api_post /api/v1/streams "{\"name\":\"hr-xfer-tcp\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${HRX_TCP_PORT},\"backend_ids\":[\"${xt_backend}\"]}" | jq -r '.data.id // empty')
+        HRX_UDP_SID=$(api_post /api/v1/streams "{\"name\":\"hr-xfer-udp\",\"protocol\":\"udp\",\"listen_address\":\"0.0.0.0\",\"port_first\":${HRX_UDP_PORT},\"backend_ids\":[\"${xu_backend}\"],\"idle_timeout_s\":30,\"udp\":{\"source_session_cap\":64,\"responses_per_request\":2,\"requests_per_session\":null}}" | jq -r '.data.id // empty')
+        if [ -z "$HRX_TCP_SID" ] || [ -z "$HRX_UDP_SID" ]; then
+            HRX_SETUP="the transferring streams were refused (tcp '${HRX_TCP_SID}', udp '${HRX_UDP_SID}')"
+        elif ! k_wait_bound "$HRX_TCP_SID" || ! k_wait_bound "$HRX_UDP_SID"; then
+            HRX_SETUP="the transferring streams did not bind (tcp $(k_bind_state "$HRX_TCP_SID"), udp $(k_bind_state "$HRX_UDP_SID"))"
+        elif ! x_setting worker_drain_timeout_s "$HRX_DRAIN"; then
+            HRX_SETUP="worker_drain_timeout_s could not be set to ${HRX_DRAIN}"
+        fi
+    fi
+
     for i in $(seq 1 30); do
         through=$(hr_on_stream_port backend1)
         [ "$through" = 200 ] && break
@@ -1947,21 +2038,47 @@ hr() {
     done
     [ "$through" = 200 ] || { hr_line FAIL "the stream did not reach backend1 under this tree: ${through}"; return; }
     # A deleted UDP stream keeps its sockets while its sessions drain:
-    # wait until the preview lists this stream alone.
+    # wait until the preview lists this section's streams alone.
+    expected=$(printf '%s\n' "$stream" $HRX_TCP_SID $HRX_UDP_SID | sort | paste -sd, -)
     for i in $(seq 1 45); do
         preview=""
         [ "$(hr_api /api/v1/system/upgrade/preview)" = 200 ] \
-            && preview=$(jq -r '[(.data.streams // [])[].stream_id] | join(",")' "$HR_BODY")
+            && preview=$(jq -r '[(.data.streams // [])[].stream_id] | sort | join(",")' "$HR_BODY")
         rm -f "$HR_BODY"
-        [ "$preview" = "$stream" ] && break
+        [ "$preview" = "$expected" ] && break
         sleep 1
     done
-    [ "$preview" = "$stream" ] || { hr_line FAIL "the node binds other streams than ${stream}: ${preview}"; return; }
+    [ "$preview" = "$expected" ] || { hr_line FAIL "the node binds other streams than ${expected}: ${preview}"; return; }
+
+    if [ "$HRX_SETUP" = ok ]; then
+        # One checked connection that never reconnects, and one client
+        # whose session lives across its requests.
+        xfer_start hrxt tcp-client --target "${STREAM_HOST}:${HRX_TCP_PORT}" --connections 1 \
+            --rate 4096 --tail 4096 --no-reconnect --read-timeout 60 --drain-timeout 30
+        xfer_start hrxu udp-client --target "${STREAM_HOST}:${HRX_UDP_PORT}" --clients 1 --rate 20 \
+            --max-missing -1 --linger 2
+        if ! xfer_wait_ready hrxt || ! xfer_wait_ready hrxu; then
+            HRX_SETUP="the clients did not start: $(tail -n 2 "$XFER_DIR/hrxt.log" "$XFER_DIR/hrxu.log" 2>/dev/null | tr '\n' ' ')"
+        else
+            sleep 3
+            # The preview answers this binary's decision: it cannot know
+            # that the target is 1.11.2.
+            p=$(x_preview_of "$HRX_TCP_SID")
+            [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer","transfer_eligible":1,"draining":0}' ] \
+                && k_ok "$HRX_ROLL" "preview before the rollback, the TCP stream: ${p}" \
+                || k_fail "$HRX_ROLL" "preview before the rollback, the TCP stream: ${p}"
+            p=$(x_preview_of "$HRX_UDP_SID" | jq -c '{established, on_upgrade, transfer, transfer_eligible}')
+            [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer","transfer_eligible":1}' ] \
+                && k_ok "$HRX_ROLL" "preview before the rollback, the UDP stream: ${p}" \
+                || k_fail "$HRX_ROLL" "preview before the rollback, the UDP stream: ${p}"
+        fi
+    fi
 
     sig=$(openssl pkeyutl -sign -inkey "$PRIV_GOOD" -rawin -in "$HR_BIN" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
     [ "${#sig}" = 128 ] || { hr_line FAIL "could not sign the 1.11.2 binary"; return; }
     exec_before=$(hr_exec_failed)
     log_mark=$(wc -l < "$LORICA_LOG" 2>/dev/null || echo 0)
+    HR_LOG_MARK=$log_mark
     before=$(hr_generation)
     [ "${before#* }" = "200 yes" ] || { hr_line FAIL "the node does not serve this tree's stream API before the rollback: ${before}"; return; }
 
@@ -2003,8 +2120,9 @@ hr() {
         fi
         sleep 1
     done
-    # Past the old generation's drain (worker_drain_timeout_s, 30 s), so
-    # what serves now is what stays.
+    HR_OUTCOME=$outcome
+    # Past the old generation's drain (worker_drain_timeout_s, HRX_DRAIN
+    # seconds), so what serves now is what stays.
     [ "$outcome" = completed ] && sleep 35
     rm -f "$flag"
     wait "$bg" 2>/dev/null || true
@@ -2014,9 +2132,10 @@ hr() {
     after_api=$(hr_generation)
     after_unrouted=$(hr_on_stream_port backend1)
     after_routed=$(hr_on_stream_port "$PROXY_HOST")
-    after_lb=$(hr_stream_lb)
+    after_lb=$(hr_stream_lb "$stream")
     moved=$(hr_transferred_rows "$stream")
     not_pulled=$(hr_transfer_not_pulled "$log_mark")
+    HR_STREAM=$stream
 
     # Through the stream, backend1 answers 200 for any host; an HTTP
     # listener holding the port would route by host, and no route names
@@ -2036,22 +2155,201 @@ hr() {
             fi
             ;;
         refused)
-            if [ "$failed" != 0 ] || [ "${after_route:0:1}" != 2 ] || [ "$after_api" != "$before" ] || [ "$after_unrouted" != 200 ]; then
-                hr_line FAIL "1.11.2 refused (exec_failed ${exec_before} -> ${exec_after}) but ${failed} of ${total} requests failed, route ${after_route}, pid, stream API and transparent field ${after_api} (were ${before}), stream ${after_unrouted}"
-            elif [ "$moved" != 0 ]; then
-                hr_line FAIL "1.11.2 refused (exec_failed ${exec_before} -> ${exec_after}), the old generation kept serving, but the stream log has ${moved} transferred rows"
-            else
-                hr_line PASS "1.11.2 refused the handoff (exec_failed ${exec_before} -> ${exec_after}): the old generation (${before}) kept serving, ${total} requests 0 failed, route ${after_route}, backend1 through the p2c stream ${after_unrouted}, no transferred row"
-            fi
+            hr_line FAIL "1.11.2 refused the handoff (exec_failed ${exec_before} -> ${exec_after}); it has the stream plane and must take it. The old generation (${before}) kept serving: ${failed} of ${total} requests failed, route ${after_route}, pid, stream API and transparent field ${after_api}, stream ${after_unrouted}"
             ;;
         *)
             hr_line FAIL "no outcome within 90 s: pid, stream API and transparent field ${after_api} (were ${before}), exec_failed ${exec_before} -> ${exec_after}, ${failed} of ${total} requests failed, route ${after_route}, stream port ${after_unrouted}"
             ;;
     esac
 }
-# Without errexit: every path of hr ends on its one line.
+
+# Story 12.16 AC 5, the rollback half: what the transferring streams'
+# connection and session became, read from 1.11.2.
+HRX_TCP_D1=0
+HRX_UDP_D1=0
+# Stops checker run $1 (timeout $2) if it was started; returns its status,
+# 125 when it never ran.
+hrx_stop() {
+    [ -n "${XFER_PID[$1]:-}" ] || return 125
+    xfer_stop "$1" "$2"
+}
+hrx_rollback() {
+    local code closes tcp_d udp_d m_t m_u not_pulled
+    if [ "$HRX_SETUP" != ok ]; then
+        k_fail "$HRX_ROLL" "not run: ${HRX_SETUP:-the rollback section stopped before its streams}"
+        return
+    fi
+    hrx_stop hrxt 40
+    code=$?
+    closes=$(x_closes hrxt)
+    hrx_stop hrxu 30
+    if [ "$HR_OUTCOME" != completed ]; then
+        k_fail "$HRX_ROLL" "the handoff to 1.11.2 did not complete (${HR_OUTCOME:-no outcome}), see ${HR_NAME}"
+        return
+    fi
+    if [ "$code" != 0 ] && [ "$closes" = 1 ] && [ "$(xfer_field hrxt mismatches)" = 0 ]; then
+        k_ok "$HRX_ROLL" "the TCP connection was cut by the drain, no byte wrong before: $(xfer_summary hrxt)"
+    else
+        k_fail "$HRX_ROLL" "the TCP client (one drained close expected): $(xfer_summary hrxt)"
+    fi
+    tcp_d=$(hrx_rows "$HRX_TCP_SID" drained_by_upgrade)
+    udp_d=$(hrx_rows "$HRX_UDP_SID" drained_by_upgrade)
+    if [ "$tcp_d" = 1 ] && [ "$udp_d" -ge 1 ] 2>/dev/null; then
+        k_ok "$HRX_ROLL" "1.11.2's stream log: ${tcp_d} TCP and ${udp_d} UDP rows drained_by_upgrade"
+        HRX_TCP_D1=$tcp_d
+        HRX_UDP_D1=$udp_d
+    else
+        k_fail "$HRX_ROLL" "1.11.2's stream log: ${tcp_d} TCP and ${udp_d} UDP rows drained_by_upgrade (1 and at least 1 expected)"
+    fi
+    m_t=$(hrx_outcome_metric "$HRX_TCP_SID" drained)
+    m_u=$(hrx_outcome_metric "$HRX_UDP_SID" drained)
+    if [ "$m_t" = 1 ] && [ "$m_u" -ge 1 ] 2>/dev/null; then
+        k_ok "$HRX_ROLL" "1.11.2's /metrics: hot_upgrade_stream_connections_total{outcome=drained} TCP ${m_t}, UDP ${m_u}"
+    else
+        k_fail "$HRX_ROLL" "1.11.2's /metrics: hot_upgrade_stream_connections_total{outcome=drained} TCP '${m_t}', UDP '${m_u}' (1 and at least 1 expected)"
+    fi
+    not_pulled=$(hr_transfer_not_pulled "$HR_LOG_MARK")
+    if [ "${not_pulled:-0}" -ge 1 ] 2>/dev/null; then
+        k_ok "$HRX_ROLL" "the 1.12 supervisor skipped the live transfer: ${not_pulled} 'no live transfer ... not_pulled' line(s)"
+        k_note "$HRX_ROLL" "handoff to 1.11.2 completed; previewed transfer (eligible 1 TCP, 1 UDP), then 1.11.2 read ${tcp_d} TCP and ${udp_d} UDP rows drained_by_upgrade, drained metric TCP ${m_t} UDP ${m_u}; the 1.12 supervisor logged not_pulled; the TCP client saw ${closes} drained close"
+    else
+        k_fail "$HRX_ROLL" "no 'no live transfer ... not_pulled' line from the 1.12 supervisor in ${LORICA_LOG}"
+    fi
+}
+
+# Story 12.16 AC 5, the forward half: from 1.11.2 back to this tree's
+# binary, with a new connection and session open.
+hrx_forward() {
+    local old new v consec=0 code i report r closes tcp_d udp_d moved m_t m_x mark p
+    if [ "$HRX_SETUP" != ok ] || [ "$HR_OUTCOME" != completed ]; then
+        k_fail "$HRX_FWD" "not run: the node is not on 1.11.2 with the transferring streams (setup: ${HRX_SETUP:-none}, rollback: ${HR_OUTCOME:-no outcome})"
+        return
+    fi
+    old=$(hr_generation)
+    [ "${old#* }" = "200 no" ] || { k_fail "$HRX_FWD" "the node does not serve 1.11.2's stream API: ${old}"; return; }
+    xfer_start hrft tcp-client --target "${STREAM_HOST}:${HRX_TCP_PORT}" --connections 1 \
+        --rate 4096 --tail 4096 --no-reconnect --read-timeout 60 --drain-timeout 30
+    xfer_start hrfu udp-client --target "${STREAM_HOST}:${HRX_UDP_PORT}" --clients 1 --rate 20 \
+        --max-missing -1 --linger 2
+    if ! xfer_wait_ready hrft || ! xfer_wait_ready hrfu; then
+        k_fail "$HRX_FWD" "the clients did not start under 1.11.2: $(tail -n 2 "$XFER_DIR/hrft.log" "$XFER_DIR/hrfu.log" 2>/dev/null | tr '\n' ' ')"
+        return
+    fi
+    sleep 3
+    p=""
+    [ "$(hr_api /api/v1/system/upgrade/preview)" = 200 ] \
+        && p=$(jq -c --arg t "$HRX_TCP_SID" '[(.data.streams // [])[] | select(.stream_id == $t) | .established][0]' "$HR_BODY")
+    rm -f "$HR_BODY"
+    [ "$p" = 1 ] \
+        && k_ok "$HRX_FWD" "1.11.2's preview counts the TCP connection established" \
+        || k_fail "$HRX_FWD" "1.11.2's preview of the TCP stream: established '${p}'"
+
+    mark=$(wc -l < "$LORICA_LOG" 2>/dev/null || echo 0)
+    code=$(hrx_upload "$LORICA_BIN")
+    if [ "$code" != 200 ]; then
+        k_fail "$HRX_FWD" "the signed upload of this tree's binary to 1.11.2 answered ${code}: $(tr '\n' ' ' < /tmp/hrx_resp.json 2>/dev/null | head -c 200)"
+        return
+    fi
+    for i in $(seq 1 90); do
+        v=$(hr_generation)
+        if [ "${v#* }" = "200 yes" ] && [ "${v%% *}" != "${old%% *}" ] && [ "${v%% *}" != - ]; then
+            if [ "$v" = "${new:-}" ]; then consec=$((consec + 1)); else new="$v"; consec=1; fi
+            [ "$consec" -ge 5 ] && break
+        else
+            consec=0
+        fi
+        sleep 1
+    done
+    if [ "$consec" -ge 5 ]; then
+        k_ok "$HRX_FWD" "handoff from 1.11.2 completed (pid, stream API and transparent field ${old} -> ${new})"
+    else
+        k_fail "$HRX_FWD" "no handoff to this tree's binary within 90 s: ${old} -> ${v}"
+        return
+    fi
+    # The report the 1.11.2 supervisor wrote, once its drain is over.
+    report=/tmp/hrx_report.json
+    : > "$report"
+    for i in $(seq 1 $(( HRX_DRAIN + 70 ))); do
+        if [ "$(hr_api /api/v1/system/upgrade/report)" = 200 ] \
+            && [ "$(jq -r '.data.last.report.old_pid // empty' "$HR_BODY")" = "${old%% *}" ]; then
+            cp "$HR_BODY" "$report"
+            break
+        fi
+        sleep 1
+    done
+    rm -f "$HR_BODY"
+    hrx_stop hrft 40
+    code=$?
+    closes=$(x_closes hrft)
+    hrx_stop hrfu 30
+    if [ ! -s "$report" ]; then
+        k_fail "$HRX_FWD" "no drain report from the 1.11.2 generation (${old%% *}) within $(( HRX_DRAIN + 70 )) s"
+        return
+    fi
+    r=$(jq -c '.data.last.report | {transfer_key: has("transfer"), transfer}' "$report")
+    if [ "$r" = '{"transfer_key":true,"transfer":null}' ]; then
+        k_ok "$HRX_FWD" "the report 1.11.2 wrote is served with transfer null: no transfer section, read as no transfer"
+    else
+        k_fail "$HRX_FWD" "the report 1.11.2 wrote, as served: ${r} (transfer null expected)"
+    fi
+    if jq -e --arg t "$HRX_TCP_SID" --arg u "$HRX_UDP_SID" \
+        '.data.last.report.streams as $s
+         | ($s[$t].closed == 1) and (($s[$t].transferred // 0) == 0)
+           and ($s[$u].closed >= 1) and (($s[$u].transferred // 0) == 0)' "$report" >/dev/null 2>&1; then
+        k_ok "$HRX_FWD" "report: TCP closed 1, UDP closed $(jq -r --arg u "$HRX_UDP_SID" '.data.last.report.streams[$u].closed' "$report"), nothing transferred"
+    else
+        k_fail "$HRX_FWD" "report streams: $(jq -c --arg t "$HRX_TCP_SID" --arg u "$HRX_UDP_SID" '.data.last.report.streams | {tcp: .[$t], udp: .[$u]}' "$report")"
+    fi
+    if [ "$code" != 0 ] && [ "$closes" = 1 ] && [ "$(xfer_field hrft mismatches)" = 0 ]; then
+        k_ok "$HRX_FWD" "the TCP connection was cut by the drain, no byte wrong before"
+    else
+        k_fail "$HRX_FWD" "the TCP client (one drained close expected): $(xfer_summary hrft)"
+    fi
+    tcp_d=$(hrx_rows "$HRX_TCP_SID" drained_by_upgrade)
+    udp_d=$(hrx_rows "$HRX_UDP_SID" drained_by_upgrade)
+    if [ "$tcp_d" = $(( HRX_TCP_D1 + 1 )) ] && [ "$udp_d" -ge $(( HRX_UDP_D1 + 1 )) ] 2>/dev/null; then
+        k_ok "$HRX_FWD" "stream log: one more TCP row drained_by_upgrade (${tcp_d}), UDP ${HRX_UDP_D1} -> ${udp_d}"
+    else
+        k_fail "$HRX_FWD" "stream log: TCP drained_by_upgrade ${tcp_d} (${HRX_TCP_D1} + 1 expected), UDP ${udp_d} (more than ${HRX_UDP_D1} expected)"
+    fi
+    # Neither upgrade transferred, read through this tree's API, which
+    # knows the `transferred` row.
+    moved=0
+    for i in "$HR_STREAM" "$HRX_TCP_SID" "$HRX_UDP_SID"; do
+        if [ "$(hr_api "/api/v1/stream-logs?stream_id=${i}&limit=1000")" = 200 ]; then
+            moved=$(( moved + $(jq -r '[(.data.entries // [])[] | select(.entry == "transferred")] | length' "$HR_BODY") ))
+        else
+            moved="unread"
+            break
+        fi
+    done
+    rm -f "$HR_BODY"
+    m_t=$(hrx_outcome_metric "$HRX_TCP_SID" drained)
+    m_x=$(hrx_outcome_metric "$HRX_TCP_SID" transferred)
+    if [ "$moved" = 0 ] && [ "$m_t" = 1 ] && [ "$m_x" = 0 ]; then
+        k_ok "$HRX_FWD" "no transferred row on the three streams across both upgrades; /metrics drained 1, transferred 0 for the TCP stream"
+    else
+        k_fail "$HRX_FWD" "transferred rows ${moved} (0 expected), /metrics for the TCP stream drained '${m_t}' transferred '${m_x}' (1 and 0 expected)"
+    fi
+    if [ "$(hrx_report_not_applied "$mark")" -ge 1 ] 2>/dev/null; then
+        k_ok "$HRX_FWD" "the new supervisor logged the previous generation drained with transfer_applied false"
+        k_note "$HRX_FWD" "handoff from 1.11.2 to this tree completed (${old} -> ${new}); the 1.11.2 report served with transfer null, TCP closed 1; stream log TCP drained_by_upgrade ${HRX_TCP_D1} -> ${tcp_d}, UDP ${HRX_UDP_D1} -> ${udp_d}; no transferred row across both upgrades; transfer_applied false logged"
+    else
+        k_fail "$HRX_FWD" "no 'the previous generation drained ... transfer_applied false' line after the forward upgrade in ${LORICA_LOG}"
+    fi
+}
+
+# Without errexit: every path of hr ends on its one line, and each 12.16
+# function on its checks.
 set +e
 hr
+hrx_rollback
+hrx_forward
+for run in hrxt hrxu hrft hrfu; do
+    [ -n "${XFER_PID[$run]:-}" ] && kill "${XFER_PID[$run]}" 2>/dev/null
+done
+k_line "$HRX_ROLL"
+k_line "$HRX_FWD"
 set -e
 
 print_results

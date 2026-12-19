@@ -85,6 +85,8 @@ name	source	story	profiles	level	lot	state	matrix
 12.16-iv4-netem-50-upgrades	12.16 IV4 and AC #9 (netem loss and reordering on TCP, UDP losses against slot_overflow)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
 12.16-iv5-switch-off-drains	12.16 IV5 and AC #11 (stream_transfer_on_upgrade off)	12.16	hot-upgrade	full	12.16	live	Connection draining
 12.16-iv5-stream-opt-out-beside-transfer	12.16 AC #11 and I/O matrix (stream opt-out row)	12.16	hot-upgrade	full	12.16	live	-
+12.16-ac5-rollback-1.11.2-drains	12.16 story AC 5 (hot rollback to 1.11.2: a TCP connection and a UDP session drain, transfer skipped not_pulled) and I/O matrix (1.12 to 1.11.2)	12.16	hot-upgrade	full	12.16	live	-
+12.16-ac5-forward-from-1.11.2-drains	12.16 story AC 5 and I/O matrix (1.11.2 to 1.12: a TCP connection and a UDP session drain, the report served with transfer null)	12.16	hot-upgrade	full	12.16	live	-
 12.0-matrix-nginx-import-fix	not e2e: Story 12.0 Vitest suite	12.0	-	not-e2e	-	-	Import from an nginx config
 12.13-iv1-transparent-backend-sees-client	12.13 IV1	12.13	streams	full	12.13	live	-
 12.13-x-transparent-proxy-address-and-local-fallback	12.13 I/O matrix (PROXY rows)	12.13	streams	full	12.13	live	-
