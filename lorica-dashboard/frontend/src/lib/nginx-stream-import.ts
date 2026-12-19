@@ -47,6 +47,8 @@ import { parseNginxSize } from './nginx-parser';
 import { streamDirectiveEntry, type NginxStreamContext, type NginxStreamDirectiveEntry } from './nginx-stream-map';
 import { choicesOf, fieldsFor, type StreamField } from './stream-form';
 import { udpStreamNeedsSourceLimit } from './stream-exposure';
+import { readIp, type IpNetwork } from './ip-parse';
+import { networksOverlap, readSourceCidr, trustedCidrRefusal } from './stream-cidrs';
 import {
   attachmentBackendOf,
   attachmentLinksOf,
@@ -242,78 +244,16 @@ function parseCount(value: string): number | null {
   return /^\d+$/.test(value.trim()) ? Number(value.trim()) : null;
 }
 
-interface IpValue {
-  family: 4 | 6;
-  value: bigint;
+/** The family of `text` read as Rust's `IpAddr` reads it, or null when it is no address. */
+function ipFamily(text: string): 4 | 6 | null {
+  const ip = readIp(text);
+  return ip === null ? null : 'v4' in ip ? 4 : 6;
 }
 
-function parseIpv4(text: string): bigint | null {
-  const parts = text.split('.');
-  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)) return null;
-  return parts.reduce((acc, p) => (acc << 8n) | BigInt(Number(p)), 0n);
-}
-
-/** `count` 16-bit groups written with at most one `::`, or `null`. */
-function parseIpv6Groups(text: string, count: number): bigint[] | null {
-  const halves = text.split('::');
-  if (halves.length > 2) return null;
-  const split = (s: string) => (s === '' ? [] : s.split(':'));
-  const head = split(halves[0]);
-  const tail = halves.length === 2 ? split(halves[1]) : [];
-  if (halves.length === 1 ? head.length !== count : head.length + tail.length > count - 1) return null;
-  const groups = halves.length === 1 ? head : [...head, ...new Array<string>(count - head.length - tail.length).fill('0'), ...tail];
-  if (!groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g))) return null;
-  return groups.map((g) => BigInt(parseInt(g, 16)));
-}
-
-/** An IPv6 address, its last 32 bits possibly written as IPv4 (`::ffff:192.0.2.1`), or `null`. */
-function parseIpv6(text: string): bigint | null {
-  let groups: bigint[] | null;
-  if (text.includes('.')) {
-    const cut = text.lastIndexOf(':');
-    const v4 = parseIpv4(text.slice(cut + 1));
-    const head = text.slice(0, cut + 1);
-    const prefix = parseIpv6Groups(head.endsWith('::') ? head : head.slice(0, -1), 6);
-    groups = v4 === null || prefix === null ? null : [...prefix, v4 >> 16n, v4 & 0xffffn];
-  } else {
-    groups = parseIpv6Groups(text, 8);
-  }
-  return groups === null ? null : groups.reduce((acc, g) => (acc << 16n) | g, 0n);
-}
-
-function parseIp(text: string): IpValue | null {
-  const v4 = parseIpv4(text);
-  if (v4 !== null) return { family: 4, value: v4 };
-  const v6 = text.includes(':') ? parseIpv6(text) : null;
-  return v6 === null ? null : { family: 6, value: v6 };
-}
-
-interface Cidr {
-  family: 4 | 6;
-  network: bigint;
-  prefix: number;
-}
-
-/** An address or CIDR as `allow`, `deny` and `set_real_ip_from` write it, or `null`. */
-function parseCidr(text: string): Cidr | null {
-  const [addr, prefixText, extra] = text.split('/');
-  if (extra !== undefined) return null;
-  const ip = parseIp(addr);
-  if (!ip) return null;
-  const bits = ip.family === 4 ? 32 : 128;
-  const prefix = prefixText === undefined ? bits : /^\d{1,3}$/.test(prefixText) ? Number(prefixText) : NaN;
-  if (!(prefix >= 0 && prefix <= bits)) return null;
-  const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(bits - prefix);
-  return { family: ip.family, network: ip.value & mask, prefix };
-}
-
-/** Whether two CIDRs share an address. */
-function cidrsOverlap(a: Cidr, b: Cidr): boolean {
-  if (a.family !== b.family) return false;
-  const bits = a.family === 4 ? 32 : 128;
-  const shorter = Math.min(a.prefix, b.prefix);
-  const shift = BigInt(bits - shorter);
-  return a.network >> shift === b.network >> shift;
+/** Whether `text` is an unspecified address, of either family. */
+function isUnspecified(text: string): boolean {
+  const ip = readIp(text);
+  return ip !== null && ('v4' in ip ? ip.v4 : ip.v6).every((part) => part === 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -353,14 +293,14 @@ function parseListen(value: string): ParsedListen | string {
     if (close === -1 || spec[close + 1] !== ':') return `"${spec}" names no port`;
     address = spec.slice(1, close);
     ports = spec.slice(close + 2);
-    if (parseIp(address)?.family !== 6) return `"${address}" is no IPv6 address`;
+    if (ipFamily(address) !== 6) return `"${address}" is no IPv6 address`;
     ipv6 = true;
   } else if (spec.includes(':')) {
     const cut = spec.lastIndexOf(':');
     const host = spec.slice(0, cut);
     ports = spec.slice(cut + 1);
     if (host !== '*') {
-      if (parseIp(host)?.family !== 4) return `"${host}" is no IP address: a Lorica stream listens on an address, not a name`;
+      if (ipFamily(host) !== 4) return `"${host}" is no IP address: a Lorica stream listens on an address, not a name`;
       address = host;
     }
   } else if (/^[\d-]+$/.test(spec)) {
@@ -855,7 +795,7 @@ class Importer {
    * apart and reported, since one stream cannot be both.
    */
   private mergeWildcards(read: { listen: NginxDirective; parsed: ParsedListen }[]): { listen: NginxDirective; parsed: ParsedListen }[] {
-    const isWildcard = (l: ParsedListen) => parseIp(l.address)?.value === 0n;
+    const isWildcard = (l: ParsedListen) => isUnspecified(l.address);
     const samePorts = (a: ParsedListen, b: ParsedListen) => a.portFirst === b.portFirst && a.portLast === b.portLast && a.udp === b.udp;
     const out: { listen: NginxDirective; parsed: ParsedListen }[] = [];
     const absorbed = new Set<NginxDirective>();
@@ -950,12 +890,17 @@ class Importer {
       this.report('info', listen.line, 'listen', `listen ${listen.value}: nginx binds IPv6 only here (ipv6only=on); Lorica binds :: dual-stack.`);
     }
     if (l.proxyProtocol) {
-      const trusted = all('set_real_ip_from').map((d) => d.value.trim());
+      const trusted: string[] = [];
+      for (const d of all('set_real_ip_from')) {
+        const refusal = trustedCidrRefusal(d.value);
+        if (refusal === null) trusted.push(d.value.trim());
+        else this.report('warning', d.line, d.name, `set_real_ip_from ${d.value.trim()}: ${refusal}; not imported.`);
+      }
       const pseudo: NginxDirective = { name: 'proxy_protocol', value: '', line: listen.line };
       if (put('proxy_protocol_accept', true, pseudo)) {
         request.proxy_protocol_trusted_cidrs = trusted;
         if (trusted.length === 0) {
-          this.report('warning', listen.line, 'listen', `listen ${listen.value} accepts the PROXY protocol, and no set_real_ip_from names the peers trusted to send it: give them in the preview.`);
+          this.report('warning', listen.line, 'listen', `listen ${listen.value} accepts the PROXY protocol, and no set_real_ip_from Lorica takes names the peers trusted to send it: give them in the preview.`);
         }
       }
     }
@@ -1050,7 +995,7 @@ class Importer {
           if (words[1] === 'transparent') {
             if (words[0] === '$remote_addr') put('transparent', true, d);
             else bad(d, 'a transparent bind from anything but $remote_addr has no Lorica equivalent');
-          } else if (words.length === 1 && parseIp(words[0]) !== null) {
+          } else if (words.length === 1 && readIp(words[0]) !== null) {
             put('source_addresses', [words[0]], d);
           } else bad(d, 'no address');
           break;
@@ -1138,18 +1083,17 @@ class Importer {
         this.report('warning', d.line, d.name, `${d.name} ${d.value} comes after ${terminal.name} all (line ${terminal.line}), which nginx never reads past: not imported.`);
       }
     }
-    const entries: { d: NginxDirective; cidr: Cidr }[] = [];
+    const entries: { d: NginxDirective; network: IpNetwork }[] = [];
     for (const d of reached) {
-      const cidr = parseCidr(d.value.trim());
-      if (!cidr) this.report('warning', d.line, d.name, `${d.name} ${d.value}: no address or CIDR; not imported.`);
-      else if (cidr.prefix === 0) this.report('warning', d.line, d.name, `${d.name} ${d.value}: Lorica refuses a /0 entry; not imported.`);
-      else entries.push({ d, cidr });
+      const read = readSourceCidr(d.value);
+      if (typeof read === 'string') this.report('warning', d.line, d.name, `${d.name} ${d.value.trim()}: ${read}; not imported.`);
+      else entries.push({ d, network: read });
     }
     const allows = entries.filter((e) => e.d.name === 'allow');
     const denies = entries.filter((e) => e.d.name === 'deny');
     for (const allow of allows) {
       for (const deny of denies) {
-        if (entries.indexOf(deny) > entries.indexOf(allow) && cidrsOverlap(allow.cidr, deny.cidr)) {
+        if (entries.indexOf(deny) > entries.indexOf(allow) && networksOverlap(allow.network, deny.network)) {
           this.report(
             'warning',
             deny.d.line,

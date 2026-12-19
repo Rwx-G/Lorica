@@ -311,8 +311,14 @@ What it makes:
   `deny all` and reports every case the two orders decide differently:
   `allow` rules with no `deny all` after them (imported as the
   allowlist), a `deny` an earlier `allow` overlaps, a rule after `all`.
-  `deny all` with no `allow` before it imports the stream disabled. A
-  `/0` entry is never imported.
+  `deny all` with no `allow` before it imports the stream disabled. An
+  entry the server would refuse is reported on its line and not
+  imported: a `/0`, an IPv4-mapped IPv6 network, and a spelling nginx
+  reads but Lorica does not, such as an IPv4 octet with a leading zero.
+  Which entries those are is replayed from vectors the server's own
+  parsing and validation render (`STREAM_CIDR_VECTORS` in
+  `stream-vocabulary.generated.ts`), never copied; the same goes for each
+  `set_real_ip_from` entry, against the PROXY trust list's rule.
 - **Caps.** `limit_conn` on a zone keyed by the client address
   (`$remote_addr`, `$binary_remote_addr`) becomes
   `source_max_connections` on TCP and `udp.source_session_cap` on UDP,

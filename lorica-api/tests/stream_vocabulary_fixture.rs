@@ -45,12 +45,17 @@
 //! `allow_local_backend` (`needs_local_backend_flag`), which check kinds
 //! probe over UDP (`HealthCheck::probes_over_udp`), and what
 //! `check_backend_attachments` then `check_range_close_backends` answer
-//! for snapshots reaching every `AttachmentRule`.
+//! for snapshots reaching every `AttachmentRule`. And how an address or
+//! CIDR entry of a stream reads (`parse_cidr`) and whether
+//! `Stream::validate` refuses it in a source list or the PROXY trust
+//! list, which the import checks an `allow`, `deny` or
+//! `set_real_ip_from` entry against before it carries one over.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
 use chrono::Utc;
+use lorica_config::connection_filter::parse_cidr;
 use lorica_config::local_address::{needs_local_backend_flag, INSTANCE_METADATA_ADDRESSES};
 use lorica_config::models::{
     backend_address_host, backend_address_port, check_backend_attachments,
@@ -627,6 +632,109 @@ fn backend_address_vectors() -> Vec<BackendAddressVector> {
             address,
             host: backend_address_host(address).to_string(),
             portless: matches!(backend_address_port(address), Ok(None)),
+        })
+        .collect()
+}
+
+/// The address and CIDR entries whose reading is pinned: each family
+/// with and without a prefix, both ends and the far side of each
+/// family's prefix length, the prefix digits `parse_cidr` reads and the
+/// ones it does not, the octets with a leading zero `Ipv4Addr` refuses
+/// (alone and inside an IPv6 address), the `/0` and IPv4-mapped entries
+/// a source list refuses, a `::` standing for no group, and spellings
+/// that are no address at all.
+const CIDR_ENTRIES: &[&str] = &[
+    "192.0.2.10",
+    "192.0.2.0/24",
+    "192.0.2.10/24",
+    "192.0.2.0/32",
+    "192.0.2.0/33",
+    "192.0.2.0/08",
+    "192.0.2.0/008",
+    "192.0.2.0/",
+    "192.0.2.0/+8",
+    "192.0.2.0/24/8",
+    "0.0.0.0/0",
+    "0.0.0.0/1",
+    "010.0.0.1",
+    "10.0.0.01",
+    "010.0.0.0/8",
+    "256.0.0.1",
+    "1.2.3",
+    "1.2.3.4.5",
+    "0x0a.0.0.1",
+    " 192.0.2.10 ",
+    "",
+    "all",
+    "unix:",
+    "2001:db8::/32",
+    "2001:DB8::1",
+    "2001:0db8::1",
+    "2001:db8::00001",
+    "2001:db8::/128",
+    "2001:db8::/129",
+    "2001:db8::/064",
+    "2001:db8::/0064",
+    "::/0",
+    "::",
+    "::1",
+    "::1.2.3.4",
+    "1.2.3.4::",
+    "::ffff:192.0.2.10",
+    "::ffff:192.0.2.0/120",
+    "::ffff:c000:20a",
+    "::ffff:010.0.0.1",
+    "1:2:3:4:5:6:7:8",
+    "1:2:3:4:5:6:7:8:9",
+    "1::2:3:4:5:6:7",
+    "1::2:3:4:5:6:7:8",
+    "1:2:3:4:5:6:7::",
+    "[2001:db8::1]",
+    "fe80::1%eth0",
+];
+
+/// One entry, the network `parse_cidr` reads from it (`None` when it
+/// reads none) and whether `Stream::validate` refuses it as the one
+/// entry of a source list and of the PROXY trust list.
+struct CidrVector {
+    entry: &'static str,
+    network: Option<String>,
+    refused_as_source: bool,
+    refused_as_trusted: bool,
+}
+
+/// A TCP stream that validates, which each vector gives one entry.
+fn cidr_stream() -> Stream {
+    Stream::new(
+        "6f1c2a3e-0000-4000-8000-000000000003".to_string(),
+        "cidr".to_string(),
+        StreamProtocol::Tcp,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        9000,
+        9000,
+        Utc::now(),
+    )
+}
+
+/// `CIDR_ENTRIES` with what `parse_cidr` reads and what `Stream::validate`
+/// answers for a stream holding the entry alone in `source_deny_cidrs`
+/// (the allowlist is checked by the same function), then alone in
+/// `proxy_protocol_trusted_cidrs` with PROXY accept on.
+fn cidr_vectors() -> Vec<CidrVector> {
+    CIDR_ENTRIES
+        .iter()
+        .map(|entry| {
+            let mut source = cidr_stream();
+            source.source_deny_cidrs = vec![entry.to_string()];
+            let mut trusted = cidr_stream();
+            trusted.proxy_protocol_accept = true;
+            trusted.proxy_protocol_trusted_cidrs = vec![entry.to_string()];
+            CidrVector {
+                entry,
+                network: parse_cidr(entry).ok().map(|net| net.to_string()),
+                refused_as_source: source.validate().is_err(),
+                refused_as_trusted: trusted.validate().is_err(),
+            }
         })
         .collect()
 }
@@ -1294,6 +1402,33 @@ fn rendered_module() -> String {
         out.push_str(&format!("  {},\n", json!({ "host": host, "local": local })));
     }
     out.push_str("];\n");
+    out.push_str(
+        "\n/** How an address or CIDR entry of a stream reads, from lorica-config's `parse_cidr` \
+         (`network`, the `IpNet` it reads written as Rust writes it, `null` for none), and \
+         whether `Stream::validate` refuses it as the one entry of a source list \
+         (`source_allow_cidrs`, `source_deny_cidrs`) and of `proxy_protocol_trusted_cidrs` with \
+         PROXY accept on. */\n\
+         export const STREAM_CIDR_VECTORS: readonly { entry: string; network: string | null; \
+         refused_as_source: boolean; refused_as_trusted: boolean }[] = [\n",
+    );
+    for CidrVector {
+        entry,
+        network,
+        refused_as_source,
+        refused_as_trusted,
+    } in cidr_vectors()
+    {
+        out.push_str(&format!(
+            "  {},\n",
+            json!({
+                "entry": entry,
+                "network": network,
+                "refused_as_source": refused_as_source,
+                "refused_as_trusted": refused_as_trusted,
+            })
+        ));
+    }
+    out.push_str("];\n");
     out.push_str(&format!(
         "\n/** A rule of lorica-config's `AttachmentRule`, the variant's name in snake case. */\n\
          export type StreamAttachmentRule = {};\n",
@@ -1842,4 +1977,36 @@ fn the_attachment_vectors_are_all_rendered() {
     assert_eq!(rendered("  {\"address\":"), backend_address_vectors().len());
     assert_eq!(rendered("  {\"host\":"), local_host_vectors().len());
     assert_eq!(rendered("  {\"case\":"), attachment_witnesses().len());
+    assert_eq!(rendered("  {\"entry\":"), cidr_vectors().len());
+}
+
+/// A refusal in the CIDR vectors is the entry's: the stream they give it
+/// validates bare, and with an entry both lists take.
+#[test]
+fn the_cidr_vectors_are_refused_for_the_entry_alone() {
+    assert_eq!(cidr_stream().validate(), Ok(()));
+    let accepted = cidr_vectors()
+        .into_iter()
+        .find(|v| v.entry == "192.0.2.0/24")
+        .expect("192.0.2.0/24 is a pinned entry");
+    assert!(!accepted.refused_as_source && !accepted.refused_as_trusted);
+}
+
+/// Every reason the source lists refuse an entry, and the trust list's
+/// difference from them, has a vector on each side.
+#[test]
+fn the_cidr_vectors_reach_every_refusal() {
+    let vectors = cidr_vectors();
+    let held = |is: &dyn Fn(&CidrVector) -> bool| vectors.iter().any(is);
+    let every_address = |v: &CidrVector| v.network.as_deref().is_some_and(|n| n.ends_with("/0"));
+    assert!(held(&|v| v.network.is_none() && v.refused_as_source));
+    assert!(held(&|v| v.network.is_some() && !v.refused_as_source));
+    assert!(held(&|v| every_address(v)
+        && v.refused_as_source
+        && v.refused_as_trusted));
+    assert!(held(&|v| v.entry.starts_with("::ffff:")
+        && v.network.is_some()
+        && v.refused_as_source
+        && !v.refused_as_trusted));
+    assert!(held(&|v| v.entry.trim() != v.entry && v.network.is_some()));
 }

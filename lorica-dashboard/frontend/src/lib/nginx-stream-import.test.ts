@@ -209,6 +209,34 @@ stream {
     expect(out.diagnostics.map((d) => d.line)).toEqual([lineOf(config, 'listen 443')]);
   });
 
+  it('PROXY: a set_real_ip_from entry the server would refuse is reported and left out', () => {
+    const config = stream(
+      '        listen 443 proxy_protocol;\n        set_real_ip_from 010.0.0.1;\n        set_real_ip_from 0.0.0.0/0;\n        set_real_ip_from ::ffff:192.0.2.10;\n        proxy_pass 10.0.0.9:443;',
+    );
+    const out = run(config);
+    expect(out.streams[0].request.proxy_protocol_trusted_cidrs).toEqual(['::ffff:192.0.2.10']);
+    expect(out.streams[0].blockers).toEqual([]);
+    expect(out.diagnostics.map((d) => [d.directive, d.line])).toEqual([
+      ['set_real_ip_from', lineOf(config, '010.0.0.1')],
+      ['set_real_ip_from', lineOf(config, '0.0.0.0/0')],
+    ]);
+  });
+
+  it('PROXY: with every set_real_ip_from refused, the blocker asks for the trusted peers', () => {
+    const config = stream('        listen 443 proxy_protocol;\n        set_real_ip_from 192.0.2.0/33;\n        proxy_pass 10.0.0.9:443;');
+    const out = run(config);
+    expect(out.streams[0].blockers.map((b) => b.kind)).toEqual(['proxy_trusted_cidrs']);
+    expect(out.diagnostics.map((d) => d.line).sort((a, b) => a - b)).toEqual([lineOf(config, 'set_real_ip_from'), lineOf(config, 'listen 443')].sort((a, b) => a - b));
+  });
+
+  it('listen and proxy_bind addresses are read as Rust reads them: no leading zero in an octet', () => {
+    const listen = run(stream('        listen 010.0.0.1:9000;\n        proxy_pass 10.0.0.9:9000;'));
+    expect(listen.streams).toEqual([]);
+    const bind = run(stream('        listen 9000;\n        proxy_bind 010.0.0.1;\n        proxy_pass 10.0.0.9:9000;'));
+    expect(bind.streams[0].request.source_addresses).toBeUndefined();
+    expect(bind.diagnostics.map((d) => d.directive)).toEqual(['proxy_bind']);
+  });
+
   it('PROXY: proxy_protocol v2 sends v2, on TCP and UDP', () => {
     const tcp = run(stream('        listen 443;\n        proxy_protocol v2;\n        proxy_pass 10.0.0.9:443;'));
     expect(tcp.streams[0].request.proxy_protocol_send).toBe('v2');
@@ -460,6 +488,30 @@ describe('nginx stream import: allow and deny', () => {
     const zero = run(access('        allow 0.0.0.0/0;\n        deny all;'));
     expect(zero.streams[0].request.source_allow_cidrs).toBeUndefined();
     expect(zero.diagnostics.map((d) => d.directive)).toEqual(['allow', 'deny']);
+  });
+
+  it('an entry the server would refuse is reported on its line and not imported, the others are', () => {
+    const config = access(
+      '        allow 010.0.0.1;\n        allow 192.0.2.0/33;\n        allow 192.0.2.0/24;\n        deny ::ffff:192.0.2.10;\n        deny 192.0.2.66;\n        deny all;',
+    );
+    const out = run(config);
+    expect(out.streams[0].request.source_allow_cidrs).toEqual(['192.0.2.0/24']);
+    expect(out.streams[0].request.source_deny_cidrs).toEqual(['192.0.2.66']);
+    const refused = out.diagnostics.filter((d) => d.message.endsWith('not imported.'));
+    expect(refused.map((d) => [d.level, d.line])).toEqual([
+      ['warning', lineOf(config, '010.0.0.1')],
+      ['warning', lineOf(config, '/33')],
+      ['warning', lineOf(config, '::ffff:')],
+    ]);
+    expect(refused[0].message).toContain('leading zero');
+    expect(refused[2].message).toContain('IPv4-mapped');
+  });
+
+  it('an allow overlapping a later deny is judged on the networks Lorica reads, prefix digits included', () => {
+    const config = access('        allow 10.0.0.1;\n        deny 10.0.0.0/08;\n        allow all;');
+    const out = run(config);
+    expect(out.streams[0].request.source_deny_cidrs).toEqual(['10.0.0.0/08']);
+    expect(out.diagnostics.map((d) => d.line)).toEqual([lineOf(config, 'deny 10.0.0.0/08')]);
   });
 
   it('inherits stream {} rules only when the server sets none', () => {
