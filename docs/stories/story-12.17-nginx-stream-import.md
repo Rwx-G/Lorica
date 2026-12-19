@@ -47,7 +47,7 @@ context:
 | TCP passthrough | `listen 5432; proxy_pass pg;` upstream of 3 `server` with `weight` | 1 TCP stream, 3 backends with weights, `round_robin` | N/A |
 | UDP DNS | `listen 53 udp; proxy_responses 1; allow 10.0.0.0/8;` | UDP stream, bounds mapped, allowlist set | N/A |
 | Public UDP, no cap | `listen 0.0.0.0:53 udp;` without allow or `limit_conn` | preview blocks it, asks for an allowlist or a cap | not applied until given |
-| SNI preread | `ssl_preread on; map $ssl_preread_server_name $u {a.example.com up1; default up2;}` | passthrough stream, one rule per mapped name | `default` line diagnostic |
+| SNI preread | `ssl_preread on; map $ssl_preread_server_name $u {a.example.com up1; default up2;}` | passthrough stream, one rule per distinct target holding every name mapped to it (owner amendment 2026-12-19) | `default` line diagnostic |
 | PROXY | `listen 443 proxy_protocol; proxy_protocol on;` | accept with trusted CIDRs from `set_real_ip_from`, else diagnostic; send v1 (TCP) | v1 on UDP: diagnostic |
 | Two listens | `listen 10.0.0.1:80; listen 10.0.0.2:80;` | two streams | N/A |
 | v4 and v6 wildcards | `listen 80; listen [::]:80;` | one stream on `::` (Lorica binds it dual-stack), info diagnostic (owner amendment 2026-12-19) | N/A |
@@ -113,6 +113,7 @@ context:
 ## Spec Change Log
 
 - 2026-12-19, amended with the owner during Lot 1. Triggering finding: Lorica binds `[::]` with `IPV6_V6ONLY` off (`lorica-config/src/listen_ports.rs:115`), so `0.0.0.0:P` and `[::]:P` conflict and the matrix's two streams for `listen 80; listen [::]:80;` would be refused at apply. Amended: the IPv4 and IPv6 wildcards of one port become one stream on `::` with an info diagnostic; distinct specific addresses stay separate streams. Known-bad state avoided: an import whose second stream always fails. KEEP: Lots 1 and 2 as written.
+- 2026-12-19, owner amendment: the SNI preread row reads "one rule per distinct target holding every name mapped to it" instead of "one rule per mapped name". A backend serves one rule of a stream (the attachment rule), so one rule per name would be refused as soon as two names point at one target. The code already did this; only the row changed.
 
 ## Review Triage Log
 
@@ -172,4 +173,4 @@ Step-04 review of `52880131`, 2026-12-19. Reports: acceptance (A*), blind (B*), 
 
 **Closing verification (2026-12-19, HEAD `2797e5c7`):** workspace cargo gates ALL GATES PASSED (fmt, clippy with otel, tests, the fixture test 19/19); frontend gates clean, 138 files and 2810 tests; `run.sh --only-l4 --build` `Results: NOT-E2E 5, NOT-RUN 24, PARTIAL 2, PASS 64`, L4 REPORT PASSED, `12.17-iv1-nginx-reference-import` PASS with its refusal checks (source outside the allowlist, untrusted PROXY sender). The two PARTIAL rows are the known `12.2-ac3-privileged-port-853` and `12.9-iv1-end-reasons-in-api-and-syslog`.
 
-**Open with the owner:** the SNI preread matrix row says "one rule per mapped name"; the import makes one rule per distinct target holding every name mapped to it, because a backend serves one rule of a stream (attachment rule). The row's own input gives the same result either way; the wording amendment waits for the owner.
+**SNI row:** amended by the owner on 2026-12-19 (Spec Change Log).
