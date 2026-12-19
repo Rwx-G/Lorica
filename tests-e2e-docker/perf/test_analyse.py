@@ -1,4 +1,5 @@
-"""Tests of the performance phase's statistics, analyse.py (Story 12.12 D-k).
+"""Tests of the performance phase's statistics, analyse.py (Story 12.12 D-k,
+Story 12.18's upgrade measurement).
 
 Standard library only, like analyse.py. Run from this directory:
 
@@ -19,6 +20,7 @@ import json
 import random
 import re
 import sqlite3
+import statistics
 import sys
 import tempfile
 import unittest
@@ -32,6 +34,8 @@ import analyse  # noqa: E402
 CONNECT = next(c for c in analyse.CHECKS if c["id"] == "connect-p99")
 HTTPS_P99 = next(c for c in analyse.CHECKS if c["id"] == "nfr1-https-p99-l0")
 TCP_UP = next(c for c in analyse.CHECKS if c["id"] == "tcp-up-throughput")
+UPGRADE_GATE = next(c for c in analyse.CHECKS if c.get("kind") == "transfer")
+UPGRADE_FIGURES = [c for c in analyse.CHECKS if c.get("kind") == "figure"]
 
 
 def nearest_rank(values: list[float], percent: int) -> float:
@@ -45,11 +49,11 @@ def latencies(rng: random.Random, n: int, scale: float, tail: float) -> list[flo
     return [scale * (tail if rng.random() < 0.02 else 1.0) * rng.uniform(0.9, 1.1) for _ in range(n)]
 
 
-def run_main(*argv: str) -> int:
+def run_main(*argv: str, out: io.StringIO | None = None) -> int:
     saved = sys.argv
     sys.argv = ["analyse.py", *argv]
     try:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(out or io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             analyse.main()
     except SystemExit as exit_:
         return int(exit_.code or 0)
@@ -323,6 +327,219 @@ class Phase(unittest.TestCase):
         self.assertEqual(analyse.evaluate(TCP_UP, runs)["verdict"], "INCONCLUSIVE")
 
 
+TICK = 0.1
+ORIGIN = 1_000.0
+STREAM = "s-1"
+
+
+def load_run(ticks: list[int], stopped_after: float | None = None, result: str = "PASS",
+             connections: int = 4, verified: int | None = None) -> dict:
+    """upgrade_traffic.py load's output: `ticks` bytes per tick from ORIGIN."""
+    verified = connections if verified is None else verified
+    return {"started_at": ORIGIN, "tick_s": TICK, "received": ticks,
+            "stopped_at": ORIGIN + (len(ticks) * TICK if stopped_after is None else stopped_after),
+            "summary": {"result": result, "connections": connections, "verified": verified,
+                        "failures": [] if result == "PASS" else ["conn=1 kind=reset reason='read: reset'"],
+                        "bytes_c2b": 1, "bytes_b2c": sum(ticks)}}
+
+
+def upgrade_run(connections: int = 4, posted: float = 14.0, settled: float | None = 16.0,
+                transferred: int | None = None, closed: int = 0, finished: int = 0, applied: bool = True,
+                eligible: int | None = None, error: str | None = None) -> dict:
+    """upgrade_traffic.py upgrade's output, times in seconds after ORIGIN."""
+    out = {"stream_id": STREAM, "connections": connections, "old_pid": 10, "new_pid": 20,
+           "posted_at": ORIGIN + posted, "upload_answered_at": ORIGIN + posted + 0.5, "upload_status": 200,
+           "preview_before": {"stream_id": STREAM, "established": connections, "on_upgrade": "transfer",
+                              "transfer": "transfer", "draining": 0,
+                              "transfer_eligible": connections if eligible is None else eligible}}
+    if settled is not None:
+        out["settled_at"] = ORIGIN + settled
+        out["report"] = {"received_at": "2026-12-19T00:00:00Z", "report": {
+            "old_pid": 10, "new_pid": 20,
+            "transfer": {"applied": applied, "skipped": None, "worker_pairs": 2, "pairs_committed": 2},
+            "streams": {STREAM: {"transferred": connections if transferred is None else transferred,
+                                 "closed": closed, "finished": finished, "slot_overflow": 0}}}}
+    if error:
+        out["error"] = error
+    return out
+
+
+def steady_ticks(seconds: float = 20.0, per_tick: int = 1000) -> list[int]:
+    return [per_tick] * round(seconds / TICK)
+
+
+class UpgradeFigures(unittest.TestCase):
+    """The throughput through an upgrade, from the bytes received per tick."""
+
+    def test_a_half_second_gap_reads_as_half_the_lowest_second(self) -> None:
+        ticks = steady_ticks()
+        for i in range(145, 150):
+            ticks[i] = 0
+        figures = analyse.upgrade_figures(load_run(ticks), upgrade_run(posted=14.0, settled=16.0))
+        self.assertAlmostEqual(figures["steady_bytes_per_s"], 1000 / TICK)
+        self.assertAlmostEqual(figures["lowest_second_ratio"], 0.5)
+        # 2 s of window, 0.5 s of it empty.
+        self.assertAlmostEqual(figures["upgrade_mean_ratio"], 0.75)
+        self.assertAlmostEqual(figures["steady_lowest_second_ratio"], 1.0)
+        self.assertAlmostEqual(figures["after_ratio"], 1.0)
+
+    def test_a_gap_at_the_edge_of_the_window_is_still_seen(self) -> None:
+        # The windows that overlap the upgrade window, not only those
+        # inside it: a gap that straddles its end counts whole.
+        ticks = steady_ticks()
+        for i in range(158, 163):
+            ticks[i] = 0
+        figures = analyse.upgrade_figures(load_run(ticks), upgrade_run(posted=14.0, settled=16.0))
+        self.assertAlmostEqual(figures["lowest_second_ratio"], 0.5)
+
+    def test_a_window_under_a_second_is_read_as_one(self) -> None:
+        figures = analyse.upgrade_figures(load_run(steady_ticks()), upgrade_run(posted=14.0, settled=14.2))
+        self.assertAlmostEqual(figures["upgrade_window_s"], 1.0)
+        self.assertAlmostEqual(figures["upgrade_mean_ratio"], 1.0)
+
+    def test_a_load_that_stopped_receiving_reads_zeros(self) -> None:
+        # The series ends at 14.5 s: every connection broke there.
+        figures = analyse.upgrade_figures(load_run(steady_ticks(14.5), stopped_after=20.0),
+                                          upgrade_run(posted=14.0, settled=16.0))
+        self.assertEqual(figures["lowest_second_ratio"], 0.0)
+        self.assertAlmostEqual(figures["upgrade_mean_ratio"], 0.25)
+        self.assertEqual(figures["after_ratio"], 0.0)
+
+    def test_the_backend_tail_after_the_stop_is_not_throughput(self) -> None:
+        # A burst past the stop (the tail the backend sends after the
+        # client's FIN) is not part of any window.
+        ticks = steady_ticks(17.0) + [50_000] * 10
+        figures = analyse.upgrade_figures(load_run(ticks, stopped_after=17.0), upgrade_run(posted=14.0, settled=16.0))
+        self.assertAlmostEqual(figures["upgrade_mean_ratio"], 1.0)
+        self.assertNotIn("after_ratio", figures)
+
+    def test_too_short_a_steady_state_gives_no_figure(self) -> None:
+        posted = analyse.STEADY_SKIP_S + analyse.MIN_STEADY_S - 1
+        self.assertEqual(analyse.upgrade_figures(load_run(steady_ticks()), upgrade_run(posted=posted)), {})
+
+    def test_an_upgrade_that_did_not_finish_gives_no_figure(self) -> None:
+        self.assertEqual(analyse.upgrade_figures(load_run(steady_ticks()), upgrade_run(settled=None)), {})
+
+
+class UpgradeTransfer(unittest.TestCase):
+    """The gate: every connection open at the upgrade crosses it intact."""
+
+    def problems(self, load: dict | None = None, upgrade: dict | None = None) -> list[str]:
+        load = load or load_run(steady_ticks())
+        return analyse.transfer_problems(load["summary"], upgrade or upgrade_run(), 4, STREAM)
+
+    def test_every_connection_transferred_and_intact_passes(self) -> None:
+        self.assertEqual(self.problems(), [])
+
+    def test_each_way_of_losing_a_connection_is_named(self) -> None:
+        cases = {
+            "drained": upgrade_run(transferred=3, closed=1),
+            "ended while draining": upgrade_run(transferred=3, finished=1),
+            "not eligible at the upload": upgrade_run(eligible=3),
+            "transfer not applied": upgrade_run(applied=False),
+            "no drain report": upgrade_run(settled=None),
+            "upgrade error": upgrade_run(settled=None, error="upload answered HTTP 400"),
+        }
+        for name, upgrade in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self.problems(upgrade=upgrade))
+        with self.subTest("broken connection"):
+            self.assertTrue(self.problems(load=load_run(steady_ticks(), result="FAIL", verified=3)))
+
+    def test_a_report_for_another_generation_is_not_this_upgrades(self) -> None:
+        upgrade = upgrade_run()
+        upgrade["report"]["report"]["new_pid"] = 99
+        self.assertTrue(self.problems(upgrade=upgrade))
+
+
+class UpgradePhase(unittest.TestCase):
+    """Upgrade runs recorded through `analyse.py record`, judged by `report`."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.runs = str(self.dir / "perf-u.runs.jsonl")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def record(self, attempt: int, rep: int, load: dict, upgrade: dict | None) -> None:
+        (self.dir / "load.json").write_text(json.dumps(load), encoding="utf-8")
+        (self.dir / "upgrade.json").unlink(missing_ok=True)
+        if upgrade is not None:
+            (self.dir / "upgrade.json").write_text(json.dumps(upgrade), encoding="utf-8")
+        run_main("record", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"],
+                 "--attempt", str(attempt), "--rep", str(rep), "--arm", "lorica", "--kind", "upgrade",
+                 "--file", str(self.dir / "load.json"), "--upgrade-file", str(self.dir / "upgrade.json"),
+                 "--connections", "4", "--stream-id", STREAM)
+
+    def attempt(self, attempt: int, reps: int = analyse.MIN_REPS, broken_rep: int | None = None) -> None:
+        for rep in range(reps + 1):
+            ticks = steady_ticks()
+            # Rep r loses r ticks in the window: lowest second 1 - r/10.
+            for i in range(145, 145 + rep):
+                ticks[i] = 0
+            upgrade = upgrade_run(transferred=3, closed=1) if rep == broken_rep else upgrade_run()
+            self.record(attempt, rep, load_run(ticks), upgrade)
+
+    def report(self) -> tuple[int, dict, str]:
+        status = run_main("report", "--runs", self.runs, "--json", str(self.dir / "perf.json"),
+                          "--markdown", str(self.dir / "summary.md"))
+        return (status, json.loads((self.dir / "perf.json").read_text(encoding="utf-8")),
+                (self.dir / "summary.md").read_text(encoding="utf-8"))
+
+    def checks(self, report: dict) -> dict[str, dict]:
+        return {c["id"]: c for c in report["checks"]}
+
+    def test_clean_upgrades_pass_and_report_their_figures(self) -> None:
+        self.attempt(1)
+        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 0)
+        _, report, summary = self.report()
+        checks = self.checks(report)
+        self.assertEqual((checks[UPGRADE_GATE["id"]]["verdict"], checks[UPGRADE_GATE["id"]]["decided_on"]), ("PASS", 1))
+        lowest = next(c for c in UPGRADE_FIGURES if c["metric"] == "lowest_second_ratio")
+        # Reps 1 to MIN_REPS lose 1 to MIN_REPS ticks: the median loses the middle one.
+        middle = statistics.median(range(1, analyse.MIN_REPS + 1))
+        self.assertAlmostEqual(checks[lowest["id"]]["ratio"], 1 - middle * TICK)
+        for figure in UPGRADE_FIGURES:
+            with self.subTest(figure["id"]):
+                self.assertEqual(checks[figure["id"]]["verdict"], "REPORTED")
+                self.assertFalse(figure["gated"])
+        self.assertIn(UPGRADE_GATE["label"], summary)
+
+    def test_a_connection_lost_in_the_warm_up_fails(self) -> None:
+        self.attempt(1, broken_rep=0)
+        _, report, summary = self.report()
+        self.assertEqual(self.checks(report)[UPGRADE_GATE["id"]]["verdict"], "FAIL")
+        self.assertIn("drain report: transferred 3, closed 1", summary)
+
+    def test_a_loss_in_an_incomplete_attempt_is_not_undone_by_a_clean_one(self) -> None:
+        self.attempt(1, reps=analyse.MIN_REPS - 1, broken_rep=2)
+        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 0)
+        self.attempt(2)
+        _, report, _ = self.report()
+        gate = self.checks(report)[UPGRADE_GATE["id"]]
+        self.assertEqual((gate["verdict"], gate["decided_on"]), ("FAIL", 1))
+
+    def test_too_few_parsed_upgrades_are_inconclusive(self) -> None:
+        self.attempt(1, reps=analyse.MIN_REPS - 1)
+        self.record(1, analyse.MIN_REPS, load_run(steady_ticks()), None)
+        runs = analyse.load(self.runs)
+        self.assertFalse(runs[-1]["ok"])
+        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 1)
+        _, report, _ = self.report()
+        self.assertEqual(self.checks(report)[UPGRADE_GATE["id"]]["verdict"], "INCONCLUSIVE")
+
+    def test_counts_are_the_gated_checks_that_passed_and_the_rest(self) -> None:
+        self.attempt(1)
+        self.report()
+        out = io.StringIO()
+        self.assertEqual(run_main("counts", "--json", str(self.dir / "perf.json"), out=out), 0)
+        gated = [c for c in analyse.CHECKS if c["gated"]]
+        # Only the upgrade gate ran: every other gated check is NOT-RUN.
+        self.assertEqual(out.getvalue().split(), ["1", str(len(gated) - 1)])
+
+
 class Driver(unittest.TestCase):
     """run-perf.sh's limits are analyse.py's constants, not copies that drift."""
 
@@ -353,6 +570,30 @@ class Driver(unittest.TestCase):
             with self.subTest(measurement):
                 self.assertEqual(reps, "PERF_P99_REPS" if measurement in p99 else "PERF_REPS")
 
+    def test_every_measurement_runs_by_default(self) -> None:
+        # A PERF_MEASUREMENTS entry names a measurement or the pair its
+        # -rps and -p99 series make (nfr1-http).
+        found = re.search(r'^PERF_MEASUREMENTS="\$\{PERF_MEASUREMENTS:-([^}]*)\}"', self.SCRIPT, re.MULTILINE)
+        self.assertIsNotNone(found)
+        assert found is not None
+        wanted = set(found.group(1).split(","))
+        for measurement in {c["measurement"] for c in analyse.CHECKS}:
+            with self.subTest(measurement):
+                self.assertTrue(measurement in wanted or measurement.rsplit("-", 1)[0] in wanted)
+
+    def test_the_upgrade_load_runs_long_enough_for_a_steady_state(self) -> None:
+        self.assertGreaterEqual(self.shell_value(r"^UPGRADE_STEADY_S=(\d+)$"),
+                                analyse.STEADY_SKIP_S + analyse.MIN_STEADY_S)
+        self.assertGreaterEqual(self.shell_value(r"^UPGRADE_AFTER_S=(\d+)$"),
+                                analyse.AFTER_SKIP_S + analyse.MIN_AFTER_S)
+
+    def test_the_last_line_is_the_e2e_result(self) -> None:
+        finish = re.search(r"^finish\(\) \{\n(.*?)^\}", self.SCRIPT, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(finish)
+        assert finish is not None
+        last = [line for line in finish.group(1).splitlines() if line.strip()][-1]
+        self.assertIn('echo "E2E-RESULT perf ${E2E_COUNTS}"', last)
+
 
 class Compose(unittest.TestCase):
     """The B arm the compose file builds is the one the labels name."""
@@ -369,6 +610,12 @@ class Compose(unittest.TestCase):
         service = self.baseline_service()
         self.assertRegex(service, rf'(?m)^\s+LORICA_BASELINE_VERSION: "{re.escape(analyse.NFR1_BASELINE)}"$')
         self.assertRegex(service, rf"(?m)^    image: lorica-e2e/baseline:{re.escape(analyse.NFR1_BASELINE)}$")
+
+    def test_the_labels_name_the_baseline_and_no_other_release(self) -> None:
+        for check in analyse.CHECKS:
+            for version in re.findall(r"\b\d+\.\d+\.\d+\b", check["label"]):
+                with self.subTest(check["id"]):
+                    self.assertEqual(version, analyse.NFR1_BASELINE)
 
 
 if __name__ == "__main__":

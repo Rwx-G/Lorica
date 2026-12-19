@@ -8,8 +8,9 @@ host needs no Python. perf/run-perf.sh drives it, one subcommand per step:
   guard    append an environment-guard result: the containers found running
            outside the perf project (none is a clean guard)
   record   parse one tool output (iperf3, the connect-latency client, the UDP
-           hold, oha) into one run record and append it; with --samples or
-           --db, keep the run's every latency beside the runs file
+           hold, oha, the checked load across an upgrade) into one run record
+           and append it; with --samples or --db, keep the run's every latency
+           beside the runs file
   settled  whether every gated check of a measurement has a conclusive attempt
            yet (exit 0) or needs another attempt (exit 1)
   rate     a fraction of one arm's median requests per second, from the last
@@ -17,6 +18,8 @@ host needs no Python. perf/run-perf.sh drives it, one subcommand per step:
   report   the verdicts: results/perf-<ts>.json (the environment, every run's
            numbers, every check per attempt) and perf-summary.md; exit 0 when
            every gated check passes
+  counts   the gated checks of a report's JSON that passed and those that did
+           not, as `<passed> <failed>` (run-perf.sh's E2E-RESULT line)
 
 The runs file is JSON lines, appended as the phase goes, so a phase that dies
 half-way still leaves every run it measured.
@@ -41,6 +44,19 @@ bound is past it, INCONCLUSIVE otherwise. The bootstrap is seeded (report
 Samples live beside the runs file, one gzip text file per run (one latency
 per line, in the check's unit) under perf-<ts>.samples/, named in the run
 record.
+
+The upgrade measurement (Story 12.18, `tcp-upgrade`) has one arm and no
+ratio between proxies. Each run is one signed hot upgrade of the node under
+N checked TCP connections (perf/upgrade_traffic.py). Its gate is correctness
+alone (owner decision 2026-12-19): on every upgrade, warm-up included, every
+connection open at the upgrade is transferred, none is drained, none breaks
+and every byte arrives intact. An attempt is conclusive with MIN_REPS
+measured upgrades; one failed upgrade in any attempt fails the check. The
+throughput is reported, never gated: the lowest one-second window that
+overlaps the upgrade window, and the mean over that window, each over the
+steady state before the upgrade. The upgrade window runs from the upload's
+post to the moment the replaced generation has finished, so it holds the
+upload's verification and staging as well as the handover.
 """
 
 from __future__ import annotations
@@ -49,6 +65,7 @@ import argparse
 import bisect
 import gzip
 import json
+import math
 import random
 import sqlite3
 import statistics
@@ -68,7 +85,16 @@ BOOTSTRAP_LEVEL = 0.95
 DEFAULT_SEED = 12012
 # NFR1's B arm, the latest released version: the `perf-lorica-baseline`
 # service builds this release's package (docker-compose.perf.yml).
-NFR1_BASELINE = "1.10.10"
+NFR1_BASELINE = "1.11.2"
+# The upgrade measurement's steady state: from STEADY_SKIP_S after the load
+# started (the connections' ramp-up) to the upload's post, at least
+# MIN_STEADY_S of it, or the run reports no throughput figure.
+STEADY_SKIP_S = 2.0
+MIN_STEADY_S = 5.0
+# The after state, reported beside the figures: from AFTER_SKIP_S past the
+# end of the upgrade window to the load's stop, at least MIN_AFTER_S of it.
+AFTER_SKIP_S = 1.0
+MIN_AFTER_S = 2.0
 
 # Every check the phase reports. `gated` ones decide the phase's exit; the
 # others are printed beside them. `num` over `den` is the ratio held to
@@ -90,9 +116,9 @@ CHECKS: list[dict] = [
     {"id": "udp-memory-per-1000", "measurement": "udp", "metric": "pss_kib_per_1000", "num": "lorica", "den": "nginx",
      "gated": False, "label": "PSS per 1,000 UDP sessions, KiB"},
     {"id": "nfr1-http-rps-l0", "measurement": "nfr1-http-rps", "metric": "rps", "num": "L0", "den": "B",
-     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, 1.11.0 no stream vs {NFR1_BASELINE}"},
+     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, this build no stream vs {NFR1_BASELINE}"},
     {"id": "nfr1-http-rps-l1", "measurement": "nfr1-http-rps", "metric": "rps", "num": "L1", "den": "B",
-     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, 1.11.0 idle stream vs {NFR1_BASELINE}"},
+     "op": ">=", "threshold": 0.95, "gated": True, "label": f"NFR1 HTTP requests/s, this build idle stream vs {NFR1_BASELINE}"},
     {"id": "nfr1-http-p99-l0", "method": "bootstrap", "measurement": "nfr1-http-p99", "metric": "p99_ms", "num": "L0", "den": "B",
      "op": "<=", "threshold": 1.05, "gated": True, "label": "NFR1 HTTP p99 at a fixed rate, ms, no stream"},
     {"id": "nfr1-http-p99-l1", "method": "bootstrap", "measurement": "nfr1-http-p99", "metric": "p99_ms", "num": "L1", "den": "B",
@@ -105,6 +131,12 @@ CHECKS: list[dict] = [
      "op": "<=", "threshold": 1.05, "gated": False, "label": "NFR1 HTTPS p99, ms, no stream (reported)"},
     {"id": "nfr1-https-p99-l1", "method": "bootstrap", "measurement": "nfr1-https-p99", "metric": "p99_ms", "num": "L1", "den": "B",
      "op": "<=", "threshold": 1.05, "gated": False, "label": "NFR1 HTTPS p99, ms, idle stream (reported)"},
+    {"id": "tcp-upgrade-transfer", "measurement": "tcp-upgrade", "kind": "transfer", "gated": True,
+     "label": "TCP passthrough across a signed hot upgrade: every connection transferred, none drained or broken, bytes intact"},
+    {"id": "tcp-upgrade-lowest-second", "measurement": "tcp-upgrade", "kind": "figure", "metric": "lowest_second_ratio",
+     "gated": False, "label": "Lowest one-second throughput in the upgrade window, ratio of steady state (reported)"},
+    {"id": "tcp-upgrade-mean", "measurement": "tcp-upgrade", "kind": "figure", "metric": "upgrade_mean_ratio",
+     "gated": False, "label": "Mean throughput over the upgrade window, ratio of steady state (reported)"},
 ]
 
 
@@ -228,7 +260,123 @@ def parse_oha(data: dict, args: argparse.Namespace) -> tuple[dict, dict, str | N
     return metrics, raw, None
 
 
-PARSERS = {"iperf": parse_iperf, "connect": parse_connect, "udp": parse_udp, "oha": parse_oha}
+def transfer_problems(summary: dict, upgrade: dict, connections: int, stream_id: str) -> list[str]:
+    """Why an upgrade did not carry every connection across intact; none
+    when it did. `summary` is the checker's, `upgrade` upgrade_traffic.py's."""
+    problems = []
+    if summary.get("result") != "PASS":
+        failures = "; ".join(summary.get("failures", [])[:3])
+        problems.append(f"checked connections {summary.get('result')}: {failures}")
+    if summary.get("connections") != connections or summary.get("verified") != connections:
+        problems.append(f"{summary.get('verified')} of {connections} connections verified "
+                        f"({summary.get('connections')} opened)")
+    if upgrade.get("error"):
+        problems.append(f"upgrade: {upgrade['error']}")
+    preview = upgrade.get("preview_before") or {}
+    if (preview.get("established"), preview.get("transfer_eligible"), preview.get("draining")) != (connections, connections, 0) \
+            or preview.get("transfer") != "transfer":
+        problems.append(f"preview before the upload: established {preview.get('established')}, eligible "
+                        f"{preview.get('transfer_eligible')}, draining {preview.get('draining')}, "
+                        f"transfer {preview.get('transfer')}")
+    report = (upgrade.get("report") or {}).get("report")
+    if report is None:
+        if not upgrade.get("error"):
+            problems.append("no drain report from the replaced generation")
+        return problems
+    if report.get("new_pid") != upgrade.get("new_pid"):
+        problems.append(f"the drain report names pid {report.get('new_pid')}, the new generation is {upgrade.get('new_pid')}")
+    transfer = report.get("transfer") or {}
+    if transfer.get("applied") is not True:
+        problems.append(f"transfer not applied: {json.dumps(transfer, sort_keys=True)}")
+    counts = (report.get("streams") or {}).get(stream_id) or {}
+    moved = (counts.get("transferred", 0), counts.get("closed", 0), counts.get("finished", 0))
+    if moved != (connections, 0, 0):
+        problems.append(f"drain report: transferred {moved[0]}, closed {moved[1]}, finished {moved[2]} "
+                        f"of {connections}")
+    return problems
+
+
+def tick_span(start: float, end: float, origin: float, tick: float, outward: bool) -> range:
+    """The ticks of [start, end): every tick that overlaps it (`outward`),
+    or only those wholly inside it."""
+    lo, hi = (start - origin) / tick, (end - origin) / tick
+    if outward:
+        return range(max(0, math.floor(lo)), max(0, math.ceil(hi)))
+    return range(max(0, math.ceil(lo)), max(0, math.floor(hi)))
+
+
+def upgrade_figures(load: dict, upgrade: dict) -> dict:
+    """The throughput figures of one upgrade run, from the bytes the client
+    received per tick: each as a ratio of the steady state before the
+    upload. Figures that cannot be taken are absent."""
+    tick, origin = load["tick_s"], load["started_at"]
+    posted, settled, stopped = upgrade.get("posted_at"), upgrade.get("settled_at"), load.get("stopped_at")
+    if posted is None or settled is None:
+        return {}
+    per_second = round(1 / tick)
+    steady = tick_span(origin + STEADY_SKIP_S, posted, origin, tick, outward=False)
+    window = tick_span(posted, max(settled, posted + 1.0), origin, tick, outward=True)
+    after = tick_span(settled + AFTER_SKIP_S, stopped, origin, tick, outward=False) if stopped else range(0)
+    # The ticks before the load's stop: after it, the backend's tail is all
+    # that arrives. Those past the last byte received are zeros (a
+    # connection that broke receives nothing more).
+    measured = tick_span(origin, stopped, origin, tick, outward=False).stop if stopped else len(load["received"])
+    received = list(load["received"]) + [0] * max(0, max(measured, window.stop) - len(load["received"]))
+    if len(steady) * tick < MIN_STEADY_S:
+        return {}
+    steady_rate = sum(received[i] for i in steady) / (len(steady) * tick)
+    if steady_rate <= 0:
+        return {}
+
+    def lowest_second(starts: range) -> float | None:
+        sums = [sum(received[s:s + per_second]) for s in starts if s + per_second <= max(measured, window.stop)]
+        return min(sums) / steady_rate if sums else None
+
+    figures = {
+        "steady_bytes_per_s": steady_rate,
+        "upgrade_window_s": (window.stop - window.start) * tick,
+        "upgrade_mean_ratio": sum(received[i] for i in window) / ((window.stop - window.start) * tick) / steady_rate,
+        # Every one-second window that overlaps the upgrade window.
+        "lowest_second_ratio": lowest_second(range(max(0, window.start - per_second + 1), window.stop)),
+        # The same reading on the steady state alone: the noise floor the
+        # upgrade's figure stands against.
+        "steady_lowest_second_ratio": lowest_second(range(steady.start, steady.stop - per_second + 1)),
+    }
+    if len(after) * tick >= MIN_AFTER_S:
+        figures["after_ratio"] = sum(received[i] for i in after) / (len(after) * tick) / steady_rate
+    return figures
+
+
+def parse_upgrade(data: dict, args: argparse.Namespace) -> tuple[dict, dict, str | None]:
+    upgrade = json.loads(Path(args.upgrade_file).read_text(encoding="utf-8"))
+    summary = data["summary"]
+    problems = transfer_problems(summary, upgrade, args.connections, args.stream_id)
+    figures = upgrade_figures(data, upgrade)
+    metrics: dict = {"transferred_all": 0 if problems else 1}
+    for key in ("lowest_second_ratio", "upgrade_mean_ratio"):
+        if figures.get(key) is not None:
+            metrics[key] = figures[key]
+    counts = ((upgrade.get("report") or {}).get("report") or {}).get("streams", {}).get(args.stream_id) or {}
+    raw = {
+        "problems": problems,
+        "connections": args.connections,
+        "verified": summary.get("verified"),
+        "bytes_c2b": summary.get("bytes_c2b"),
+        "bytes_b2c": summary.get("bytes_b2c"),
+        "report_counts": counts,
+        "transfer": ((upgrade.get("report") or {}).get("report") or {}).get("transfer"),
+        "old_pid": upgrade.get("old_pid"),
+        "new_pid": upgrade.get("new_pid"),
+        "upload_status": upgrade.get("upload_status"),
+        "upload_seconds": (upgrade["upload_answered_at"] - upgrade["posted_at"]
+                           if "upload_answered_at" in upgrade and "posted_at" in upgrade else None),
+        **{k: v for k, v in figures.items() if k not in metrics},
+    }
+    return metrics, raw, None
+
+
+PARSERS = {"iperf": parse_iperf, "connect": parse_connect, "udp": parse_udp, "oha": parse_oha,
+           "upgrade": parse_upgrade}
 
 
 # ---- Samples -----------------------------------------------------------------
@@ -473,11 +621,48 @@ def hold_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
             "lorica_all_held": bool(held["lorica"]) and all(held["lorica"])}
 
 
+def transfer_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
+    """One attempt of the upgrade gate. Every upgrade it parsed counts
+    against it, the warm-up included; conclusive with MIN_REPS measured
+    upgrades parsed."""
+    m = check["measurement"]
+    made = [r for r in runs if r["type"] == "run" and r["measurement"] == m and r["attempt"] == attempt]
+    parsed = [r for r in made if r["ok"]]
+    failed = [r for r in parsed if r["metrics"].get("transferred_all") != 1]
+    details = [
+        {"rep": r["rep"], "arm": r["arm"], "ok": r["ok"], "error": r["error"],
+         "transferred_all": r["metrics"].get("transferred_all"), "problems": r["raw"].get("problems", []),
+         "connections": r["raw"].get("connections"), "verified": r["raw"].get("verified"),
+         "report_counts": r["raw"].get("report_counts") or {}, "transfer": r["raw"].get("transfer") or {},
+         "upgrade_window_s": r["raw"].get("upgrade_window_s"),
+         "lowest_second_ratio": r["metrics"].get("lowest_second_ratio"),
+         "upgrade_mean_ratio": r["metrics"].get("upgrade_mean_ratio"),
+         "steady_lowest_second_ratio": r["raw"].get("steady_lowest_second_ratio"),
+         "after_ratio": r["raw"].get("after_ratio")}
+        for r in made
+    ]
+    return {"attempt": attempt, "conclusive": sum(1 for r in parsed if not r["warmup"]) >= MIN_REPS,
+            "upgrades": len(parsed), "failed": len(failed), "runs": details,
+            "errors": [r["error"] for r in made if not r["ok"]]}
+
+
+def figure_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
+    """One attempt of a reported upgrade figure: its value per measured
+    upgrade; conclusive with MIN_REPS of them."""
+    values = series(runs, check["measurement"], attempt, "lorica", check["metric"])
+    return {"attempt": attempt, "values": values, "n": len(values), "conclusive": len(values) >= MIN_REPS,
+            "median": statistics.median(values) if values else None, "lowest": min(values) if values else None}
+
+
 def meets(check: dict, ratio: float) -> bool:
     return ratio >= check["threshold"] if check["op"] == ">=" else ratio <= check["threshold"]
 
 
 def attempt_of(check: dict, runs: list[dict], attempt: int) -> dict:
+    if check.get("kind") == "transfer":
+        return transfer_attempt(check, runs, attempt)
+    if check.get("kind") == "figure":
+        return figure_attempt(check, runs, attempt)
     if check.get("kind") == "hold":
         return hold_attempt(check, runs, attempt)
     if check.get("method") == "bootstrap":
@@ -495,9 +680,21 @@ def evaluate(check: dict, runs: list[dict], base: Path | None = None, seed: int 
               "interval": None}
     if not per_attempt:
         return result
+    if check.get("kind") == "transfer":
+        # A connection lost on any upgrade fails the gate, whatever
+        # attempt it was in: a later clean attempt does not undo it.
+        failed = next((a for a in per_attempt if a["failed"]), None)
+        decided = failed or next((a for a in per_attempt if a["conclusive"]), None)
+        result["decided_on"] = decided["attempt"] if decided else None
+        result["verdict"] = "FAIL" if failed else "PASS" if decided else "INCONCLUSIVE"
+        return result
     decided = next((a for a in per_attempt if a["conclusive"]), None)
     shown = decided or per_attempt[-1]
     result["decided_on"] = decided["attempt"] if decided else None
+    if check.get("kind") == "figure":
+        result["ratio"] = shown["median"]
+        result["verdict"] = "REPORTED"
+        return result
     if check.get("method") == "bootstrap":
         if base is not None:
             index = per_attempt.index(shown)
@@ -572,6 +769,11 @@ def interval_text(interval: list[float] | None) -> str:
 def summarise(check: dict, attempt: dict | None) -> str:
     if attempt is None:
         return "none"
+    if check.get("kind") == "transfer":
+        return (f"{attempt['upgrades']} upgrade(s), {attempt['failed']} with a connection not carried across "
+                f"intact, {len(attempt['errors'])} unparsed")
+    if check.get("kind") == "figure":
+        return f"median {fmt(attempt['median'], 3)}, lowest {fmt(attempt['lowest'], 3)} over {attempt['n']} upgrade(s)"
     if check.get("kind") == "hold":
         return (f"lorica held {sum(attempt['held']['lorica'])}/{len(attempt['held']['lorica'])}, "
                 f"nginx held {sum(attempt['held']['nginx'])}/{len(attempt['held']['nginx'])}")
@@ -625,7 +827,7 @@ def cmd_report(args: argparse.Namespace) -> None:
          "passed": passed},
         indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    lines = ["# Performance phase (Story 12.12)", ""]
+    lines = ["# Performance phase (Stories 12.12 and 12.18)", ""]
     if args.not_run:
         lines += [f"**NOT-RUN**: {args.not_run}", ""]
     lines += ["| Environment | |", "|---|---|"]
@@ -641,6 +843,8 @@ def cmd_report(args: argparse.Namespace) -> None:
         threshold = f"{r['op']} {r['threshold']}" if "threshold" in r and r.get("op") else "-"
         if r.get("kind") == "hold":
             threshold = "every Lorica run holds"
+        if r.get("kind") == "transfer":
+            threshold = "every upgrade carries every connection across intact"
         ratio = fmt(r["ratio"], 3)
         if r.get("method") == "bootstrap":
             ratio += f" {interval_text(r['interval'])}"
@@ -651,12 +855,41 @@ def cmd_report(args: argparse.Namespace) -> None:
               f"p99) and brackets the ratio with a {BOOTSTRAP_LEVEL * 100:.0f} % bootstrap interval, "
               f"{BOOTSTRAP_RESAMPLES} resamples of whole runs, seed {args.seed}; an attempt is complete with "
               f"{P99_RUNS} runs per arm; PASS when the interval is within the threshold, FAIL when it is "
-              "wholly past it, INCONCLUSIVE otherwise. Every attempt is listed below.", ""]
+              "wholly past it, INCONCLUSIVE otherwise. The upgrade checks have one arm: the gate is "
+              f"correctness on every upgrade, warm-up included, conclusive with {MIN_REPS} measured upgrades; "
+              "the throughput figures are the median over the measured upgrades of the decided attempt, "
+              "each a ratio of the steady state before the upload, and are not gated. Every attempt is "
+              "listed below.", ""]
     for r in results:
         if not r["attempts"]:
             continue
         lines += [f"### {r['label']}", ""]
-        if r.get("method") == "bootstrap":
+        if r.get("kind") == "transfer":
+            lines += ["| Attempt | Rep | Carried across | Verified | Report transferred / closed / finished | "
+                      "Transfer applied | Upgrade window, s | Lowest 1 s | Mean | Steady's lowest 1 s | After | "
+                      "Problems |",
+                      "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+            for a in r["attempts"]:
+                for d in a["runs"]:
+                    counts = d["report_counts"]
+                    moved = "/".join(str(counts.get(k, 0)) for k in ("transferred", "closed", "finished"))
+                    problems = "; ".join(d["problems"]) or (d["error"] or "-")
+                    rep = "warm-up" if d["rep"] == 0 else d["rep"]
+                    carried = "-" if not d["ok"] else "yes" if d["transferred_all"] == 1 else "NO"
+                    lines.append(f"| {a['attempt']} | {rep} | {carried} | {d['verified']}/{d['connections']} | "
+                                 f"{moved} | {d['transfer'].get('applied', '-')} | {fmt(d['upgrade_window_s'], 3)} | "
+                                 f"{fmt(d['lowest_second_ratio'], 3)} | {fmt(d['upgrade_mean_ratio'], 3)} | "
+                                 f"{fmt(d['steady_lowest_second_ratio'], 3)} | {fmt(d['after_ratio'], 3)} | "
+                                 f"{problems.replace('|', '/')} |")
+            lines += ["", "Ratios are of the steady state before the upload. The steady state's own lowest "
+                      "one-second window is the noise floor the upgrade's stands against; After is the mean "
+                      "once the replaced generation has finished."]
+        elif r.get("kind") == "figure":
+            lines += ["| Attempt | Upgrades | Median | Lowest | Values |", "|---|---|---|---|---|"]
+            for a in r["attempts"]:
+                lines.append(f"| {a['attempt']} | {a['n']} | {fmt(a['median'], 3)} | {fmt(a['lowest'], 3)} | "
+                             + ", ".join(fmt(v, 3) for v in a["values"]) + " |")
+        elif r.get("method") == "bootstrap":
             lines += [f"| Attempt | {r['num']} pooled p99 | {r['num']} runs | {r['den']} pooled p99 | "
                       f"{r['den']} runs | Ratio | {BOOTSTRAP_LEVEL * 100:.0f} % interval | Complete | Errors |",
                       "|---|---|---|---|---|---|---|---|---|"]
@@ -718,6 +951,15 @@ def cmd_report(args: argparse.Namespace) -> None:
     sys.exit(0 if passed else 1)
 
 
+def cmd_counts(args: argparse.Namespace) -> None:
+    """`<passed> <failed>` over a report's gated checks: a verdict other
+    than PASS (FAIL, INCONCLUSIVE, NOT-RUN) is a failure."""
+    checks = json.loads(Path(args.json).read_text(encoding="utf-8"))["checks"]
+    gated = [c for c in checks if c["gated"]]
+    passed = sum(1 for c in gated if c["verdict"] == "PASS")
+    print(f"{passed} {len(gated) - passed}")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -750,6 +992,9 @@ def main() -> None:
     r.add_argument("--pss-during", type=int)
     r.add_argument("--samples", help="the connect tool's latency file, one value in us per line")
     r.add_argument("--db", help="oha's --db-url SQLite file, every request of the run")
+    r.add_argument("--upgrade-file", help="upgrade_traffic.py upgrade's output, beside the load's (--file)")
+    r.add_argument("--connections", type=int, default=0, help="the checked connections open at the upgrade")
+    r.add_argument("--stream-id", default="", help="the stream they run through")
 
     s = sub.add_parser("settled")
     s.add_argument("--runs", required=True)
@@ -768,9 +1013,12 @@ def main() -> None:
     o.add_argument("--not-run", default="", help="the reason the phase did not run")
     o.add_argument("--seed", type=int, default=DEFAULT_SEED, help="the p99 bootstrap's seed, recorded in the report")
 
+    c = sub.add_parser("counts")
+    c.add_argument("--json", required=True, help="a report's results/perf-<ts>.json")
+
     args = p.parse_args()
     {"env": cmd_env, "guard": cmd_guard, "record": cmd_record, "settled": cmd_settled,
-     "rate": cmd_rate, "report": cmd_report}[args.cmd](args)
+     "rate": cmd_rate, "report": cmd_report, "counts": cmd_counts}[args.cmd](args)
 
 
 if __name__ == "__main__":
