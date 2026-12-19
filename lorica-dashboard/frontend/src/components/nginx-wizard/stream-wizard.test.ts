@@ -136,6 +136,19 @@ describe('StreamPreviewCard', () => {
     expect(onChooseCertificate).toHaveBeenCalledWith('/etc/ssl/other.example.com.crt', 'c2');
   });
 
+  it('shows one choice per certificate line, though two lines name one file', () => {
+    const parsed = parseNginxConfig(
+      'stream {\n    server {\n        listen 8443 ssl;\n        ssl_certificate /etc/ssl/app.example.com.pem;\n        proxy_ssl on;\n        proxy_ssl_certificate /etc/ssl/app.example.com.pem;\n        proxy_pass 10.0.0.9:443;\n    }\n}\n',
+    );
+    const certificates = [{ id: 'c1', domain: 'app.example.com', san_domains: [] }];
+    const imported = importNginxStreams(parsed, { existingStreamNames: [], certificates });
+    expect(imported.streams[0].certificates).toHaveLength(2);
+    render(StreamPreviewCard, {
+      props: { draft: imported.streams[0], edit: { include: true }, backends: imported.backends, certificates, onEdit: () => {}, onChooseCertificate: () => {} },
+    });
+    expect(screen.getAllByRole('combobox')).toHaveLength(2);
+  });
+
   it.each([
     ['proxy_ssl on, nginx verifying nothing by default', '        proxy_ssl on;\n', true],
     ['proxy_ssl_verify on', '        proxy_ssl on;\n        proxy_ssl_verify on;\n', false],

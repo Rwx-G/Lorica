@@ -110,7 +110,7 @@ export interface NginxStreamServer {
 
 /** One line of a stream `map` block: a key and its value, or a parameter (`hostnames`, `volatile`) with an empty value. */
 export interface NginxStreamMapEntry {
-  /** The key as written, quotes kept. */
+  /** The key as nginx reads it: unquoted, its escapes read (`streamWords`). */
   key: string;
   value: string;
   line: number;
@@ -820,15 +820,73 @@ function splitStatements(line: string): string[] {
 }
 
 /**
- * Parse a directive string "name value1 value2" into name and value parts.
+ * Parse a directive string "name value1 value2" into name and value parts,
+ * the name ending at the first whitespace, a tab as much as a space.
  *
  * @param stmt - A single directive statement (without semicolon)
  * @returns Tuple of [name, value]
  */
 function parseDirectiveString(stmt: string): [string, string] {
-  const spaceIdx = stmt.indexOf(' ');
-  if (spaceIdx === -1) return [stmt, ''];
-  return [stmt.substring(0, spaceIdx), stmt.substring(spaceIdx + 1).trim()];
+  const separator = /\s/.exec(stmt);
+  if (!separator) return [stmt, ''];
+  return [stmt.substring(0, separator.index), stmt.substring(separator.index + 1).trim()];
+}
+
+/**
+ * What nginx makes of a backslash and the character after it: the escapes
+ * it knows, or both characters kept, so `"~^b\d"` stays the regex written.
+ */
+function unescaped(ch: string): string {
+  if (ch === '"' || ch === "'" || ch === '\\') return ch;
+  if (ch === 't') return '\t';
+  if (ch === 'r') return '\r';
+  if (ch === 'n') return '\n';
+  return `\\${ch}`;
+}
+
+/**
+ * The words of a statement inside `stream {}` as nginx reads them:
+ * separated by any whitespace, a quoted word taken whole and unquoted,
+ * a backslash in it read as `unescaped` reads it.
+ *
+ * @param stmt - A single statement (without semicolon)
+ */
+function streamWords(stmt: string): string[] {
+  const words: string[] = [];
+  let current = '';
+  let started = false;
+  let quote: string | null = null;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i];
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < stmt.length) current += unescaped(stmt[++i]);
+      else if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) words.push(current);
+      current = '';
+      started = false;
+    } else {
+      current += ch;
+      started = true;
+    }
+  }
+  if (started) words.push(current);
+  return words;
+}
+
+/**
+ * A statement inside `stream {}` as name and value: its first word, and
+ * the others joined by one space, each unquoted (`streamWords`).
+ *
+ * @param stmt - A single statement (without semicolon)
+ */
+function parseStreamStatement(stmt: string): [string, string] {
+  const [name = '', ...rest] = streamWords(stmt);
+  return [name, rest.join(' ')];
 }
 
 /**
@@ -1023,7 +1081,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
         continue;
       }
 
-      const [name, value] = parseDirectiveString(stmt);
+      const [name, value] = blockStack.some((f) => f.type === 'stream') ? parseStreamStatement(stmt) : parseDirectiveString(stmt);
       const nameLower = name.toLowerCase();
 
       // Block openers: the statement right before a `{` token

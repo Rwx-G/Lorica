@@ -567,7 +567,27 @@ stream {
     expect(parsed.diagnostics[0]).toMatchObject({ level: 'warning', line: 5, directive: 'random' });
   });
 
-  it('parseNginxConfig (parser layer): a stream map keeps every entry with its line, keys as written', () => {
+  it('parseNginxConfig (parser layer): a stream statement splits on any whitespace and reads quotes as nginx does', () => {
+    const parsed = parseNginxConfig('stream {\n    map $ssl_preread_server_name $u {\n        "a b.example.com"\tup1;\n        \'q\\"x\'  up2;\n    }\n    server {\n        listen\t9000;\n        proxy_pass\t10.0.0.1:9000;\n    }\n}\n');
+    expect(parsed.streamMaps[0].entries.map((e) => [e.key, e.value])).toEqual([
+      ['a b.example.com', 'up1'],
+      ['q"x', 'up2'],
+    ]);
+    expect(parsed.streamServers[0].directives.map((d) => [d.name, d.value])).toEqual([
+      ['listen', '9000'],
+      ['proxy_pass', '10.0.0.1:9000'],
+    ]);
+  });
+
+  it('parseNginxConfig (parser layer): an HTTP directive separated by a tab is read as one by a space', () => {
+    const parsed = parseNginxConfig('http {\n    server {\n        listen\t443 ssl;\n        server_name\texample.com;\n        location / {\n            proxy_pass\thttp://10.0.0.1:8080;\n        }\n    }\n}\n');
+    const [server] = parsed.servers;
+    expect(server.listen).toEqual(['443 ssl']);
+    expect(server.serverNames).toEqual(['example.com']);
+    expect(server.locations[0].directives.find((d) => d.name === 'proxy_pass')?.value).toBe('http://10.0.0.1:8080');
+  });
+
+  it('parseNginxConfig (parser layer): a stream map keeps every entry with its line, keys as nginx reads them', () => {
     const parsed = parseNginxConfig(`
 stream {
     map $ssl_preread_server_name $backend {
@@ -586,7 +606,7 @@ stream {
         entries: [
           { key: 'hostnames', value: '', line: 4 },
           { key: 'A.example.com', value: 'up1', line: 5 },
-          { key: '"~^b\\d"', value: 'up2', line: 6 },
+          { key: '~^b\\d', value: 'up2', line: 6 },
           { key: 'default', value: 'up3', line: 7 },
         ],
       },

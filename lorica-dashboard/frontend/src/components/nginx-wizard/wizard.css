@@ -733,6 +733,11 @@
   max-width: 32rem;
 }
 
+.stream-import-pem {
+  min-height: 6rem;
+  resize: vertical;
+}
+
 .stream-import-blocker {
   margin: 0;
   padding: var(--space-2) var(--space-3);

@@ -43,7 +43,7 @@ describe('stream preview edits', () => {
     const [dns] = importNginxStreams(parsed, {
       existingStreamNames: [],
       certificates: [],
-      existing: { backends: [stored], streams: null, routes: [] },
+      existing: { backends: [stored], streams: [], routes: null },
     }).streams;
     expect(dns.blockers.map((b) => b.kind)).toEqual(['stored_lists_unread']);
     const edited = editedDraft(dns, { include: true, source_allow_cidrs: ['192.0.2.0/24'], source_session_cap: 10 });

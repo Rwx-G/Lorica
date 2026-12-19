@@ -384,3 +384,191 @@ export const STREAM_ATTACHMENT_VECTORS: readonly { readonly case: string; readon
   {"case":"a silent_client rule served by two backends","conflict":{"backend_id":"b1","detail":"quiet","rule":"silent_client_links","stream":"detect"},"snapshot":{"backends":[{"address":"192.0.2.10:5432","health_check":{"kind":"tcp_connect"},"health_check_enabled":false,"health_check_port":null,"id":"b1","managed":false},{"address":"192.0.2.11:5432","health_check":{"kind":"tcp_connect"},"health_check_enabled":false,"health_check_port":null,"id":"b2","managed":false}],"route_backends":[],"stream_backends":[{"backend_id":"b1","backup":false,"rule":"quiet","stream_id":"stream-detect"},{"backend_id":"b2","backup":false,"rule":"quiet","stream_id":"stream-detect"}],"streams":[{"allow_local_backend":false,"close_on_backend_down":false,"id":"stream-detect","match_rules":[{"matcher":{"kind":"silent_client"},"name":"quiet"}],"name":"detect","port_first":443,"port_last":443,"protocol":"tcp","source_addresses":[],"tls_mode":"detect"}]}},
   {"case":"a silent_client rule served by one primary","conflict":null,"snapshot":{"backends":[{"address":"192.0.2.10:5432","health_check":{"kind":"tcp_connect"},"health_check_enabled":false,"health_check_port":null,"id":"b1","managed":false}],"route_backends":[],"stream_backends":[{"backend_id":"b1","backup":false,"rule":"quiet","stream_id":"stream-detect"}],"streams":[{"allow_local_backend":false,"close_on_backend_down":false,"id":"stream-detect","match_rules":[{"matcher":{"kind":"silent_client"},"name":"quiet"}],"name":"detect","port_first":443,"port_last":443,"protocol":"tcp","source_addresses":[],"tls_mode":"detect"}]}},
 ];
+
+/** The range of each stream field the nginx import clamps a value to, both ends inclusive: lorica-config's `Stream::CONNECT_TIMEOUT_MS_RANGE`, `TCP_IDLE_TIMEOUT_S_RANGE`, `UDP_IDLE_TIMEOUT_S_RANGE`, `MAX_CONNECT_ATTEMPTS_RANGE`, `RATE_BPS_RANGE`, `MAX_ACTIVE_RANGE`, `CLIENTHELLO_TIMEOUT_MS_RANGE`, `SOURCE_MAX_CONNECTIONS_RANGE` and `UdpSettings::REQUESTS_PER_SESSION_RANGE`, `RESPONSES_PER_REQUEST_RANGE`, `SOURCE_SESSION_CAP_RANGE`. */
+export const STREAM_FIELD_RANGES = {"backend_max_active":{"max":65535,"min":1},"clienthello_timeout_ms":{"max":60000,"min":1000},"connect_timeout_ms":{"max":60000,"min":100},"max_connect_attempts":{"max":10,"min":1},"rate_bps":{"max":10000000000,"min":1024},"requests_per_session":{"max":65535,"min":1},"responses_per_request":{"max":64,"min":0},"source_max_connections":{"max":65535,"min":1},"source_session_cap":{"max":65535,"min":1},"tcp_idle_timeout_s":{"max":86400,"min":1},"udp_idle_timeout_s":{"max":3600,"min":1}} as const;
+
+/** Whether two streams of one protocol on overlapping ports, one listening on `a` and one on `b`, conflict: lorica-config's `listen_addresses_conflict`, over every ordered pair of a set of addresses. */
+export const STREAM_LISTEN_CONFLICT_VECTORS: readonly { a: string; b: string; conflict: boolean }[] = [
+  {"a":"0.0.0.0","b":"0.0.0.0","conflict":true},
+  {"a":"0.0.0.0","b":"192.0.2.1","conflict":true},
+  {"a":"0.0.0.0","b":"192.0.2.2","conflict":true},
+  {"a":"0.0.0.0","b":"127.0.0.1","conflict":true},
+  {"a":"0.0.0.0","b":"::","conflict":true},
+  {"a":"0.0.0.0","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"0.0.0.0","b":"2001:db8::1","conflict":false},
+  {"a":"0.0.0.0","b":"2001:0db8:0::1","conflict":false},
+  {"a":"0.0.0.0","b":"2001:db8::2","conflict":false},
+  {"a":"0.0.0.0","b":"::1","conflict":false},
+  {"a":"192.0.2.1","b":"0.0.0.0","conflict":true},
+  {"a":"192.0.2.1","b":"192.0.2.1","conflict":true},
+  {"a":"192.0.2.1","b":"192.0.2.2","conflict":false},
+  {"a":"192.0.2.1","b":"127.0.0.1","conflict":false},
+  {"a":"192.0.2.1","b":"::","conflict":true},
+  {"a":"192.0.2.1","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"192.0.2.1","b":"2001:db8::1","conflict":false},
+  {"a":"192.0.2.1","b":"2001:0db8:0::1","conflict":false},
+  {"a":"192.0.2.1","b":"2001:db8::2","conflict":false},
+  {"a":"192.0.2.1","b":"::1","conflict":false},
+  {"a":"192.0.2.2","b":"0.0.0.0","conflict":true},
+  {"a":"192.0.2.2","b":"192.0.2.1","conflict":false},
+  {"a":"192.0.2.2","b":"192.0.2.2","conflict":true},
+  {"a":"192.0.2.2","b":"127.0.0.1","conflict":false},
+  {"a":"192.0.2.2","b":"::","conflict":true},
+  {"a":"192.0.2.2","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"192.0.2.2","b":"2001:db8::1","conflict":false},
+  {"a":"192.0.2.2","b":"2001:0db8:0::1","conflict":false},
+  {"a":"192.0.2.2","b":"2001:db8::2","conflict":false},
+  {"a":"192.0.2.2","b":"::1","conflict":false},
+  {"a":"127.0.0.1","b":"0.0.0.0","conflict":true},
+  {"a":"127.0.0.1","b":"192.0.2.1","conflict":false},
+  {"a":"127.0.0.1","b":"192.0.2.2","conflict":false},
+  {"a":"127.0.0.1","b":"127.0.0.1","conflict":true},
+  {"a":"127.0.0.1","b":"::","conflict":true},
+  {"a":"127.0.0.1","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"127.0.0.1","b":"2001:db8::1","conflict":false},
+  {"a":"127.0.0.1","b":"2001:0db8:0::1","conflict":false},
+  {"a":"127.0.0.1","b":"2001:db8::2","conflict":false},
+  {"a":"127.0.0.1","b":"::1","conflict":false},
+  {"a":"::","b":"0.0.0.0","conflict":true},
+  {"a":"::","b":"192.0.2.1","conflict":true},
+  {"a":"::","b":"192.0.2.2","conflict":true},
+  {"a":"::","b":"127.0.0.1","conflict":true},
+  {"a":"::","b":"::","conflict":true},
+  {"a":"::","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"::","b":"2001:db8::1","conflict":true},
+  {"a":"::","b":"2001:0db8:0::1","conflict":true},
+  {"a":"::","b":"2001:db8::2","conflict":true},
+  {"a":"::","b":"::1","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"0.0.0.0","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"192.0.2.1","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"192.0.2.2","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"127.0.0.1","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"::","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"2001:db8::1","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"2001:0db8:0::1","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"2001:db8::2","conflict":true},
+  {"a":"0:0:0:0:0:0:0:0","b":"::1","conflict":true},
+  {"a":"2001:db8::1","b":"0.0.0.0","conflict":false},
+  {"a":"2001:db8::1","b":"192.0.2.1","conflict":false},
+  {"a":"2001:db8::1","b":"192.0.2.2","conflict":false},
+  {"a":"2001:db8::1","b":"127.0.0.1","conflict":false},
+  {"a":"2001:db8::1","b":"::","conflict":true},
+  {"a":"2001:db8::1","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"2001:db8::1","b":"2001:db8::1","conflict":true},
+  {"a":"2001:db8::1","b":"2001:0db8:0::1","conflict":true},
+  {"a":"2001:db8::1","b":"2001:db8::2","conflict":false},
+  {"a":"2001:db8::1","b":"::1","conflict":false},
+  {"a":"2001:0db8:0::1","b":"0.0.0.0","conflict":false},
+  {"a":"2001:0db8:0::1","b":"192.0.2.1","conflict":false},
+  {"a":"2001:0db8:0::1","b":"192.0.2.2","conflict":false},
+  {"a":"2001:0db8:0::1","b":"127.0.0.1","conflict":false},
+  {"a":"2001:0db8:0::1","b":"::","conflict":true},
+  {"a":"2001:0db8:0::1","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"2001:0db8:0::1","b":"2001:db8::1","conflict":true},
+  {"a":"2001:0db8:0::1","b":"2001:0db8:0::1","conflict":true},
+  {"a":"2001:0db8:0::1","b":"2001:db8::2","conflict":false},
+  {"a":"2001:0db8:0::1","b":"::1","conflict":false},
+  {"a":"2001:db8::2","b":"0.0.0.0","conflict":false},
+  {"a":"2001:db8::2","b":"192.0.2.1","conflict":false},
+  {"a":"2001:db8::2","b":"192.0.2.2","conflict":false},
+  {"a":"2001:db8::2","b":"127.0.0.1","conflict":false},
+  {"a":"2001:db8::2","b":"::","conflict":true},
+  {"a":"2001:db8::2","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"2001:db8::2","b":"2001:db8::1","conflict":false},
+  {"a":"2001:db8::2","b":"2001:0db8:0::1","conflict":false},
+  {"a":"2001:db8::2","b":"2001:db8::2","conflict":true},
+  {"a":"2001:db8::2","b":"::1","conflict":false},
+  {"a":"::1","b":"0.0.0.0","conflict":false},
+  {"a":"::1","b":"192.0.2.1","conflict":false},
+  {"a":"::1","b":"192.0.2.2","conflict":false},
+  {"a":"::1","b":"127.0.0.1","conflict":false},
+  {"a":"::1","b":"::","conflict":true},
+  {"a":"::1","b":"0:0:0:0:0:0:0:0","conflict":true},
+  {"a":"::1","b":"2001:db8::1","conflict":false},
+  {"a":"::1","b":"2001:0db8:0::1","conflict":false},
+  {"a":"::1","b":"2001:db8::2","conflict":false},
+  {"a":"::1","b":"::1","conflict":true},
+];
+
+/** Whether `Stream::validate` refuses a stream listening on the address. */
+export const STREAM_LISTEN_ADDRESS_VECTORS: readonly { listen: string; refused: boolean }[] = [
+  {"listen":"0.0.0.0","refused":false},
+  {"listen":"192.0.2.1","refused":false},
+  {"listen":"::","refused":false},
+  {"listen":"2001:db8::1","refused":false},
+  {"listen":"fe80::1","refused":false},
+  {"listen":"::ffff:192.0.2.1","refused":true},
+  {"listen":"::ffff:c000:201","refused":true},
+  {"listen":"::ffff:0.0.0.0","refused":true},
+  {"listen":"::192.0.2.1","refused":false},
+  {"listen":"64:ff9b::192.0.2.1","refused":false},
+];
+
+/** The most server names one TLS rule lists, and all the rules of a stream together: lorica-config's `Stream::RULE_SERVER_NAMES_MAX` and `SERVER_NAMES_MAX`. */
+export const STREAM_RULE_SERVER_NAMES_MAX = 64;
+export const STREAM_SERVER_NAMES_MAX = 1024;
+
+/** A server name of a TLS rule: lorica-config's `canonical_server_name`, and whether `Stream::validate` refuses it as the one name of a rule. */
+export const STREAM_SERVER_NAME_VECTORS: readonly { name: string; canonical: string; refused: boolean }[] = [
+  {"canonical":"example.com","name":"example.com","refused":false},
+  {"canonical":"example.com","name":"Example.COM","refused":false},
+  {"canonical":"example.com","name":"example.com.","refused":false},
+  {"canonical":"example.com","name":" example.com ","refused":false},
+  {"canonical":"*.example.com","name":"*.example.com","refused":false},
+  {"canonical":"*.example.com","name":"*.Example.com.","refused":false},
+  {"canonical":"app.example.com","name":"app.example.com","refused":false},
+  {"canonical":"","name":"","refused":true},
+  {"canonical":"","name":"   ","refused":true},
+  {"canonical":"192.0.2.1","name":"192.0.2.1","refused":true},
+  {"canonical":"192.0.2.1","name":"192.0.2.1.","refused":true},
+  {"canonical":"010.0.0.1","name":"010.0.0.1","refused":true},
+  {"canonical":"1.2.3","name":"1.2.3","refused":true},
+  {"canonical":"0x7f.1","name":"0x7f.1","refused":true},
+  {"canonical":"*.192.0.2.1","name":"*.192.0.2.1","refused":true},
+];
+
+/** The TLS modes `Stream::validate` refuses without a rule. */
+export const STREAM_TLS_MODES_REQUIRING_RULES = ["passthrough","terminate","detect"] as const;
+
+/** Whether `Stream::validate` refuses upstream TLS with `skip_verify`, a CA bundle and a client certificate set or not. */
+export const STREAM_UPSTREAM_TLS_VECTORS: readonly { skip_verify: boolean; ca_cert_pem: boolean; client_certificate: boolean; refused: boolean }[] = [
+  {"ca_cert_pem":false,"client_certificate":false,"refused":false,"skip_verify":false},
+  {"ca_cert_pem":false,"client_certificate":true,"refused":false,"skip_verify":false},
+  {"ca_cert_pem":true,"client_certificate":false,"refused":false,"skip_verify":false},
+  {"ca_cert_pem":true,"client_certificate":true,"refused":false,"skip_verify":false},
+  {"ca_cert_pem":false,"client_certificate":false,"refused":false,"skip_verify":true},
+  {"ca_cert_pem":false,"client_certificate":true,"refused":true,"skip_verify":true},
+  {"ca_cert_pem":true,"client_certificate":false,"refused":true,"skip_verify":true},
+  {"ca_cert_pem":true,"client_certificate":true,"refused":true,"skip_verify":true},
+];
+
+/** The largest PEM bundle a stream takes, in bytes: lorica-config's `Stream::PEM_BUNDLE_MAX_BYTES`. */
+export const STREAM_PEM_BUNDLE_MAX_BYTES = 1048576;
+
+/** Whether `Stream::validate` refuses the text as `upstream_tls.ca_cert_pem` and as `tls_terminate.client_auth.ca_cert_pem`. */
+export const STREAM_PEM_VECTORS: readonly { pem: string; refused_as_upstream_ca: boolean; refused_as_client_ca: boolean }[] = [
+  {"pem":"","refused_as_client_ca":true,"refused_as_upstream_ca":true},
+  {"pem":"  \n ","refused_as_client_ca":true,"refused_as_upstream_ca":true},
+  {"pem":"no certificate here","refused_as_client_ca":true,"refused_as_upstream_ca":true},
+  {"pem":"-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n","refused_as_client_ca":true,"refused_as_upstream_ca":true},
+  {"pem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","refused_as_client_ca":false,"refused_as_upstream_ca":false},
+  {"pem":"# the CA of the backends\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","refused_as_client_ca":false,"refused_as_upstream_ca":false},
+];
+
+/** Whether `Stream::validate` refuses the name as `upstream_tls.server_name` fixed. */
+export const STREAM_FIXED_SERVER_NAME_VECTORS: readonly { name: string; refused: boolean }[] = [
+  {"name":"backend.example.com","refused":false},
+  {"name":"Backend.Example.com","refused":false},
+  {"name":"db","refused":false},
+  {"name":"192.0.2.10","refused":false},
+  {"name":"2001:db8::10","refused":false},
+  {"name":"*.example.com","refused":true},
+  {"name":"nginxref_tls_one","refused":true},
+  {"name":"a..example.com","refused":true},
+  {"name":"-a.example.com","refused":true},
+  {"name":"example.com.","refused":true},
+  {"name":"back end","refused":true},
+  {"name":"","refused":true},
+];

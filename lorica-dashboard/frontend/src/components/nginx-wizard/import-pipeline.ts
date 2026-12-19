@@ -355,6 +355,8 @@ export async function runStreamImport(
   const httpIdAt = new Map([...httpBackendIds].map(([address, id]) => [backendAddressKey(address), id]));
   const ids = new Map<string, string>();
   const failed = new Set<string>();
+  /** The backends created here, by key: the only ones the cleanup below may delete. */
+  const created = new Map<string, string>();
   for (const draft of plan.backends.filter((b) => needed.has(b.key))) {
     if (draft.existingId !== null) {
       ids.set(draft.key, draft.existingId);
@@ -369,12 +371,15 @@ export async function runStreamImport(
     const res = await api.createBackend({ ...draft.request, name: draft.request.address });
     if (res.data) {
       ids.set(draft.key, res.data.id);
+      created.set(draft.key, res.data.id);
       appendResult({ type: 'backend', label: draft.request.address, success: true });
     } else {
       failed.add(draft.key);
       appendResult({ type: 'backend', label: draft.request.address, success: false, error: res.error?.message ?? 'not created' });
     }
   }
+  /** The backend keys a created stream links. */
+  const linked = new Set<string>();
   for (const draft of plan.streams) {
     const label = draft.request.name;
     const missing = linkedBackendKeys(draft.request).filter((key) => failed.has(key));
@@ -389,11 +394,25 @@ export async function runStreamImport(
     }
     const res = await api.createStream(withBackendIds(draft.request, ids));
     if (res.data) {
+      for (const key of linkedBackendKeys(draft.request)) linked.add(key);
       const warnings = res.data.warnings ?? [];
       appendResult({ type: 'stream', label, success: true, streamId: res.data.id, ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}) });
     } else {
       appendResult({ type: 'stream', label, success: false, error: res.error?.message ?? 'not created' });
     }
+  }
+  // A backend created for streams none of which was created would be
+  // left serving nothing: it is deleted again. One reused, or created by
+  // the HTTP side, is not this step's to delete.
+  for (const [key, id] of created) {
+    if (linked.has(key)) continue;
+    const address = plan.backends.find((b) => b.key === key)?.request.address ?? key;
+    const res = await api.deleteBackend(id);
+    appendResult(
+      res.error
+        ? { type: 'backend', label: `${address} (created for streams that were not, left in place)`, success: false, error: res.error.message }
+        : { type: 'backend', label: `${address} (deleted again: no stream created links it)`, success: true },
+    );
   }
 }
 

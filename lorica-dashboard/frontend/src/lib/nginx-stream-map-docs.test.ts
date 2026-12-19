@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 
 import { NGINX_STREAM_DIRECTIVES, type NginxStreamContext, type NginxStreamDirectiveEntry } from './nginx-stream-map';
+import { FIELD_TAB } from './stream-form';
 
 /**
  * The "Directive by directive" table of `docs/streams.md`, held to the
@@ -24,7 +25,11 @@ import { NGINX_STREAM_DIRECTIVES, type NginxStreamContext, type NginxStreamDirec
  * reported entry's rows must each say "not imported", and one of them
  * must carry its diagnostic word for word. The field names and the
  * diagnostic are what the import does, so the table may not drift from
- * them. The annotation text of a mapped entry is not compared: it is
+ * them. The other way, a row about mapped entries only, which says
+ * nothing is "not imported", names no Lorica field they do not set: a
+ * span whose first word is a stream field (a key of `FIELD_TAB`), or one
+ * a map entry reaches, or a sub-field of either. A row that says "not
+ * imported" may name the field the operator sets instead. The annotation text of a mapped entry is not compared: it is
  * the preview's wording, and a row says what the field means beside
  * HAProxy's, which a one-line annotation does not.
  */
@@ -181,6 +186,21 @@ describe('docs/streams.md "Directive by directive" against NGINX_STREAM_DIRECTIV
           spans.some((span) => namesField(span, field)),
           `${entry.directive} (${entry.contexts.join(', ')}) reaches ${field}`,
         ).toBe(true);
+      }
+    }
+  });
+
+  it('names, in a row about mapped entries that imports them, only the fields they set', () => {
+    const fields = [...Object.keys(FIELD_TAB), ...NGINX_STREAM_DIRECTIVES.flatMap((e) => e.lorica)];
+    const roots = new Set(fields.map((field) => field.split('.')[0]));
+    for (const row of rows) {
+      const entries = subjects(row);
+      if (entries.length === 0 || entries.some((e) => e.lorica.length === 0) || plain(row.lorica).includes('not imported')) continue;
+      for (const span of codeSpans(row.lorica)) {
+        const word = span.split(/[\s:=]/)[0];
+        if (!/^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$/.test(word) || !roots.has(word.split('.')[0])) continue;
+        const set = entries.some((e) => e.lorica.some((field) => word === field || word.startsWith(`${field}.`) || field.startsWith(`${word}.`)));
+        expect(set, `${word} in ${row.line}`).toBe(true);
       }
     }
   });

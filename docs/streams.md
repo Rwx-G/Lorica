@@ -140,13 +140,13 @@ directives it links.
 | [`server_name`][n-server-name] | not compared | not imported: route on the client name with a passthrough or terminate stream and its rules |
 | [`proxy_protocol_timeout`][n-pp-timeout] | not compared | not imported: the PROXY header read has its own deadline in Lorica, `HEADER_READ_TIMEOUT` ([Defaults compared](#defaults-compared)) |
 | [`proxy_pass`][n-pass] to an address, or to an [`upstream`][n-upstream] of [`server`][n-server] lines | [`default_backend`][h-default-backend], [`use_backend`][h-use-backend] | the stream's backend links, `backend_ids` (on a TLS stream, those of each of its `match_rules`), balanced as the upstream says in `load_balancing` |
-| [`server`][n-server] `... weight=` | [`weight`][h-weight] | the backend's `weight`; an existing backend keeps its own, and the import reports the difference |
+| [`server`][n-server] `... weight=` | [`weight`][h-weight] | the backend's `weight`, brought within `BACKEND_WEIGHT_MIN` to `BACKEND_WEIGHT_MAX`; a reused backend keeps its own, and the import reports every list of backends whose shares of the connections then differ from nginx's |
 | [`server`][n-server] `... backup` | [`backup`][h-backup] | `backup_backend_ids` |
 | [`server`][n-server] `... max_conns=` | [`maxconn`][h-server-maxconn] on a `server` (excess is queued) | `backend_max_active` (excess is refused, `backend_cap`) |
 | [`server`][n-server] `... max_fails=`, `... fail_timeout=` | [`observe layer4`][h-observe] | not imported: Lorica's circuit breaker watches every (stream, backend) pair with its own global failure threshold and cooldown, not per server ([Passive failure detection](#passive-failure-detection-and-retries)) |
 | [`server`][n-server] `... resolve` + [`resolver`][n-resolver], [`resolver_timeout`][n-resolver-timeout] | [`resolvers`][h-resolvers] on a `server` | not imported: a backend given as a host name is resolved by the system resolver, again at its record's TTL ([DNS re-resolution](#dns-re-resolution)) |
 | [`server`][n-server] `... down` | not compared | not imported: a server marked down is left out; add it as a backend when it returns |
-| [`server`][n-server] `... service=` | not compared | not imported: Lorica does not read DNS SRV records |
+| [`server`][n-server] `... service=` | not compared | not imported: Lorica does not read DNS SRV records; the server is left out |
 | [`server`][n-server] `... slow_start=` (commercial subscription) | not compared | not imported: Lorica has no slow start |
 | [`zone`][n-zone] | not compared | not imported: Lorica shares backend state across its workers itself |
 | [`state`][n-state] (commercial subscription) | not compared | not imported: the servers of a state file are not read |
@@ -165,7 +165,7 @@ directives it links.
 | none | none | `total_timeout_s` |
 | [`proxy_next_upstream`][n-next], [`proxy_next_upstream_tries`][n-tries] | [`retries`][h-retries], [`option redispatch`][h-redispatch] | `max_connect_attempts` (`proxy_next_upstream off` imports as 1) |
 | [`proxy_next_upstream_timeout`][n-next-timeout] | not compared | not imported: Lorica bounds retries by `max_connect_attempts` and `connect_timeout_ms` |
-| [`proxy_socket_keepalive`][n-ka] | [`option srvtcpka`][h-srvtcpka] | `backend_keepalive`, `backend_keepalive_idle_s` |
+| [`proxy_socket_keepalive`][n-ka] | [`option srvtcpka`][h-srvtcpka] | `backend_keepalive`; the delay before the first probe keeps Lorica's default |
 | [`proxy_session_drop`][n-session-drop] (commercial subscription) | [`on-marked-down shutdown-sessions`][h-on-marked-down] | `close_on_backend_down`; not imported: set `close_on_backend_down` after import, which ends the connections of a backend its active check marks down |
 | [`proxy_protocol`][n-pp] `on` / `v2` | [`send-proxy`][h-send-proxy] / [`send-proxy-v2`][h-send-proxy-v2] | `proxy_protocol_send` `v1` / `v2` (`v1` on TCP only) |
 | [`proxy_bind`][n-bind] | [`source`][h-source] | `source_addresses` (a list) |
@@ -183,20 +183,21 @@ directives it links.
 | `$ssl_preread_alpn_protocols` | [`req.ssl_alpn`][h-ssl-alpn] | `alpn` on a match rule |
 | [`preread_timeout`][n-preread-timeout] | [`tcp-request inspect-delay`][h-inspect-delay] | `clienthello_timeout_ms` |
 | [`preread_buffer_size`][n-preread-buf] | [`tune.bufsize`][h-bufsize] | not imported: the ClientHello read is bounded by a constant, `CLIENTHELLO_MAX_LEN` |
-| a [`map`][n-map] on [`$ssl_preread_protocol`][n-preread-protocol] whose empty value goes to SSH, the module's "ssh and https on the same port" example (TLS or not, no other protocol named) | [`tcp-request inspect-delay`][h-inspect-delay] + `use_backend` on [`req.payload`][h-req-payload], [`req.proto_http`][h-req-proto-http], [`req.ssl_hello_type`][h-ssl-hello-type] | `tls_mode: detect` + `match_rules` of protocol kinds (see [Protocol detection](#protocol-detection-on-a-shared-port)); the import reads only a map on `$ssl_preread_server_name`, so this one is set up after import |
+| a [`map`][n-map] on [`$ssl_preread_protocol`][n-preread-protocol] whose empty value goes to SSH, the module's "ssh and https on the same port" example (TLS or not, no other protocol named) | [`tcp-request inspect-delay`][h-inspect-delay] + `use_backend` on [`req.payload`][h-req-payload], [`req.proto_http`][h-req-proto-http], [`req.ssl_hello_type`][h-ssl-hello-type] | `tls_mode: detect` + `match_rules` of protocol kinds (see [Protocol detection](#protocol-detection-on-a-shared-port)); not imported: the import reads only a map on `$ssl_preread_server_name`, so this one is set up after import |
 | [`listen`][n-listen] `... ssl` + [`ssl_certificate`][n-ssl-cert], [`ssl_certificate_key`][n-ssl-certificate-key] | [`ssl`][h-bind-ssl] + [`crt`][h-bind-crt] on `bind` | `tls_mode: terminate` + `tls_terminate.certificate_ids`, a stored certificate matched by the path, which the operator confirms in the preview; no file is read |
 | [`ssl_handshake_timeout`][n-hs-timeout] | [`timeout client`][h-t-client] | `clienthello_timeout_ms`, which covers the handshake |
-| [`ssl_verify_client`][n-verify-client] + [`ssl_client_certificate`][n-client-cert] | [`verify`][h-bind-verify] + [`ca-file`][h-bind-ca-file] on `bind` | `tls_terminate.client_auth`; not imported: set `tls_terminate.client_auth` with the CA certificate (PEM) after import; the file is not read |
+| [`ssl_verify_client`][n-verify-client] + [`ssl_client_certificate`][n-client-cert] | [`verify`][h-bind-verify] + [`ca-file`][h-bind-ca-file] on `bind` | `tls_terminate.client_auth` with a certificate required, and its `tls_terminate.client_auth.ca_cert_pem` pasted in the preview, which holds the stream back until it is given: the CA file is not read. nginx's `optional` admits a client that sends no certificate, which Lorica's optional mode cannot do without also admitting a certificate that does not chain, so the import requires one and reports it |
+| [`ssl_crl`][n-ssl-crl], [`proxy_ssl_crl`][n-pssl-crl] | not compared | not imported: Lorica reads no certificate revocation list; a stream that verifies certificates waits in the preview until that is acknowledged |
 | [`ssl_alpn`][n-ssl-alpn] | not compared | `alpn` on a match rule; not imported: a terminating stream negotiates the `alpn` of its rules; set it on the rule after import |
 | [`ssl_ech_file`][n-ssl-ech-file] | not compared | not imported: Lorica does not decrypt Encrypted Client Hello; a stream routes on the outer name ([Reading the ClientHello](#reading-the-clienthello)) |
-| [`ssl_protocols`][n-ssl-protocols], [`ssl_ciphers`][n-ssl-ciphers], [`ssl_prefer_server_ciphers`][n-ssl-prefer-server-ciphers], [`ssl_session_cache`][n-ssl-session-cache], [`ssl_session_timeout`][n-ssl-session-timeout], [`ssl_session_tickets`][n-ssl-session-tickets], [`ssl_session_ticket_key`][n-ssl-session-ticket-key], [`ssl_dhparam`][n-ssl-dhparam], [`ssl_ecdh_curve`][n-ssl-ecdh-curve], [`ssl_conf_command`][n-ssl-conf-command], [`ssl_password_file`][n-ssl-password-file], [`ssl_crl`][n-ssl-crl], [`ssl_trusted_certificate`][n-ssl-trusted-certificate], [`ssl_verify_depth`][n-ssl-verify-depth], [`ssl_ocsp`][n-ssl-ocsp], [`ssl_ocsp_cache`][n-ssl-ocsp-cache], [`ssl_ocsp_responder`][n-ssl-ocsp-responder], [`ssl_stapling`][n-ssl-stapling], [`ssl_stapling_file`][n-ssl-stapling-file], [`ssl_stapling_responder`][n-ssl-stapling-responder], [`ssl_stapling_verify`][n-ssl-stapling-verify], [`ssl_reject_handshake`][n-ssl-reject-handshake], [`ssl_certificate_cache`][n-ssl-certificate-cache], [`ssl_certificate_compression`][n-ssl-certificate-compression], [`ssl_key_log`][n-ssl-key-log] | not compared | not imported: Lorica sets the protocol versions, ciphers, sessions and stapling of the TLS it terminates itself ([Termination](#termination)) |
-| [`proxy_ssl`][n-pssl], [`proxy_ssl_verify`][n-pssl-verify] | [`ssl`][h-srv-ssl], [`verify`][h-srv-verify] on a `server` | `upstream_tls`, `upstream_tls.skip_verify`: `proxy_ssl_verify off`, nginx's default, imports as `skip_verify: true` with the "unverified upstream" badge |
-| [`proxy_ssl_trusted_certificate`][n-pssl-trusted] | [`ca-file`][h-srv-ca-file] on a `server` | `upstream_tls.ca_cert_pem`; not imported: paste the CA certificate (PEM) into `upstream_tls.ca_cert_pem` after import; the file is not read |
-| [`proxy_ssl_server_name`][n-pssl-sn], [`proxy_ssl_name`][n-pssl-name] | [`sni`][h-srv-sni] on a `server` | `upstream_tls.server_name`: `client` for `$ssl_server_name`, `fixed` for a name, `backend_address` for none |
+| [`ssl_protocols`][n-ssl-protocols], [`ssl_ciphers`][n-ssl-ciphers], [`ssl_prefer_server_ciphers`][n-ssl-prefer-server-ciphers], [`ssl_session_cache`][n-ssl-session-cache], [`ssl_session_timeout`][n-ssl-session-timeout], [`ssl_session_tickets`][n-ssl-session-tickets], [`ssl_session_ticket_key`][n-ssl-session-ticket-key], [`ssl_dhparam`][n-ssl-dhparam], [`ssl_ecdh_curve`][n-ssl-ecdh-curve], [`ssl_conf_command`][n-ssl-conf-command], [`ssl_password_file`][n-ssl-password-file], [`ssl_trusted_certificate`][n-ssl-trusted-certificate], [`ssl_verify_depth`][n-ssl-verify-depth], [`ssl_ocsp`][n-ssl-ocsp], [`ssl_ocsp_cache`][n-ssl-ocsp-cache], [`ssl_ocsp_responder`][n-ssl-ocsp-responder], [`ssl_stapling`][n-ssl-stapling], [`ssl_stapling_file`][n-ssl-stapling-file], [`ssl_stapling_responder`][n-ssl-stapling-responder], [`ssl_stapling_verify`][n-ssl-stapling-verify], [`ssl_reject_handshake`][n-ssl-reject-handshake], [`ssl_certificate_cache`][n-ssl-certificate-cache], [`ssl_certificate_compression`][n-ssl-certificate-compression], [`ssl_key_log`][n-ssl-key-log] | not compared | not imported: Lorica sets the protocol versions, ciphers, sessions and stapling of the TLS it terminates itself ([Termination](#termination)) |
+| [`proxy_ssl`][n-pssl], [`proxy_ssl_verify`][n-pssl-verify] | [`ssl`][h-srv-ssl], [`verify`][h-srv-verify] on a `server` | `upstream_tls`, `upstream_tls.skip_verify`: `proxy_ssl_verify off`, nginx's default, imports as `skip_verify: true` with the "unverified upstream" badge; `on` keeps verification, and the preview holds the stream back until the CA is given |
+| [`proxy_ssl_trusted_certificate`][n-pssl-trusted] | [`ca-file`][h-srv-ca-file] on a `server` | `upstream_tls.ca_cert_pem`, pasted in the preview, which asks for it whenever `proxy_ssl_verify` is on: the file is not read, and the public roots would trust more |
+| [`proxy_ssl_server_name`][n-pssl-sn], [`proxy_ssl_name`][n-pssl-name] | [`sni`][h-srv-sni] on a `server` | `upstream_tls.server_name`, the name nginx verifies kept: `backend_address` when it is the host of `proxy_pass`, `fixed` for another name (an upstream's own name included), `client` for `$ssl_server_name`. Lorica sends the name it verifies, where nginx sends it only with `proxy_ssl_server_name on`; a name Lorica cannot hold holds a verifying stream back until the operator gives one |
 | [`proxy_ssl_certificate`][n-pssl-cert], [`proxy_ssl_certificate_key`][n-pssl-certificate-key] | [`crt`][h-srv-crt] on a `server` | `upstream_tls.client_certificate_id`, a stored certificate matched by the path |
 | [`proxy_ssl_alpn`][n-pssl-alpn] | not compared | `upstream_tls.alpn`; not imported: set `upstream_tls.alpn` after import |
-| [`proxy_ssl_protocols`][n-pssl-protocols], [`proxy_ssl_ciphers`][n-pssl-ciphers], [`proxy_ssl_session_reuse`][n-pssl-session-reuse], [`proxy_ssl_conf_command`][n-pssl-conf-command], [`proxy_ssl_crl`][n-pssl-crl], [`proxy_ssl_password_file`][n-pssl-password-file], [`proxy_ssl_verify_depth`][n-pssl-verify-depth], [`proxy_ssl_key_log`][n-pssl-key-log], [`proxy_ssl_certificate_cache`][n-pssl-certificate-cache] | not compared | not imported: TLS towards backends follows Lorica's one outbound TLS policy |
-| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs`; a deny entry always wins, and the import reports every rule nginx's first-match order decides differently |
+| [`proxy_ssl_protocols`][n-pssl-protocols], [`proxy_ssl_ciphers`][n-pssl-ciphers], [`proxy_ssl_session_reuse`][n-pssl-session-reuse], [`proxy_ssl_conf_command`][n-pssl-conf-command], [`proxy_ssl_password_file`][n-pssl-password-file], [`proxy_ssl_verify_depth`][n-pssl-verify-depth], [`proxy_ssl_key_log`][n-pssl-key-log], [`proxy_ssl_certificate_cache`][n-pssl-certificate-cache] | not compared | not imported: TLS towards backends follows Lorica's one outbound TLS policy |
+| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs`; a deny entry always wins, and the import reports every rule nginx's first-match order decides differently. An entry Lorica refuses, whose loss would admit clients nginx refuses, holds the stream back until an allowlist or deny list is given |
 | [`geoip_country`][n-geoip] | not documented | `geoip`; not imported: set the stream `geoip` (mode and countries) after import; Lorica uses its own database |
 | [`geoip_city`][n-geoip-city], [`geoip_org`][n-geoip-org] | not compared | not imported: a stream `geoip` reads the country only |
 | [`limit_conn`][n-limit-conn] + [`limit_conn_zone`][n-limit-conn-zone] on the client address | [`src_conn_cur`][h-src-conn-cur] tracked in a stick table | `source_max_connections`, `udp.source_session_cap`; a zone keyed on anything but `$remote_addr` or `$binary_remote_addr` is not imported |
@@ -295,7 +296,11 @@ What it makes:
   rule per target of the map, holding every name mapped to it, since a
   backend serves one rule of a stream. `listen ... ssl` makes a
   terminating stream with one `tls` rule for the names its certificates
-  serve: a client naming another is closed.
+  serve: a client naming another, or sending no name, is closed. A map
+  key the server would refuse in a rule is reported and left out: an
+  address, the empty key (clients sending no name), or a name another
+  value of the map already claims (the first is kept). A rule holding
+  more names than one rule takes holds the stream back.
 - **Certificates, by path.** The domain and file name in an
   `ssl_certificate` or `proxy_ssl_certificate` path are compared with
   the domain and SANs of each stored certificate
@@ -305,9 +310,21 @@ What it makes:
   Lorica does not hold yet is added before the import.
 - **Upstream TLS, as nginx had it.** `proxy_ssl_verify off`, nginx's
   default, becomes `upstream_tls.skip_verify: true`, shown with the
-  "unverified upstream" badge. `proxy_ssl_verify on` keeps verification
-  and is reported: the CA of `proxy_ssl_trusted_certificate` goes into
-  `upstream_tls.ca_cert_pem` after import.
+  "unverified upstream" badge. `proxy_ssl_verify on` keeps verification,
+  and the stream waits in the preview for the CA of
+  `proxy_ssl_trusted_certificate` (the file is not read, and the public
+  roots would trust more). The name verified is the one nginx verifies
+  (`proxy_ssl_name`, or the host of `proxy_pass`), and a stream whose
+  name Lorica cannot hold waits for the operator's. A client
+  certificate presented to a backend not verified is refused by the
+  server, so that stream waits for the backends' CA, or for the client
+  certificate to be dropped.
+- **Client certificates.** `ssl_verify_client on` or `optional` makes
+  the terminating stream require a client certificate, and the stream
+  waits in the preview for the CA of `ssl_client_certificate`. An
+  `ssl_crl` or `proxy_ssl_crl` beside a verification holds the stream
+  back until the operator acknowledges that Lorica reads no revocation
+  list.
 - **Local backends.** A backend on a loopback, unspecified or
   link-local address, a `localhost` name or a cloud instance metadata
   address needs the stream's `allow_local_backend`, which the operator
@@ -324,6 +341,9 @@ What it makes:
   entry the server would refuse is reported on its line and not
   imported: a `/0`, an IPv4-mapped IPv6 network, and a spelling nginx
   reads but Lorica does not, such as an IPv4 octet with a leading zero.
+  Where losing it would admit clients nginx refuses (any `deny` entry,
+  an `allow` entry a `deny all` follows), the stream waits in the
+  preview for a source allowlist or a restated deny list.
   Which entries those are is replayed from vectors the server's own
   parsing and validation render (`STREAM_CIDR_VECTORS` in
   `stream-vocabulary.generated.ts`), never copied; the same goes for each
@@ -350,7 +370,24 @@ is:
 - a terminating stream with no certificate chosen;
 - a stream accepting PROXY headers with no trusted peer;
 - a stream reaching a local backend, until the operator acknowledges it,
-  which sets `allow_local_backend`.
+  which sets `allow_local_backend`;
+- a stream that verifies client certificates or its backends, until the
+  CA is pasted, and one beside a revocation list, until that is
+  acknowledged;
+- a stream whose access rules lost an entry Lorica refuses, as above;
+- a stream that reads an `include` not pasted yet (the HTTP side is not
+  held back by it);
+- a stream the server would refuse as it stands: a TLS mode with no
+  rule, more server names than a rule or a stream takes, a client
+  certificate presented to an unverified backend, or a listener a
+  stored stream, or one before it in the import, already binds;
+- any stream, while the stored streams could not be read, and a stream
+  linking a backend, while the stored backends, or the streams or
+  routes beside a backend at its address, could not be read.
+
+An answer the server would refuse (a CIDR, a session cap outside its
+range, a PEM bundle with no certificate) is not applied, and the stream
+stays held back with the reason.
 
 Each stream of the preview is a card: its listen address and ports, the
 settings the import sets, its backends (per rule on a TLS stream),
@@ -363,14 +400,18 @@ card; that stream fails when applied, with the server's message.
 
 An import never creates a default backend, never allows `/0` and never
 lifts a UDP bound (`proxy_requests 0` keeps the server's default, and is
-reported). A value outside a field's range is sent as read: the server
-refuses it and the results show that item failed with the server's
-message. Applying runs the HTTP side first (its backends, certificates
-and routes), then creates the backends of the streams kept that reuse
-none, stored or created by the HTTP side, then the streams, and reports
-each item: a stream the server refuses fails alone, and the others are
-applied; a stream one of whose backends could not be created, on either
-side, is not sent.
+reported). A value outside a field's range is brought to the nearest
+bound and reported, the ranges rendered from the server's constants
+(`STREAM_FIELD_RANGES`). Applying runs the HTTP side first (its
+backends, security presets, certificates and routes), then creates the
+backends of the streams kept that reuse none, stored or created by the
+HTTP side, then the streams, and reports each item: a stream the server
+refuses fails alone, and the others are applied; a stream one of whose
+backends could not be created, on either side, is not sent. A backend
+the stream side created that no stream created links (each stream
+linking it failed or was not sent) is deleted again, and the results
+say so; a backend reused, or created by the HTTP side, is never
+deleted.
 
 ### Defaults compared
 

@@ -60,6 +60,8 @@ const OUTBOUND_TLS = "not imported: TLS towards backends follows Lorica's one ou
 const SOCKET_TUNING = 'not imported: Lorica sets its listening sockets itself.';
 const LOGGING = 'not imported: the stream access log is always on, in its own format.';
 const RESOLVER = 'not imported: a backend given as a host name is resolved by the system resolver.';
+const REVOCATION =
+  'not imported: Lorica reads no certificate revocation list; a stream that verifies certificates waits in the preview until that is acknowledged.';
 
 /**
  * Every stream statement the importer knows, grouped as the docs table
@@ -102,7 +104,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   ),
   reported('down', ['upstream_server'], 'warning', 'not imported: a server marked down is left out; add it as a backend when it returns.'),
   reported('resolve', ['upstream_server'], 'info', RESOLVER),
-  reported('service', ['upstream_server'], 'warning', 'not imported: Lorica does not read DNS SRV records.'),
+  reported('service', ['upstream_server'], 'warning', 'not imported: Lorica does not read DNS SRV records; the server is left out.'),
   reported('slow_start', ['upstream_server'], 'warning', 'not imported: Lorica has no slow start.'),
   reported('zone', ['upstream'], 'info', 'not imported: Lorica shares backend state across its workers itself.'),
   reported('state', ['upstream'], 'warning', 'not imported: the servers of a state file are not read.'),
@@ -157,8 +159,9 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('ssl_certificate', SERVER, ['tls_terminate.certificate_ids'], 'a stored certificate, matched by its path'),
   mapped('ssl_certificate_key', SERVER, ['tls_terminate.certificate_ids'], 'the key of the certificate matched'),
   mapped('ssl_handshake_timeout', SERVER, ['clienthello_timeout_ms'], 'clienthello_timeout_ms, which covers the handshake'),
-  reported('ssl_verify_client', SERVER, 'warning', 'not imported: set tls_terminate.client_auth with the CA certificate (PEM) after import; the file is not read.'),
-  reported('ssl_client_certificate', SERVER, 'warning', 'not imported: set tls_terminate.client_auth with the CA certificate (PEM) after import; the file is not read.'),
+  mapped('ssl_verify_client', SERVER, ['tls_terminate.client_auth'], 'tls_terminate.client_auth, a certificate required, its CA pasted in the preview'),
+  mapped('ssl_client_certificate', SERVER, ['tls_terminate.client_auth.ca_cert_pem'], 'the CA the preview asks for; the file is not read'),
+  reported('ssl_crl', SERVER, 'warning', REVOCATION),
   reported('ssl_alpn', SERVER, 'warning', 'not imported: a terminating stream negotiates the alpn of its rules; set it on the rule after import.'),
   reported('ssl_ech_file', SERVER, 'warning', 'not imported: Lorica does not decrypt Encrypted Client Hello; a stream routes on the outer name.'),
   ...[
@@ -173,7 +176,6 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'ssl_ecdh_curve',
     'ssl_conf_command',
     'ssl_password_file',
-    'ssl_crl',
     'ssl_trusted_certificate',
     'ssl_verify_depth',
     'ssl_ocsp',
@@ -192,12 +194,8 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   // TLS towards backends
   mapped('proxy_ssl', SERVER, ['upstream_tls'], 'upstream_tls'),
   mapped('proxy_ssl_verify', SERVER, ['upstream_tls.skip_verify'], 'upstream_tls.skip_verify'),
-  reported(
-    'proxy_ssl_trusted_certificate',
-    SERVER,
-    'warning',
-    'not imported: paste the CA certificate (PEM) into upstream_tls.ca_cert_pem after import; the file is not read.',
-  ),
+  mapped('proxy_ssl_trusted_certificate', SERVER, ['upstream_tls.ca_cert_pem'], 'the CA the preview asks for; the file is not read'),
+  reported('proxy_ssl_crl', SERVER, 'warning', REVOCATION),
   mapped('proxy_ssl_server_name', SERVER, ['upstream_tls.server_name'], 'upstream_tls.server_name'),
   mapped('proxy_ssl_name', SERVER, ['upstream_tls.server_name'], 'upstream_tls.server_name'),
   mapped('proxy_ssl_certificate', SERVER, ['upstream_tls.client_certificate_id'], 'a stored certificate, matched by its path'),
@@ -208,7 +206,6 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'proxy_ssl_ciphers',
     'proxy_ssl_session_reuse',
     'proxy_ssl_conf_command',
-    'proxy_ssl_crl',
     'proxy_ssl_password_file',
     'proxy_ssl_verify_depth',
     'proxy_ssl_key_log',

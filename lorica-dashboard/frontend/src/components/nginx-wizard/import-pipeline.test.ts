@@ -270,7 +270,8 @@ describe('runImport streams', () => {
     const createStream = vi
       .spyOn(api, 'createStream')
       .mockImplementation(async (body) => ({ data: { id: `s-${body.name}` } as StreamWriteResponse }));
-    return { createBackend, createStream };
+    const deleteBackend = vi.spyOn(api, 'deleteBackend').mockResolvedValue({ data: undefined } as never);
+    return { createBackend, createStream, deleteBackend };
   }
 
   it('creates the backends, then the streams linking them by id, after the routes', async () => {
@@ -305,7 +306,7 @@ describe('runImport streams', () => {
     const { createBackend, createStream } = mockCreates();
     const update = vi.spyOn(api, 'updateBackend');
     const { imported, apply } = plan({ backends: [stored('b-pg', '10.0.0.5:5432', { weight: 1 })], streams: [], routes: [] });
-    expect(imported.diagnostics.some((d) => d.message.includes('existing weight stays'))).toBe(true);
+    expect(imported.backends.find((b) => b.request.address === '10.0.0.5:5432')?.existingId).toBe('b-pg');
     await runImport([], [], [], { canCreatePresets: false }, apply);
     expect(createBackend.mock.calls.map(([body]) => body.address)).toEqual(['10.0.0.53:53']);
     expect(update).not.toHaveBeenCalled();
@@ -325,6 +326,27 @@ describe('runImport streams', () => {
       { type: 'stream', label: 'pg-5432', success: false, error: 'port 5432 is held by stream db' },
       { type: 'stream', label: 'dns-53-udp', success: true, streamId: 's-dns-53-udp', warning: 'bound on no node yet' },
     ]);
+  });
+
+  it('Apply refused: a backend created for a stream the server refused is deleted again, one a created stream links is kept', async () => {
+    const { createStream, deleteBackend } = mockCreates();
+    createStream.mockImplementation(async (body) =>
+      body.name === 'pg-5432' ? { error: { code: 'validation', message: 'refused' } } : { data: { id: `s-${body.name}` } as StreamWriteResponse },
+    );
+    const { apply } = plan({ backends: [], streams: [], routes: [] });
+    const results = await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(deleteBackend.mock.calls).toEqual([['new-1']]);
+    expect(results.at(-1)).toEqual({ type: 'backend', label: '10.0.0.5:5432 (deleted again: no stream created links it)', success: true });
+  });
+
+  it('Apply refused: a reused stored backend is never deleted, and a failed delete is reported', async () => {
+    const { createStream, deleteBackend } = mockCreates();
+    createStream.mockResolvedValue({ error: { code: 'validation', message: 'refused' } } as never);
+    deleteBackend.mockResolvedValue({ error: { code: 'internal', message: 'busy' } } as never);
+    const { apply } = plan({ backends: [stored('b-pg', '10.0.0.5:5432')], streams: [], routes: [] });
+    const results = await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(deleteBackend.mock.calls).toEqual([['new-1']]);
+    expect(results.at(-1)).toMatchObject({ label: '10.0.0.53:53 (created for streams that were not, left in place)', success: false, error: 'busy' });
   });
 
   it('a stream whose backend could not be created is not sent', async () => {

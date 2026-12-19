@@ -8,7 +8,7 @@
     type StreamImportDraft,
   } from '../../lib/nginx-stream-import';
   import { STREAM_BADGES } from '../../lib/streams';
-  import { UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from '../../lib/stream-vocabulary.generated';
+  import { STREAM_FIELD_RANGES, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from '../../lib/stream-vocabulary.generated';
   import { cidrList, type StreamEdit } from './stream-preview';
 
   interface Props {
@@ -143,7 +143,7 @@
       </div>
     {/each}
 
-    {#each draft.certificates as choice (choice.path)}
+    {#each draft.certificates as choice (`${choice.target}:${choice.line}`)}
       <label class="stream-import-field">
         <span>
           {choice.target === 'tls_terminate' ? 'Certificate served' : 'Client certificate to backends'} for <code>{choice.path}</code>
@@ -165,11 +165,11 @@
       <p class="stream-import-blocker">No certificate is stored: import or provision one in the Certificates page, then run the import again.</p>
     {/if}
 
-    {#each draft.blockers as blocker (blocker.kind)}
+    {#each draft.blockers as blocker, b (b)}
       <p class="stream-import-blocker">{blocker.message}</p>
     {/each}
 
-    {#if blocked.has('udp_exposed') || edit.source_allow_cidrs !== undefined || edit.source_session_cap !== undefined}
+    {#if blocked.has('udp_exposed') || blocked.has('access_refused') || edit.source_allow_cidrs !== undefined || edit.source_session_cap !== undefined}
       <label class="stream-import-field">
         <span>Source allowlist (CIDRs)</span>
         <input
@@ -179,16 +179,87 @@
           onchange={(e) => onEdit({ source_allow_cidrs: cidrList(e.currentTarget.value) })}
         />
       </label>
+    {/if}
+    {#if blocked.has('access_refused') || edit.source_deny_cidrs !== undefined}
       <label class="stream-import-field">
-        <span>Per-source session cap, at most {UDP_EXPOSED_SOURCE_SESSION_CAP_MAX} without an allowlist</span>
+        <span>Source deny list (CIDRs); confirming it empty denies no one</span>
+        <input
+          class="stream-import-input"
+          value={(request.source_deny_cidrs ?? []).join(', ')}
+          placeholder="198.51.100.0/24"
+          onchange={(e) => onEdit({ source_deny_cidrs: cidrList(e.currentTarget.value) })}
+        />
+      </label>
+    {/if}
+    {#if request.protocol === 'udp' && (blocked.has('udp_exposed') || edit.source_session_cap !== undefined)}
+      <label class="stream-import-field">
+        <span>Per-source session cap, {STREAM_FIELD_RANGES.source_session_cap.min} to {STREAM_FIELD_RANGES.source_session_cap.max}, at most {UDP_EXPOSED_SOURCE_SESSION_CAP_MAX} without an allowlist</span>
         <input
           class="stream-import-input"
           type="number"
-          min="1"
-          max={UDP_EXPOSED_SOURCE_SESSION_CAP_MAX}
+          min={STREAM_FIELD_RANGES.source_session_cap.min}
+          max={STREAM_FIELD_RANGES.source_session_cap.max}
           value={capValue(request)}
           onchange={(e) => onEdit({ source_session_cap: e.currentTarget.value === '' ? null : Number(e.currentTarget.value) })}
         />
+      </label>
+    {/if}
+
+    {#if blocked.has('client_ca') || edit.client_ca_pem !== undefined}
+      <label class="stream-import-field">
+        <span>CA certificate (PEM) client certificates chain to</span>
+        <textarea
+          class="stream-import-input stream-import-pem"
+          value={edit.client_ca_pem ?? ''}
+          placeholder="-----BEGIN CERTIFICATE-----"
+          onchange={(e) => onEdit({ client_ca_pem: e.currentTarget.value })}
+        ></textarea>
+      </label>
+    {/if}
+
+    {#if blocked.has('upstream_ca') || blocked.has('upstream_tls_refused') || edit.upstream_ca_pem !== undefined}
+      <label class="stream-import-field">
+        <span>CA certificate (PEM) the backends chain to; given, the backends are verified</span>
+        <textarea
+          class="stream-import-input stream-import-pem"
+          value={edit.upstream_ca_pem ?? ''}
+          placeholder="-----BEGIN CERTIFICATE-----"
+          onchange={(e) => onEdit({ upstream_ca_pem: e.currentTarget.value })}
+        ></textarea>
+      </label>
+    {/if}
+
+    {#if blocked.has('upstream_name') || edit.upstream_server_name !== undefined}
+      <label class="stream-import-field">
+        <span>Name the backends' certificates carry, sent and verified</span>
+        <input
+          class="stream-import-input"
+          value={edit.upstream_server_name ?? ''}
+          placeholder="backend.example.com"
+          onchange={(e) => onEdit({ upstream_server_name: e.currentTarget.value })}
+        />
+      </label>
+    {/if}
+
+    {#if blocked.has('upstream_tls_refused') || edit.drop_client_certificate !== undefined}
+      <label class="stream-import-include">
+        <input
+          type="checkbox"
+          checked={edit.drop_client_certificate === true}
+          onchange={(e) => onEdit({ drop_client_certificate: e.currentTarget.checked })}
+        />
+        <span>Present no client certificate to the backends</span>
+      </label>
+    {/if}
+
+    {#if blocked.has('revocation_list') || edit.revocation_acknowledged !== undefined}
+      <label class="stream-import-include">
+        <input
+          type="checkbox"
+          checked={edit.revocation_acknowledged === true}
+          onchange={(e) => onEdit({ revocation_acknowledged: e.currentTarget.checked })}
+        />
+        <span>Import without the revocation list: certificates it revokes are accepted</span>
       </label>
     {/if}
 

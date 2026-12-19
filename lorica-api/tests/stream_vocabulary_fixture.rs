@@ -58,15 +58,17 @@ use std::ops::RangeInclusive;
 
 use chrono::Utc;
 use lorica_config::connection_filter::parse_cidr;
+use lorica_config::host_shape::names_an_address;
+use lorica_config::listen_ports::listen_addresses_conflict;
 use lorica_config::local_address::{needs_local_backend_flag, INSTANCE_METADATA_ADDRESSES};
 use lorica_config::models::{
-    backend_address_host, backend_address_port, check_backend_attachments,
+    backend_address_host, backend_address_port, canonical_server_name, check_backend_attachments,
     check_range_close_backends, is_unexposed_udp_listen_address, udp_exposure_check,
     AttachmentConflict, AttachmentRule, AttachmentSnapshot, Backend, HealthCheck, HealthStatus,
-    LifecycleState, ManagedBy, OnUdp, RouteBackend, Stream, StreamBackend, StreamMatchRule,
-    StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamTlsMode,
-    StreamTlsTerminate, StreamUpstreamTls, UdpSettings, STREAM_NAME_MAX_LEN, TCP_ENGINE_FIELDS,
-    UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+    LifecycleState, ManagedBy, MtlsConfig, OnUdp, RouteBackend, Stream, StreamBackend,
+    StreamMatchRule, StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol,
+    StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls, UdpSettings, UpstreamServerName,
+    STREAM_NAME_MAX_LEN, TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
@@ -1532,6 +1534,356 @@ fn rendered_module() -> String {
         out.push_str(&format!("  {},\n", attachment_vector(&witness)));
     }
     out.push_str("];\n");
+    out.push_str(&import_rules_module());
+    out
+}
+
+// ---------------------------------------------------------------------------
+// What the nginx import predicts of the server's refusals (Story 12.17
+// review): the ranges it clamps to, the listen-address and listener
+// conflict rules, the server-name rule of a TLS rule, the modes that need
+// a rule, the upstream TLS combinations refused, the PEM bundle shape and
+// the fixed upstream name.
+// ---------------------------------------------------------------------------
+
+/// A range as the module writes it.
+fn range_json<T: Into<u64> + Copy>(range: &RangeInclusive<T>) -> Value {
+    let min: u64 = (*range.start()).into();
+    let max: u64 = (*range.end()).into();
+    json!({ "min": min, "max": max })
+}
+
+/// The listen addresses whose conflicts are pinned: both wildcards, two
+/// literals of each family, loopback of each, and other spellings of the
+/// IPv6 wildcard and of a literal.
+const LISTEN_CONFLICT_ADDRESSES: &[&str] = &[
+    "0.0.0.0",
+    "192.0.2.1",
+    "192.0.2.2",
+    "127.0.0.1",
+    "::",
+    "0:0:0:0:0:0:0:0",
+    "2001:db8::1",
+    "2001:0db8:0::1",
+    "2001:db8::2",
+    "::1",
+];
+
+/// Every ordered pair of `LISTEN_CONFLICT_ADDRESSES` with what
+/// `listen_addresses_conflict` answers.
+fn listen_conflict_vectors() -> Vec<Value> {
+    let mut out = Vec::new();
+    for a in LISTEN_CONFLICT_ADDRESSES {
+        for b in LISTEN_CONFLICT_ADDRESSES {
+            let conflict = listen_addresses_conflict(listen_address(a), listen_address(b));
+            out.push(json!({ "a": a, "b": b, "conflict": conflict }));
+        }
+    }
+    out
+}
+
+/// Listen addresses of each kind, an IPv4-mapped one among them.
+const LISTEN_ADDRESS_SAMPLES: &[&str] = &[
+    "0.0.0.0",
+    "192.0.2.1",
+    "::",
+    "2001:db8::1",
+    "fe80::1",
+    "::ffff:192.0.2.1",
+    "::ffff:c000:201",
+    "::ffff:0.0.0.0",
+    "::192.0.2.1",
+    "64:ff9b::192.0.2.1",
+];
+
+/// Whether `Stream::validate` refuses a TCP stream listening on each of
+/// `LISTEN_ADDRESS_SAMPLES`.
+fn listen_refusal_vectors() -> Vec<Value> {
+    LISTEN_ADDRESS_SAMPLES
+        .iter()
+        .map(|address| {
+            let mut stream = cidr_stream();
+            stream.listen_address = listen_address(address);
+            json!({ "listen": address, "refused": stream.validate().is_err() })
+        })
+        .collect()
+}
+
+/// Server names of a TLS rule whose refusal is an empty name or an
+/// address, beside names it takes: what the import must not carry from
+/// a map key. A name refused for its syntax alone is not here, since the
+/// import does not predict that refusal (`server_name_vectors_hold_the_model`).
+const SERVER_NAME_SAMPLES: &[&str] = &[
+    "example.com",
+    "Example.COM",
+    "example.com.",
+    " example.com ",
+    "*.example.com",
+    "*.Example.com.",
+    "app.example.com",
+    "",
+    "   ",
+    "192.0.2.1",
+    "192.0.2.1.",
+    "010.0.0.1",
+    "1.2.3",
+    "0x7f.1",
+    "*.192.0.2.1",
+];
+
+/// A passthrough stream whose one rule names `name` and nothing else.
+fn named_rule_stream(names: Vec<String>) -> Stream {
+    let mut stream = shaped(StreamProtocol::Tcp, StreamTlsMode::Passthrough, false);
+    stream.match_rules = vec![StreamMatchRule {
+        name: "web".to_string(),
+        matcher: StreamMatcher::Tls {
+            server_names: names,
+            alpn: Vec::new(),
+        },
+    }];
+    stream
+}
+
+/// Each of `SERVER_NAME_SAMPLES` with `canonical_server_name` and whether
+/// `Stream::validate` refuses it as the one name of a rule.
+fn server_name_vectors() -> Vec<(String, String, bool)> {
+    SERVER_NAME_SAMPLES
+        .iter()
+        .map(|name| {
+            let refused = named_rule_stream(vec![name.to_string()])
+                .validate()
+                .is_err();
+            (name.to_string(), canonical_server_name(name), refused)
+        })
+        .collect()
+}
+
+/// The TLS modes a TCP stream is refused in without a rule, in
+/// `VARIANTS` order: `shaped` with its rules taken away, refused naming
+/// `match_rules`.
+fn modes_requiring_rules() -> Vec<String> {
+    StreamTlsMode::VARIANTS
+        .iter()
+        .filter(|mode| {
+            let mut stream = shaped(StreamProtocol::Tcp, **mode, false);
+            stream.match_rules.clear();
+            stream
+                .validate()
+                .is_err_and(|refusal| refusal.contains("match_rules"))
+        })
+        .map(spelled)
+        .collect()
+}
+
+/// A PEM bundle holding one certificate block, by shape.
+const PEM_SAMPLE: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+
+/// A TCP stream with upstream TLS `upstream`.
+fn upstream_tls_stream(upstream: StreamUpstreamTls) -> Stream {
+    let mut stream = shaped(StreamProtocol::Tcp, StreamTlsMode::None, false);
+    stream.upstream_tls = Some(upstream);
+    stream
+}
+
+/// Every combination of `skip_verify`, a CA bundle and a client
+/// certificate, with whether `Stream::validate` refuses it.
+fn upstream_tls_vectors() -> Vec<Value> {
+    let mut out = Vec::new();
+    for skip_verify in [false, true] {
+        for ca in [false, true] {
+            for client in [false, true] {
+                let stream = upstream_tls_stream(StreamUpstreamTls {
+                    skip_verify,
+                    ca_cert_pem: ca.then(|| PEM_SAMPLE.to_string()),
+                    client_certificate_id: client.then(|| "cert-2".to_string()),
+                    ..StreamUpstreamTls::default()
+                });
+                out.push(json!({
+                    "skip_verify": skip_verify,
+                    "ca_cert_pem": ca,
+                    "client_certificate": client,
+                    "refused": stream.validate().is_err(),
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// PEM texts of each shape `Stream::validate` reads a bundle by.
+fn pem_samples() -> Vec<String> {
+    vec![
+        String::new(),
+        "  \n ".to_string(),
+        "no certificate here".to_string(),
+        "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----\n".to_string(),
+        PEM_SAMPLE.to_string(),
+        format!("# the CA of the backends\n{PEM_SAMPLE}{PEM_SAMPLE}"),
+    ]
+}
+
+/// Whether `Stream::validate` refuses `pem` as `upstream_tls.ca_cert_pem`
+/// and as `tls_terminate.client_auth.ca_cert_pem`.
+fn pem_refusals(pem: &str) -> (bool, bool) {
+    let upstream = upstream_tls_stream(StreamUpstreamTls {
+        ca_cert_pem: Some(pem.to_string()),
+        ..StreamUpstreamTls::default()
+    });
+    let mut terminate = shaped(StreamProtocol::Tcp, StreamTlsMode::Terminate, false);
+    if let Some(tls) = terminate.tls_terminate.as_mut() {
+        tls.client_auth = Some(MtlsConfig {
+            ca_cert_pem: pem.to_string(),
+            required: true,
+            allowed_organizations: Vec::new(),
+        });
+    }
+    (upstream.validate().is_err(), terminate.validate().is_err())
+}
+
+/// Fixed upstream names of each kind: DNS names, addresses, a wildcard,
+/// an upstream block's name nginx would send, and malformed names.
+const FIXED_NAME_SAMPLES: &[&str] = &[
+    "backend.example.com",
+    "Backend.Example.com",
+    "db",
+    "192.0.2.10",
+    "2001:db8::10",
+    "*.example.com",
+    "nginxref_tls_one",
+    "a..example.com",
+    "-a.example.com",
+    "example.com.",
+    "back end",
+    "",
+];
+
+/// Whether `Stream::validate` refuses each of `FIXED_NAME_SAMPLES` as
+/// the fixed upstream name.
+fn fixed_name_vectors() -> Vec<Value> {
+    FIXED_NAME_SAMPLES
+        .iter()
+        .map(|name| {
+            let stream = upstream_tls_stream(StreamUpstreamTls {
+                server_name: UpstreamServerName::Fixed {
+                    name: name.to_string(),
+                },
+                ..StreamUpstreamTls::default()
+            });
+            json!({ "name": name, "refused": stream.validate().is_err() })
+        })
+        .collect()
+}
+
+/// The part of the module the nginx import predicts refusals by.
+fn import_rules_module() -> String {
+    let ranges = json!({
+        "connect_timeout_ms": range_json(&Stream::CONNECT_TIMEOUT_MS_RANGE),
+        "tcp_idle_timeout_s": range_json(&Stream::TCP_IDLE_TIMEOUT_S_RANGE),
+        "udp_idle_timeout_s": range_json(&Stream::UDP_IDLE_TIMEOUT_S_RANGE),
+        "max_connect_attempts": range_json(&Stream::MAX_CONNECT_ATTEMPTS_RANGE),
+        "rate_bps": range_json(&Stream::RATE_BPS_RANGE),
+        "backend_max_active": range_json(&Stream::MAX_ACTIVE_RANGE),
+        "clienthello_timeout_ms": range_json(&Stream::CLIENTHELLO_TIMEOUT_MS_RANGE),
+        "source_max_connections": range_json(&Stream::SOURCE_MAX_CONNECTIONS_RANGE),
+        "requests_per_session": range_json(&UdpSettings::REQUESTS_PER_SESSION_RANGE),
+        "responses_per_request": range_json(&UdpSettings::RESPONSES_PER_REQUEST_RANGE),
+        "source_session_cap": range_json(&UdpSettings::SOURCE_SESSION_CAP_RANGE),
+    });
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n/** The range of each stream field the nginx import clamps a value to, both ends \
+         inclusive: lorica-config's `Stream::CONNECT_TIMEOUT_MS_RANGE`, \
+         `TCP_IDLE_TIMEOUT_S_RANGE`, `UDP_IDLE_TIMEOUT_S_RANGE`, `MAX_CONNECT_ATTEMPTS_RANGE`, \
+         `RATE_BPS_RANGE`, `MAX_ACTIVE_RANGE`, `CLIENTHELLO_TIMEOUT_MS_RANGE`, \
+         `SOURCE_MAX_CONNECTIONS_RANGE` and `UdpSettings::REQUESTS_PER_SESSION_RANGE`, \
+         `RESPONSES_PER_REQUEST_RANGE`, `SOURCE_SESSION_CAP_RANGE`. */\n\
+         export const STREAM_FIELD_RANGES = {ranges} as const;\n"
+    ));
+    out.push_str(
+        "\n/** Whether two streams of one protocol on overlapping ports, one listening on `a` \
+         and one on `b`, conflict: lorica-config's `listen_addresses_conflict`, over every \
+         ordered pair of a set of addresses. */\n\
+         export const STREAM_LISTEN_CONFLICT_VECTORS: readonly { a: string; b: string; \
+         conflict: boolean }[] = [\n",
+    );
+    for vector in listen_conflict_vectors() {
+        out.push_str(&format!("  {vector},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str(
+        "\n/** Whether `Stream::validate` refuses a stream listening on the address. */\n\
+         export const STREAM_LISTEN_ADDRESS_VECTORS: readonly { listen: string; refused: \
+         boolean }[] = [\n",
+    );
+    for vector in listen_refusal_vectors() {
+        out.push_str(&format!("  {vector},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** The most server names one TLS rule lists, and all the rules of a stream \
+         together: lorica-config's `Stream::RULE_SERVER_NAMES_MAX` and `SERVER_NAMES_MAX`. */\n\
+         export const STREAM_RULE_SERVER_NAMES_MAX = {};\n\
+         export const STREAM_SERVER_NAMES_MAX = {};\n",
+        Stream::RULE_SERVER_NAMES_MAX,
+        Stream::SERVER_NAMES_MAX
+    ));
+    out.push_str(
+        "\n/** A server name of a TLS rule: lorica-config's `canonical_server_name`, and whether \
+         `Stream::validate` refuses it as the one name of a rule. */\n\
+         export const STREAM_SERVER_NAME_VECTORS: readonly { name: string; canonical: string; \
+         refused: boolean }[] = [\n",
+    );
+    for (name, canonical, refused) in server_name_vectors() {
+        out.push_str(&format!(
+            "  {},\n",
+            json!({ "name": name, "canonical": canonical, "refused": refused })
+        ));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** The TLS modes `Stream::validate` refuses without a rule. */\n\
+         export const STREAM_TLS_MODES_REQUIRING_RULES = {} as const;\n",
+        json!(modes_requiring_rules())
+    ));
+    out.push_str(
+        "\n/** Whether `Stream::validate` refuses upstream TLS with `skip_verify`, a CA bundle and \
+         a client certificate set or not. */\n\
+         export const STREAM_UPSTREAM_TLS_VECTORS: readonly { skip_verify: boolean; ca_cert_pem: \
+         boolean; client_certificate: boolean; refused: boolean }[] = [\n",
+    );
+    for vector in upstream_tls_vectors() {
+        out.push_str(&format!("  {vector},\n"));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** The largest PEM bundle a stream takes, in bytes: lorica-config's \
+         `Stream::PEM_BUNDLE_MAX_BYTES`. */\n\
+         export const STREAM_PEM_BUNDLE_MAX_BYTES = {};\n",
+        Stream::PEM_BUNDLE_MAX_BYTES
+    ));
+    out.push_str(
+        "\n/** Whether `Stream::validate` refuses the text as `upstream_tls.ca_cert_pem` and as \
+         `tls_terminate.client_auth.ca_cert_pem`. */\n\
+         export const STREAM_PEM_VECTORS: readonly { pem: string; refused_as_upstream_ca: \
+         boolean; refused_as_client_ca: boolean }[] = [\n",
+    );
+    for pem in pem_samples() {
+        let (upstream, client) = pem_refusals(&pem);
+        out.push_str(&format!(
+            "  {},\n",
+            json!({ "pem": pem, "refused_as_upstream_ca": upstream, "refused_as_client_ca": client })
+        ));
+    }
+    out.push_str("];\n");
+    out.push_str(
+        "\n/** Whether `Stream::validate` refuses the name as `upstream_tls.server_name` fixed. */\n\
+         export const STREAM_FIXED_SERVER_NAME_VECTORS: readonly { name: string; refused: \
+         boolean }[] = [\n",
+    );
+    for vector in fixed_name_vectors() {
+        out.push_str(&format!("  {vector},\n"));
+    }
+    out.push_str("];\n");
     out
 }
 
@@ -2065,4 +2417,67 @@ fn the_cidr_vectors_reach_every_refusal() {
         && v.refused_as_source
         && !v.refused_as_trusted));
     assert!(held(&|v| v.entry.trim() != v.entry && v.network.is_some()));
+}
+
+/// The import models a server-name refusal as an empty name or an
+/// address (`names_an_address` on the name under a leading `*.`); every
+/// rendered name is one that model decides, so the TypeScript replay of
+/// `STREAM_SERVER_NAME_VECTORS` covers what the import predicts.
+#[test]
+fn server_name_vectors_hold_the_model() {
+    let vectors = server_name_vectors();
+    for (name, canonical, refused) in &vectors {
+        let body = canonical.strip_prefix("*.").unwrap_or(canonical);
+        let modelled = canonical.is_empty() || names_an_address(body);
+        assert_eq!(*refused, modelled, "{name:?} as {canonical:?}");
+    }
+    assert!(vectors.iter().any(|(_, _, refused)| *refused));
+    assert!(vectors.iter().any(|(_, _, refused)| !*refused));
+    assert!(vectors.iter().any(|(name, canonical, _)| name != canonical));
+}
+
+/// `STREAM_PEM_BUNDLE_MAX_BYTES` is where both CA fields stop taking a
+/// bundle: one holding a certificate block at the bound passes, one byte
+/// more is refused.
+#[test]
+fn the_pem_bound_is_the_largest_bundle_taken() {
+    let at = |len: usize| {
+        let mut pem = PEM_SAMPLE.to_string();
+        pem.push_str(&"#".repeat(len - PEM_SAMPLE.len()));
+        pem
+    };
+    assert_eq!(
+        pem_refusals(&at(Stream::PEM_BUNDLE_MAX_BYTES)),
+        (false, false)
+    );
+    assert_eq!(
+        pem_refusals(&at(Stream::PEM_BUNDLE_MAX_BYTES + 1)),
+        (true, true)
+    );
+}
+
+/// Each new vector set reaches both answers, and the fields the import
+/// relies on are where it reads them.
+#[test]
+fn the_import_rule_vectors_reach_both_answers() {
+    let conflicts = listen_conflict_vectors();
+    assert!(conflicts.iter().any(|v| v["conflict"] == json!(true)));
+    assert!(conflicts.iter().any(|v| v["conflict"] == json!(false)));
+    let listens = listen_refusal_vectors();
+    assert!(listens.iter().any(|v| v["refused"] == json!(true)));
+    assert!(listens.iter().any(|v| v["refused"] == json!(false)));
+    let modes = modes_requiring_rules();
+    assert!(!modes.is_empty() && !modes.contains(&spelled(&StreamTlsMode::None)));
+    let tls = upstream_tls_vectors();
+    assert!(tls.iter().any(|v| v["refused"] == json!(true)));
+    assert!(tls.iter().any(|v| v["refused"] == json!(false)));
+    let fixed = fixed_name_vectors();
+    assert!(fixed.iter().any(|v| v["refused"] == json!(true)));
+    assert!(fixed.iter().any(|v| v["refused"] == json!(false)));
+    assert!(pem_samples()
+        .iter()
+        .any(|pem| pem_refusals(pem) == (false, false)));
+    assert!(pem_samples()
+        .iter()
+        .any(|pem| pem_refusals(pem) == (true, true)));
 }

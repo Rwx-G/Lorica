@@ -13,7 +13,7 @@
     type ImportCertificate,
     type NginxStreamImport,
   } from '../lib/nginx-stream-import';
-  import { DEFAULT_STREAM_EDIT, editedDraft, streamsReady, type StreamEdit } from './nginx-wizard/stream-preview';
+  import { DEFAULT_STREAM_EDIT, editedDraft, excludedStreams, streamsReady, type StreamEdit } from './nginx-wizard/stream-preview';
   import Step1Paste from './nginx-wizard/Step1Paste.svelte';
   import Step2Analysis from './nginx-wizard/Step2Analysis.svelte';
   import Step3Preview from './nginx-wizard/Step3Preview.svelte';
@@ -54,11 +54,22 @@
   let storedCertificates = $state<ImportCertificate[]>([]);
   let certificateChoices = $state<Record<string, string>>({});
   let streamEdits = $state<Record<string, StreamEdit>>({});
+  // The configuration the operator's stream answers were given for: one
+  // that parses differently starts them over, a certificate choice does not.
+  let analyzedText = $state('');
   let streamDrafts = $derived((streamImport?.streams ?? []).map((d) => editedDraft(d, streamEdits[d.request.name])));
   let streamApplyBlocked = $derived(!streamsReady(streamDrafts, streamEdits));
 
-  // Derived: blocking errors (unresolved includes)
-  let hasBlockingErrors = $derived(unresolvedIncludes.length > 0);
+  // Derived: blocking errors, the unresolved includes the HTTP side reads.
+  // One inside stream {} holds back only the streams reading it.
+  let hasBlockingErrors = $derived(
+    (parseResult?.diagnostics ?? []).some(
+      (d) =>
+        d.directive === 'include' &&
+        d.level === 'error' &&
+        !(parseResult?.streamBlocks ?? []).some((b) => d.line >= b.first && d.line <= b.last),
+    ),
+  );
 
   // Derived: backend addresses reached over TLS, and those whose
   // certificate goes unchecked
@@ -88,6 +99,15 @@
     storedCertificates = [];
     certificateChoices = {};
     streamEdits = {};
+    analyzedText = '';
+  }
+
+  // A new configuration: the answers given for another one do not carry over.
+  function startAnswersOver(text: string) {
+    if (text === analyzedText) return;
+    analyzedText = text;
+    streamEdits = {};
+    certificateChoices = {};
   }
 
   // Run the stream importer on the current parse, with what exists, what
@@ -100,6 +120,7 @@
       existingStreamNames,
       certificates: storedCertificates,
       certificateChoices,
+      excludedStreams: excludedStreams(streamEdits),
       http: httpImportPlan(importRoutes, backendChecks),
       ...(existingConfig ? { existing: existingConfig } : {}),
     });
@@ -107,6 +128,8 @@
 
   function editStream(name: string, patch: Partial<StreamEdit>) {
     streamEdits = { ...streamEdits, [name]: { ...(streamEdits[name] ?? DEFAULT_STREAM_EDIT), ...patch } };
+    // A stream left out, or kept again, changes what the others are judged beside.
+    if ('include' in patch) importStreams();
   }
 
   function chooseCertificate(path: string, certificateId: string) {
@@ -180,6 +203,9 @@
   // Step 1 -> Step 2: parse and analyze
   async function parseAndAnalyze() {
     const fullText = expandIncludes(configText);
+    // The text shown is the text parsed, so each annotation stays on its line.
+    configText = fullText;
+    startAnswersOver(fullText);
     parseResult = parseNginxConfig(fullText);
     importRoutes = convertToLoricaRoutes(parseResult);
 
@@ -216,7 +242,8 @@
     existingStreamNames = (streamsRes.data?.streams ?? []).map((s) => s.name);
     storedCertificates = certsRes.data?.certificates ?? [];
     existingConfig = {
-      backends: existingBackends,
+      // Unread is not empty: the importer blocks what an unread list would decide.
+      backends: res.data ? existingBackends : null,
       streams: streamsRes.data?.streams ?? null,
       routes: routesRes.data?.routes ?? null,
     };
@@ -228,6 +255,7 @@
   // Step 2: re-parse with includes
   function reparseWithIncludes() {
     const fullText = expandIncludes(configText);
+    startAnswersOver(fullText);
     parseResult = parseNginxConfig(fullText);
     importRoutes = convertToLoricaRoutes(parseResult);
 

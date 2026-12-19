@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { BackendResponse, CreateBackendRequest, StreamResponse } from './api';
+import { BACKEND_WEIGHT_MAX, BACKEND_WEIGHT_MIN } from './bench-limits.generated';
 import { parseNginxConfig } from './nginx-parser';
 import {
+  answeredDraft,
   certificateCandidates,
   importNginxStreams,
   parseNginxDurationMs,
@@ -9,9 +11,16 @@ import {
   type ExistingConfig,
   type ImportCertificate,
   type StreamImportContext,
+  type StreamImportDraft,
 } from './nginx-stream-import';
 import { NGINX_STREAM_DIRECTIVES, streamDirectiveEntry } from './nginx-stream-map';
-import { STREAM_NAME_CHARACTERS, STREAM_NAME_MAX_LEN, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
+import {
+  STREAM_FIELD_RANGES,
+  STREAM_NAME_CHARACTERS,
+  STREAM_NAME_MAX_LEN,
+  STREAM_RULE_SERVER_NAMES_MAX,
+  UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+} from './stream-vocabulary.generated';
 
 function run(config: string, context: Partial<StreamImportContext> = {}) {
   const parsed = parseNginxConfig(config);
@@ -302,14 +311,18 @@ stream {
     expect(ipv6only(stream('        listen [2001:db8::1]:80;\n        proxy_pass 10.0.0.8:80;'))).toEqual([]);
   });
 
-  it('v4 and v6 wildcards of one port with other parameters stay two streams, the conflict reported', () => {
+  it('v4 and v6 wildcards of one port with other parameters stay two streams, the second held back once', () => {
     const config = stream('        listen 443 ssl;\n        listen [::]:443;\n        proxy_pass 10.0.0.8:443;');
     const out = run(config);
     expect(out.streams.map((s) => s.request.listen_address)).toEqual(['0.0.0.0', '::']);
-    expect(out.diagnostics.some((d) => d.level === 'warning' && d.line === lineOf(config, 'listen [::]'))).toBe(true);
+    const taken = out.streams.map((s) => s.blockers.filter((b) => b.kind === 'listener_taken'));
+    expect(taken.map((t) => t.length)).toEqual([0, 1]);
+    expect(taken[1][0].message).toContain(`stream "${out.streams[0].request.name}"`);
+    // One report of the conflict, on the stream: no diagnostic on either listen line.
+    expect(out.diagnostics.filter((d) => d.directive === 'listen' && d.level === 'warning')).toEqual([]);
   });
 
-  it('wildcards of one port in two servers: the second stream is reported as refused', () => {
+  it('wildcards of one port in two servers: the second stream is held back, the first named', () => {
     const config = `stream {
     server {
         listen 80;
@@ -323,7 +336,12 @@ stream {
 `;
     const out = run(config);
     expect(out.streams).toHaveLength(2);
-    expect(out.diagnostics.filter((d) => d.level === 'warning').map((d) => d.line)).toEqual([lineOf(config, 'listen [::]')]);
+    expect(out.streams[0].blockers).toEqual([]);
+    expect(out.streams[1].blockers.map((b) => b.kind)).toEqual(['listener_taken']);
+    expect(out.streams[1].blockers[0].message).toContain(`line ${lineOf(config, 'listen 80')}`);
+    // Left out, the first no longer holds the second back.
+    const kept = run(config, { excludedStreams: [out.streams[0].request.name] });
+    expect(kept.streams[1].blockers).toEqual([]);
   });
 
   it('port range: a range stream with portless backends; a ported backend is reported and not linked', () => {
@@ -512,9 +530,15 @@ describe('nginx stream import: allow and deny', () => {
   it('deny all alone imports the stream disabled; a /0 entry is never imported', () => {
     const out = run(access('        deny all;'));
     expect(out.streams[0].request.enabled).toBe(false);
+    // A refused allow before deny all: not a stream disabled for a false
+    // reason, but one held back until the operator says who it admits.
     const zero = run(access('        allow 0.0.0.0/0;\n        deny all;'));
     expect(zero.streams[0].request.source_allow_cidrs).toBeUndefined();
-    expect(zero.diagnostics.map((d) => d.directive)).toEqual(['allow', 'deny']);
+    expect(zero.streams[0].request.enabled).toBeUndefined();
+    expect(zero.diagnostics.map((d) => d.directive)).toEqual(['allow']);
+    const [refused] = zero.streams[0].blockers;
+    expect(refused).toMatchObject({ kind: 'access_refused', entries: ['allow 0.0.0.0/0'] });
+    expect(refused.message).toContain('/0');
   });
 
   it('an entry the server would refuse is reported on its line and not imported, the others are', () => {
@@ -524,7 +548,7 @@ describe('nginx stream import: allow and deny', () => {
     const out = run(config);
     expect(out.streams[0].request.source_allow_cidrs).toEqual(['192.0.2.0/24']);
     expect(out.streams[0].request.source_deny_cidrs).toEqual(['192.0.2.66']);
-    const refused = out.diagnostics.filter((d) => d.message.endsWith('not imported.'));
+    const refused = out.diagnostics.filter((d) => d.message.includes('; not imported'));
     expect(refused.map((d) => [d.level, d.line])).toEqual([
       ['warning', lineOf(config, '010.0.0.1')],
       ['warning', lineOf(config, '/33')],
@@ -532,6 +556,9 @@ describe('nginx stream import: allow and deny', () => {
     ]);
     expect(refused[0].message).toContain('leading zero');
     expect(refused[2].message).toContain('IPv4-mapped');
+    expect(out.streams[0].questions).toEqual([
+      expect.objectContaining({ kind: 'access_refused', entries: ['allow 010.0.0.1', 'allow 192.0.2.0/33', 'deny ::ffff:192.0.2.10'] }),
+    ]);
   });
 
   it('an allow overlapping a later deny is judged on the networks Lorica reads, prefix digits included', () => {
@@ -611,7 +638,7 @@ describe('nginx stream import: TLS', () => {
     expect(out.diagnostics).toEqual([]);
   });
 
-  it('proxy_ssl_verify on keeps verification and asks for the CA after import', () => {
+  it('proxy_ssl_verify on keeps verification and holds the stream back for the CA', () => {
     const config = stream(
       '        listen 9000;\n        proxy_ssl on;\n        proxy_ssl_verify on;\n        proxy_ssl_trusted_certificate /etc/ssl/ca.pem;\n        proxy_ssl_server_name on;\n        proxy_ssl_name backend.example.com;\n        proxy_ssl_certificate /etc/ssl/client.example.net.pem;\n        proxy_pass 10.0.0.90:9443;',
     );
@@ -621,7 +648,10 @@ describe('nginx stream import: TLS', () => {
       server_name: { mode: 'fixed', name: 'backend.example.com' },
       client_certificate_id: 'c-client',
     });
-    expect(out.diagnostics.map((d) => d.directive).sort()).toEqual(['proxy_ssl_trusted_certificate', 'proxy_ssl_verify']);
+    expect(out.diagnostics).toEqual([]);
+    const [blocker] = out.streams[0].blockers;
+    expect(blocker.kind).toBe('upstream_ca');
+    expect(blocker.message).toContain('/etc/ssl/ca.pem');
   });
 
   it('proxy_ssl does not apply to a passthrough stream', () => {
@@ -737,7 +767,7 @@ stream {
     expect(out.streams.map((s) => s.request.backend_ids)).toEqual([['10.0.0.53:53'], ['10.0.0.53:53#2']]);
   });
 
-  it('a weight differing within the import keeps the first and is reported', () => {
+  it('a weight differing within the import keeps the first; one backend alone shares nothing, so nothing is reported', () => {
     const config = `
 stream {
     upstream a {
@@ -758,7 +788,7 @@ stream {
 `;
     const out = run(config);
     expect(out.backends.map((b) => b.request)).toEqual([{ address: '10.0.0.90:9000', weight: 1 }]);
-    expect(out.diagnostics.map((d) => d.line)).toEqual([lineOf(config, 'weight=5')]);
+    expect(out.diagnostics).toEqual([]);
   });
 
   it('a stream server without listen, and a listen on a name, are reported', () => {
@@ -823,9 +853,9 @@ describe('nginx stream import: existing backends and the attachment rule', () =>
     );
     const out = run(config, { existing: existing([storedBackend('b1', '10.0.0.5:5432', { weight: 1 })]) });
     expect(out.backends[0].existingId).toBe('b1');
-    const reported = out.diagnostics.filter((d) => d.message.includes('existing weight stays'));
+    const reported = out.diagnostics.filter((d) => d.message.includes('share connections otherwise than nginx'));
     expect(reported.map((d) => [d.level, d.line])).toEqual([['warning', lineOf(config, 'weight=5')]]);
-    expect(reported[0].message).toContain('weight 1');
+    expect(reported[0].message).toContain('10.0.0.5:5432 1 (nginx 5)');
   });
 
   it.each([
@@ -838,15 +868,30 @@ describe('nginx stream import: existing backends and the attachment rule', () =>
     expect(out.attachmentsChecked).toBe(false);
     expect(out.backends[0].existingId).toBeNull();
     expect(out.backends[0].notReused).toEqual([]);
-    const blocker = out.streams[0].blockers.find((b) => b.kind === 'stored_lists_unread');
+    const blocker = out.streams[0].blockers.find((b) => b.kind === 'stored_lists_unread' && b.addresses.length > 0);
     expect(blocker).toMatchObject({ addresses: ['10.0.0.53:53'] });
     expect(blocker?.message).toContain('reload');
   });
 
-  it('with the stored lists unread, a stream whose backends exist nowhere is not blocked', () => {
-    const out = run(pg(), { existing: existing([storedBackend('b1', '10.0.0.9:5432')], { streams: null, routes: null }) });
+  it('with the stored routes unread, a stream whose backends exist nowhere is not blocked', () => {
+    const out = run(pg(), { existing: existing([storedBackend('b1', '10.0.0.9:5432')], { routes: null }) });
     expect(out.attachmentsChecked).toBe(false);
     expect(out.streams[0].blockers).toEqual([]);
+  });
+
+  it('with the stored streams unread, every stream is held back: its name and listener go unchecked', () => {
+    const out = run(stream('        listen 9000;'), { existing: existing([], { streams: null }) });
+    expect(out.streams[0].blockers).toEqual([expect.objectContaining({ kind: 'stored_lists_unread', addresses: [] })]);
+    expect(out.streams[0].blockers[0].message).toContain('name and listener');
+  });
+
+  it('with the stored backends unread, every stream linking a backend is held back, not told there is none', () => {
+    const out = run(pg(), { existing: existing([], { backends: null }) });
+    expect(out.attachmentsChecked).toBe(false);
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.streams[0].blockers).toEqual([expect.objectContaining({ kind: 'stored_lists_unread', addresses: ['10.0.0.5:5432'] })]);
+    // A stream linking no backend is not held back by it.
+    expect(run(stream('        listen 9000;'), { existing: existing([], { backends: null }) }).streams[0].blockers).toEqual([]);
   });
 
   it.each([
@@ -932,13 +977,16 @@ describe('nginx stream import: backends the HTTP side of the import creates', ()
     expect(out.backends[0].notReused).toEqual([{ id: 'b1', reason: expect.stringContaining('route dns.example.com/') }]);
   });
 
-  it('Weight conflict: the imported weight is reported as not applied to the shared backend', () => {
-    const config = pg(' weight=5');
+  it('Weight conflict: shares that differ for the shared backend are reported', () => {
+    const config = stream(
+      '        listen 5432;\n        proxy_pass pg;',
+      '    upstream pg {\n        server 10.0.0.5:5432 weight=5;\n        server 10.0.0.6:5432;\n    }',
+    );
     const out = run(config, { existing: existing([]), http: { backends: [created('10.0.0.5:5432')], routeLinks: [] } });
     expect(out.backends[0].reusesHttpBackend).toBe(true);
-    const reported = out.diagnostics.filter((d) => d.message.includes('created by the HTTP side of this import'));
+    const reported = out.diagnostics.filter((d) => d.message.includes('share connections otherwise than nginx'));
     expect(reported.map((d) => [d.level, d.line])).toEqual([['warning', lineOf(config, 'weight=5')]]);
-    expect(reported[0].message).toContain('weight default');
+    expect(reported[0].message).toContain('10.0.0.5:5432 the server default (nginx 5)');
   });
 });
 
@@ -984,5 +1032,338 @@ stream {
     expect(parseNginxDurationMs('1m30s')).toBe(90_000);
     expect(parseNginxDurationMs('1h')).toBe(3_600_000);
     expect(parseNginxDurationMs('soon')).toBeNull();
+  });
+});
+
+describe('nginx stream import: never more open, never trusting more, than nginx', () => {
+  const PEM = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n';
+  const access = (rules: string) => stream(`        listen 9000;\n${rules}\n        proxy_pass 10.0.0.90:9000;`);
+  const kinds = (draft: StreamImportDraft) => draft.blockers.map((b) => b.kind);
+
+  it.each([
+    ['deny 0.0.0.0/0;\n        deny ::/0;', ['deny 0.0.0.0/0', 'deny ::/0']],
+    ['deny 010.0.0.1;\n        allow all;', ['deny 010.0.0.1']],
+    ['deny 198.51.100.7;\n        deny 0.0.0.0/0;', ['deny 0.0.0.0/0']],
+  ])('a refused deny entry holds the stream back (%s)', (rules, entries) => {
+    const [draft] = run(access(`        ${rules}`)).streams;
+    expect(draft.blockers).toEqual([expect.objectContaining({ kind: 'access_refused', entries })]);
+    for (const entry of entries) expect(draft.blockers[0].message).toContain(entry);
+  });
+
+  it('a refused deny entry is settled by an allowlist, or a deny list restated, and not by an answer the server refuses', () => {
+    const [draft] = run(access('        deny 198.51.100.7;\n        deny 0.0.0.0/0;')).streams;
+    expect(draft.request.source_deny_cidrs).toEqual(['198.51.100.7']);
+    expect(answeredDraft(draft, { source_allow_cidrs: ['192.0.2.0/24'] }).blockers).toEqual([]);
+    expect(answeredDraft(draft, { source_deny_cidrs: ['198.51.100.7'] }).blockers).toEqual([]);
+    const refused = answeredDraft(draft, { source_allow_cidrs: ['0.0.0.0/0'] });
+    expect(kinds(refused).sort()).toEqual(['access_refused', 'invalid_answer']);
+  });
+
+  it('a refused allow before deny all names the entry and why, and is settled by the operator, not by disabling', () => {
+    const config = access('        allow 010.0.0.1;\n        deny all;');
+    const out = run(config);
+    const [draft] = out.streams;
+    expect(draft.request.enabled).toBeUndefined();
+    expect(draft.blockers[0].message).toContain('allow 010.0.0.1');
+    expect(draft.blockers[0].message).toContain('leading zero');
+    expect(answeredDraft(draft, { source_allow_cidrs: ['10.0.0.1/32'] }).blockers).toEqual([]);
+  });
+
+  const terminating = (extra: string) =>
+    stream(`        listen 8443 ssl;\n        ssl_certificate /etc/letsencrypt/live/app.example.com/fullchain.pem;\n${extra}        proxy_pass 10.0.0.90:8080;`);
+  const app: ImportCertificate[] = [{ id: 'c-app', domain: 'app.example.com', san_domains: [] }];
+
+  it.each(['on', 'optional'])('ssl_verify_client %s requires a client certificate chaining to the CA the operator pastes', (mode) => {
+    const config = terminating(`        ssl_verify_client ${mode};\n        ssl_client_certificate /etc/ssl/clients.pem;\n`);
+    const out = run(config, { certificates: app });
+    const [draft] = out.streams;
+    expect(kinds(draft)).toEqual(['client_ca']);
+    expect(draft.blockers[0].message).toContain('/etc/ssl/clients.pem');
+    const answered = answeredDraft(draft, { client_ca_pem: PEM });
+    expect(answered.blockers).toEqual([]);
+    expect(answered.request.tls_terminate?.client_auth).toEqual({ ca_cert_pem: PEM, required: true });
+    expect(kinds(answeredDraft(draft, { client_ca_pem: 'no certificate here' })).sort()).toEqual(['client_ca', 'invalid_answer']);
+    const optional = out.diagnostics.filter((d) => d.directive === 'ssl_verify_client' && d.level === 'warning');
+    expect(optional).toHaveLength(mode === 'optional' ? 1 : 0);
+  });
+
+  it('ssl_verify_client optional_no_ca refuses no client, so nothing is held back; off asks nothing', () => {
+    const noCa = run(terminating('        ssl_verify_client optional_no_ca;\n'), { certificates: app });
+    expect(noCa.streams[0].blockers).toEqual([]);
+    expect(noCa.diagnostics.some((d) => d.level === 'info' && d.directive === 'ssl_verify_client')).toBe(true);
+    expect(run(terminating('        ssl_verify_client off;\n'), { certificates: app }).streams[0].blockers).toEqual([]);
+  });
+
+  it('a revocation list beside a verification waits for the acknowledgement that it is not read', () => {
+    const client = run(terminating('        ssl_verify_client on;\n        ssl_crl /etc/ssl/revoked.pem;\n'), { certificates: app }).streams[0];
+    expect(kinds(client).sort()).toEqual(['client_ca', 'revocation_list']);
+    expect(answeredDraft(client, { client_ca_pem: PEM, revocation_acknowledged: true }).blockers).toEqual([]);
+    const upstream = run(stream('        listen 9000;\n        proxy_ssl on;\n        proxy_ssl_verify on;\n        proxy_ssl_crl /etc/ssl/revoked.pem;\n        proxy_pass 10.0.0.90:9443;')).streams[0];
+    expect(kinds(upstream).sort()).toEqual(['revocation_list', 'upstream_ca']);
+  });
+
+  it('proxy_ssl_verify on never falls back to the public roots: the CA answer verifies against it', () => {
+    const [draft] = run(stream('        listen 9000;\n        proxy_ssl on;\n        proxy_ssl_verify on;\n        proxy_pass 10.0.0.90:9443;')).streams;
+    expect(kinds(draft)).toEqual(['upstream_ca']);
+    expect(draft.request.upstream_tls?.ca_cert_pem).toBeUndefined();
+    const answered = answeredDraft(draft, { upstream_ca_pem: PEM });
+    expect(answered.blockers).toEqual([]);
+    expect(answered.request.upstream_tls).toMatchObject({ skip_verify: false, ca_cert_pem: PEM });
+  });
+
+  it('a client certificate presented to backends not verified is held back until verification or no certificate', () => {
+    const certs: ImportCertificate[] = [{ id: 'c-client', domain: 'client.example.net', san_domains: [] }];
+    const [draft] = run(stream('        listen 9000;\n        proxy_ssl on;\n        proxy_ssl_certificate /etc/ssl/client.example.net.pem;\n        proxy_pass 10.0.0.90:9443;'), {
+      certificates: certs,
+    }).streams;
+    expect(kinds(draft)).toEqual(['upstream_tls_refused']);
+    const dropped = answeredDraft(draft, { drop_client_certificate: true });
+    expect(dropped.blockers).toEqual([]);
+    expect(dropped.request.upstream_tls?.client_certificate_id).toBeUndefined();
+    const verified = answeredDraft(draft, { upstream_ca_pem: PEM });
+    expect(verified.blockers).toEqual([]);
+    expect(verified.request.upstream_tls).toMatchObject({ skip_verify: false, ca_cert_pem: PEM, client_certificate_id: 'c-client' });
+  });
+
+  describe('the name the backends are verified against is the one nginx verifies', () => {
+    const tls = (lines: string, target = 'backend.example.com:9443', upstreams = '') =>
+      run(stream(`        listen 9000;\n        proxy_ssl on;\n${lines}        proxy_pass ${target};`, upstreams));
+
+    it("an upstream's own name is what nginx verifies, so it is the fixed name", () => {
+      const out = tls('        proxy_ssl_verify on;\n', 'pool', '    upstream pool {\n        server 10.0.0.90:9443;\n    }');
+      expect(out.streams[0].request.upstream_tls?.server_name).toEqual({ mode: 'fixed', name: 'pool' });
+    });
+
+    it('a name Lorica cannot hold holds a verifying stream back until the operator gives one', () => {
+      const out = tls('        proxy_ssl_verify on;\n', 'tls_pool', '    upstream tls_pool {\n        server 10.0.0.90:9443;\n    }');
+      const [draft] = out.streams;
+      expect(kinds(draft).sort()).toEqual(['upstream_ca', 'upstream_name']);
+      const answered = answeredDraft(draft, { upstream_ca_pem: PEM, upstream_server_name: 'backend.example.com' });
+      expect(answered.blockers).toEqual([]);
+      expect(answered.request.upstream_tls?.server_name).toEqual({ mode: 'fixed', name: 'backend.example.com' });
+      expect(kinds(answeredDraft(draft, { upstream_ca_pem: PEM, upstream_server_name: 'tls_pool' })).sort()).toEqual(['invalid_answer', 'upstream_name']);
+    });
+
+    it('a variable name nginx verifies against holds the stream back; $ssl_server_name is the client name', () => {
+      expect(kinds(tls('        proxy_ssl_verify on;\n        proxy_ssl_name $host;\n').streams[0]).sort()).toEqual(['upstream_ca', 'upstream_name']);
+      expect(tls('        proxy_ssl_verify on;\n        proxy_ssl_name $ssl_server_name;\n').streams[0].request.upstream_tls?.server_name).toEqual({ mode: 'client' });
+    });
+  });
+});
+
+describe('nginx stream import: what the server refuses, predicted by its own rules', () => {
+  it('a TLS stream the server would refuse for want of a rule is held back', () => {
+    const certificates: ImportCertificate[] = [{ id: 'c', domain: 'app.example.com', san_domains: [] }];
+    const terminate = run(stream('        listen 8443 ssl;\n        ssl_certificate /etc/ssl/app.example.com.pem;'), { certificates });
+    expect(terminate.streams[0].blockers.map((b) => b.kind)).toContain('no_rule');
+    const passthrough = run(stream('        listen 443;\n        ssl_preread on;\n        proxy_pass $u;', '    map $ssl_preread_server_name $u {\n        "" a;\n    }'));
+    expect(passthrough.streams[0].blockers.map((b) => b.kind)).toContain('no_rule');
+  });
+
+  it('more names to one target than a rule takes holds the stream back', () => {
+    const keys = Array.from({ length: STREAM_RULE_SERVER_NAMES_MAX + 1 }, (_, i) => `        n${i}.example.com a;`).join('\n');
+    const config = stream(
+      '        listen 443;\n        ssl_preread on;\n        proxy_pass $u;',
+      `    map $ssl_preread_server_name $u {\n${keys}\n    }\n    upstream a {\n        server 10.0.0.1:443;\n    }`,
+    );
+    const [draft] = run(config).streams;
+    expect(draft.blockers.map((b) => b.kind)).toEqual(['rule_names']);
+  });
+
+  it('map keys the server refuses in a rule are reported and left out; one name is claimed once', () => {
+    const config = stream(
+      '        listen 443;\n        ssl_preread on;\n        proxy_pass $u;',
+      '    map $ssl_preread_server_name $u {\n        example.net. a;\n        EXAMPLE.net a;\n        "" b;\n        192.0.2.1 a;\n        example.net b;\n    }\n    upstream a {\n        server 10.0.0.1:443;\n    }\n    upstream b {\n        server 10.0.0.2:443;\n    }',
+    );
+    const out = run(config);
+    const [draft] = out.streams;
+    const names = (draft.request.match_rules ?? []).map((r) => (r.matcher.kind === 'tls' ? r.matcher.server_names : []));
+    expect(names).toEqual([['example.net']]);
+    const reported = out.diagnostics.filter((d) => d.directive === 'map' || d.line > lineOf(config, 'map ')).map((d) => d.line);
+    for (const needle of ['"" b', '192.0.2.1 a', 'example.net b']) expect(reported).toContain(lineOf(config, needle));
+  });
+
+  it.each([
+    ['proxy_connect_timeout 1ms;', 'connect_timeout_ms'],
+    ['proxy_next_upstream_tries 5000;', 'max_connect_attempts'],
+    ['proxy_upload_rate 100;', 'rate_bps'],
+  ] as const)('a value outside its range is brought to the bound and reported (%s)', (directive, range) => {
+    const config = stream(`        listen 9000;\n        ${directive}\n        proxy_pass 10.0.0.90:9000;`);
+    const out = run(config);
+    const { min, max } = STREAM_FIELD_RANGES[range];
+    const reported = out.diagnostics.filter((d) => d.line === lineOf(config, directive) && d.level === 'warning');
+    expect(reported).toHaveLength(1);
+    expect(reported[0].message).toContain(`${min}`);
+    expect(reported[0].message).toContain(`${max}`);
+  });
+
+  it('a weight outside what Lorica takes is brought to the bound', () => {
+    const config = stream(
+      '        listen 9000;\n        proxy_pass pool;',
+      `    upstream pool {\n        server 10.0.0.1:9000 weight=${BACKEND_WEIGHT_MAX * 2};\n        server 10.0.0.2:9000 weight=2;\n    }`,
+    );
+    const out = run(config);
+    expect(out.backends[0].request.weight).toBe(BACKEND_WEIGHT_MAX);
+    expect(out.diagnostics.some((d) => d.message.includes(`outside the ${BACKEND_WEIGHT_MIN} to ${BACKEND_WEIGHT_MAX}`))).toBe(true);
+  });
+
+  it('an IPv4-mapped listen address is refused by the rendered rule, on its line', () => {
+    const config = stream('        listen [::ffff:192.0.2.1]:5432;\n        proxy_pass 10.0.0.5:5432;');
+    const out = run(config);
+    expect(out.streams).toEqual([]);
+    expect(out.diagnostics).toEqual([expect.objectContaining({ line: lineOf(config, 'listen'), message: expect.stringContaining('IPv4-mapped') })]);
+  });
+
+  it('a listener a stored stream binds holds the stream back, the stored stream named', () => {
+    const stored = { id: 's1', name: 'db', protocol: 'tcp', listen_address: '0.0.0.0', port_first: 5000, port_last: 5500 } as StreamResponse;
+    const tcp = run(stream('        listen 10.0.0.1:5432;\n        proxy_pass 10.0.0.5:5432;'), { existing: existing([], { streams: [stored] }) });
+    const taken = tcp.streams[0].blockers.filter((b) => b.kind === 'listener_taken');
+    expect(taken).toHaveLength(1);
+    expect(taken[0].message).toContain('"db"');
+    const udp = run(stream('        listen 10.0.0.1:5432 udp;\n        proxy_pass 10.0.0.5:5432;'), { existing: existing([], { streams: [stored] }) });
+    expect(udp.streams[0].blockers.map((b) => b.kind)).not.toContain('listener_taken');
+  });
+
+  it('a wildcard and a specific address of one port in two servers are one socket for Lorica', () => {
+    const config = 'stream {\n    server {\n        listen 0.0.0.0:80;\n        proxy_pass 10.0.0.8:80;\n    }\n    server {\n        listen 10.0.0.1:80;\n        proxy_pass 10.0.0.9:80;\n    }\n}\n';
+    expect(run(config).streams.map((s) => s.blockers.map((b) => b.kind))).toEqual([[], ['listener_taken']]);
+  });
+});
+
+describe('nginx stream import: proxy_pass and backend addresses', () => {
+  it('host:$server_port reaches the host on the port the client connected to', () => {
+    const single = run(stream('        listen 7300;\n        proxy_pass 10.0.0.30:$server_port;'));
+    expect(single.backends.map((b) => b.request.address)).toEqual(['10.0.0.30:7300']);
+    const range = run(stream('        listen 7300-7310;\n        proxy_pass 10.0.0.30:$server_port;'));
+    expect(range.backends.map((b) => b.request.address)).toEqual(['10.0.0.30']);
+  });
+
+  it.each(['$upstream_addr', '10.0.0.1:$port'])('any other variable in proxy_pass is refused (%s)', (target) => {
+    const out = run(stream(`        listen 7300;\n        proxy_pass ${target};`));
+    expect(out.backends).toEqual([]);
+  });
+
+  it('a server with a variable or service= is left out, with a true message', () => {
+    const config = stream(
+      '        listen 5060 udp;\n        proxy_pass sip;',
+      '    upstream sip {\n        server sip.example.com service=_sip._udp resolve;\n        server 10.0.0.$n:5060;\n        server 10.0.0.70:5060;\n    }',
+    );
+    const out = run(config);
+    expect(out.backends.map((b) => b.request.address)).toEqual(['10.0.0.70:5060']);
+    expect(out.diagnostics.find((d) => d.line === lineOf(config, 'service='))?.message).toContain('the server is left out');
+    expect(out.diagnostics.some((d) => d.message.includes('as nginx does'))).toBe(false);
+  });
+
+  it('a second upstream of one name is an error, and the first is the one used', () => {
+    const config = 'stream {\n    upstream db {\n        server 10.0.0.1:5432;\n    }\n    upstream db {\n        server 10.0.0.2:5432;\n    }\n    server {\n        listen 9000;\n        proxy_pass db;\n    }\n}\n';
+    const out = run(config);
+    expect(out.backends.map((b) => b.request.address)).toEqual(['10.0.0.1:5432']);
+    expect(out.diagnostics).toEqual([expect.objectContaining({ level: 'error', line: 5 })]);
+  });
+});
+
+describe('nginx stream import: the preview says what is imported', () => {
+  it('a mapped directive no stream reading it imports is annotated as reported', () => {
+    const tcpOnly = stream('        listen 9000;\n        proxy_responses 2;\n        proxy_pass 10.0.0.9:9000;');
+    expect(run(tcpOnly).annotations.find((a) => a.line === lineOf(tcpOnly, 'proxy_responses'))?.kind).toBe('reported');
+    const both = stream('        listen 9000;\n        listen 10.0.0.1:9000 udp;\n        proxy_responses 2;\n        proxy_pass 10.0.0.9:9000;');
+    expect(run(both).annotations.find((a) => a.line === lineOf(both, 'proxy_responses'))?.kind).toBe('mapped');
+  });
+
+  it('a terminating stream closes a client sending no server name, and says so', () => {
+    const out = run(stream('        listen 8443 ssl;\n        ssl_certificate /etc/ssl/app.example.com.pem;\n        proxy_pass 10.0.0.90:8080;'), {
+      certificates: [{ id: 'c', domain: 'app.example.com', san_domains: [] }],
+    });
+    expect(out.diagnostics.some((d) => d.message.includes('or sending no server name'))).toBe(true);
+  });
+
+  it('a long malformed time is read in linear time', () => {
+    const started = performance.now();
+    expect(parseNginxDurationMs(`${'1'.repeat(50_000)}sec`)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(parseNginxDurationMs('1h 30m')).toBe(5_400_000);
+  });
+});
+
+describe('nginx stream import: weights share connections as nginx does, or it is reported', () => {
+  it('a reused backend with its own weight beside one created at the server default is reported', () => {
+    const config = stream('        listen 9000;\n        proxy_pass u;', '    upstream u {\n        server 10.0.0.1:80;\n        server 10.0.0.2:80;\n    }');
+    const out = run(config, { existing: existing([storedBackend('b1', '10.0.0.1:80', { weight: 5 })]) });
+    const reported = out.diagnostics.filter((d) => d.message.includes('share connections otherwise than nginx'));
+    expect(reported.map((d) => d.line)).toEqual([lineOf(config, '10.0.0.1:80')]);
+  });
+
+  it('an unweighted upstream reusing a draft another upstream weighed is reported once', () => {
+    const config = 'stream {\n    upstream w {\n        server 10.0.0.1:80 weight=1;\n        server 10.0.0.3:80 weight=1;\n    }\n    upstream u {\n        server 10.0.0.1:80;\n        server 10.0.0.2:80;\n    }\n    server {\n        listen 9000;\n        proxy_pass w;\n    }\n    server {\n        listen 9001;\n        proxy_pass u;\n    }\n}\n';
+    const reported = run(config).diagnostics.filter((d) => d.message.includes('share connections otherwise than nginx'));
+    expect(reported).toHaveLength(1);
+  });
+
+  it('equal weights everywhere are not reported', () => {
+    const config = stream('        listen 9000;\n        proxy_pass u;', '    upstream u {\n        server 10.0.0.1:80;\n        server 10.0.0.2:80;\n    }');
+    expect(run(config).diagnostics).toEqual([]);
+  });
+});
+
+describe('nginx stream import: refusals and reuse, stream by stream', () => {
+  it("a refusal is the stream's own: two streams on one local backend each wait for their own acknowledgement only", () => {
+    const config = 'stream {\n    server {\n        listen 9000;\n        proxy_pass 127.0.0.1:9000;\n    }\n    server {\n        listen 9001;\n        proxy_pass 127.0.0.1:9000;\n    }\n}\n';
+    const out = run(config, { existing: existing([]) });
+    expect(out.streams.map((s) => s.refusals)).toEqual([[], []]);
+    expect(out.streams.map((s) => s.blockers.map((b) => b.kind))).toEqual([['local_backend'], ['local_backend']]);
+  });
+
+  it('a stream left out weighs in no reuse decision', () => {
+    const config = 'stream {\n    server {\n        listen 10.0.0.1:53 udp;\n        proxy_pass 10.0.0.53:53;\n    }\n    server {\n        listen 10.0.0.1:53;\n        proxy_pass 10.0.0.53:53;\n    }\n}\n';
+    const stored = existing([storedBackend('b1', '10.0.0.53:53')]);
+    const both = run(config, { existing: stored });
+    const reuse = (out: ReturnType<typeof run>) => out.backends.map((b) => [b.protocol, b.existingId]);
+    const tcpOnly = run(config, { existing: stored, excludedStreams: [both.streams[0].request.name] });
+    // The UDP stream takes the stored backend first; left out, it no longer keeps it from the TCP one.
+    expect(reuse(both)).toEqual([
+      ['udp', 'b1'],
+      ['tcp', null],
+    ]);
+    expect(reuse(tcpOnly)).toEqual([
+      ['udp', null],
+      ['tcp', 'b1'],
+    ]);
+  });
+
+  it('a stream left out holds no other back', () => {
+    const config = 'stream {\n    server {\n        listen 9000;\n        proxy_pass 10.0.0.8:80;\n    }\n    server {\n        listen 9000;\n        proxy_pass 10.0.0.9:80;\n    }\n}\n';
+    const both = run(config, { existing: existing([]) });
+    expect(both.streams[1].blockers.map((b) => b.kind)).toEqual(['listener_taken']);
+    const kept = run(config, { existing: existing([]), excludedStreams: [both.streams[0].request.name] });
+    expect(kept.streams[1].blockers).toEqual([]);
+  });
+});
+
+describe('nginx stream import: includes not pasted hold back the streams reading them', () => {
+  const config = 'stream {\n    upstream a {\n        include /etc/nginx/a.conf;\n        server 10.0.0.1:9000;\n    }\n    upstream b {\n        server 10.0.0.2:9000;\n    }\n    server {\n        listen 9000;\n        proxy_pass a;\n    }\n    server {\n        listen 9001;\n        include /etc/nginx/common.conf;\n        proxy_pass b;\n    }\n    server {\n        listen 9002;\n        proxy_pass b;\n    }\n}\n';
+  const waiting = (text: string) => run(text).streams.map((s) => s.blockers.filter((b) => b.kind === 'unresolved_include').length > 0);
+
+  it('an include in an upstream or a server holds back the streams reading that block only', () => {
+    expect(waiting(config)).toEqual([true, true, false]);
+  });
+
+  it('an include in stream {} holds back every stream', () => {
+    expect(waiting(config.replace('stream {\n', 'stream {\n    include /etc/nginx/stream.d/*.conf;\n'))).toEqual([true, true, true]);
+  });
+});
+
+describe('nginx stream import: answers the server would refuse', () => {
+  it.each([0, -5, 1.5])('a session cap of %s is not applied and the stream stays held back', (cap) => {
+    const [dns] = run(stream('        listen 53 udp;\n        proxy_pass 10.0.0.53:53;')).streams;
+    const answered = answeredDraft(dns, { source_session_cap: cap });
+    expect(answered.blockers.map((b) => b.kind).sort()).toEqual(['invalid_answer', 'udp_exposed']);
+    expect(answered.request.udp?.source_session_cap).toBeUndefined();
+  });
+
+  it('a CIDR the server refuses is not applied, and the others are', () => {
+    const [dns] = run(stream('        listen 53 udp;\n        proxy_pass 10.0.0.53:53;')).streams;
+    const answered = answeredDraft(dns, { source_allow_cidrs: ['192.0.2.0/24', 'not-a-network'] });
+    expect(answered.request.source_allow_cidrs).toEqual(['192.0.2.0/24']);
+    expect(answered.blockers.map((b) => b.kind)).toEqual(['invalid_answer']);
   });
 });
