@@ -108,3 +108,4 @@ name	source	story	profiles	level	lot	state	matrix
 12.15-x-validation-refusals	12.15 I/O matrix (refusal rows, hairpin with source_addresses or transparent, hairpin probed on the HTTPS port, hairpin untrusted at bind)	12.15	streams,streams-single	full	12.15	live	-
 12.15-x-undecided-at-bound	not e2e: lorica-stream detect.rs bytes_still_undecided_at_the_bound_are_no_match (a hello the parser accepts always fits the bound, so no wire client reaches it)	12.15	-	not-e2e	-	-	-
 12.15-x-pending-cap-silent-clients	not e2e: lorica-stream tests/tcp_engine.rs silent_clients_of_a_detect_stream_never_pass_the_pending_cap (the 10,000-client cap path is 12.6 IV3)	12.15	-	not-e2e	-	-	-
+12.17-iv1-nginx-reference-import	12.17 IV1 (the importer's fixture of test-runner/l4/nginx-stream-reference.conf applied backends then streams: TCP weights, UDP DNS, SNI preread map with an unmapped name, PROXY accept and send)	12.17	streams	full	12.17	live	Import from an nginx config

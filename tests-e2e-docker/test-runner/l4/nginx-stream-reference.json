@@ -1,0 +1,152 @@
+{
+  "backends": [
+    {
+      "ref": "<BACKEND:192.0.2.11:9000>",
+      "body": {
+        "address": "192.0.2.11:9000",
+        "weight": 3,
+        "name": "192.0.2.11:9000"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.12:9000>",
+      "body": {
+        "address": "192.0.2.12:9000",
+        "weight": 1,
+        "name": "192.0.2.12:9000"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.13:9000>",
+      "body": {
+        "address": "192.0.2.13:9000",
+        "weight": 1,
+        "name": "192.0.2.13:9000"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.53:53>",
+      "body": {
+        "address": "192.0.2.53:53",
+        "health_check_enabled": false,
+        "name": "192.0.2.53:53"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.21:9443>",
+      "body": {
+        "address": "192.0.2.21:9443",
+        "name": "192.0.2.21:9443"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.22:9443>",
+      "body": {
+        "address": "192.0.2.22:9443",
+        "name": "192.0.2.22:9443"
+      }
+    },
+    {
+      "ref": "<BACKEND:192.0.2.30:9000>",
+      "body": {
+        "address": "192.0.2.30:9000",
+        "name": "192.0.2.30:9000"
+      }
+    }
+  ],
+  "streams": [
+    {
+      "body": {
+        "name": "nginxref_echo-7761",
+        "protocol": "tcp",
+        "listen_address": "0.0.0.0",
+        "port_first": 7761,
+        "connect_timeout_ms": 5000,
+        "idle_timeout_s": 60,
+        "load_balancing": "round_robin",
+        "backend_ids": [
+          "<BACKEND:192.0.2.11:9000>",
+          "<BACKEND:192.0.2.12:9000>",
+          "<BACKEND:192.0.2.13:9000>"
+        ]
+      },
+      "blockers": []
+    },
+    {
+      "body": {
+        "name": "nginxref_dns-7762-udp",
+        "protocol": "udp",
+        "listen_address": "0.0.0.0",
+        "port_first": 7762,
+        "idle_timeout_s": 10,
+        "source_allow_cidrs": [
+          "198.51.100.0/24"
+        ],
+        "udp": {
+          "responses_per_request": 1
+        },
+        "load_balancing": "round_robin",
+        "backend_ids": [
+          "<BACKEND:192.0.2.53:53>"
+        ]
+      },
+      "blockers": []
+    },
+    {
+      "body": {
+        "name": "nginxref_sni-7763",
+        "protocol": "tcp",
+        "listen_address": "0.0.0.0",
+        "port_first": 7763,
+        "tls_mode": "passthrough",
+        "load_balancing": "round_robin",
+        "match_rules": [
+          {
+            "name": "nginxref_tls_one",
+            "matcher": {
+              "kind": "tls",
+              "server_names": [
+                "one.nginxref.test"
+              ]
+            },
+            "backend_ids": [
+              "<BACKEND:192.0.2.21:9443>"
+            ]
+          },
+          {
+            "name": "nginxref_tls_two",
+            "matcher": {
+              "kind": "tls",
+              "server_names": [
+                "two.nginxref.test"
+              ]
+            },
+            "backend_ids": [
+              "<BACKEND:192.0.2.22:9443>"
+            ]
+          }
+        ]
+      },
+      "blockers": []
+    },
+    {
+      "body": {
+        "name": "nginxref_proxied-7764",
+        "protocol": "tcp",
+        "listen_address": "0.0.0.0",
+        "port_first": 7764,
+        "proxy_protocol_accept": true,
+        "proxy_protocol_trusted_cidrs": [
+          "198.51.100.0/24"
+        ],
+        "proxy_protocol_send": "v1",
+        "load_balancing": "round_robin",
+        "backend_ids": [
+          "<BACKEND:192.0.2.30:9000>"
+        ]
+      },
+      "blockers": []
+    }
+  ],
+  "diagnostics": []
+}
