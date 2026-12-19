@@ -1688,9 +1688,9 @@ x_iv4() {
         k_fail "$X_IV4" "UDP: ${missing} requests unanswered but ${ovf} counted as slot_overflow"
     fi
     x_wait_rows "$udp_sid" '.entry == "ended"' 8 40
+    x_wait_rows "$tcp_sid" '.entry == "ended"' "$(xfer_field iv4t connections)" 30
     rows_t=$(x_count "$tcp_sid" '.entry == "transferred"')
     rows_u=$(x_count "$udp_sid" '.entry == "transferred"')
-    x_wait_rows "$tcp_sid" '.entry == "ended"' "$(xfer_field iv4t connections)" 30
     if [ "$rows_t" = "$sum_t" ] && [ "$rows_u" = "$sum_u" ] \
         && [ "$(x_count "$tcp_sid" '.entry == "ended"')" = "$(xfer_field iv4t connections)" ] \
         && [ "$(x_count "$udp_sid" '.entry == "ended"')" = 8 ] \
