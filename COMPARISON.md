@@ -402,7 +402,7 @@ All table-stakes features (forward auth, basic auth, mTLS, retries, custom error
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, protocol detection on a shared port with the HTTPS hairpin, and the live transfer of stream connections and UDP sessions across a hot upgrade are built; still planned: full nginx `stream {}` import |
+| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, protocol detection on a shared port with the HTTPS hairpin, the live transfer of stream connections and UDP sessions across a hot upgrade, and the import of nginx `stream {}` blocks are built |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |

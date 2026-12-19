@@ -61,7 +61,11 @@ const SOCKET_TUNING = 'not imported: Lorica sets its listening sockets itself.';
 const LOGGING = 'not imported: the stream access log is always on, in its own format.';
 const RESOLVER = 'not imported: a backend given as a host name is resolved by the system resolver.';
 
-/** Every stream statement the importer knows, in the order the docs table reads them. */
+/**
+ * Every stream statement the importer knows, grouped as the docs table
+ * groups them. `nginx-stream-map-docs.test.ts` holds the table to this
+ * list both ways, so an entry added here needs its row there.
+ */
 export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   // Listening
   mapped('listen', ['server'], ['listen_address', 'port_first', 'port_last'], 'one Lorica stream per listen line'),
@@ -70,6 +74,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('proxy_protocol', ['listen'], ['proxy_protocol_accept', 'proxy_protocol_trusted_cidrs'], 'proxy_protocol_accept, trusted peers from set_real_ip_from'),
   mapped('set_real_ip_from', SERVER, ['proxy_protocol_trusted_cidrs'], 'the trusted PROXY peers of a listen ... proxy_protocol'),
   reported('ipv6only', ['listen'], 'info', 'not imported: Lorica binds :: dual-stack.'),
+  reported('default_server', ['listen'], 'info', 'not imported: a Lorica stream owns its address and ports; no server is chosen by name.'),
   ...['backlog', 'rcvbuf', 'sndbuf', 'bind', 'reuseport', 'fastopen', 'so_keepalive', 'deferred', 'setfib', 'accept_filter', 'multipath'].map((p) =>
     reported(p, ['listen'], 'info', SOCKET_TUNING),
   ),
@@ -98,7 +103,6 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   reported('resolve', ['upstream_server'], 'info', RESOLVER),
   reported('service', ['upstream_server'], 'warning', 'not imported: Lorica does not read DNS SRV records.'),
   reported('slow_start', ['upstream_server'], 'warning', 'not imported: Lorica has no slow start.'),
-  reported('drain', ['upstream_server'], 'warning', 'not imported: drain a backend from its page after import.'),
   reported('zone', ['upstream'], 'info', 'not imported: Lorica shares backend state across its workers itself.'),
   reported('state', ['upstream'], 'warning', 'not imported: the servers of a state file are not read.'),
   reported('resolver', ['stream', 'server', 'upstream'], 'info', RESOLVER),
@@ -109,7 +113,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'warning',
     "not imported: give each backend its health_check (tcp_template, tcp_send_expect, udp_template or udp_send_expect) and health_check_port after import.",
   ),
-  reported('health_check_timeout', ['server'], 'warning', "not imported: set on the backend's health_check after import."),
+  reported('health_check_timeout', SERVER, 'warning', "not imported: set on the backend's health_check after import."),
   reported('match', ['stream'], 'warning', "not imported: set on the backend's health_check after import."),
 
   // Balancing
@@ -127,11 +131,19 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('proxy_socket_keepalive', SERVER, ['backend_keepalive'], 'backend_keepalive'),
   mapped('proxy_protocol', SERVER, ['proxy_protocol_send'], 'proxy_protocol_send: v1'),
   mapped('proxy_bind', SERVER, ['source_addresses', 'transparent'], 'source_addresses, or transparent'),
+  reported('proxy_bind_dynamic', SERVER, 'info', 'not imported: Lorica binds the source address at each connection attempt.'),
+  reported(
+    'proxy_session_drop',
+    SERVER,
+    'warning',
+    'not imported: set close_on_backend_down after import, which ends the connections of a backend its active check marks down.',
+  ),
+  ...['proxy_socket_rcvbuf', 'proxy_socket_sndbuf'].map((d) => reported(d, SERVER, 'info', 'not imported: Lorica sets its backend sockets itself.')),
   mapped('proxy_upload_rate', SERVER, ['upload_rate_bps'], 'upload_rate_bps'),
   mapped('proxy_download_rate', SERVER, ['download_rate_bps'], 'download_rate_bps'),
   reported('proxy_buffer_size', SERVER, 'info', 'not imported: the forwarding buffer is a constant, FORWARD_BUFFER_SIZE.'),
   reported('proxy_half_close', SERVER, 'info', 'not imported: Lorica always forwards a half-close.'),
-  reported('tcp_nodelay', SERVER, 'info', SOCKET_TUNING),
+  reported('tcp_nodelay', SERVER, 'info', 'not imported: Lorica sets TCP_NODELAY on both sides of every connection.'),
 
   // UDP
   mapped('proxy_responses', SERVER, ['udp.responses_per_request'], 'udp.responses_per_request'),
@@ -146,6 +158,8 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('ssl_handshake_timeout', SERVER, ['clienthello_timeout_ms'], 'clienthello_timeout_ms, which covers the handshake'),
   reported('ssl_verify_client', SERVER, 'warning', 'not imported: set tls_terminate.client_auth with the CA certificate (PEM) after import; the file is not read.'),
   reported('ssl_client_certificate', SERVER, 'warning', 'not imported: set tls_terminate.client_auth with the CA certificate (PEM) after import; the file is not read.'),
+  reported('ssl_alpn', SERVER, 'warning', 'not imported: a terminating stream negotiates the alpn of its rules; set it on the rule after import.'),
+  reported('ssl_ech_file', SERVER, 'warning', 'not imported: Lorica does not decrypt Encrypted Client Hello; a stream routes on the outer name.'),
   ...[
     'ssl_protocols',
     'ssl_ciphers',
@@ -158,7 +172,6 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'ssl_ecdh_curve',
     'ssl_conf_command',
     'ssl_password_file',
-    'ssl_alpn',
     'ssl_crl',
     'ssl_trusted_certificate',
     'ssl_verify_depth',
@@ -170,8 +183,8 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'ssl_stapling_responder',
     'ssl_stapling_verify',
     'ssl_reject_handshake',
-    'ssl_early_data',
     'ssl_certificate_cache',
+    'ssl_certificate_compression',
     'ssl_key_log',
   ].map((d) => reported(d, SERVER, 'info', TLS_MANAGED)),
 
@@ -188,6 +201,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('proxy_ssl_name', SERVER, ['upstream_tls.server_name'], 'upstream_tls.server_name'),
   mapped('proxy_ssl_certificate', SERVER, ['upstream_tls.client_certificate_id'], 'a stored certificate, matched by its path'),
   mapped('proxy_ssl_certificate_key', SERVER, ['upstream_tls.client_certificate_id'], 'the key of the certificate matched'),
+  reported('proxy_ssl_alpn', SERVER, 'warning', 'not imported: set upstream_tls.alpn after import.'),
   ...[
     'proxy_ssl_protocols',
     'proxy_ssl_ciphers',
@@ -208,6 +222,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   reported('limit_conn_log_level', SERVER, 'info', 'not imported: every refusal is counted and logged, rate-limited.'),
   reported('limit_conn_dry_run', SERVER, 'warning', 'not imported: Lorica has no dry run of a source cap.'),
   reported('geoip_country', ['stream'], 'warning', 'not imported: set the stream geoip (mode and countries) after import; Lorica uses its own database.'),
+  ...['geoip_city', 'geoip_org'].map((d) => reported(d, ['stream'], 'info', 'not imported: a stream geoip reads the country only.')),
 
   // Variables, routing and logging
   mapped('map', ['stream'], ['match_rules'], 'TLS rules, when read on $ssl_preread_server_name'),
@@ -216,8 +231,11 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   reported('volatile', ['map'], 'info', 'not imported: Lorica does not cache rule matches.'),
   reported('server_name', ['server'], 'warning', 'not imported: route on the client name with a passthrough or terminate stream and its rules.'),
   ...['access_log', 'log_format', 'error_log', 'open_log_file_cache'].map((d) => reported(d, SERVER, 'info', LOGGING)),
-  ...['variables_hash_bucket_size', 'variables_hash_max_size', 'server_names_hash_bucket_size', 'server_names_hash_max_size'].map((d) =>
+  ...['variables_hash_bucket_size', 'variables_hash_max_size', 'map_hash_bucket_size', 'map_hash_max_size'].map((d) =>
     reported(d, SERVER, 'info', 'not imported: Lorica has no variables.'),
+  ),
+  ...['server_names_hash_bucket_size', 'server_names_hash_max_size'].map((d) =>
+    reported(d, SERVER, 'info', 'not imported: Lorica chooses no server by name.'),
   ),
 ];
 
