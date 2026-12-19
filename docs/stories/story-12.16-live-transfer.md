@@ -2,10 +2,10 @@
 title: 'Story 12.16: Live transfer across hot upgrades'
 type: 'feature'
 created: '2026-12-13'
-status: 'in-progress'
+status: 'in-review'
 baseline_commit: 'fb8c3a988b26ea06c267d27828c6ef8495600279'
 route: 'dispatch'
-review_loop_iteration: 0
+review_loop_iteration: 1
 context:
   - '{project-root}/docs/stories/epic-12-context.md'
   - '{project-root}/docs/prd/epic-12-v1.11.0.md'
@@ -250,6 +250,33 @@ As an operator, I want an upgrade to hand my SSH connections and UDP sessions to
 - 2026-12-18, amended with the owner after the Lot 2b and 3 fix round. Triggering findings: the code carries up to `MAX_HELD_BYTES` (17,408) held bytes per direction so a connection replaying a ClientHello or still classified for a PROXY signature transfers instead of draining; `stream_transfer_timeout_ms` bounds every old-side step, not READY alone. Amended in the frozen block: the held-bytes bound, the timeout's meaning, and the migration number (90 after the 1.11.3 merge-back). Known-bad state avoided: connections draining for an eligibility rule narrower than the forwarding phase; a protocol step that could wait without bound. KEEP: everything else in Lots 1 to 6 and the fix round.
 
 ## Review Triage Log
+
+Review round at `8925073c` (Blind Hunter B, Edge Case Hunter E, Verification Gap V), triaged 2026-12-19 by Romain G.
+
+| Id | Verdict | Route | Evidence |
+|---|---|---|---|
+| B1, E1, E2, E16 | high | patch | After READY, `run_outgoing`'s abort ignores whether ABORT was queued; if the send times out (stalled reader, full send buffer of SESSION_KEPT) it shuts down and resumes, and the incoming side drains the queue, reads EOF and presumes a commit: both generations forward the same sockets. ABORT queued before the shutdown is always read before EOF, so the gap is only an unqueued ABORT. |
+| B2, E17 | high | patch | Both relays block in `send` inside their `select!`; a kept session ending with queued datagrams fills both SEQPACKET directions with SESSION_ENDED/DATAGRAM, both time out, and dropping `KeptSessions` removes every route, so the new worker opens a second backend session for a client still served by the old one. Every other relay exit (decode error, runtime build, AsyncFd, thread spawn) drops the routes the same way. |
+| B3 | low | patch | `TransferBroker::serve` checks its deadline only on EAGAIN; a same-uid process connecting steadily keeps it past `READY_DEADLINE` and blocks the old supervisor's handoff. Only reachable by the service uid or root; the fix moves one check. |
+| B4 | medium | patch | Frame tests are round trips only; a layout change that round-trips passes while `TRANSFER_PROTOCOL_VERSION` stays 1, and from 1.12.0 two independently built binaries decode each other. |
+| B5, E11 | maybe-false | patch (measure) | The release after COMMITTED is synchronous per task and budgeted by the ack timeout, not bounded on its own; whether `MAX_TRANSFER_ITEMS` releases fit is unmeasured. A timing test settles it; if real, the effect is reporting only (`no_answer` beside non-zero `transferred`). |
+| E10 | false | reject | The abort closure replaces the steps it skips; the latest abort ends step 4, so HELLO, park, READY, commit sends and ABORT stay within `STREAM_TRANSFER_STEPS` x timeout; the commit-timeout path sends no ABORT. |
+| E12 | false | reject | No await between `arm.claim()` and `hand_off` in either engine; the multi-thread runtime bounds `item.await` by the rest of one synchronous poll. |
+| E13 | false | reject | The broker accepts every 20 ms with backlog 1 and closes and unlinks when `serve` returns; a blocking connect needs a hostile same-uid actor (B3). |
+| E3, E4 | false | reject | A UDP rebind on the same port stays pending until the old binding's drain ends (`a_udp_rebind_on_the_same_port_waits_for_the_drain_without_an_alert`), and two streams cannot share a UDP port, so two old keys for one address and client cannot exist at park time. |
+| E5 | false | reject | The only sender is the old worker on a `SO_PEERCRED`-checked pair, whose tokens stay at or above about -1; a crafted frame panics one task only. |
+| E6, E7 | medium | patch | On relay exit after a failed DATAGRAM send, or when the relay runtime or AsyncFd fails, the datagram in hand and those queued in `kept` are dropped with no counter, against "a bounded queue whose drops are counted". |
+| E8, E9 | false | reject | A handed-back datagram reaching no slot, engine or stream is the same uncounted case as the receive loop's (`listener.rs:486-493`), not a queue drop; the Returns task ends only with the runtime and its counters. |
+| E14 | false | reject | Only `Opening` and `Parked` sessions hold datagrams; `carried()` returns `None` unless `Open`, so a session holding datagrams is still opening and stays, as the frozen block says; documented in `park_frame`. The CHANGELOG wording it exposes is B11. |
+| B9 | low | patch | No release path enables `transfer-fault-injection` today (Dockerfile, build-deb.sh, build-rpm.sh, ci.yml release build use default features), but nothing would fail if one did; the project fixes every finding in the cycle, and the guard is one CI check beside the existing feature checks. |
+| B10 | medium | patch | `docs/hot-upgrade.md` advises `rmem_max` 4 MiB without the aggregate (UDP streams x addresses x workers slot sockets, each up to about twice the buffer under a flood) or `net.ipv4.udp_mem`; nothing in the docs or threat model states it. |
+| B11 | medium | patch | The live-transfer Added bullet is one 453-word paragraph; "never served by both or by neither" fails on B1's path, "never opens a second backend session" on B2's, and "the datagrams it had in hand" describes an always-empty field. |
+| B6, B7, B8 | n/a | reject | Fix edits this build's spec (frozen-block wording, change log, status); the status and notes are updated at step 5. |
+| B12 | false | reject | The patch is two ranges on purpose: the 1.11.3 merge-back sits between them and is not this story's change. |
+| V1 | medium | patch | `StreamSelector::adopted` raises the least-conn count for adopted connections; no test drives it, so emptying it fails nothing and the new generation would undercount backends carrying transferred sessions. |
+| V2 | medium | patch | `ConnectionTracker::parkable_counts` feeds the preview's eligible/draining split; no test runs its filter, so dropping a condition would show pending reads as eligible. |
+| V3 | medium | patch | `StreamLogObserver::transferred` records no SLA verdict; no test pins it, so a change would double-count every transferred session of a no-response UDP stream. |
+| V4 | low | patch | `draftDrainsOnUpgrade` matches `Stream::drains_on_upgrade` for every shape validation accepts, but through a hand-typed table, not a vector set derived from the Rust rule (`.claude/rules/derived-not-transcribed.md`); fixed in the cycle rather than deferred, per the project rule of no debt in a cycle. |
 
 ## Design Notes
 
