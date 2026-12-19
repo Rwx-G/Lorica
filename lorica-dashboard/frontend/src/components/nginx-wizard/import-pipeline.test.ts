@@ -6,15 +6,18 @@ import {
   type BuiltinSecurityPreset,
   type GlobalSettingsResponse,
   type RouteResponse,
+  type StreamWriteResponse,
 } from '../../lib/api';
 import { DEFAULT_COMPRESSION_LEVEL } from '../../lib/compression.generated';
 import { convertToLoricaRoutes, parseNginxConfig, type LoricaRouteImport } from '../../lib/nginx-parser';
+import { importNginxStreams, type ExistingConfig } from '../../lib/nginx-stream-import';
 import {
   buildCreateRequest,
   importedBackendTls,
   nearestBuiltinPreset,
   resolveSecurityPresets,
   runImport,
+  withBackendIds,
 } from './import-pipeline';
 import type { ApplyResult, BackendCheck } from './types';
 
@@ -219,5 +222,136 @@ describe('runImport backends', () => {
       success: false,
       error: 'managed by automation',
     });
+  });
+});
+
+describe('runImport streams', () => {
+  const config = `stream {
+    upstream pg {
+        server 10.0.0.5:5432 weight=5;
+    }
+    upstream dns {
+        server 10.0.0.53:53;
+    }
+    server {
+        listen 10.0.0.1:5432;
+        proxy_pass pg;
+    }
+    server {
+        listen 10.0.0.1:53 udp;
+        proxy_pass dns;
+    }
+}
+`;
+
+  function stored(id: string, address: string, fields: Partial<BackendResponse> = {}): BackendResponse {
+    return {
+      id,
+      address,
+      weight: 100,
+      health_check_enabled: false,
+      health_check: { kind: 'tcp_connect' },
+      health_check_port: null,
+      ...fields,
+    } as BackendResponse;
+  }
+
+  function plan(existing: ExistingConfig) {
+    const imported = importNginxStreams(parseNginxConfig(config), { existingStreamNames: [], certificates: [], existing });
+    return { imported, apply: { streams: imported.streams, backends: imported.backends } };
+  }
+
+  function mockCreates() {
+    let n = 0;
+    const createBackend = vi
+      .spyOn(api, 'createBackend')
+      .mockImplementation(async () => ({ data: { id: `new-${++n}` } as BackendResponse }));
+    const createStream = vi
+      .spyOn(api, 'createStream')
+      .mockImplementation(async (body) => ({ data: { id: `s-${body.name}` } as StreamWriteResponse }));
+    return { createBackend, createStream };
+  }
+
+  it('creates the backends, then the streams linking them by id, after the routes', async () => {
+    const { createBackend, createStream } = mockCreates();
+    const { apply } = plan({ backends: [], streams: [], routes: [] });
+    const results = await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(createBackend).toHaveBeenCalledTimes(2);
+    expect(createStream.mock.calls.map(([body]) => body.backend_ids)).toEqual([['new-1'], ['new-2']]);
+    expect(results.map((r) => [r.type, r.label, r.success])).toEqual([
+      ['backend', '10.0.0.5:5432', true],
+      ['backend', '10.0.0.53:53', true],
+      ['stream', 'pg-5432', true],
+      ['stream', 'dns-53-udp', true],
+    ]);
+  });
+
+  it('Existing backend: a stored backend the rule forbids is not linked, a new one is created at its address', async () => {
+    const { createBackend, createStream } = mockCreates();
+    // An enabled TCP check on the backend of a UDP stream.
+    const { imported, apply } = plan({
+      backends: [stored('b-dns', '10.0.0.53:53', { health_check_enabled: true })],
+      streams: [],
+      routes: [],
+    });
+    expect(imported.backends.find((b) => b.key === '10.0.0.53:53')?.notReused).toHaveLength(1);
+    await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(createBackend.mock.calls.map(([body]) => body.address)).toEqual(['10.0.0.5:5432', '10.0.0.53:53']);
+    expect(createStream.mock.calls[1][0].backend_ids).toEqual(['new-2']);
+  });
+
+  it('Weight conflict: a reused backend is linked as it is, its weight left alone', async () => {
+    const { createBackend, createStream } = mockCreates();
+    const update = vi.spyOn(api, 'updateBackend');
+    const { imported, apply } = plan({ backends: [stored('b-pg', '10.0.0.5:5432', { weight: 1 })], streams: [], routes: [] });
+    expect(imported.diagnostics.some((d) => d.message.includes('existing weight stays'))).toBe(true);
+    await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(createBackend.mock.calls.map(([body]) => body.address)).toEqual(['10.0.0.53:53']);
+    expect(update).not.toHaveBeenCalled();
+    expect(createStream.mock.calls[0][0].backend_ids).toEqual(['b-pg']);
+  });
+
+  it('Apply refused: the stream the server refuses fails with its message, the others are applied', async () => {
+    const { createStream } = mockCreates();
+    createStream.mockImplementation(async (body) =>
+      body.name === 'pg-5432'
+        ? { error: { code: 'validation', message: 'port 5432 is held by stream db' } }
+        : { data: { id: `s-${body.name}`, warnings: ['bound on no node yet'] } as StreamWriteResponse },
+    );
+    const { apply } = plan({ backends: [], streams: [], routes: [] });
+    const results = await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(results.filter((r) => r.type === 'stream')).toEqual([
+      { type: 'stream', label: 'pg-5432', success: false, error: 'port 5432 is held by stream db' },
+      { type: 'stream', label: 'dns-53-udp', success: true, streamId: 's-dns-53-udp', warning: 'bound on no node yet' },
+    ]);
+  });
+
+  it('a stream whose backend could not be created is not sent', async () => {
+    const { createStream } = mockCreates();
+    vi.spyOn(api, 'createBackend').mockImplementation(async (body) =>
+      body.address === '10.0.0.5:5432'
+        ? { error: { code: 'validation', message: 'refused' } }
+        : { data: { id: 'new-dns' } as BackendResponse },
+    );
+    const { apply } = plan({ backends: [], streams: [], routes: [] });
+    const results = await runImport([], [], [], { canCreatePresets: false }, apply);
+    expect(createStream.mock.calls.map(([body]) => body.name)).toEqual(['dns-53-udp']);
+    expect(results.find((r) => r.label === 'pg-5432')).toMatchObject({ success: false, error: expect.stringContaining('10.0.0.5:5432') });
+  });
+
+  it('replaces draft keys by ids in rules and caps too', () => {
+    const ids = new Map([['10.0.0.5:5432', 'b1']]);
+    expect(
+      withBackendIds(
+        {
+          name: 'tls',
+          protocol: 'tcp',
+          listen_address: '0.0.0.0',
+          port_first: 443,
+          match_rules: [{ name: 'web', matcher: { kind: 'tls', server_names: ['a.example.com'] }, backend_ids: ['10.0.0.5:5432'], backend_max_active: { '10.0.0.5:5432': 10 } }],
+        },
+        ids,
+      ).match_rules,
+    ).toEqual([{ name: 'web', matcher: { kind: 'tls', server_names: ['a.example.com'] }, backend_ids: ['b1'], backend_max_active: { b1: 10 } }]);
   });
 });

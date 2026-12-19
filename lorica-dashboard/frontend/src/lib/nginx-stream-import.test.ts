@@ -1,22 +1,38 @@
 import { describe, expect, it } from 'vitest';
+import type { BackendResponse, StreamResponse } from './api';
 import { parseNginxConfig } from './nginx-parser';
 import {
   certificateCandidates,
   importNginxStreams,
   parseNginxDurationMs,
   streamBlockers,
+  type ExistingConfig,
   type ImportCertificate,
   type StreamImportContext,
 } from './nginx-stream-import';
 import { NGINX_STREAM_DIRECTIVES, streamDirectiveEntry } from './nginx-stream-map';
-import { UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
-
-/** A name bound for the tests only; the wizard passes the server's. */
-const NAME_MAX = 40;
+import { STREAM_NAME_MAX_LEN, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
 
 function run(config: string, context: Partial<StreamImportContext> = {}) {
   const parsed = parseNginxConfig(config);
-  return importNginxStreams(parsed, { existingStreamNames: [], certificates: [], nameMaxLen: NAME_MAX, ...context });
+  return importNginxStreams(parsed, { existingStreamNames: [], certificates: [], ...context });
+}
+
+/** A stored backend as the API answers it, operator-managed, its check off unless given. */
+function storedBackend(id: string, address: string, fields: Partial<BackendResponse> = {}): BackendResponse {
+  return {
+    id,
+    address,
+    weight: 100,
+    health_check_enabled: false,
+    health_check: { kind: 'tcp_connect' },
+    health_check_port: null,
+    ...fields,
+  } as BackendResponse;
+}
+
+function existing(backends: BackendResponse[], fields: Partial<ExistingConfig> = {}): ExistingConfig {
+  return { backends, streams: [], routes: [], ...fields };
 }
 
 function stream(body: string, upstreams = '') {
@@ -193,6 +209,14 @@ stream {
     expect(out.diagnostics.map((d) => d.line)).toEqual([lineOf(config, 'listen 443')]);
   });
 
+  it('PROXY: proxy_protocol v2 sends v2, on TCP and UDP', () => {
+    const tcp = run(stream('        listen 443;\n        proxy_protocol v2;\n        proxy_pass 10.0.0.9:443;'));
+    expect(tcp.streams[0].request.proxy_protocol_send).toBe('v2');
+    expect(tcp.diagnostics).toEqual([]);
+    const udp = run(stream('        listen 10.0.0.1:514 udp;\n        proxy_protocol v2;\n        proxy_pass 10.0.0.9:514;'));
+    expect(udp.streams[0].request.proxy_protocol_send).toBe('v2');
+  });
+
   it('PROXY: v1 on UDP is a diagnostic, not a mapping', () => {
     const config = stream('        listen 10.0.0.1:514 udp;\n        proxy_protocol on;\n        proxy_pass 10.0.0.9:514;');
     const out = run(config);
@@ -200,15 +224,51 @@ stream {
     expect(out.diagnostics.map((d) => [d.directive, d.line])).toEqual([['proxy_protocol', lineOf(config, 'proxy_protocol on')]]);
   });
 
-  it('two listens: two streams, the IPv6 one named apart and its dual-stack bind reported', () => {
-    const config = stream('        listen 80;\n        listen [::]:80;\n        proxy_pass 10.0.0.8:80;');
+  it('two listens: two streams on two specific addresses', () => {
+    const config = stream('        listen 10.0.0.1:80;\n        listen 10.0.0.2:80;\n        proxy_pass 10.0.0.8:80;');
     const out = run(config);
     expect(out.streams.map((s) => [s.request.name, s.request.listen_address, s.listenLine])).toEqual([
-      ['stream-80', '0.0.0.0', lineOf(config, 'listen 80')],
-      ['stream-80-v6', '::', lineOf(config, 'listen [::]')],
+      ['stream-80', '10.0.0.1', lineOf(config, 'listen 10.0.0.1')],
+      ['stream-80-2', '10.0.0.2', lineOf(config, 'listen 10.0.0.2')],
     ]);
     expect(out.backends).toHaveLength(1);
-    expect(out.diagnostics.map((d) => [d.level, d.line])).toEqual([['info', lineOf(config, 'listen [::]')]]);
+    expect(out.diagnostics).toEqual([]);
+  });
+
+  it.each([
+    ['listen 80;\n        listen [::]:80;', 'listen [::]'],
+    ['listen [::]:80;\n        listen 0.0.0.0:80;', 'listen 0.0.0.0'],
+    ['listen *:80;\n        listen [::]:80 ipv6only=on;', 'listen [::]'],
+  ])('v4 and v6 wildcards (%s): one stream on ::, reported', (listens, second) => {
+    const config = stream(`        ${listens}\n        proxy_pass 10.0.0.8:80;`);
+    const out = run(config);
+    expect(out.streams.map((s) => [s.request.name, s.request.listen_address])).toEqual([['stream-80', '::']]);
+    const merged = out.diagnostics.filter((d) => d.message.includes('one stream on ::'));
+    expect(merged.map((d) => [d.level, d.line])).toEqual([['info', lineOf(config, second)]]);
+  });
+
+  it('v4 and v6 wildcards of one port with other parameters stay two streams, the conflict reported', () => {
+    const config = stream('        listen 443 ssl;\n        listen [::]:443;\n        proxy_pass 10.0.0.8:443;');
+    const out = run(config);
+    expect(out.streams.map((s) => s.request.listen_address)).toEqual(['0.0.0.0', '::']);
+    expect(out.diagnostics.some((d) => d.level === 'warning' && d.line === lineOf(config, 'listen [::]'))).toBe(true);
+  });
+
+  it('wildcards of one port in two servers: the second stream is reported as refused', () => {
+    const config = `stream {
+    server {
+        listen 80;
+        proxy_pass 10.0.0.8:80;
+    }
+    server {
+        listen [::]:80;
+        proxy_pass 10.0.0.9:80;
+    }
+}
+`;
+    const out = run(config);
+    expect(out.streams).toHaveLength(2);
+    expect(out.diagnostics.filter((d) => d.level === 'warning').map((d) => d.line)).toEqual([lineOf(config, 'listen [::]')]);
   });
 
   it('port range: a range stream with portless backends; a ported backend is reported and not linked', () => {
@@ -507,12 +567,12 @@ stream {
 
 describe('nginx stream import: names and backends', () => {
   it('names are unique against existing streams and cut to the bound', () => {
-    const long = 'a'.repeat(NAME_MAX * 2);
+    const long = 'a'.repeat(STREAM_NAME_MAX_LEN * 2);
     const out = run(stream(`        listen 9000;\n        proxy_pass ${long};`, `    upstream ${long} {\n        server 10.0.0.90:9000;\n    }`), {
-      existingStreamNames: [`${long.slice(0, NAME_MAX)}`],
+      existingStreamNames: [`${long.slice(0, STREAM_NAME_MAX_LEN)}`],
     });
     const name = out.streams[0].request.name;
-    expect(name.length).toBeLessThanOrEqual(NAME_MAX);
+    expect(name.length).toBeLessThanOrEqual(STREAM_NAME_MAX_LEN);
     expect(name.endsWith('-2')).toBe(true);
     expect(name).toMatch(/^[a-z0-9_-]+$/);
   });
@@ -570,6 +630,88 @@ stream {
     const out = run(config);
     expect(out.streams).toEqual([]);
     expect(out.diagnostics.map((d) => d.line)).toEqual([2, 6]);
+  });
+});
+
+describe('nginx stream import: existing backends and the attachment rule', () => {
+  const dns = stream('        listen 10.0.0.1:53 udp;\n        proxy_pass 10.0.0.53:53;');
+  const pg = (weight = '') =>
+    stream('        listen 5432;\n        proxy_pass pg;', `    upstream pg {\n        server 10.0.0.5:5432${weight};\n    }`);
+
+  it('reuses a stored backend at the same address the rule lets serve the stream', () => {
+    const out = run(pg(), { existing: existing([storedBackend('b1', '10.0.0.5:5432')]) });
+    expect(out.backends.map((b) => [b.key, b.existingId, b.notReused])).toEqual([['10.0.0.5:5432', 'b1', []]]);
+    expect(out.attachmentsChecked).toBe(true);
+    expect(out.streams[0].refusals).toEqual([]);
+  });
+
+  it('Existing backend: a link the rule forbids creates a new backend and says why', () => {
+    // A UDP stream's backend may not carry an enabled TCP check.
+    const out = run(dns, {
+      existing: existing([storedBackend('b1', '10.0.0.53:53', { health_check_enabled: true })]),
+    });
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.backends[0].notReused).toEqual([{ id: 'b1', reason: expect.stringContaining('does not probe over UDP') }]);
+    expect(out.diagnostics.some((d) => d.message.includes('is not reused') && d.line === lineOf(dns, 'proxy_pass'))).toBe(true);
+    expect(out.streams[0].refusals).toEqual([]);
+  });
+
+  it('Existing backend: one already on a route is not shared with a UDP stream; the next candidate is taken', () => {
+    const out = run(dns, {
+      existing: existing([storedBackend('b1', '10.0.0.53:53'), storedBackend('b2', '10.0.0.53:53')], {
+        routes: [{ id: 'r1', backends: ['b1'] }],
+      }),
+    });
+    expect(out.backends[0].existingId).toBe('b2');
+    expect(out.backends[0].notReused.map((n) => n.id)).toEqual(['b1']);
+  });
+
+  it('Existing backend: a stored TCP stream on the backend keeps it from a UDP draft', () => {
+    const tcp = { id: 's1', name: 'pg', protocol: 'tcp', port_first: 53, backend_ids: ['b1'] } as unknown as StreamResponse;
+    const out = run(dns, { existing: existing([storedBackend('b1', '10.0.0.53:53')], { streams: [tcp] }) });
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.backends[0].notReused[0].reason).toContain('TCP stream "pg"');
+  });
+
+  it('Existing backend: a managed backend is never reused', () => {
+    const out = run(pg(), {
+      existing: existing([storedBackend('b1', '10.0.0.5:5432', { managed_by: { kind: 'automation', environment: 'staging' } })]),
+    });
+    expect(out.backends[0].existingId).toBeNull();
+  });
+
+  it('Weight conflict: a reused backend keeps its weight and the difference is reported', () => {
+    const config = stream(
+      '        listen 5432;\n        proxy_pass pg;',
+      '    upstream pg {\n        server 10.0.0.5:5432 weight=5;\n        server 10.0.0.6:5432;\n    }',
+    );
+    const out = run(config, { existing: existing([storedBackend('b1', '10.0.0.5:5432', { weight: 1 })]) });
+    expect(out.backends[0].existingId).toBe('b1');
+    const reported = out.diagnostics.filter((d) => d.message.includes('existing weight stays'));
+    expect(reported.map((d) => [d.level, d.line])).toEqual([['warning', lineOf(config, 'weight=5')]]);
+    expect(reported[0].message).toContain('weight 1');
+  });
+
+  it('a stream and route list the API did not answer leave the rule to the server', () => {
+    const out = run(dns, {
+      existing: existing([storedBackend('b1', '10.0.0.53:53', { health_check_enabled: true })], { streams: null }),
+    });
+    expect(out.attachmentsChecked).toBe(false);
+    expect(out.backends[0].existingId).toBe('b1');
+  });
+
+  it('a local backend blocks the stream until the operator acknowledges it', () => {
+    const out = run(stream('        listen 9000;\n        proxy_pass 127.0.0.1:9000;'), { existing: existing([]) });
+    const draft = out.streams[0];
+    expect(draft.blockers.map((b) => b.kind)).toEqual(['local_backend']);
+    expect(draft.refusals).toEqual([]);
+    expect(streamBlockers({ ...draft.request, allow_local_backend: true })).toEqual([]);
+  });
+
+  it('what the server would refuse beside a local backend is noted on the stream', () => {
+    // A proxy_bind source of one family and a backend literal of the other.
+    const out = run(stream('        listen 9000;\n        proxy_bind 192.0.2.1;\n        proxy_pass [2001:db8::9]:9000;'), { existing: existing([]) });
+    expect(out.streams[0].refusals).toEqual([expect.stringContaining('none of the source addresses')]);
   });
 });
 

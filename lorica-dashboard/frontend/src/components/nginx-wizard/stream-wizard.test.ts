@@ -1,0 +1,96 @@
+import { fireEvent, render, screen } from '@testing-library/svelte';
+import { describe, it, expect, vi } from 'vitest';
+
+import { convertToLoricaRoutes, parseNginxConfig } from '../../lib/nginx-parser';
+import { importNginxStreams } from '../../lib/nginx-stream-import';
+import { streamDirectiveEntry } from '../../lib/nginx-stream-map';
+import Step2Analysis from './Step2Analysis.svelte';
+import StreamPreviewCard from './StreamPreviewCard.svelte';
+
+const CONFIG = `http {
+    server {
+        listen 80;
+        server_name a.example.com;
+        location / {
+            proxy_pass http://10.0.0.8:8080;
+        }
+    }
+}
+stream {
+    server {
+        listen 5432;
+        proxy_pass 10.0.0.5:5432;
+    }
+}
+`;
+
+function annotationOf(container: HTMLElement, needle: string): string {
+  const line = [...container.querySelectorAll('.resolved-line')].find((l) => l.textContent?.includes(needle));
+  return line?.querySelector('.resolved-annotation')?.textContent ?? '';
+}
+
+describe('Step2Analysis with streams', () => {
+  it('annotates a stream line from the stream map, never with its HTTP meaning', () => {
+    const parseResult = parseNginxConfig(CONFIG);
+    const streamImport = importNginxStreams(parseResult, { existingStreamNames: [], certificates: [] });
+    const { container } = render(Step2Analysis, {
+      props: {
+        configText: CONFIG,
+        parseResult,
+        importRoutes: convertToLoricaRoutes(parseResult),
+        streamImport,
+        unresolvedIncludes: [],
+        certEntries: [],
+        backendChecks: [],
+        tlsSkipVerifyAddressesPreview: new Set<string>(),
+        tlsAddressesPreview: new Set<string>(),
+        hasBlockingErrors: false,
+        onReparse: () => {},
+        onBack: () => {},
+        onContinue: () => {},
+      },
+    });
+    const streamListen = streamDirectiveEntry('server', 'listen')?.note ?? '';
+    expect(annotationOf(container, 'listen 5432')).toBe(streamListen);
+    expect(annotationOf(container, 'listen 80')).not.toBe(streamListen);
+    expect(screen.getByText('1 stream(s) to import')).toBeInTheDocument();
+  });
+});
+
+describe('StreamPreviewCard', () => {
+  it('asks to acknowledge a local backend, and reports the answer', async () => {
+    const parsed = parseNginxConfig('stream {\n    server {\n        listen 9000;\n        proxy_pass 127.0.0.1:9000;\n    }\n}\n');
+    const imported = importNginxStreams(parsed, { existingStreamNames: [], certificates: [] });
+    const onEdit = vi.fn();
+    render(StreamPreviewCard, {
+      props: {
+        draft: imported.streams[0],
+        edit: { include: true },
+        backends: imported.backends,
+        certificates: [],
+        onEdit,
+        onChooseCertificate: () => {},
+      },
+    });
+    expect(screen.getByText('blocked')).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('checkbox', { name: /allow_local_backend/ }));
+    expect(onEdit).toHaveBeenCalledWith({ allow_local_backend: true });
+  });
+
+  it('offers the certificates a path matches first, and reports the choice', async () => {
+    const parsed = parseNginxConfig(
+      'stream {\n    server {\n        listen 443 ssl;\n        ssl_certificate /etc/ssl/other.example.com.crt;\n        proxy_pass 10.0.0.9:443;\n    }\n}\n',
+    );
+    const certificates = [
+      { id: 'c1', domain: 'a.example.com', san_domains: [] },
+      { id: 'c2', domain: 'b.example.com', san_domains: [] },
+    ];
+    const imported = importNginxStreams(parsed, { existingStreamNames: [], certificates });
+    const onChooseCertificate = vi.fn();
+    render(StreamPreviewCard, {
+      props: { draft: imported.streams[0], edit: { include: true }, backends: imported.backends, certificates, onEdit: () => {}, onChooseCertificate },
+    });
+    await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'c2' } });
+    expect(onChooseCertificate).toHaveBeenCalledWith('/etc/ssl/other.example.com.crt', 'c2');
+  });
+});

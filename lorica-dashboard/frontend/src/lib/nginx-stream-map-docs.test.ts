@@ -41,10 +41,22 @@ const PARAMETER_CONTEXT: Readonly<Record<string, NginxStreamContext>> = {
 /** The contexts of a statement written on its own line, as opposed to a parameter. */
 const STATEMENT_CONTEXTS: ReadonlySet<NginxStreamContext> = new Set(['stream', 'server', 'upstream']);
 
+/**
+ * The context a directive's nginx module documents it in, for a name two
+ * statements share: `server` is a block of `stream {}` in the core
+ * module and a line of `upstream {}` in the upstream module.
+ */
+const MODULE_CONTEXT: Readonly<Record<string, NginxStreamContext>> = {
+  ngx_stream_core_module: 'stream',
+  ngx_stream_upstream_module: 'upstream',
+};
+
 interface NamedDirective {
   name: string;
   /** The `#fragment` of the link it carries. */
   anchor: string;
+  /** The whole link target. */
+  target: string;
   params: string[];
 }
 
@@ -83,7 +95,7 @@ function tableRows(): Row[] {
           holder = null;
           continue;
         }
-        holder = { name: span[1].split(/\s+/)[0], anchor, params: [] };
+        holder = { name: span[1].split(/\s+/)[0], anchor, target: target!, params: [] };
         directives.push(holder);
       } else if (span[3].startsWith('... ')) {
         expect(holder, `a parameter with no directive before it in ${line}`).not.toBeNull();
@@ -94,9 +106,13 @@ function tableRows(): Row[] {
   });
 }
 
-function directiveEntry(name: string): NginxStreamDirectiveEntry | undefined {
-  const found = NGINX_STREAM_DIRECTIVES.filter((e) => e.directive === name && e.contexts.some((c) => STATEMENT_CONTEXTS.has(c)));
-  expect(found.length, `entries for the directive ${name}`).toBeLessThanOrEqual(1);
+function directiveEntry(name: string, target: string): NginxStreamDirectiveEntry | undefined {
+  let found = NGINX_STREAM_DIRECTIVES.filter((e) => e.directive === name && e.contexts.some((c) => STATEMENT_CONTEXTS.has(c)));
+  if (found.length > 1) {
+    const context = MODULE_CONTEXT[/\/(ngx_stream_\w+)\.html/.exec(target)?.[1] ?? ''];
+    found = found.filter((e) => context !== undefined && e.contexts.includes(context));
+  }
+  expect(found.length, `entries for the directive ${name} at ${target}`).toBeLessThanOrEqual(1);
   return found[0];
 }
 
@@ -110,7 +126,7 @@ function parameterEntry(holder: string, name: string): NginxStreamDirectiveEntry
 function subjects(row: Row): NginxStreamDirectiveEntry[] {
   const entries: NginxStreamDirectiveEntry[] = [];
   for (const d of row.directives) {
-    const found = d.params.length > 0 ? d.params.map((p) => parameterEntry(d.name, p)) : [directiveEntry(d.name)];
+    const found = d.params.length > 0 ? d.params.map((p) => parameterEntry(d.name, p)) : [directiveEntry(d.name, d.target)];
     for (const entry of found) if (entry) entries.push(entry);
   }
   return entries;
@@ -145,7 +161,7 @@ describe('docs/streams.md "Directive by directive" against NGINX_STREAM_DIRECTIV
   it('names only directives and parameters the import knows', () => {
     for (const row of rows) {
       for (const d of row.directives) {
-        expect(directiveEntry(d.name), `${d.name} in ${row.line}`).toBeDefined();
+        expect(directiveEntry(d.name, d.target), `${d.name} in ${row.line}`).toBeDefined();
         for (const p of d.params) expect(parameterEntry(d.name, p), `${d.name} ... ${p} in ${row.line}`).toBeDefined();
       }
     }

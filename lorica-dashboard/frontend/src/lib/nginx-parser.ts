@@ -151,6 +151,8 @@ export interface NginxParseResult {
    * `upstream` and `map` appears as its opener.
    */
   streamDirectives: NginxDirective[];
+  /** The lines of each `stream {}` block, its opener to its closing brace. */
+  streamBlocks: { first: number; last: number }[];
   /**
    * The compression directives (`COMPRESSION_DIRECTIVES`) set in `http {}`
    * or at the top level, which nginx applies to every server that does
@@ -893,6 +895,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
   const streamUpstreams: NginxStreamUpstream[] = [];
   const streamMaps: NginxStreamMap[] = [];
   const streamDirectives: NginxDirective[] = [];
+  const streamBlocks: { first: number; last: number }[] = [];
   const httpDirectives: NginxDirective[] = [];
   const diagnostics: NginxDiagnostic[] = [];
 
@@ -998,6 +1001,8 @@ export function parseNginxConfig(text: string): NginxParseResult {
         } else if (frame.type === 'stream_map' && currentStreamMap) {
           streamMaps.push(currentStreamMap);
           currentStreamMap = null;
+        } else if (frame.type === 'stream') {
+          streamBlocks.push({ first: frame.startLine, last: effectiveLine });
         }
         continue;
       }
@@ -1205,6 +1210,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
     streamUpstreams,
     streamMaps,
     streamDirectives,
+    streamBlocks,
     httpDirectives,
     diagnostics,
   };

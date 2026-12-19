@@ -36,19 +36,34 @@
 //! addresses `is_unexposed_udp_listen_address` counts as exposed, and
 //! what `udp_exposure_check` answers for a stream with and without each
 //! kind of source limit, as two vector sets `stream-exposure.ts` replays.
+//!
+//! And what the nginx import (Story 12.17) needs to name streams and to
+//! reuse a backend that exists: the name bounds `STREAM_NAME_MAX_LEN` and
+//! `Stream::MATCH_RULE_NAME_MAX_LEN`, and the attachment rule as vector
+//! sets `stream-attachments.ts` replays: how a backend address reads
+//! (`backend_address_host`, `backend_address_port`), which hosts need
+//! `allow_local_backend` (`needs_local_backend_flag`), which check kinds
+//! probe over UDP (`HealthCheck::probes_over_udp`), and what
+//! `check_backend_attachments` then `check_range_close_backends` answer
+//! for snapshots reaching every `AttachmentRule`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
 use chrono::Utc;
+use lorica_config::local_address::{needs_local_backend_flag, INSTANCE_METADATA_ADDRESSES};
 use lorica_config::models::{
-    is_unexposed_udp_listen_address, udp_exposure_check, OnUdp, Stream, StreamMatchRule,
+    backend_address_host, backend_address_port, check_backend_attachments,
+    check_range_close_backends, is_unexposed_udp_listen_address, udp_exposure_check,
+    AttachmentConflict, AttachmentRule, AttachmentSnapshot, Backend, HealthCheck, HealthStatus,
+    LifecycleState, ManagedBy, OnUdp, RouteBackend, Stream, StreamBackend, StreamMatchRule,
     StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamTlsMode,
-    StreamTlsTerminate, StreamUpstreamTls, UdpSettings, TCP_ENGINE_FIELDS,
+    StreamTlsTerminate, StreamUpstreamTls, UdpSettings, STREAM_NAME_MAX_LEN, TCP_ENGINE_FIELDS,
     UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
+use serde_json::{json, Value};
 use strum::VariantArray as _;
 
 /// The generated module, read through `include_str!` so a rename or a
@@ -414,6 +429,711 @@ fn exposure_vectors() -> Vec<ExposureVector> {
     vectors
 }
 
+/// The source of lorica-config's stream model, where `AttachmentRule` is
+/// declared: the enum derives nothing that lists its variants, so they
+/// are read from its declaration (`attachment_rule_variants`).
+const STREAM_MODEL_SOURCE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../lorica-config/src/models/stream.rs"
+));
+
+/// `CamelCase` as `snake_case`.
+fn snake(camel: &str) -> String {
+    let mut out = String::new();
+    for (index, c) in camel.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if index > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The leading identifier of `text`.
+fn identifier(text: &str) -> String {
+    text.chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// Every variant of `AttachmentRule` in declaration order, snake case:
+/// the lines of its body indented once that open with a capital.
+fn attachment_rule_variants() -> Vec<String> {
+    let mut lines = STREAM_MODEL_SOURCE
+        .lines()
+        .skip_while(|line| line.trim_end() != "pub enum AttachmentRule {")
+        .skip(1);
+    let mut variants = Vec::new();
+    for line in lines.by_ref() {
+        if line.trim_end() == "}" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("    ") {
+            if rest.starts_with(|c: char| c.is_ascii_uppercase()) {
+                variants.push(snake(&identifier(rest)));
+            }
+        }
+    }
+    assert!(
+        !variants.is_empty(),
+        "no `pub enum AttachmentRule` body found in lorica-config/src/models/stream.rs"
+    );
+    variants
+}
+
+/// The rule a conflict names, as the dashboard keys it: the variant's
+/// name in snake case, read from its `Debug` text.
+fn rule_kind(rule: &AttachmentRule) -> String {
+    snake(&identifier(&format!("{rule:?}")))
+}
+
+/// The one value a variant carries (a route id, a stream name, a check
+/// kind or a rule name), read from its `Debug` text; `None` for a unit
+/// variant.
+fn rule_detail(rule: &AttachmentRule) -> Option<String> {
+    format!("{rule:?}").split('"').nth(1).map(str::to_string)
+}
+
+/// One definition of each health check kind, as the API takes it;
+/// `the_check_samples_cover_every_kind` holds the list to the kinds the
+/// type accepts.
+const HEALTH_CHECK_SAMPLES: &[&str] = &[
+    r#"{"kind":"http","path":"/healthz"}"#,
+    r#"{"kind":"tcp_connect"}"#,
+    r#"{"kind":"tcp_template","template":"redis_ping"}"#,
+    r#"{"kind":"tcp_send_expect","expect":[{"match":"prefix","bytes":{"text":"+PONG"}}]}"#,
+    r#"{"kind":"udp_template","template":"dns"}"#,
+    r#"{"kind":"udp_send_expect","send":{"text":"ping"},"expect":[]}"#,
+];
+
+/// The check `json` describes.
+fn health_check(json: &str) -> HealthCheck {
+    serde_json::from_str(json).unwrap_or_else(|e| panic!("`{json}` must be a check: {e}"))
+}
+
+/// The check kinds that probe over UDP, in `HEALTH_CHECK_SAMPLES` order.
+fn udp_check_kinds() -> Vec<String> {
+    HEALTH_CHECK_SAMPLES
+        .iter()
+        .map(|json| health_check(json))
+        .filter(HealthCheck::probes_over_udp)
+        .map(|check| check.kind().to_string())
+        .collect()
+}
+
+/// The backend hosts the local-address rule is asked about: loopback,
+/// unspecified and link-local of each family on both sides of their
+/// edges, IPv4-mapped forms, `localhost` names in every spelling the rule
+/// reads and names it does not, and remote literals. The instance
+/// metadata addresses and their neighbours are added from
+/// `INSTANCE_METADATA_ADDRESSES` itself (`local_host_vectors`).
+const BACKEND_HOSTS: &[&str] = &[
+    "127.0.0.1",
+    "127.255.255.255",
+    "126.255.255.255",
+    "128.0.0.0",
+    "0.0.0.0",
+    "0.0.0.1",
+    "169.254.0.0",
+    "169.254.255.255",
+    "169.253.255.255",
+    "169.255.0.0",
+    "10.0.0.1",
+    "192.0.2.10",
+    "::1",
+    "::",
+    "::2",
+    "fe80::1",
+    "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    "fec0::",
+    "2001:db8::1",
+    "FE80::1",
+    "::ffff:127.0.0.1",
+    "::ffff:169.254.1.1",
+    "::ffff:192.0.2.10",
+    "::127.0.0.1",
+    "localhost",
+    "LOCALHOST",
+    "localhost.",
+    "db.localhost",
+    "db.LOCALHOST.",
+    "localhost.example.com",
+    "notlocalhost",
+    "backend.example.com",
+];
+
+/// One host and whether a stream needs `allow_local_backend` to reach it.
+struct LocalHostVector {
+    host: String,
+    local: bool,
+}
+
+/// `BACKEND_HOSTS`, then each instance metadata address, its IPv4-mapped
+/// form when it is IPv4, and its neighbours, each with what
+/// `needs_local_backend_flag` answers.
+fn local_host_vectors() -> Vec<LocalHostVector> {
+    let mut hosts: Vec<String> = BACKEND_HOSTS.iter().map(ToString::to_string).collect();
+    for (address, _) in INSTANCE_METADATA_ADDRESSES {
+        hosts.push(address.to_string());
+        if let IpAddr::V4(v4) = address {
+            hosts.push(v4.to_ipv6_mapped().to_string());
+        }
+        hosts.extend(neighbours(*address).iter().map(ToString::to_string));
+    }
+    hosts
+        .into_iter()
+        .map(|host| LocalHostVector {
+            local: needs_local_backend_flag(&host),
+            host,
+        })
+        .collect()
+}
+
+/// The backend addresses whose reading is pinned: each shape the API
+/// takes, with and without a port, and the unbracketed IPv6 literal that
+/// keeps its historical `host:port` reading.
+const BACKEND_ADDRESSES: &[&str] = &[
+    "192.0.2.10:5432",
+    "192.0.2.10",
+    "backend.example.com:53",
+    "backend.example.com",
+    "localhost:8080",
+    "[2001:db8::1]:443",
+    "[2001:db8::1]",
+    "[::1]:80",
+    "[::ffff:127.0.0.1]:80",
+    "2001:db8::1",
+];
+
+/// One backend address, its host part and whether it carries no port.
+struct BackendAddressVector {
+    address: &'static str,
+    host: String,
+    portless: bool,
+}
+
+/// `BACKEND_ADDRESSES` with what `backend_address_host` and
+/// `backend_address_port` answer, an address the store refuses read as
+/// carrying a port, as `check_backend_attachments` reads it.
+fn backend_address_vectors() -> Vec<BackendAddressVector> {
+    BACKEND_ADDRESSES
+        .iter()
+        .map(|address| BackendAddressVector {
+            address,
+            host: backend_address_host(address).to_string(),
+            portless: matches!(backend_address_port(address), Ok(None)),
+        })
+        .collect()
+}
+
+/// A backend at `address`, operator-managed, with its active check off.
+fn backend(id: &str, address: &str) -> Backend {
+    Backend {
+        id: id.to_string(),
+        address: address.to_string(),
+        name: String::new(),
+        group_name: String::new(),
+        weight: 100,
+        health_status: HealthStatus::Unknown,
+        health_check_enabled: false,
+        health_check_interval_s: 10,
+        health_check_path: None,
+        health_check: HealthCheck::TcpConnect,
+        health_check_port: None,
+        lifecycle_state: LifecycleState::Normal,
+        active_connections: 0,
+        tls_upstream: false,
+        tls_skip_verify: false,
+        tls_sni: None,
+        h2_upstream: false,
+        managed_by: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+/// `backend` with the check of `json` enabled, probing `port` when given.
+fn checked(mut backend: Backend, json: &str, port: Option<u16>) -> Backend {
+    backend.health_check_enabled = true;
+    backend.health_check = health_check(json);
+    backend.health_check_port = port;
+    backend
+}
+
+/// `backend` marked as an environment's.
+fn managed(mut backend: Backend) -> Backend {
+    backend.managed_by = Some(ManagedBy::Automation {
+        environment: "staging".to_string(),
+    });
+    backend
+}
+
+/// A plain stream named `name` on `ports`.
+fn stream(name: &str, protocol: StreamProtocol, ports: (u16, u16)) -> Stream {
+    Stream::new(
+        format!("stream-{name}"),
+        name.to_string(),
+        protocol,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ports.0,
+        ports.1,
+        Utc::now(),
+    )
+}
+
+/// A TCP stream in `mode` carrying the rules `rules`.
+fn ruled_stream(name: &str, mode: StreamTlsMode, rules: Vec<StreamMatchRule>) -> Stream {
+    let mut stream = stream(name, StreamProtocol::Tcp, (443, 443));
+    stream.tls_mode = mode;
+    stream.match_rules = rules;
+    stream
+}
+
+/// A `tls` rule named `name`.
+fn tls_rule(name: &str) -> StreamMatchRule {
+    StreamMatchRule {
+        name: name.to_string(),
+        matcher: StreamMatcher::Tls {
+            server_names: vec!["app.example.com".to_string()],
+            alpn: Vec::new(),
+        },
+    }
+}
+
+/// A `silent_client` rule named `name`.
+fn silent_rule(name: &str) -> StreamMatchRule {
+    StreamMatchRule {
+        name: name.to_string(),
+        matcher: StreamMatcher::SilentClient {
+            after_ms: Stream::DEFAULT_SILENT_CLIENT_AFTER_MS,
+        },
+    }
+}
+
+/// A primary link of `stream` to `backend`, serving `rule`.
+fn link(stream: &Stream, backend: &Backend, rule: Option<&str>) -> StreamBackend {
+    StreamBackend {
+        rule: rule.map(str::to_string),
+        ..StreamBackend::primary(&stream.id, &backend.id)
+    }
+}
+
+/// `link` as a backup.
+fn backup(stream: &Stream, backend: &Backend, rule: Option<&str>) -> StreamBackend {
+    StreamBackend {
+        backup: true,
+        ..link(stream, backend, rule)
+    }
+}
+
+/// A link of route `route_id` to `backend`.
+fn route(route_id: &str, backend: &Backend) -> RouteBackend {
+    RouteBackend {
+        route_id: route_id.to_string(),
+        backend_id: backend.id.clone(),
+    }
+}
+
+/// One snapshot the attachment rule is asked about.
+struct Witness {
+    case: String,
+    backends: Vec<Backend>,
+    streams: Vec<Stream>,
+    links: Vec<StreamBackend>,
+    routes: Vec<RouteBackend>,
+}
+
+/// A witness with every list given.
+fn witness(
+    case: &str,
+    backends: Vec<Backend>,
+    streams: Vec<Stream>,
+    links: Vec<StreamBackend>,
+    routes: Vec<RouteBackend>,
+) -> Witness {
+    Witness {
+        case: case.to_string(),
+        backends,
+        streams,
+        links,
+        routes,
+    }
+}
+
+/// One stream linked to one backend as a primary, no route.
+fn one_link(case: &str, backend: Backend, stream: Stream) -> Witness {
+    let links = vec![link(&stream, &backend, None)];
+    witness(case, vec![backend], vec![stream], links, Vec::new())
+}
+
+/// The snapshots the attachment vectors carry: one reaching each rule,
+/// its accepted neighbour, and the orders the rule reports in.
+/// `every_attachment_rule_has_a_vector` holds the list to the enum.
+fn attachment_witnesses() -> Vec<Witness> {
+    let tcp = || stream("tcp", StreamProtocol::Tcp, (5432, 5432));
+    let udp = || stream("udp", StreamProtocol::Udp, (53, 53));
+    let range = || stream("range", StreamProtocol::Tcp, (7300, 7315));
+    let ported = || backend("b1", "192.0.2.10:5432");
+    let portless = || backend("b1", "192.0.2.10");
+    let mut out = vec![
+        one_link("a remote backend on a TCP stream", ported(), tcp()),
+        one_link("a managed backend on a stream", managed(ported()), tcp()),
+        witness(
+            "a managed backend on a route only",
+            vec![managed(ported())],
+            Vec::new(),
+            Vec::new(),
+            vec![route("r1", &ported())],
+        ),
+    ];
+
+    let (b, u) = (ported(), udp());
+    out.push(witness(
+        "a UDP stream's backend on a route",
+        vec![b.clone()],
+        vec![u.clone()],
+        vec![link(&u, &b, None)],
+        vec![route("r1", &b)],
+    ));
+    let (b, u, t) = (ported(), udp(), tcp());
+    out.push(witness(
+        "a UDP stream's backend on a TCP stream",
+        vec![b.clone()],
+        vec![u.clone(), t.clone()],
+        vec![link(&u, &b, None), link(&t, &b, None)],
+        Vec::new(),
+    ));
+    let (b, t, t2) = (
+        ported(),
+        tcp(),
+        stream("tcp2", StreamProtocol::Tcp, (5433, 5433)),
+    );
+    out.push(witness(
+        "a backend on two TCP streams and a route",
+        vec![b.clone()],
+        vec![t.clone(), t2.clone()],
+        vec![link(&t, &b, None), link(&t2, &b, None)],
+        vec![route("r1", &b)],
+    ));
+    for json in HEALTH_CHECK_SAMPLES {
+        let kind = health_check(json).kind();
+        out.push(one_link(
+            &format!("a backend with an enabled {kind} check on a UDP stream"),
+            checked(ported(), json, None),
+            udp(),
+        ));
+        out.push(one_link(
+            &format!("a backend with an enabled {kind} check on a TCP stream"),
+            checked(ported(), json, None),
+            tcp(),
+        ));
+    }
+    out.push(one_link(
+        "a backend with a disabled TCP check on a UDP stream",
+        ported(),
+        udp(),
+    ));
+    let b = checked(
+        ported(),
+        r#"{"kind":"udp_template","template":"dns"}"#,
+        None,
+    );
+    out.push(witness(
+        "a backend with a UDP check on a route",
+        vec![b.clone()],
+        Vec::new(),
+        Vec::new(),
+        vec![route("r1", &b)],
+    ));
+
+    out.push(one_link(
+        "a ported backend on a range stream",
+        ported(),
+        range(),
+    ));
+    out.push(one_link(
+        "a portless backend on a single-port stream",
+        portless(),
+        tcp(),
+    ));
+    out.push(one_link(
+        "a portless backend on a range stream",
+        portless(),
+        range(),
+    ));
+    let (b, r) = (portless(), range());
+    out.push(witness(
+        "a portless backend on a range stream and a route",
+        vec![b.clone()],
+        vec![r.clone()],
+        vec![link(&r, &b, None)],
+        vec![route("r1", &b)],
+    ));
+    out.push(one_link(
+        "a portless backend with an enabled check and no check port",
+        checked(portless(), r#"{"kind":"tcp_connect"}"#, None),
+        range(),
+    ));
+    out.push(one_link(
+        "a portless backend with an enabled check on a check port",
+        checked(portless(), r#"{"kind":"tcp_connect"}"#, Some(7300)),
+        range(),
+    ));
+    let mut closing = range();
+    closing.close_on_backend_down = true;
+    out.push(one_link(
+        "a range stream closing on backend down, backend without a check",
+        portless(),
+        closing.clone(),
+    ));
+    out.push(one_link(
+        "a range stream closing on backend down, backend checked",
+        checked(portless(), r#"{"kind":"tcp_connect"}"#, Some(7300)),
+        closing,
+    ));
+
+    for address in ["127.0.0.1:80", "localhost:80", "[::1]:80"] {
+        out.push(one_link(
+            &format!("the local backend {address}"),
+            backend("b1", address),
+            tcp(),
+        ));
+    }
+    for (address, _) in INSTANCE_METADATA_ADDRESSES {
+        let address = match address {
+            IpAddr::V4(v4) => format!("{v4}:80"),
+            IpAddr::V6(v6) => format!("[{v6}]:80"),
+        };
+        out.push(one_link(
+            &format!("the instance metadata backend {address}"),
+            backend("b1", &address),
+            tcp(),
+        ));
+    }
+    let mut allowing = tcp();
+    allowing.allow_local_backend = true;
+    out.push(one_link(
+        "a local backend on a stream allowing it",
+        backend("b1", "127.0.0.1:80"),
+        allowing,
+    ));
+    let (b, z, a) = (
+        backend("b1", "127.0.0.1:80"),
+        stream("zeta", StreamProtocol::Tcp, (81, 81)),
+        stream("alpha", StreamProtocol::Tcp, (82, 82)),
+    );
+    out.push(witness(
+        "a local backend on two streams, reported on the first by name",
+        vec![b.clone()],
+        vec![z.clone(), a.clone()],
+        vec![link(&z, &b, None), link(&a, &b, None)],
+        Vec::new(),
+    ));
+    let (b1, b2, t) = (
+        backend("b1", "192.0.2.10:80"),
+        backend("b2", "127.0.0.1:80"),
+        tcp(),
+    );
+    out.push(witness(
+        "two backends, the local one checked second",
+        vec![b1.clone(), b2.clone()],
+        vec![t.clone()],
+        vec![link(&t, &b1, None), link(&t, &b2, None)],
+        Vec::new(),
+    ));
+
+    let (b, t) = (ported(), tcp());
+    out.push(witness(
+        "a stream whose only backend is a backup",
+        vec![b.clone()],
+        vec![t.clone()],
+        vec![backup(&t, &b, None)],
+        Vec::new(),
+    ));
+    for (case, sources, address) in [
+        (
+            "an IPv6 backend from IPv4 sources",
+            "192.0.2.1",
+            "[2001:db8::1]:80",
+        ),
+        (
+            "an IPv4 backend from IPv6 sources",
+            "2001:db8::2",
+            "192.0.2.10:80",
+        ),
+        (
+            "an IPv4 backend from IPv4 sources",
+            "192.0.2.1",
+            "192.0.2.10:80",
+        ),
+        (
+            "an IPv4-mapped backend from IPv4 sources",
+            "192.0.2.1",
+            "[::ffff:192.0.2.10]:80",
+        ),
+        (
+            "a named backend from IPv6 sources",
+            "2001:db8::2",
+            "backend.example.com:80",
+        ),
+    ] {
+        let mut sourced = tcp();
+        sourced.source_addresses = vec![sources.parse().expect("a source address")];
+        out.push(one_link(case, backend("b1", address), sourced));
+    }
+
+    let passthrough = || ruled_stream("tls", StreamTlsMode::Passthrough, vec![tls_rule("web")]);
+    out.push(one_link(
+        "a link naming no rule on a passthrough stream",
+        ported(),
+        passthrough(),
+    ));
+    for (case, rule) in [
+        ("a link naming a rule of a passthrough stream", "web"),
+        ("a link naming a rule the stream lacks", "mail"),
+    ] {
+        let (b, s) = (ported(), passthrough());
+        out.push(witness(
+            case,
+            vec![b.clone()],
+            vec![s.clone()],
+            vec![link(&s, &b, Some(rule))],
+            Vec::new(),
+        ));
+    }
+    let (b1, b2) = (ported(), backend("b2", "192.0.2.11:5432"));
+    let s = ruled_stream(
+        "tls",
+        StreamTlsMode::Passthrough,
+        vec![tls_rule("web"), tls_rule("mail")],
+    );
+    out.push(witness(
+        "a rule served by a backup only, beside a rule with a primary",
+        vec![b1.clone(), b2.clone()],
+        vec![s.clone()],
+        vec![backup(&s, &b1, Some("web")), link(&s, &b2, Some("mail"))],
+        Vec::new(),
+    ));
+    let (b, t) = (ported(), tcp());
+    out.push(witness(
+        "a link naming a rule on a stream that reads nothing",
+        vec![b.clone()],
+        vec![t.clone()],
+        vec![link(&t, &b, Some("web"))],
+        Vec::new(),
+    ));
+    let detect = || ruled_stream("detect", StreamTlsMode::Detect, vec![silent_rule("quiet")]);
+    let (b1, b2, s) = (ported(), backend("b2", "192.0.2.11:5432"), detect());
+    out.push(witness(
+        "a silent_client rule served by two backends",
+        vec![b1.clone(), b2.clone()],
+        vec![s.clone()],
+        vec![link(&s, &b1, Some("quiet")), link(&s, &b2, Some("quiet"))],
+        Vec::new(),
+    ));
+    let (b, s) = (ported(), detect());
+    out.push(witness(
+        "a silent_client rule served by one primary",
+        vec![b.clone()],
+        vec![s.clone()],
+        vec![link(&s, &b, Some("quiet"))],
+        Vec::new(),
+    ));
+    out
+}
+
+/// What the management writes answer for `witness`: the attachment rule,
+/// then the range-stream rule of `close_on_backend_down`.
+fn attachment_outcome(witness: &Witness) -> Option<AttachmentConflict> {
+    let snapshot = AttachmentSnapshot {
+        backends: &witness.backends,
+        streams: &witness.streams,
+        stream_backends: &witness.links,
+        route_backends: &witness.routes,
+    };
+    check_backend_attachments(&snapshot)
+        .and_then(|()| check_range_close_backends(&snapshot))
+        .err()
+}
+
+/// `witness` as the dashboard reads the same rows from the API, with
+/// the conflict the rule reports.
+fn attachment_vector(witness: &Witness) -> Value {
+    let backends: Vec<Value> = witness
+        .backends
+        .iter()
+        .map(|b| {
+            json!({
+                "id": b.id,
+                "address": b.address,
+                "managed": b.managed_by.is_some(),
+                "health_check_enabled": b.health_check_enabled,
+                "health_check": { "kind": b.health_check.kind() },
+                "health_check_port": b.health_check_port,
+            })
+        })
+        .collect();
+    let streams: Vec<Value> = witness
+        .streams
+        .iter()
+        .map(|s| {
+            let rules: Vec<Value> = s
+                .match_rules
+                .iter()
+                .map(|r| json!({ "name": r.name, "matcher": { "kind": spelled(&r.matcher.kind()) } }))
+                .collect();
+            let sources: Vec<String> = s.source_addresses.iter().map(ToString::to_string).collect();
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "protocol": spelled(&s.protocol),
+                "port_first": s.port_first,
+                "port_last": s.port_last,
+                "tls_mode": spelled(&s.tls_mode),
+                "allow_local_backend": s.allow_local_backend,
+                "close_on_backend_down": s.close_on_backend_down,
+                "source_addresses": sources,
+                "match_rules": rules,
+            })
+        })
+        .collect();
+    let links: Vec<Value> = witness
+        .links
+        .iter()
+        .map(|l| {
+            json!({ "stream_id": l.stream_id, "backend_id": l.backend_id, "backup": l.backup, "rule": l.rule })
+        })
+        .collect();
+    let routes: Vec<Value> = witness
+        .routes
+        .iter()
+        .map(|r| json!({ "route_id": r.route_id, "backend_id": r.backend_id }))
+        .collect();
+    let conflict = attachment_outcome(witness).map(|c| {
+        json!({
+            "backend_id": c.backend_id,
+            "stream": c.stream,
+            "rule": rule_kind(&c.rule),
+            "detail": rule_detail(&c.rule),
+        })
+    });
+    json!({
+        "case": witness.case,
+        "snapshot": {
+            "backends": backends,
+            "streams": streams,
+            "stream_backends": links,
+            "route_backends": routes,
+        },
+        "conflict": conflict,
+    })
+}
+
 /// A list of words as a TypeScript array literal.
 fn word_list(words: &[String]) -> String {
     format!(
@@ -518,6 +1238,127 @@ fn rendered_module() -> String {
         ));
     }
     out.push_str("] as const;\n");
+    out.push_str(&format!(
+        "\n/** The longest stream name, in bytes: lorica-config's `STREAM_NAME_MAX_LEN`. */\n\
+         export const STREAM_NAME_MAX_LEN = {STREAM_NAME_MAX_LEN};\n\
+         \n/** The longest name of a stream's rule, in bytes: lorica-config's \
+         `Stream::MATCH_RULE_NAME_MAX_LEN`. */\n\
+         export const STREAM_MATCH_RULE_NAME_MAX_LEN = {};\n",
+        Stream::MATCH_RULE_NAME_MAX_LEN
+    ));
+    out.push_str(&format!(
+        "\n/** The health check kinds that probe over UDP, from lorica-config's \
+         `HealthCheck::probes_over_udp`. */\n\
+         export const STREAM_UDP_HEALTH_CHECK_KINDS = {} as const;\n",
+        word_list(&udp_check_kinds())
+    ));
+    out.push_str(
+        "\n/** How a backend address reads, from lorica-config's `backend_address_host` and \
+         `backend_address_port` (an address the store refuses read as carrying a port, as \
+         `check_backend_attachments` reads it). */\n\
+         export const STREAM_BACKEND_ADDRESS_VECTORS: readonly { address: string; host: string; \
+         portless: boolean }[] = [\n",
+    );
+    for BackendAddressVector {
+        address,
+        host,
+        portless,
+    } in backend_address_vectors()
+    {
+        out.push_str(&format!(
+            "  {},\n",
+            json!({ "address": address, "host": host, "portless": portless })
+        ));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** The cloud instance metadata addresses a stream needs `allow_local_backend` to reach, \
+         from lorica-config's `INSTANCE_METADATA_ADDRESSES`. */\n\
+         export const STREAM_INSTANCE_METADATA_ADDRESSES = {} as const;\n",
+        word_list(
+            &INSTANCE_METADATA_ADDRESSES
+                .iter()
+                .map(|(address, _)| address.to_string())
+                .collect::<Vec<String>>()
+        )
+    ));
+    out.push_str(
+        "\n/** Whether a stream needs `allow_local_backend` to reach a backend host, from \
+         lorica-config's `needs_local_backend_flag`: loopback, unspecified and link-local \
+         addresses, `localhost` names and the instance metadata addresses with their \
+         neighbours. */\n\
+         export const STREAM_LOCAL_BACKEND_HOST_VECTORS: readonly { host: string; local: boolean \
+         }[] = [\n",
+    );
+    for LocalHostVector { host, local } in local_host_vectors() {
+        out.push_str(&format!("  {},\n", json!({ "host": host, "local": local })));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** A rule of lorica-config's `AttachmentRule`, the variant's name in snake case. */\n\
+         export type StreamAttachmentRule = {};\n",
+        attachment_rule_variants()
+            .iter()
+            .map(|kind| format!("'{kind}'"))
+            .collect::<Vec<String>>()
+            .join(" | ")
+    ));
+    out.push_str(
+        "\n/** A backend as the attachment rule reads it from the API. */\n\
+         export interface StreamAttachmentBackend {\n  \
+         readonly id: string;\n  \
+         readonly address: string;\n  \
+         readonly managed: boolean;\n  \
+         readonly health_check_enabled: boolean;\n  \
+         readonly health_check: { readonly kind: string };\n  \
+         readonly health_check_port: number | null;\n}\n\
+         \n/** A stream as the attachment rule reads it from the API. */\n\
+         export interface StreamAttachmentStream {\n  \
+         readonly id: string;\n  \
+         readonly name: string;\n  \
+         readonly protocol: (typeof STREAM_PROTOCOLS)[number];\n  \
+         readonly port_first: number;\n  \
+         readonly port_last: number;\n  \
+         readonly tls_mode: (typeof STREAM_TLS_MODES)[number];\n  \
+         readonly allow_local_backend: boolean;\n  \
+         readonly close_on_backend_down: boolean;\n  \
+         readonly source_addresses: readonly string[];\n  \
+         readonly match_rules: readonly { readonly name: string; readonly matcher: { readonly \
+         kind: (typeof STREAM_MATCHER_KINDS)[number] } }[];\n}\n\
+         \n/** One link of a stream to a backend: a primary or a backup, serving a rule or none. */\n\
+         export interface StreamAttachmentLink {\n  \
+         readonly stream_id: string;\n  \
+         readonly backend_id: string;\n  \
+         readonly backup: boolean;\n  \
+         readonly rule: string | null;\n}\n\
+         \n/** One link of a route to a backend. */\n\
+         export interface StreamAttachmentRouteLink {\n  \
+         readonly route_id: string;\n  \
+         readonly backend_id: string;\n}\n\
+         \n/** The backends to check and every stream and link that may reach them. */\n\
+         export interface StreamAttachmentSnapshot {\n  \
+         readonly backends: readonly StreamAttachmentBackend[];\n  \
+         readonly streams: readonly StreamAttachmentStream[];\n  \
+         readonly stream_backends: readonly StreamAttachmentLink[];\n  \
+         readonly route_backends: readonly StreamAttachmentRouteLink[];\n}\n\
+         \n/** The first refusal of a snapshot: the backend, the stream named (`null` for none), the \
+         rule and the one value it carries. */\n\
+         export interface StreamAttachmentConflict {\n  \
+         readonly backend_id: string;\n  \
+         readonly stream: string | null;\n  \
+         readonly rule: StreamAttachmentRule;\n  \
+         readonly detail: string | null;\n}\n\
+         \n/** What lorica-config's `check_backend_attachments` then `check_range_close_backends` \
+         answer, as the management writes run them, for snapshots reaching every \
+         `AttachmentRule`, their accepted neighbours and the orders the rule reports in. */\n\
+         export const STREAM_ATTACHMENT_VECTORS: readonly { readonly case: string; readonly \
+         snapshot: StreamAttachmentSnapshot; readonly conflict: StreamAttachmentConflict | null \
+         }[] = [\n",
+    );
+    for witness in attachment_witnesses() {
+        out.push_str(&format!("  {},\n", attachment_vector(&witness)));
+    }
+    out.push_str("];\n");
     out
 }
 
@@ -893,4 +1734,112 @@ fn the_module_names_every_word_of_every_vocabulary() {
     };
     assert_eq!(rendered("  { address: '"), listen_address_vectors().len());
     assert_eq!(rendered("  { listen_address: '"), exposure_vectors().len());
+}
+
+/// Every kind `HealthCheck` accepts, read from serde's refusal of an
+/// unknown one rather than typed again here.
+fn accepted_check_kinds() -> Vec<String> {
+    const PROBE: &str = "__lorica_kind_probe__";
+    let error = serde_json::from_value::<HealthCheck>(json!({ "kind": PROBE }))
+        .expect_err("an unknown kind is refused");
+    // "unknown variant `X`, expected `a` or `b`": every odd-indexed
+    // split on a backtick is a quoted name, the first is the probe.
+    let message = error.to_string();
+    let mut kinds: Vec<String> = message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect();
+    assert_eq!(kinds.first().map(String::as_str), Some(PROBE), "{message}");
+    kinds.remove(0);
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn the_check_samples_cover_every_kind() {
+    let mut sampled: Vec<String> = HEALTH_CHECK_SAMPLES
+        .iter()
+        .map(|json| health_check(json).kind().to_string())
+        .collect();
+    sampled.sort();
+    assert_eq!(
+        sampled,
+        accepted_check_kinds(),
+        "HEALTH_CHECK_SAMPLES must hold one check of every kind"
+    );
+    let udp = udp_check_kinds();
+    assert!(!udp.is_empty() && udp.len() < sampled.len(), "{udp:?}");
+}
+
+/// A variant added to `AttachmentRule` turns this red until a witness
+/// reaches it, so the dashboard's replay covers every rule; and a rule
+/// accepted somewhere is pinned too.
+#[test]
+fn every_attachment_rule_has_a_vector() {
+    let variants = attachment_rule_variants();
+    let reached: Vec<String> = attachment_witnesses()
+        .iter()
+        .filter_map(attachment_outcome)
+        .map(|conflict| rule_kind(&conflict.rule))
+        .collect();
+    for kind in &reached {
+        assert!(
+            variants.contains(kind),
+            "{kind} is not a variant read from the enum"
+        );
+    }
+    for variant in &variants {
+        assert!(
+            reached.contains(variant),
+            "no attachment witness reaches {variant}"
+        );
+    }
+    assert!(
+        attachment_witnesses()
+            .iter()
+            .any(|w| attachment_outcome(w).is_none()),
+        "no attachment witness is accepted"
+    );
+}
+
+/// Each family and the names hold both verdicts, and every instance
+/// metadata address is among the hosts.
+#[test]
+fn the_local_host_vectors_hold_both_verdicts() {
+    let vectors = local_host_vectors();
+    let held = |of: &dyn Fn(&str) -> bool, local: bool| {
+        vectors
+            .iter()
+            .any(|vector| vector.local == local && of(&vector.host))
+    };
+    let v4 = |host: &str| host.parse::<Ipv4Addr>().is_ok();
+    let v6 = |host: &str| host.parse::<Ipv6Addr>().is_ok();
+    let name = |host: &str| host.parse::<IpAddr>().is_err();
+    for local in [false, true] {
+        assert!(held(&v4, local), "IPv4 local {local}");
+        assert!(held(&v6, local), "IPv6 local {local}");
+        assert!(held(&name, local), "name local {local}");
+    }
+    for (address, label) in INSTANCE_METADATA_ADDRESSES {
+        assert!(
+            vectors.iter().any(|v| v.host == address.to_string()),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn the_attachment_vectors_are_all_rendered() {
+    let module = rendered_module();
+    let rendered = |prefix: &str| {
+        module
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .count()
+    };
+    assert_eq!(rendered("  {\"address\":"), backend_address_vectors().len());
+    assert_eq!(rendered("  {\"host\":"), local_host_vectors().len());
+    assert_eq!(rendered("  {\"case\":"), attachment_witnesses().len());
 }

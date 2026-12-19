@@ -129,6 +129,7 @@ directives it links.
 
 | nginx `stream` | HAProxy `mode tcp` | Lorica |
 |---|---|---|
+| [`server`][n-core-server] `{ }` | a `frontend` or `listen` section | one stream per `listen` line, each `name` generated from the upstream or map it proxies to and unique among the streams |
 | [`listen`][n-listen] `<port>` | [`bind`][h-bind] `:<port>` | `listen_address`, `port_first` = `port_last`, one stream per `listen` line |
 | [`listen`][n-listen] `<a>-<b>` (port ranges, 1.15.10) | [`bind`][h-bind] `:<a>-<b>` with a [`server`][h-server] given no port ("the same port the client connected to") | `port_first`..`port_last`, backends without a port |
 | [`listen`][n-listen] `... udp` | Enterprise only | `protocol: udp` |
@@ -242,7 +243,9 @@ What it makes:
   lines becomes several streams, shown as such, except the IPv4 and IPv6
   wildcards of one port (`listen 80; listen [::]:80;`), which become one
   stream on `::`, which Lorica binds dual-stack; an information line
-  says so. A stream is named from its upstream or map and its ports
+  says so. Two such wildcards that differ in `ssl` or `proxy_protocol`,
+  or sit in two `server` blocks, stay two streams and are reported: they
+  would share one socket, so the second is refused when applied. A stream is named from its upstream or map and its ports
   (`pg-5432`, `dns-53-udp`), in the stream name alphabet and unique
   against the streams that exist.
 - **Backends from each `upstream`**, one per `server` line, with its
@@ -256,11 +259,19 @@ What it makes:
   nginx's own checks are passive, and a check is chosen per backend after
   import ([Active health checks](#active-health-checks)).
 - **Existing backends.** One at the same address is reused only when
-  every attachment rule allows the link (a UDP stream's backends, the
-  check kind, ported against portless); otherwise a new backend is
-  created and the preview says why. A weight that differs from the
-  existing backend's is reported and the existing weight stays: the
-  weight belongs to the backend, which routes and other streams share.
+  the attachment rule allows every link the import would give it,
+  beside the routes and streams it already serves (a UDP stream's
+  backends, the check kind, ported against portless, a backend an
+  automation environment manages); otherwise a new backend is created at
+  the same address and the preview says why. The rule is the server's
+  `check_backend_attachments`, replayed from vectors it renders
+  (`STREAM_ATTACHMENT_VECTORS` in `stream-vocabulary.generated.ts`),
+  never copied. When the stored streams or routes cannot be read, the
+  preview says so, a backend at the same address is reused unchecked,
+  and the server refuses a link it does not allow when the stream is
+  created. A weight that differs from a reused backend's is reported and
+  the existing weight stays: the weight belongs to the backend, which
+  routes and other streams share.
 - **TLS rules.** `ssl_preread on` with a `map` on
   `$ssl_preread_server_name` makes a passthrough stream with one `tls`
   rule per target of the map, holding every name mapped to it, since a
@@ -279,6 +290,11 @@ What it makes:
   "unverified upstream" badge. `proxy_ssl_verify on` keeps verification
   and is reported: the CA of `proxy_ssl_trusted_certificate` goes into
   `upstream_tls.ca_cert_pem` after import.
+- **Local backends.** A backend on a loopback, unspecified or
+  link-local address, a `localhost` name or a cloud instance metadata
+  address needs the stream's `allow_local_backend`, which the operator
+  acknowledges in the preview (below); the addresses are judged by the
+  server's rule, replayed from `STREAM_LOCAL_BACKEND_HOST_VECTORS`.
 - **Access rules.** nginx takes the first `allow` or `deny` that matches
   and admits a client none matches; Lorica refuses a denied source
   whatever its allowlist says, and a non-empty allowlist admits only
@@ -308,15 +324,28 @@ is:
   (`STREAM_UDP_LISTEN_ADDRESS_VECTORS` in
   `stream-vocabulary.generated.ts`), never copied;
 - a terminating stream with no certificate chosen;
-- a stream accepting PROXY headers with no trusted peer.
+- a stream accepting PROXY headers with no trusted peer;
+- a stream reaching a local backend, until the operator acknowledges it,
+  which sets `allow_local_backend`.
+
+Each stream of the preview is a card: its listen address and ports, the
+settings the import sets, its backends (per rule on a TLS stream),
+each marked as reused or created, and the answer each blocker asks
+for, given there. A stream can also be left out, with the backends only
+it links. The import is applied once no stream kept is blocked. A link
+the attachment rule would still refuse (a backup with no primary, a
+backend of the other address family than `proxy_bind`) is shown on the
+card; that stream fails when applied, with the server's message.
 
 An import never creates a default backend, never allows `/0` and never
 lifts a UDP bound (`proxy_requests 0` keeps the server's default, and is
 reported). A value outside a field's range is sent as read: the server
 refuses it and the results show that item failed with the server's
-message. Applying creates the backends first, then the certificates and
-routes of the HTTP side, then the streams, and reports each item: a
-stream the server refuses fails alone, and the others are applied.
+message. Applying runs the HTTP side first (its backends, certificates
+and routes), then creates the backends of the streams kept that reuse
+no stored one, then the streams, and reports each item: a stream the
+server refuses fails alone, and the others are applied; a stream one of
+whose backends could not be created is not sent.
 
 ### Defaults compared
 
@@ -396,6 +425,7 @@ not rely on it.
 [n-pssl-name]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_name
 [n-pssl-cert]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_certificate
 [n-server]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#server
+[n-core-server]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#server
 [n-hash]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#hash
 [n-least-conn]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#least_conn
 [n-random]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#random

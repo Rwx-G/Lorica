@@ -12,7 +12,9 @@
  * would: a value outside a range is sent as read, and the server's
  * refusal is shown on that item. What the importer decides itself is
  * which field a directive reaches, by `fieldsFor` and `choicesOf` of the
- * stream form, and the rule of D6, by `udpStreamNeedsSourceLimit`.
+ * stream form, the rule of D6, by `udpStreamNeedsSourceLimit`, and
+ * which existing backend an upstream server may reuse, by the attachment
+ * rule of `stream-attachments.ts`.
  *
  * @module nginx-stream-import
  * @author Romain G.
@@ -20,6 +22,7 @@
  */
 
 import type {
+  BackendResponse,
   CertificateResponse,
   CreateBackendRequest,
   CreateStreamRequest,
@@ -29,6 +32,7 @@ import type {
   StreamTlsMode,
   StreamUdpSettingsInput,
   StreamUpstreamTls,
+  RouteResponse,
 } from './api';
 import type {
   NginxDiagnostic,
@@ -43,6 +47,24 @@ import { parseNginxSize } from './nginx-parser';
 import { streamDirectiveEntry, type NginxStreamContext, type NginxStreamDirectiveEntry } from './nginx-stream-map';
 import { choicesOf, fieldsFor, type StreamField } from './stream-form';
 import { udpStreamNeedsSourceLimit } from './stream-exposure';
+import {
+  attachmentBackendOf,
+  attachmentLinksOf,
+  attachmentReason,
+  attachmentRouteLinksOf,
+  attachmentStreamOf,
+  backendAddressHost,
+  checkBackendAttachments,
+  needsLocalBackendFlag,
+  type AttachmentStreamSource,
+} from './stream-attachments';
+import {
+  STREAM_MATCH_RULE_NAME_MAX_LEN,
+  STREAM_NAME_MAX_LEN,
+  type StreamAttachmentBackend,
+  type StreamAttachmentLink,
+  type StreamAttachmentStream,
+} from './stream-vocabulary.generated';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -56,14 +78,22 @@ export interface StreamImportContext {
   existingStreamNames: readonly string[];
   /** The stored certificates a certificate path is matched against. */
   certificates: readonly ImportCertificate[];
-  /**
-   * The longest stream or rule name the server takes (lorica-config's
-   * `STREAM_NAME_MAX_LEN` and `Stream::MATCH_RULE_NAME_MAX_LEN`, one
-   * bound for both): generated names are cut to it.
-   */
-  nameMaxLen: number;
+  /** What exists already, which a backend draft may reuse; absent, every backend draft is created. */
+  existing?: ExistingConfig;
   /** The certificate the operator chose for a path in the preview, by path, over the path's own match. */
   certificateChoices?: Readonly<Record<string, string>>;
+}
+
+/**
+ * The stored configuration the import is checked against. A list the
+ * API did not answer is `null`: the attachment rule is then left to the
+ * server, which refuses a link it does not allow when the stream is
+ * created.
+ */
+export interface ExistingConfig {
+  backends: readonly BackendResponse[];
+  streams: readonly AttachmentStreamSource[] | null;
+  routes: readonly Pick<RouteResponse, 'id' | 'backends'>[] | null;
 }
 
 /** Why a stream draft cannot be applied as it stands: the preview asks the operator for what is missing. */
@@ -73,7 +103,9 @@ export type StreamImportBlocker =
   /** A terminating stream with no certificate chosen. */
   | { kind: 'certificate'; message: string }
   /** PROXY accept with no trusted peer (`set_real_ip_from`). */
-  | { kind: 'proxy_trusted_cidrs'; message: string };
+  | { kind: 'proxy_trusted_cidrs'; message: string }
+  /** A backend on a local or cloud instance metadata address: the operator acknowledges it, which sets `allow_local_backend`. */
+  | { kind: 'local_backend'; message: string; addresses: string[] };
 
 /** A certificate path of the configuration and the stored certificates it may name. */
 export interface CertificateChoice {
@@ -96,6 +128,12 @@ export interface StreamImportDraft {
   listenLine: number;
   certificates: CertificateChoice[];
   blockers: StreamImportBlocker[];
+  /**
+   * What the server would refuse of the stream as the attachment rule
+   * reads it (a local backend aside, which is a blocker): applying it
+   * shows that refusal on the item.
+   */
+  refusals: string[];
 }
 
 export interface BackendImportDraft {
@@ -106,6 +144,10 @@ export interface BackendImportDraft {
   request: CreateBackendRequest;
   /** The upstream `server` or `proxy_pass` lines it comes from. */
   lines: number[];
+  /** The stored backend at the same address the draft reuses, every attachment rule allowing it; `null` creates one. */
+  existingId: string | null;
+  /** The stored backends at the same address not reused, each with why. */
+  notReused: { id: string; reason: string }[];
 }
 
 /** What the wizard shows beside one line of the configuration. */
@@ -121,6 +163,12 @@ export interface NginxStreamImport {
   backends: BackendImportDraft[];
   diagnostics: NginxDiagnostic[];
   annotations: StreamLineAnnotation[];
+  /**
+   * Whether the reuse of stored backends and the `refusals` were judged
+   * against every stored stream and route; false when a list could not
+   * be read, leaving the attachment rule to the server.
+   */
+  attachmentsChecked: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +423,21 @@ export function certificateCandidates(path: string, certificates: readonly Impor
 // Blockers
 // ---------------------------------------------------------------------------
 
+/** The address of a backend draft from its key: the address, `#<n>` appended for a second draft at it. */
+export function backendDraftAddress(key: string): string {
+  return key.replace(/#\d+$/, '');
+}
+
+/** Every backend key or id a stream body links, at the stream level and in its rules, each once. */
+export function linkedBackendKeys(request: CreateStreamRequest): string[] {
+  const keys = [
+    ...(request.backend_ids ?? []),
+    ...(request.backup_backend_ids ?? []),
+    ...(request.match_rules ?? []).flatMap((rule) => [...(rule.backend_ids ?? []), ...(rule.backup_backend_ids ?? [])]),
+  ];
+  return [...new Set(keys)];
+}
+
 /**
  * Why `request` cannot be applied as it stands, recomputed after every
  * operator edit in the preview: D6 for a UDP stream
@@ -383,6 +446,16 @@ export function certificateCandidates(path: string, certificates: readonly Impor
  */
 export function streamBlockers(request: CreateStreamRequest): StreamImportBlocker[] {
   const blockers: StreamImportBlocker[] = [];
+  const local = [...new Set(linkedBackendKeys(request).map(backendDraftAddress))].filter((address) =>
+    needsLocalBackendFlag(backendAddressHost(address)),
+  );
+  if (local.length > 0 && !request.allow_local_backend) {
+    blockers.push({
+      kind: 'local_backend',
+      addresses: local,
+      message: `Stream "${request.name}" forwards to ${local.join(', ')}, a local or cloud instance metadata address: acknowledge it to set allow_local_backend before it is applied.`,
+    });
+  }
   if (
     request.protocol === 'udp' &&
     udpStreamNeedsSourceLimit(request.listen_address, request.source_allow_cidrs ?? [], request.udp?.source_session_cap ?? null)
@@ -487,7 +560,7 @@ class BackendPool {
     const request: CreateBackendRequest = { address };
     if (weight !== undefined) request.weight = weight;
     if (protocol === 'udp' || !hasPort(address)) request.health_check_enabled = false;
-    this.drafts.push({ key, protocol, request, lines: [line] });
+    this.drafts.push({ key, protocol, request, lines: [line], existingId: null, notReused: [] });
     this.linkTo(key, stream, rule);
     return key;
   }
@@ -725,6 +798,7 @@ class Importer {
         this.report('warning', d.line, d.name, `set_real_ip_from: the stream server at line ${server.line} has no listen ... proxy_protocol, so no trusted peer is imported for it.`);
       }
     }
+    const read: { listen: NginxDirective; parsed: ParsedListen }[] = [];
     for (const listen of listens) {
       const parsed = parseListen(listen.value);
       if (typeof parsed === 'string') {
@@ -736,8 +810,60 @@ class Importer {
         if (!entry) this.report('warning', listen.line, 'listen', `Parameter "${param.name}" of listen ${listen.value} is not one Lorica knows: not imported.`);
         else this.report(entry.level, listen.line, 'listen', `Parameter "${param.name}" of listen ${listen.value}: ${entry.note}`);
       }
-      this.importListen(server, listen, parsed, effective);
+      read.push({ listen, parsed });
     }
+    for (const { listen, parsed } of this.mergeWildcards(read)) this.importListen(server, listen, parsed, effective);
+  }
+
+  /**
+   * The listens of one server with the IPv4 and IPv6 wildcards of one
+   * port made one listen on `::` (owner amendment of 2026-12-19): Lorica
+   * binds `::` dual-stack, so the two would be one socket and the second
+   * stream would be refused. Listens on specific addresses stay apart.
+   * Two wildcards of one port that differ in what else they say are kept
+   * apart and reported, since one stream cannot be both.
+   */
+  private mergeWildcards(read: { listen: NginxDirective; parsed: ParsedListen }[]): { listen: NginxDirective; parsed: ParsedListen }[] {
+    const isWildcard = (l: ParsedListen) => parseIp(l.address)?.value === 0n;
+    const samePorts = (a: ParsedListen, b: ParsedListen) => a.portFirst === b.portFirst && a.portLast === b.portLast && a.udp === b.udp;
+    const out: { listen: NginxDirective; parsed: ParsedListen }[] = [];
+    const absorbed = new Set<NginxDirective>();
+    for (const entry of read) {
+      if (absorbed.has(entry.listen)) continue;
+      const twin = isWildcard(entry.parsed)
+        ? read.find(
+            (other) =>
+              other !== entry &&
+              !absorbed.has(other.listen) &&
+              isWildcard(other.parsed) &&
+              other.parsed.ipv6 !== entry.parsed.ipv6 &&
+              samePorts(entry.parsed, other.parsed),
+          )
+        : undefined;
+      if (!twin) {
+        out.push(entry);
+        continue;
+      }
+      if (twin.parsed.ssl !== entry.parsed.ssl || twin.parsed.proxyProtocol !== entry.parsed.proxyProtocol) {
+        this.report(
+          'warning',
+          twin.listen.line,
+          'listen',
+          `listen ${twin.listen.value} and listen ${entry.listen.value} (line ${entry.listen.line}) are the IPv4 and IPv6 wildcards of one port with different parameters: Lorica binds :: dual-stack, so the two streams share one socket and the second is refused when applied.`,
+        );
+        out.push(entry);
+        continue;
+      }
+      absorbed.add(twin.listen);
+      this.report(
+        'info',
+        twin.listen.line,
+        'listen',
+        `listen ${twin.listen.value} and listen ${entry.listen.value} (line ${entry.listen.line}) are the IPv4 and IPv6 wildcards of one port: Lorica binds :: dual-stack, so they become one stream on ::.`,
+      );
+      out.push({ listen: entry.listen, parsed: { ...entry.parsed, address: '::', ipv6: false } });
+    }
+    return out;
   }
 
   private importListen(server: NginxStreamServer, listen: NginxDirective, l: ParsedListen, directives: NginxDirective[]): void {
@@ -764,14 +890,14 @@ class Importer {
     const name = uniqueName(
       [base, ports, protocol === 'udp' ? 'udp' : '', l.ipv6 ? 'v6' : ''].filter(Boolean).join('-'),
       this.takenNames,
-      this.context.nameMaxLen,
+      STREAM_NAME_MAX_LEN,
     );
     const fields = fieldsFor(protocol, tlsMode);
     const request: CreateStreamRequest = { name, protocol, listen_address: l.address, port_first: l.portFirst };
     if (l.portLast !== l.portFirst) request.port_last = l.portLast;
     if (tlsMode !== 'none') request.tls_mode = tlsMode;
     const where = `stream "${name}" (${describeProtocol(protocol, tlsMode)})`;
-    const draft: StreamImportDraft = { request, serverLine: server.line, listenLine: listen.line, certificates: [], blockers: [] };
+    const draft: StreamImportDraft = { request, serverLine: server.line, listenLine: listen.line, certificates: [], blockers: [], refusals: [] };
     const writable = request as Record<string, unknown>;
     const notApplicable = (d: NginxDirective, why = '') =>
       this.report('warning', d.line, d.name, `${d.name} does not apply to ${where}${why}: not imported there.`);
@@ -880,11 +1006,12 @@ class Importer {
           break;
         }
         case 'proxy_protocol':
-          if (value === 'on') {
-            const v1 = choicesOf('proxy_protocol_send', protocol).some((c) => c.value === 'v1');
-            if (v1) put('proxy_protocol_send', 'v1', d);
-            else notApplicable(d, ': nginx sends PROXY v1, which Lorica sends over TCP only');
-          } else if (value !== 'off') bad(d, 'neither on nor off');
+          if (value === 'on' || value === 'v2') {
+            // nginx sends v1 for `on` and v2 for `v2`.
+            const version = value === 'on' ? 'v1' : 'v2';
+            if (choicesOf('proxy_protocol_send', protocol).some((c) => c.value === version)) put('proxy_protocol_send', version, d);
+            else notApplicable(d, `: nginx sends PROXY ${version}, which Lorica sends over TCP only`);
+          } else if (value !== 'off') bad(d, 'none of on, v2 and off');
           break;
         case 'proxy_bind': {
           const words = value.split(/\s+/);
@@ -1193,7 +1320,7 @@ class Importer {
         }
         const target = this.targetServers(group.target, group.line, l, where);
         setBalancing(target.loadBalancing, target.balancingLine);
-        const ruleName = uniqueName(nameWords(group.target), ruleNames, this.context.nameMaxLen);
+        const ruleName = uniqueName(nameWords(group.target), ruleNames, STREAM_MATCH_RULE_NAME_MAX_LEN);
         const links = link(target.servers, ruleName);
         const rule: StreamMatchRule = { name: ruleName, matcher: { kind: 'tls', server_names: group.names }, backend_ids: links.primary };
         if (links.backup.length > 0) rule.backup_backend_ids = links.backup;
@@ -1220,7 +1347,7 @@ class Importer {
     const resolved = this.targetServers(target, proxyPass.line, l, where);
     setBalancing(resolved.loadBalancing, resolved.balancingLine);
     if (tlsMode === 'terminate') {
-      const ruleName = uniqueName(nameWords(target) || 'backends', new Set(), this.context.nameMaxLen);
+      const ruleName = uniqueName(nameWords(target) || 'backends', new Set(), STREAM_MATCH_RULE_NAME_MAX_LEN);
       const links = link(resolved.servers, ruleName);
       const served = this.context.certificates.filter((c) => request.tls_terminate?.certificate_ids.includes(c.id));
       const serverNames = [...new Set(served.flatMap((c) => [c.domain, ...c.san_domains].map((n) => n.toLowerCase())))];
@@ -1247,6 +1374,163 @@ class Importer {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Against what exists
+// ---------------------------------------------------------------------------
+
+/** The id a draft stream is given in an attachment snapshot. */
+const draftStreamId = (draft: StreamImportDraft) => `draft:${draft.request.name}`;
+
+/** A backend draft as the attachment rule reads the backend its create body makes. */
+function draftBackendView(draft: BackendImportDraft): StreamAttachmentBackend {
+  return {
+    id: draft.key,
+    address: draft.request.address,
+    managed: false,
+    health_check_enabled: draft.request.health_check_enabled ?? true,
+    health_check: { kind: draft.request.health_check?.kind ?? 'tcp_connect' },
+    health_check_port: draft.request.health_check_port ?? null,
+  };
+}
+
+/** Two drafts whose listens are one socket for Lorica: the IPv4 and IPv6 wildcards, or one address, of one protocol on overlapping ports. */
+function sameSocket(a: CreateStreamRequest, b: CreateStreamRequest): boolean {
+  if (a.protocol !== b.protocol) return false;
+  const lastA = a.port_last ?? a.port_first;
+  const lastB = b.port_last ?? b.port_first;
+  if (a.port_first > lastB || b.port_first > lastA) return false;
+  const wildcard = (address: string) => address === '0.0.0.0' || address === '::';
+  return a.listen_address === b.listen_address || (wildcard(a.listen_address) && wildcard(b.listen_address));
+}
+
+/**
+ * Decide, for each backend draft, whether it reuses a stored backend at
+ * its address: the first one the attachment rule lets serve every link
+ * the draft makes, beside the links that backend already has. A refusal
+ * the draft's own create would meet too (a local address, a backup with
+ * no primary) is the stream's, not the reuse's, and does not stop it.
+ * Then note, on each stream draft, what the server would still refuse,
+ * and report weights that differ from a reused backend's, which stay.
+ *
+ * @returns Whether every stored stream and route was read.
+ */
+function resolveExisting(
+  streams: readonly StreamImportDraft[],
+  backends: readonly BackendImportDraft[],
+  existing: ExistingConfig,
+  report: (level: NginxDiagnostic['level'], line: number, directive: string, message: string) => void,
+): boolean {
+  const checked = existing.streams !== null && existing.routes !== null;
+  const storedStreams = (existing.streams ?? []).map(attachmentStreamOf);
+  const storedLinks = (existing.streams ?? []).flatMap(attachmentLinksOf);
+  const routeLinks = (existing.routes ?? []).flatMap(attachmentRouteLinksOf);
+  const draftStreams = streams.map((d) => attachmentStreamOf({ ...d.request, id: draftStreamId(d) }));
+  const draftLinks = streams.flatMap((d) => attachmentLinksOf({ ...d.request, id: draftStreamId(d) }));
+  /** Backend key to the id it resolves to: a stored backend's when reused, the key itself otherwise. */
+  const resolved = new Map<string, string>();
+  const idOf = (key: string) => resolved.get(key) ?? key;
+  const linksNow = (): StreamAttachmentLink[] => [
+    ...storedLinks,
+    ...draftLinks.map((link) => ({ ...link, backend_id: idOf(link.backend_id) })),
+  ];
+  const allStreams: StreamAttachmentStream[] = [...storedStreams, ...draftStreams];
+  const check = (backend: StreamAttachmentBackend, links: StreamAttachmentLink[]) =>
+    checkBackendAttachments({ backends: [backend], streams: allStreams, stream_backends: links, route_backends: routeLinks });
+
+  for (const draft of backends) {
+    const candidates = existing.backends.filter((b) => b.address === draft.request.address);
+    if (candidates.length === 0) continue;
+    const fresh = checkBackendAttachments({
+      backends: [draftBackendView(draft)],
+      streams: draftStreams,
+      stream_backends: draftLinks.map((link) => ({ ...link, backend_id: idOf(link.backend_id) })),
+      route_backends: [],
+    });
+    const draftStreamIds = new Set(draftLinks.filter((link) => link.backend_id === draft.key).map((link) => link.stream_id));
+    for (const candidate of candidates) {
+      const conflict = checked
+        ? check(attachmentBackendOf(candidate), [
+            ...linksNow().filter((link) => link.backend_id !== draft.key),
+            ...draftLinks.filter((link) => link.backend_id === draft.key).map((link) => ({ ...link, backend_id: candidate.id })),
+          ])
+        : null;
+      const own = conflict !== null && fresh !== null && fresh.rule === conflict.rule && fresh.stream === conflict.stream;
+      if (conflict !== null && !own) {
+        draft.notReused.push({ id: candidate.id, reason: attachmentReason(conflict) });
+        continue;
+      }
+      // A backend serves one rule of a stream: the store's key, not the rule's.
+      const sharing = draftLinks.find((link) => idOf(link.backend_id) === candidate.id && draftStreamIds.has(link.stream_id));
+      if (sharing) {
+        const name = draftStreams.find((stream) => stream.id === sharing.stream_id)?.name ?? sharing.stream_id;
+        draft.notReused.push({ id: candidate.id, reason: `it already serves another rule of stream "${name}" in this import` });
+        continue;
+      }
+      draft.existingId = candidate.id;
+      resolved.set(draft.key, candidate.id);
+      if (draft.request.weight !== undefined && draft.request.weight !== candidate.weight) {
+        report(
+          'warning',
+          draft.lines[0],
+          'server',
+          `Backend ${draft.request.address} exists with weight ${candidate.weight} and is reused: the imported weight ${draft.request.weight} is not applied, the existing weight stays.`,
+        );
+      }
+      break;
+    }
+    if (draft.existingId === null) {
+      for (const { reason } of draft.notReused) {
+        report('info', draft.lines[0], 'server', `Backend ${draft.request.address} exists but is not reused, as ${reason}: a new backend is created at the same address.`);
+      }
+    }
+  }
+
+  const views = new Map<string, StreamAttachmentBackend>();
+  for (const draft of backends) {
+    const stored = draft.existingId === null ? undefined : existing.backends.find((b) => b.id === draft.existingId);
+    views.set(draft.key, stored ? attachmentBackendOf(stored) : draftBackendView(draft));
+  }
+  for (const draft of streams) {
+    const keys = linkedBackendKeys(draft.request);
+    const backendViews = keys.map((key) => views.get(key)).filter((v): v is StreamAttachmentBackend => v !== undefined);
+    // A local backend is a blocker the operator acknowledges; the rest is judged as if they had.
+    const id = draftStreamId(draft);
+    const conflict = checkBackendAttachments({
+      backends: backendViews,
+      streams: allStreams.map((s) => (s.id === id ? { ...s, allow_local_backend: true } : s)),
+      stream_backends: linksNow(),
+      route_backends: routeLinks,
+    });
+    if (conflict) {
+      const address = backendViews.find((v) => v.id === conflict.backend_id)?.address ?? conflict.backend_id;
+      draft.refusals = [`Backend ${address}: ${attachmentReason(conflict)}.`];
+    }
+  }
+  return checked;
+}
+
+/**
+ * Report the drafts of different servers that Lorica would bind as one
+ * socket (the wildcards of one server are merged, or reported, by
+ * `mergeWildcards`): the second is refused when applied.
+ */
+function reportSharedSockets(
+  streams: readonly StreamImportDraft[],
+  report: (level: NginxDiagnostic['level'], line: number, directive: string, message: string) => void,
+): void {
+  for (const [i, a] of streams.entries()) {
+    const b = streams.slice(i + 1).find((other) => other.serverLine !== a.serverLine && sameSocket(a.request, other.request));
+    if (b) {
+      report(
+        'warning',
+        b.listenLine,
+        'listen',
+        `Stream "${b.request.name}" listens where stream "${a.request.name}" does (line ${a.listenLine}): Lorica binds :: dual-stack, so the second is refused when applied.`,
+      );
+    }
+  }
+}
+
 /**
  * Import the `stream {}` blocks `parsed` holds: one stream draft per
  * `listen` line of each stream server, the backend drafts they link,
@@ -1259,6 +1543,12 @@ class Importer {
 export function importNginxStreams(parsed: NginxParseResult, context: StreamImportContext): NginxStreamImport {
   const importer = new Importer(parsed, context);
   importer.run();
+  const report = (level: NginxDiagnostic['level'], line: number, directive: string, message: string) =>
+    importer.diagnostics.push({ level, line, message, directive });
+  reportSharedSockets(importer.streams, report);
+  const attachmentsChecked = context.existing
+    ? resolveExisting(importer.streams, importer.pool.drafts, context.existing, report)
+    : true;
   const seen = new Set<string>();
   const diagnostics = importer.diagnostics.filter((d) => {
     const key = `${d.line}\u0000${d.message}`;
@@ -1271,5 +1561,6 @@ export function importNginxStreams(parsed: NginxParseResult, context: StreamImpo
     backends: importer.pool.drafts,
     diagnostics,
     annotations: importer.annotations.sort((a, b) => a.line - b.line),
+    attachmentsChecked,
   };
 }

@@ -2,16 +2,17 @@
 //
 // These helpers encapsulate the synchronous route-request build and the
 // async import orchestration (backends, security presets, certificates,
-// routes). Kept in a plain TypeScript module so the Svelte component
+// routes, then the streams and their backends). Kept in a plain TypeScript module so the Svelte component
 // stays focused on state and presentation.
 
-import { api, type CreateBackendRequest } from '../../lib/api';
+import { api, type CreateBackendRequest, type CreateStreamRequest, type StreamMatchRule } from '../../lib/api';
 import {
   formStateToCreateRequest,
   ROUTE_DEFAULTS,
   type RouteFormState,
 } from '../../lib/route-form';
 import type { LoricaRouteImport, PathRuleImport } from '../../lib/nginx-parser';
+import { linkedBackendKeys, type BackendImportDraft, type StreamImportDraft } from '../../lib/nginx-stream-import';
 import type { ApplyResult, BackendCheck, CertEntry } from './types';
 
 /**
@@ -248,17 +249,6 @@ export async function resolveSecurityPresets(
 }
 
 /**
- * Full import orchestration:
- *   1. Sync tls_skip_verify on existing backends that need it.
- *   2. Create new backends flagged in backendChecks.
- *   3. Resolve security-header presets.
- *   4. Provision/import TLS certificates.
- *   5. Create routes, attaching certificate_id when available.
- *
- * Returns the ordered list of ApplyResult entries. Mutates
- * `importRoutes[i].security_headers` as a side-effect of preset resolution.
- */
-/**
  * The backend addresses an import reaches over TLS (`proxy_pass
  * https://`), and those whose certificate goes unchecked: the TLS ones,
  * as nginx leaves `proxy_ssl_verify` off by default, and every backend
@@ -281,11 +271,97 @@ export function importedBackendTls(
   return { tls, skipVerify };
 }
 
+/** The streams the operator keeps, as edited in the preview, and the backend drafts of the import. */
+export interface StreamApply {
+  streams: readonly StreamImportDraft[];
+  backends: readonly BackendImportDraft[];
+}
+
+/** `request` with every backend draft key it links replaced by the backend id `ids` gives it. */
+export function withBackendIds(request: CreateStreamRequest, ids: ReadonlyMap<string, string>): CreateStreamRequest {
+  const id = (key: string) => ids.get(key) ?? key;
+  const caps = (map: Record<string, number>) => Object.fromEntries(Object.entries(map).map(([key, cap]) => [id(key), cap]));
+  const out: CreateStreamRequest = { ...request };
+  if (request.backend_ids) out.backend_ids = request.backend_ids.map(id);
+  if (request.backup_backend_ids) out.backup_backend_ids = request.backup_backend_ids.map(id);
+  if (request.backend_max_active) out.backend_max_active = caps(request.backend_max_active);
+  if (request.match_rules) {
+    out.match_rules = request.match_rules.map((rule): StreamMatchRule => {
+      const mapped: StreamMatchRule = { ...rule };
+      if (rule.backend_ids) mapped.backend_ids = rule.backend_ids.map(id);
+      if (rule.backup_backend_ids) mapped.backup_backend_ids = rule.backup_backend_ids.map(id);
+      if (rule.backend_max_active) mapped.backend_max_active = caps(rule.backend_max_active);
+      return mapped;
+    });
+  }
+  return out;
+}
+
+/**
+ * Apply the streams last: create the backend drafts they link that reuse
+ * no stored backend, then each stream with its links. A stream one of
+ * whose backends could not be created is not sent; any other stream the
+ * server refuses fails alone, with the server's message.
+ */
+export async function runStreamImport(plan: StreamApply, appendResult: (r: ApplyResult) => void): Promise<void> {
+  const needed = new Set(plan.streams.flatMap((draft) => linkedBackendKeys(draft.request)));
+  const ids = new Map<string, string>();
+  const failed = new Set<string>();
+  for (const draft of plan.backends.filter((b) => needed.has(b.key))) {
+    if (draft.existingId !== null) {
+      ids.set(draft.key, draft.existingId);
+      continue;
+    }
+    const res = await api.createBackend({ ...draft.request, name: draft.request.address });
+    if (res.data) {
+      ids.set(draft.key, res.data.id);
+      appendResult({ type: 'backend', label: draft.request.address, success: true });
+    } else {
+      failed.add(draft.key);
+      appendResult({ type: 'backend', label: draft.request.address, success: false, error: res.error?.message ?? 'not created' });
+    }
+  }
+  for (const draft of plan.streams) {
+    const label = draft.request.name;
+    const missing = linkedBackendKeys(draft.request).filter((key) => failed.has(key));
+    if (missing.length > 0) {
+      appendResult({
+        type: 'stream',
+        label,
+        success: false,
+        error: `Not created: its backend ${missing.join(', ')} could not be created.`,
+      });
+      continue;
+    }
+    const res = await api.createStream(withBackendIds(draft.request, ids));
+    if (res.data) {
+      const warnings = res.data.warnings ?? [];
+      appendResult({ type: 'stream', label, success: true, streamId: res.data.id, ...(warnings.length > 0 ? { warning: warnings.join(' ') } : {}) });
+    } else {
+      appendResult({ type: 'stream', label, success: false, error: res.error?.message ?? 'not created' });
+    }
+  }
+}
+
+/**
+ * Full import orchestration:
+ *   1. Sync tls_skip_verify on existing backends that need it.
+ *   2. Create new backends flagged in backendChecks.
+ *   3. Resolve security-header presets.
+ *   4. Provision/import TLS certificates.
+ *   5. Create routes, attaching certificate_id when available.
+ *   6. Create the stream backends that reuse no stored one, then the
+ *      streams (`runStreamImport`).
+ *
+ * Returns the ordered list of ApplyResult entries. Mutates
+ * `importRoutes[i].security_headers` as a side-effect of preset resolution.
+ */
 export async function runImport(
   importRoutes: LoricaRouteImport[],
   backendChecks: BackendCheck[],
   certEntries: CertEntry[],
   permissions: ImportPermissions,
+  streams?: StreamApply,
 ): Promise<ApplyResult[]> {
   const applyResults: ApplyResult[] = [];
   const appendResult = (r: ApplyResult) => {
@@ -423,6 +499,8 @@ export async function runImport(
       appendResult({ type: 'route', label, success: true, routeId: res.data.id });
     }
   }
+
+  if (streams && streams.streams.length > 0) await runStreamImport(streams, appendResult);
 
   return applyResults;
 }

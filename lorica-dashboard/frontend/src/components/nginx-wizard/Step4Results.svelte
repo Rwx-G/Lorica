@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { LoricaRouteImport } from '../../lib/nginx-parser';
   import type { ApplyResult, BackendCheck, CertEntry } from './types';
+
+  const RESULT_TYPE_LABELS: Record<ApplyResult['type'], string> = { backend: 'Backend', route: 'Route', stream: 'Stream' };
   import Icon from '../Icon.svelte';
 
   interface Props {
@@ -34,7 +36,7 @@
             <Icon name="x" size={14} strokeWidth={3} />
           {/if}
         </span>
-        <span class="result-type">{result.type === 'backend' ? 'Backend' : 'Route'}</span>
+        <span class="result-type">{RESULT_TYPE_LABELS[result.type]}</span>
         <span class="result-label">{result.label}</span>
         {#if result.error}
           <span class="result-error">{result.error}</span>

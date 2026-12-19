@@ -81,7 +81,8 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   reported('proxy_protocol_timeout', SERVER, 'info', 'not imported: the PROXY header read has its own deadline in Lorica.'),
 
   // Upstreams and backends
-  mapped('server', ['stream', 'upstream'], ['backend_ids'], 'a backend linked to the stream'),
+  mapped('server', ['stream'], ['name'], 'one Lorica stream per listen line, named after what it proxies to'),
+  mapped('server', ['upstream'], ['backend_ids'], 'a backend linked to the stream'),
   mapped('upstream', ['stream'], ['backend_ids', 'load_balancing'], "the streams' backends"),
   mapped('proxy_pass', ['server'], ['backend_ids', 'match_rules'], 'the stream backend links'),
   mapped('weight', ['upstream_server'], ['weight'], "the backend's weight"),
@@ -129,7 +130,7 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
   mapped('proxy_next_upstream_tries', SERVER, ['max_connect_attempts'], 'max_connect_attempts'),
   reported('proxy_next_upstream_timeout', SERVER, 'warning', 'not imported: Lorica bounds retries by max_connect_attempts and connect_timeout_ms.'),
   mapped('proxy_socket_keepalive', SERVER, ['backend_keepalive'], 'backend_keepalive'),
-  mapped('proxy_protocol', SERVER, ['proxy_protocol_send'], 'proxy_protocol_send: v1'),
+  mapped('proxy_protocol', SERVER, ['proxy_protocol_send'], 'proxy_protocol_send: v1 for on, v2 for v2'),
   mapped('proxy_bind', SERVER, ['source_addresses', 'transparent'], 'source_addresses, or transparent'),
   reported('proxy_bind_dynamic', SERVER, 'info', 'not imported: Lorica binds the source address at each connection attempt.'),
   reported(

@@ -1,22 +1,46 @@
 <script lang="ts">
   import type { LoricaRouteImport } from '../../lib/nginx-parser';
+  import type { BackendImportDraft, ImportCertificate, StreamImportDraft } from '../../lib/nginx-stream-import';
   import { FIELD_LABELS, NGINX_DIRECTIVE_MAP } from './maps';
+  import { DEFAULT_STREAM_EDIT, type StreamEdit } from './stream-preview';
+  import StreamPreviewCard from './StreamPreviewCard.svelte';
 
   interface Props {
     importRoutes: LoricaRouteImport[];
+    /** The stream drafts as edited in this step. */
+    streamDrafts: StreamImportDraft[];
+    streamBackends: BackendImportDraft[];
+    streamEdits: Record<string, StreamEdit>;
+    certificates: ImportCertificate[];
+    /** False when the stored streams or routes could not be read. */
+    attachmentsChecked: boolean;
+    /** A stream kept for the apply is still blocked. */
+    applyBlocked: boolean;
     previewTab: number;
     applying: boolean;
+    onEditStream: (name: string, patch: Partial<StreamEdit>) => void;
+    onChooseCertificate: (path: string, certificateId: string) => void;
     onBack: () => void;
     onApply: () => void;
   }
 
   let {
     importRoutes,
+    streamDrafts,
+    streamBackends,
+    streamEdits,
+    certificates,
+    attachmentsChecked,
+    applyBlocked,
     previewTab = $bindable(),
     applying,
+    onEditStream,
+    onChooseCertificate,
     onBack,
     onApply,
   }: Props = $props();
+
+  let streamsKept = $derived(streamDrafts.filter((d) => (streamEdits[d.request.name] ?? DEFAULT_STREAM_EDIT).include).length);
 
   // Format a route field value for display.
   function formatFieldValue(route: LoricaRouteImport, field: string): string {
@@ -46,6 +70,7 @@
 </script>
 
 <div class="wizard-step">
+  {#if importRoutes.length > 0}
   <h3>Route preview</h3>
 
   {#if importRoutes.length > 1}
@@ -101,10 +126,36 @@
     {/if}
     <p class="step-hint">Fields are read-only here. You can edit them in the Route Drawer after import.</p>
   {/if}
+  {/if}
+
+  {#if streamDrafts.length > 0}
+    <h3>Stream preview</h3>
+    <p class="step-hint">
+      One stream per <code>listen</code> line. A blocked stream needs the answer it asks for, or to be left out, before the import is applied.
+      Streams are created last, after their backends; a stream the server refuses fails alone, with the server's message.
+    </p>
+    {#if !attachmentsChecked}
+      <p class="stream-import-blocker">
+        The stored streams or routes could not be read: a stored backend at the same address is reused without checking which streams and routes it may serve, and the server refuses a link it does not allow when the stream is created.
+      </p>
+    {/if}
+    <div class="stream-import-list">
+      {#each streamDrafts as draft (draft.request.name)}
+        <StreamPreviewCard
+          {draft}
+          edit={streamEdits[draft.request.name] ?? DEFAULT_STREAM_EDIT}
+          backends={streamBackends}
+          {certificates}
+          onEdit={(patch) => onEditStream(draft.request.name, patch)}
+          {onChooseCertificate}
+        />
+      {/each}
+    </div>
+  {/if}
 
   <div class="step-actions">
     <button class="btn btn-cancel" onclick={onBack}>Back</button>
-    <button class="btn btn-primary" onclick={onApply} disabled={applying}>
+    <button class="btn btn-primary" onclick={onApply} disabled={applying || applyBlocked || (importRoutes.length === 0 && streamsKept === 0)}>
       {applying ? 'Applying...' : 'Apply import'}
     </button>
   </div>
