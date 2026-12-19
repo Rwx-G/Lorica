@@ -115,6 +115,29 @@ jobs:
             fi
           done
 
+      # `transfer-fault-injection` makes an incoming worker fail its side
+      # of a hot upgrade's live transfer on an environment variable
+      # (Story 12.16): only the end-to-end image may build it. The
+      # features of lorica are read as the release builds the binaries
+      # and with the otel feature, inverted on lorica because a plain
+      # `-e features` tree does not list the root's own features, and
+      # must name its default feature, so a query that went wrong cannot
+      # pass for "not enabled".
+      - name: The binaries do not build transfer fault injection
+        run: |
+          for features in "" "lorica/otel"; do
+            tree=$(cargo tree -p lorica -p lorica-mcp -e features -i lorica --prefix none --features "$features")
+            if ! grep -q '^lorica feature "default"' <<<"$tree"; then
+              echo "FAIL: lorica's default feature is not in the tree (features: '${features:-default}'), so it is not lorica's features"
+              exit 1
+            fi
+            if grep -q '^lorica feature "transfer-fault-injection"' <<<"$tree"; then
+              echo "FAIL: transfer-fault-injection is enabled (features: '${features:-default}'), through:"
+              cargo tree -p lorica -p lorica-mcp -e features -i lorica --features "$features"
+              exit 1
+            fi
+          done
+
       - name: Cargo audit
         run: |
           cargo install cargo-audit --locked
