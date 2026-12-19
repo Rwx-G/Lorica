@@ -178,6 +178,34 @@ fn least_conn_counts_what_the_engine_reports_and_ewma_learns_connect_latency() {
     assert_eq!(select(&selector, &s, &cands), 0, "a tie goes to the first");
 }
 
+/// A connection or session that crossed a live transfer (Story 12.16)
+/// counts as open from its adoption, with no connect latency learnt, and
+/// until it closes like any other.
+#[test]
+fn least_conn_counts_an_adopted_connection_until_it_closes() {
+    let selector = StreamSelector::new(0);
+    let backends = [
+        backend("a", "192.0.2.1:5432", HealthStatus::Healthy),
+        backend("b", "192.0.2.2:5432", HealthStatus::Healthy),
+    ];
+    let cands = candidates(&backends);
+    let s = stream(STREAM_ID, LoadBalancing::LeastConn);
+    let address: SocketAddr = backends[0].address.parse().unwrap();
+
+    selector.adopted(STREAM_ID, &backends[0], address);
+    assert_eq!(selector.open_connections(&backends[0]), 1);
+    assert_eq!(
+        select(&selector, &s, &cands),
+        1,
+        "the backend with none open"
+    );
+    assert_eq!(selector.latency_score(&backends[0]), None);
+
+    selector.closed(STREAM_ID, &backends[0], address);
+    assert_eq!(selector.open_connections(&backends[0]), 0);
+    assert_eq!(select(&selector, &s, &cands), 0, "a tie goes to the first");
+}
+
 #[test]
 fn p2c_reads_the_connections_and_sessions_the_engines_report() {
     // Two candidates are both drawn on every selection, so the one the

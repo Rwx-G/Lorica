@@ -302,6 +302,7 @@ impl Adoption {
             self.kept.clone(),
             kept,
             Some(Returns::new(self.returning.clone())),
+            Arc::clone(&self.returning.engines.counters),
         );
         self.release.send_replace(Release::Commit);
         kept

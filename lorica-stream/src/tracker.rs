@@ -696,6 +696,29 @@ mod tests {
         assert_eq!(conn.close_reason(), Some(StreamEndReason::ConfigRemoved));
     }
 
+    /// Only an entry whose forwarding loop runs armed and that no drain
+    /// marked is one a transfer could ask to park; one not armed yet (its
+    /// engine still before the loop) and one draining are not.
+    #[test]
+    fn parkable_counts_only_armed_entries_not_draining() {
+        let tracker = ConnectionTracker::new();
+        let running = tracker.register(1, stream("s"));
+        let _running_arm = running.arm_park();
+        let _unarmed = tracker.register(1, stream("s"));
+        let draining = tracker.register(2, stream("s"));
+        let _draining_arm = draining.arm_park();
+        tracker.drain_binding(
+            "s",
+            2,
+            Instant::now() + Duration::from_secs(30),
+            StreamEndReason::DrainedByUpgrade,
+        );
+        assert_eq!(
+            tracker.parkable_counts(),
+            BTreeMap::from([("s".to_string(), 1)])
+        );
+    }
+
     #[test]
     fn drain_where_selects_by_backend() {
         let tracker = ConnectionTracker::new();

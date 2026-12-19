@@ -38,7 +38,9 @@ use lorica_config::models::{
 use lorica_stream::caps::admitted_cap;
 use lorica_stream::tcp::FORWARD_BUFFER_SIZE;
 use lorica_stream::transfer::frame::MAX_HELD_BYTES;
-use lorica_stream::transfer::{decode, DirectionPhase, Frame, TcpConnectionState};
+use lorica_stream::transfer::{
+    decode, DirectionPhase, Frame, TcpConnectionState, MAX_TRANSFER_ITEMS,
+};
 use lorica_stream::{
     Adoption, ControlTransport, Engines, InProcessPeer, NodeCapsRegions, ParkedBatch,
     ResolverCache, StreamCounters, StreamRuntime, StreamRuntimeHandle, StreamTable,
@@ -48,7 +50,9 @@ use lorica_tls::cert_resolver::{CertData, CertResolver, ResolvesServerCertByLoca
 use lorica_tls::http_client::config_builder;
 use lorica_tls::{RootCertStore, ServerName, TlsConnector};
 use lorica_worker::fd_passing::StreamProto;
-use lorica_worker::stream_ctl::{QuiesceReason, StreamCtlMsg, StreamSocket};
+use lorica_worker::stream_ctl::{
+    QuiesceReason, StreamCtlMsg, StreamSocket, STREAM_CTL_ACK_TIMEOUT,
+};
 use lorica_worker::stream_sockets::bind_tcp_stream_listener;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use socket2::SockRef;
@@ -960,6 +964,44 @@ async fn an_item_the_new_region_cannot_admit_stays_and_drains_the_others_transfe
     assert_eq!((old.admitted("s"), new.admitted("s")), (0, 2));
     old.handle.stop();
     new.handle.stop();
+}
+
+/// The release after `COMMITTED` ([`ParkedBatch::commit`]: each item's
+/// `Transferred` row, its tracker entry, caps permit and backend slot
+/// given back) runs before the worker's `transferred` answer, which the
+/// supervisor waits for within one [`STREAM_CTL_ACK_TIMEOUT`] past the
+/// protocol's steps. Timed over as many live connections as one test
+/// holds without nearing a descriptor limit, then projected linearly to
+/// [`MAX_TRANSFER_ITEMS`], it fits that budget, in a debug build at that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_release_of_a_full_transfer_fits_the_answer_budget() {
+    const CONNECTIONS: u32 = 2_048;
+    let backend = echo().await;
+    let mut wide = stream("s");
+    wide.max_connections = CONNECTIONS;
+    let mut old = Generation::start(vec![wide], backend).await;
+    let listen = old.listen("s").await;
+    let mut clients = Vec::new();
+    for n in 0..CONNECTIONS {
+        let mut client = TcpStream::connect(listen).await.unwrap();
+        echo_round(&mut client, &pattern(u64::from(n), 16)).await;
+        clients.push(client);
+    }
+
+    let batch = old.handle.park_for_transfer(true, PARK_WAIT).await;
+    assert_eq!(batch.len(), CONNECTIONS as usize);
+    let started = Instant::now();
+    assert_eq!(batch.commit().await, CONNECTIONS as usize);
+    let took = started.elapsed();
+    let projected = took.mul_f64(f64::from(MAX_TRANSFER_ITEMS) / f64::from(CONNECTIONS));
+    assert!(
+        projected < STREAM_CTL_ACK_TIMEOUT,
+        "{took:?} for {CONNECTIONS} connections, {projected:?} projected to {MAX_TRANSFER_ITEMS}"
+    );
+    println!(
+        "release: {took:?} for {CONNECTIONS}, {projected:?} projected to {MAX_TRANSFER_ITEMS}"
+    );
+    old.handle.stop();
 }
 
 /// The abort row: the new side lets go of what it received without a

@@ -307,6 +307,20 @@ echo 'net.core.rmem_max = 4194304' | sudo tee /etc/sysctl.d/90-lorica-udp.conf
 sudo sysctl --system
 ```
 
+That size is per slot socket, and a node holds one per UDP stream, per
+address of its range and per worker: a flooded queue can take up to
+about twice its `SO_RCVBUF` in kernel memory (the kernel doubles the
+request for its bookkeeping), so the worst case for the node is that
+product of streams, addresses and workers times about twice the
+buffer, which a wide range or many workers make large. All of it comes
+from the host-wide UDP pool `net.ipv4.udp_mem` (in pages: low,
+pressure, high): past the pressure mark the kernel shrinks what every
+UDP socket may queue, and past the high mark it drops UDP datagrams on
+every socket of the host, Lorica's and the others alike. Raise
+`rmem_max` with that product in mind, and on a node with many UDP
+streams or wide ranges compare it with `udp_mem` (the `UDP: ... mem`
+line of `/proc/net/sockstat` is what the pool holds now).
+
 Both options, the buffer and the overflow count (`SO_RXQ_OVFL`), are
 applied each time a worker is given a slot socket: when the stream is
 bound, and when a new generation inherits the socket at a hot upgrade.
@@ -366,7 +380,13 @@ session's own upstream socket and relays the answers as before. The
 new generation never opens a second backend session for such a client.
 The queue towards the old worker is bounded (`FORWARD_QUEUE_DATAGRAMS`,
 `lorica-stream/src/transfer/slots.rs`); a datagram past it is dropped
-and counted `forward_queue_full`. Once the kept session ends, on its
+and counted `forward_queue_full`. Neither side of the relay waits on a
+send while it cannot read, so a full channel in one direction never
+stalls the other. Should the relay stop early (a frame out of turn, a
+runtime that cannot start), the new worker still keeps every kept
+client's route until the channel closes, dropping and counting
+`forward_queue_full` what it can no longer relay rather than opening a
+second session. Once the kept session ends, on its
 own or at the old generation's drain, the old worker says so, and the
 new generation serves that client itself from its next datagram on; a
 datagram that arrived for the session just as it ended is handed back
@@ -1072,7 +1092,8 @@ the reasons, the way out and the upgrade order.
   kernel dropped on a full slot socket queue (during a transfer's held
   reads above all, see [Live transfer](#udp-slot-reads-overflow-and-kept-sessions)),
   and `forward_queue_full`, datagrams for a session the old generation
-  kept that the bounded queue towards it could not take. Who counts
+  kept that could not be relayed to it: the bounded queue towards it was
+  full, or the relay stopped with them queued. Who counts
   `slot_overflow` across an upgrade, and what the served counter then
   holds, is in [Live transfer](#udp-slot-reads-overflow-and-kept-sessions).
 - `lorica_hot_upgrade_stream_slot_overflow_total{stream_id}` (since

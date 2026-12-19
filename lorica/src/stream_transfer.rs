@@ -35,12 +35,21 @@
 //! Every way out before step 7 keeps or gives back every connection on
 //! exactly one side, never both:
 //!
-//! - no `READY` within the timeout, an `END` the items do not match, or
-//!   the channel closing first: the outgoing side sends `ABORT`, resumes
-//!   everything and drains it with the rest of its generation. On
-//!   `ABORT`, or on the channel closing before `READY`, the incoming side
-//!   lets go of what it adopted, its descriptors closed without
-//!   `shutdown(2)`.
+//! - a slot count, an item or `END` that could not be sent: the outgoing
+//!   side sends `ABORT` once, shuts the channel down, resumes everything
+//!   and drains it with the rest of its generation. The incoming side,
+//!   which never reads `END` and so never answers `READY`, reads `ABORT`
+//!   or the channel's end and lets go of what it adopted, its
+//!   descriptors closed without `shutdown(2)`.
+//! - once `END` is queued, any other abort (no `READY` within the
+//!   timeout, one counting other items, a frame out of turn, a kept
+//!   session or `COMMIT` that could not be sent): the incoming side may
+//!   have answered `READY`, after which it reads a bare close as a
+//!   commit. So the outgoing side resumes only once `ABORT` is queued,
+//!   sending it again for as long as the channel has no room, or once a
+//!   send reports the incoming side gone, its copies with it. The
+//!   incoming side then reads `ABORT`, or reaches its own decision bound
+//!   and lets go.
 //! - no `COMMITTED` within the timeout: the outgoing side shuts the
 //!   channel down, so a `COMMITTED` sent from then on fails and its
 //!   sender aborts, then reads what was queued before: a `COMMITTED`
@@ -50,7 +59,7 @@
 //! - the channel closing after `READY` with nothing queued is a commit on
 //!   the incoming side (the outgoing worker died after `READY`, and its
 //!   descriptors died with it): presumed commit. The outgoing side never
-//!   closes after `READY` without sending `ABORT` or reading `COMMITTED`.
+//!   closes after `END` without queuing `ABORT` or reading `COMMITTED`.
 //!
 //! Both sides run blocking on a thread of their own, the channel's waits
 //! bounded by deadlines.
@@ -68,6 +77,17 @@
 //! `SESSION_ENDED`; the incoming side then serves that client itself,
 //! that datagram first. The incoming side closes the channel once no
 //! session is kept; the outgoing side's exit closes it otherwise.
+//!
+//! Neither relay waits on a send while it cannot read: the incoming one
+//! holds at most one `DATAGRAM` waiting for room, takes nothing more from
+//! its queue meanwhile and goes on reading the channel; the outgoing one,
+//! which reads only `DATAGRAM`s, stops reading while a `SESSION_ENDED`
+//! waits for room, which the incoming side's reads always free. Until the
+//! channel closes the routes stand: an incoming relay that stops for any
+//! other reason keeps them, and drops each datagram queued for a kept
+//! session, counted `forward_queue_full`, until the close. Its closing
+//! is what tells the incoming side the kept sessions are gone, so the
+//! outgoing side never closes it while they may run.
 //!
 //! # Fault injection (IV3)
 //!
@@ -97,12 +117,10 @@ use lorica_stream::{
 use lorica_worker::stream_ctl::TransferEnd;
 use lorica_worker::transfer::{TransferChannel, TransferChannelError};
 
-/// How long one relayed frame may wait for room on the channel before
-/// the relay gives up: the peer stopped reading.
-const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How long the outgoing relay waits for a frame before it checks that
-/// its stream runtime is still there.
+/// How long the outgoing relay waits for a frame, or for room for one,
+/// before it checks that its stream runtime is still there; and how long
+/// an incoming side holding its routes waits between two looks at its
+/// queue.
 const RELAY_IDLE: Duration = Duration::from_secs(1);
 
 /// The variable a fault-injection build reads for the fault its incoming
@@ -383,7 +401,10 @@ fn receive(channel: &TransferChannel, deadline: Instant) -> Result<Received, Tra
 /// `COMMITTED`: the steps of
 /// [`lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS`], so the whole run takes at
 /// most that many times `timeout`, and what parked forwards nothing for
-/// at most one step less.
+/// at most one step less. The one exception is an abort once `END` is
+/// queued, which waits past them until `ABORT` is queued or the incoming
+/// worker is gone (see the module doc), a wait the incoming side's own
+/// bounds end.
 pub fn run_outgoing<B: OutgoingBatch>(
     channel: &TransferChannel,
     slot: u32,
@@ -411,10 +432,19 @@ pub fn run_outgoing<B: OutgoingBatch>(
     }
     let mut batch = park();
     let ready_deadline = Instant::now() + timeout;
+    // Before END is queued: whatever the incoming side reads next, ABORT
+    // or the channel's end, it lets go. A channel already gone has
+    // nobody left to tell.
     let abort = |batch: B, cause: OutgoingAbort| {
-        // The incoming side reads ABORT before the close; a channel
-        // already gone has nobody left to tell.
         let _ = send(channel, &Frame::Abort, Instant::now() + timeout);
+        channel.shut_down();
+        batch.abort();
+        OutgoingOutcome::Aborted(cause)
+    };
+    // Once END is queued the incoming side may answer READY and would
+    // read a bare close as a commit: resume only once ABORT is queued.
+    let abort_after_end = |batch: B, cause: OutgoingAbort| {
+        queue_abort(channel, timeout);
         channel.shut_down();
         batch.abort();
         OutgoingOutcome::Aborted(cause)
@@ -442,24 +472,24 @@ pub fn run_outgoing<B: OutgoingBatch>(
     let refused = match receive(channel, ready_deadline) {
         Ok(Received::Control(Frame::Ready { items, refused })) if items == sent => refused,
         Ok(Received::Control(Frame::Ready { .. })) => {
-            return abort(batch, OutgoingAbort::ReadyMismatch)
+            return abort_after_end(batch, OutgoingAbort::ReadyMismatch)
         }
-        Ok(_) => return abort(batch, OutgoingAbort::Violation),
-        Err(_) => return abort(batch, OutgoingAbort::NoReady),
+        Ok(_) => return abort_after_end(batch, OutgoingAbort::Violation),
+        Err(_) => return abort_after_end(batch, OutgoingAbort::NoReady),
     };
     batch.resume(&refused);
     let kept = batch.kept_sessions();
     if kept.len() > MAX_KEPT_SESSIONS {
-        return abort(batch, OutgoingAbort::TooManyKept);
+        return abort_after_end(batch, OutgoingAbort::TooManyKept);
     }
     let commit_deadline = Instant::now() + timeout;
     for key in kept {
         if send(channel, &Frame::SessionKept(key), commit_deadline).is_err() {
-            return abort(batch, OutgoingAbort::NotCommitted);
+            return abort_after_end(batch, OutgoingAbort::NotCommitted);
         }
     }
     if send(channel, &Frame::Commit, commit_deadline).is_err() {
-        return abort(batch, OutgoingAbort::NotCommitted);
+        return abort_after_end(batch, OutgoingAbort::NotCommitted);
     }
     let committed = match receive(channel, Instant::now() + timeout) {
         Ok(Received::Control(Frame::Committed)) => true,
@@ -481,6 +511,32 @@ pub fn run_outgoing<B: OutgoingBatch>(
     }
     OutgoingOutcome::Committed {
         transferred: batch.commit(),
+    }
+}
+
+/// Queue `ABORT` on `channel` (BLOCKING), however long the channel stays
+/// full: each attempt waits up to `wait` for room. Returns once it is
+/// queued, or once a send reports the peer gone, its copies of what
+/// crossed with it. A failure that is neither pauses `wait` before the
+/// next attempt.
+fn queue_abort(channel: &TransferChannel, wait: Duration) {
+    let mut warned = false;
+    loop {
+        match send(channel, &Frame::Abort, Instant::now() + wait) {
+            Ok(()) | Err(TransferChannelError::Closed) => return,
+            Err(e) => {
+                if !warned {
+                    tracing::warn!(
+                        error = %e,
+                        "live transfer: ABORT is not queued yet; what parked resumes once it is, or once the incoming worker is gone"
+                    );
+                    warned = true;
+                }
+                if !matches!(e, TransferChannelError::Timeout) {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
     }
 }
 
@@ -791,11 +847,19 @@ pub fn drive_outgoing_transfers(handle: &Arc<StreamRuntimeHandle>) {
                     ParkedOnRuntime { batch, runtime }
                 });
                 if matches!(outcome, OutgoingOutcome::Committed { .. }) {
+                    let channel = Arc::new(channel);
+                    let relayed = Arc::clone(&channel);
                     let spawned = std::thread::Builder::new()
                         .name("stream-transfer-relay".to_string())
-                        .spawn(move || relay_to_kept_sessions(&channel, &relay));
+                        .spawn(move || relay_to_kept_sessions(&relayed, &relay));
                     if let Err(e) = spawned {
-                        tracing::warn!(error = %e, "live transfer: the relay to the sessions kept here did not start; their clients' datagrams are lost until each ends");
+                        // Closing the channel would tell the incoming side
+                        // that the sessions kept here are gone, and it
+                        // would open a backend session of its own for each
+                        // of their clients while they still run: the
+                        // channel stays open until this worker exits.
+                        std::mem::forget(channel);
+                        tracing::warn!(error = %e, "live transfer: the relay to the sessions kept here did not start; the new generation drops their clients' datagrams, counted, until this worker exits");
                     }
                 }
                 outcome
@@ -824,9 +888,13 @@ pub trait KeptRoutes {
     /// The next datagram to relay; `None` once no session is kept and
     /// nothing is queued.
     fn recv(&mut self) -> impl std::future::Future<Output = Option<ForwardedDatagram>> + Send;
+    /// The next queued datagram, if one is there, without waiting.
+    fn try_recv(&mut self) -> Option<ForwardedDatagram>;
     /// The outgoing side said this session ended, handing `returned`
     /// back: serve it here. Returns whether the session was kept.
     fn ended(&mut self, returned: ForwardedDatagram) -> bool;
+    /// `datagram`, taken from the queue, was not relayed: count it.
+    fn unrelayed(&mut self, datagram: &ForwardedDatagram);
 }
 
 impl KeptRoutes for KeptSessions {
@@ -834,16 +902,26 @@ impl KeptRoutes for KeptSessions {
         KeptSessions::recv(self)
     }
 
+    fn try_recv(&mut self) -> Option<ForwardedDatagram> {
+        KeptSessions::try_recv(self)
+    }
+
     fn ended(&mut self, returned: ForwardedDatagram) -> bool {
         KeptSessions::ended(self, returned)
+    }
+
+    fn unrelayed(&mut self, datagram: &ForwardedDatagram) {
+        KeptSessions::unrelayed(self, datagram);
     }
 }
 
 /// The outgoing side after a commit (BLOCKING): hand each `DATAGRAM` the
 /// incoming worker relays to the session it belongs to here, and hand one
 /// no session takes any more back in `SESSION_ENDED`. Ends when the
-/// incoming side closes the channel (no session kept), at a frame out of
-/// turn, or once the stream runtime is gone.
+/// incoming side closes the channel (no session kept) or once the stream
+/// runtime is gone. A frame out of turn is skipped: closing the channel
+/// would hand the incoming side the clients of sessions still running
+/// here.
 pub fn relay_to_kept_sessions(channel: &TransferChannel, handle: &Weak<StreamRuntimeHandle>) {
     relay_outgoing(
         channel,
@@ -867,25 +945,46 @@ fn relay_outgoing(
     loop {
         let frame = match channel.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + RELAY_IDLE) {
             Ok(frame) => frame,
-            Err(TransferChannelError::Timeout) if gone() => return,
+            Err(TransferChannelError::Closed) => return,
+            Err(_) if gone() => return,
             Err(TransferChannelError::Timeout) => continue,
-            Err(_) => return,
+            Err(
+                e @ (TransferChannelError::Oversized { .. }
+                | TransferChannelError::TooManyFds { .. }),
+            ) => {
+                tracing::warn!(error = %e, "live transfer: a relayed frame was refused; skipped");
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "live transfer: reading the relay channel failed; trying again");
+                std::thread::sleep(RELAY_IDLE);
+                continue;
+            }
         };
         let datagram = match decode(&frame.bytes, frame.fds) {
             Ok((Frame::Datagram(datagram), _)) => datagram,
             _ => {
-                tracing::warn!(
-                    "live transfer: a relayed frame was not a datagram; the relay stops"
-                );
-                return;
+                tracing::warn!("live transfer: a relayed frame was not a datagram; skipped");
+                continue;
             }
         };
         match inject(&datagram) {
             Some(Injection::Delivered) => {}
             Some(Injection::SessionGone) => {
+                // The incoming relay reads whatever it has to send, so
+                // this waits only for room; no DATAGRAM is read meanwhile,
+                // which bounds what this side owes.
                 let ended = Frame::SessionEnded(datagram);
-                if send(channel, &ended, Instant::now() + RELAY_SEND_TIMEOUT).is_err() {
-                    return;
+                loop {
+                    match send(channel, &ended, Instant::now() + RELAY_IDLE) {
+                        Ok(()) => break,
+                        Err(TransferChannelError::Timeout) if !gone() => {}
+                        Err(TransferChannelError::Timeout | TransferChannelError::Closed) => return,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "live transfer: a datagram could not be handed back; dropped");
+                            break;
+                        }
+                    }
                 }
             }
             None => return,
@@ -930,73 +1029,166 @@ pub fn spawn_incoming_transfer(
             drop(handle);
             slot_reads.release();
             tracing::info!(slot, ?outcome, "live transfer: incoming side done");
-            let Some(kept) = kept.filter(|kept| !kept.is_empty()) else {
+            let Some(mut kept) = kept.filter(|kept| !kept.is_empty()) else {
                 return;
             };
-            let relay = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .build()
-                .and_then(|runtime| runtime.block_on(relay_kept_datagrams(channel, kept)));
-            if let Err(e) = relay {
-                tracing::warn!(slot, error = %e, "live transfer: the relay to the sessions the previous generation kept failed; their clients are served here from now on");
-            }
+            relay_after_commit(channel, &mut kept, slot);
         })
         .map(|_| ())
+}
+
+/// The incoming side after a commit that left sessions kept (BLOCKING):
+/// relay their datagrams ([`relay_kept_datagrams`]) on a runtime of its
+/// own, and when the relay stops before the outgoing side is gone, hold
+/// their routes until it is ([`hold_kept_routes`]). The caller drops
+/// `kept` afterwards, which hands every client left to this worker.
+fn relay_after_commit<K: KeptRoutes>(channel: TransferChannel, kept: &mut K, slot: u32) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build();
+    let (channel, end) = match runtime {
+        Ok(runtime) => runtime.block_on(relay_kept_datagrams(channel, kept)),
+        Err(e) => (
+            channel,
+            RelayEnd::Failed(format!("no runtime for the relay: {e}")),
+        ),
+    };
+    if let RelayEnd::Failed(cause) = end {
+        tracing::warn!(
+            slot,
+            %cause,
+            "live transfer: the relay to the sessions the previous generation kept stopped; their clients' datagrams are dropped, counted forward_queue_full, until it closes the channel"
+        );
+        hold_kept_routes(&channel, kept);
+    }
+}
+
+/// Hold the kept sessions' routes (BLOCKING) until the outgoing side
+/// closes `channel`: a client of a session it may still serve never
+/// reaches a backend from here, and each datagram queued for one is
+/// dropped and counted instead of relayed. A `SESSION_ENDED` still ends
+/// its session's route.
+fn hold_kept_routes<K: KeptRoutes>(channel: &TransferChannel, kept: &mut K) {
+    loop {
+        while let Some(datagram) = kept.try_recv() {
+            kept.unrelayed(&datagram);
+        }
+        match channel.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + RELAY_IDLE) {
+            Ok(frame) => {
+                if let Ok((Frame::SessionEnded(returned), _)) = decode(&frame.bytes, frame.fds) {
+                    kept.ended(returned);
+                }
+            }
+            Err(TransferChannelError::Closed) => return,
+            Err(TransferChannelError::Timeout) => {}
+            Err(_) => std::thread::sleep(RELAY_IDLE),
+        }
+    }
+}
+
+/// How [`relay_kept_datagrams`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayEnd {
+    /// No session is kept any more and nothing is queued.
+    Done,
+    /// The outgoing side closed the channel: the sessions it kept are
+    /// gone with its relay or its worker.
+    Closed,
+    /// Anything else, named: the outgoing side may still run the
+    /// sessions it kept, so their routes stay until it closes the
+    /// channel.
+    Failed(String),
 }
 
 /// The incoming side after a commit: send each client datagram the
 /// receive loops queued for a session the outgoing side kept to it as a
 /// `DATAGRAM` frame, and once the outgoing side hands one back in
 /// `SESSION_ENDED`, stop routing that session's datagrams there and serve
-/// the one handed back here. Ends, closing the channel,
-/// once no session is kept and the queue is drained, when the outgoing
-/// side is gone, or at a frame out of turn; dropping `kept` then hands
-/// every remaining client to this worker.
+/// the one handed back here. At most one `DATAGRAM` waits for room on
+/// the channel: while it does, nothing more is taken from the queue, and
+/// the channel is still read, so the outgoing side, waiting to hand one
+/// back, never waits on this side in turn.
 ///
-/// # Errors
-///
-/// The channel could not be registered with the runtime.
+/// Returns the channel and how the relay ended: once no session is kept
+/// and the queue is drained ([`RelayEnd::Done`]), when the outgoing side
+/// closed the channel ([`RelayEnd::Closed`]), or at anything else
+/// ([`RelayEnd::Failed`]), the routes then to be held until the close. A
+/// datagram the relay held when it stopped is counted
+/// ([`KeptRoutes::unrelayed`]).
 pub async fn relay_kept_datagrams<K: KeptRoutes>(
     channel: TransferChannel,
-    mut kept: K,
-) -> std::io::Result<()> {
+    kept: &mut K,
+) -> (TransferChannel, RelayEnd) {
     // SAFETY: a `TransferChannel` owns its descriptor for its whole life
     // and never replaces it, so every `as_raw_fd` while the `AsyncFd`
     // owns it is the same open descriptor.
-    let channel = unsafe {
-        tokio::io::unix::AsyncFd::register_with_interest(channel, tokio::io::Interest::READABLE)
-    }
-    .map_err(|e| e.into_parts().1)?;
-    loop {
+    let registered = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(
+            channel,
+            tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE,
+        )
+    };
+    let channel = match registered {
+        Ok(channel) => channel,
+        Err(e) => {
+            let (channel, e) = e.into_parts();
+            let cause = format!("the channel could not be registered: {e}");
+            return (channel, RelayEnd::Failed(cause));
+        }
+    };
+    let mut pending: Option<Frame> = None;
+    let end = loop {
         tokio::select! {
-            datagram = kept.recv() => {
-                let Some(datagram) = datagram else {
-                    return Ok(());
+            datagram = kept.recv(), if pending.is_none() => match datagram {
+                Some(datagram) => pending = Some(Frame::Datagram(datagram)),
+                None => break RelayEnd::Done,
+            },
+            ready = channel.writable(), if pending.is_some() => {
+                let mut ready = match ready {
+                    Ok(ready) => ready,
+                    Err(e) => break RelayEnd::Failed(format!("waiting for room failed: {e}")),
                 };
-                let frame = Frame::Datagram(datagram);
-                if send(channel.get_ref(), &frame, Instant::now() + RELAY_SEND_TIMEOUT).is_err() {
-                    return Ok(());
+                let Some(frame) = pending.as_ref() else {
+                    continue;
+                };
+                // Never waits: the deadline is now.
+                match send(ready.get_inner(), frame, Instant::now()) {
+                    Ok(()) => pending = None,
+                    Err(TransferChannelError::Timeout) => ready.clear_ready(),
+                    Err(TransferChannelError::Closed) => break RelayEnd::Closed,
+                    // It does not encode: nothing the peer could read.
+                    Err(TransferChannelError::Protocol(_)) => {
+                        if let Some(Frame::Datagram(datagram)) = pending.take() {
+                            kept.unrelayed(&datagram);
+                        }
+                    }
+                    Err(e) => break RelayEnd::Failed(format!("a DATAGRAM could not be sent: {e}")),
                 }
             }
             ready = channel.readable() => {
-                let mut ready = ready?;
+                let mut ready = match ready {
+                    Ok(ready) => ready,
+                    Err(e) => break RelayEnd::Failed(format!("waiting for a frame failed: {e}")),
+                };
                 // Never waits: the deadline is now.
                 match ready.get_inner().recv_frame(MAX_FRAME_LEN, 0, Instant::now()) {
                     Ok(frame) => match decode(&frame.bytes, frame.fds) {
                         Ok((Frame::SessionEnded(returned), _)) => {
                             kept.ended(returned);
                         }
-                        _ => {
-                            tracing::warn!("live transfer: the previous generation sent a frame out of turn; its kept sessions are served here");
-                            return Ok(());
-                        }
+                        _ => break RelayEnd::Failed("a frame out of turn".to_string()),
                     },
                     Err(TransferChannelError::Timeout) => ready.clear_ready(),
-                    Err(_) => return Ok(()),
+                    Err(TransferChannelError::Closed) => break RelayEnd::Closed,
+                    Err(e) => break RelayEnd::Failed(format!("a frame could not be read: {e}")),
                 }
             }
         }
+    };
+    if let Some(Frame::Datagram(datagram)) = pending {
+        kept.unrelayed(&datagram);
     }
+    (channel.into_inner(), end)
 }
 
 #[cfg(test)]
@@ -1680,12 +1872,44 @@ mod tests {
         );
     }
 
+    /// Wait, by a bound no test reaches, until `ready`.
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + BOUNDS.first_frame;
+        while !ready() {
+            assert!(Instant::now() < deadline, "{what} in time");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A frame out of turn is skipped, not an end: closing the channel
+    /// would tell the incoming side that the sessions kept here are gone.
     #[test]
-    fn the_outgoing_relay_stops_at_a_frame_out_of_turn_or_without_a_runtime() {
+    fn the_outgoing_relay_skips_a_frame_out_of_turn_and_stops_without_a_runtime() {
         let (old, new) = TransferChannel::pair().unwrap();
-        let relay = thread::spawn(move || relay_outgoing(&old, || false, |_| None));
+        let injected = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&injected);
+        let relay = thread::spawn(move || {
+            relay_outgoing(
+                &old,
+                || false,
+                |datagram| {
+                    seen.lock().unwrap().push(datagram.clone());
+                    Some(Injection::Delivered)
+                },
+            )
+        });
         send_raw(&new, Frame::Commit);
+        send_raw(&new, Frame::Datagram(datagram("192.0.2.7:1000", b"after")));
+        wait_for("the datagram after it", || {
+            !injected.lock().unwrap().is_empty()
+        });
+        assert!(!relay.is_finished(), "the channel stays open");
+        drop(new);
         relay.join().unwrap();
+        assert_eq!(
+            *injected.lock().unwrap(),
+            vec![datagram("192.0.2.7:1000", b"after")]
+        );
 
         let (old, _new) = TransferChannel::pair().unwrap();
         let started = Instant::now();
@@ -1693,9 +1917,22 @@ mod tests {
         assert!(started.elapsed() < RELAY_IDLE * 3);
     }
 
+    type Datagrams = Arc<Mutex<Vec<ForwardedDatagram>>>;
+
     struct FakeKept {
         queue: tokio::sync::mpsc::Receiver<ForwardedDatagram>,
-        ended: Arc<Mutex<Vec<ForwardedDatagram>>>,
+        ended: Datagrams,
+        unrelayed: Datagrams,
+    }
+
+    fn fake_kept(capacity: usize) -> (tokio::sync::mpsc::Sender<ForwardedDatagram>, FakeKept) {
+        let (queue, routes) = tokio::sync::mpsc::channel(capacity);
+        let kept = FakeKept {
+            queue: routes,
+            ended: Arc::default(),
+            unrelayed: Arc::default(),
+        };
+        (queue, kept)
     }
 
     impl KeptRoutes for FakeKept {
@@ -1703,22 +1940,26 @@ mod tests {
             self.queue.recv()
         }
 
+        fn try_recv(&mut self) -> Option<ForwardedDatagram> {
+            self.queue.try_recv().ok()
+        }
+
         fn ended(&mut self, returned: ForwardedDatagram) -> bool {
             self.ended.lock().unwrap().push(returned);
             true
+        }
+
+        fn unrelayed(&mut self, datagram: &ForwardedDatagram) {
+            self.unrelayed.lock().unwrap().push(datagram.clone());
         }
     }
 
     #[tokio::test]
     async fn the_incoming_relay_sends_each_queued_datagram_and_ends_with_the_queue() {
         let (new, old) = TransferChannel::pair().unwrap();
-        let (queue, routes) = tokio::sync::mpsc::channel(4);
-        let ended = Arc::new(Mutex::new(Vec::new()));
-        let kept = FakeKept {
-            queue: routes,
-            ended: Arc::clone(&ended),
-        };
-        let relay = tokio::spawn(relay_kept_datagrams(new, kept));
+        let (queue, mut kept) = fake_kept(4);
+        let ended = Arc::clone(&kept.ended);
+        let relay = tokio::spawn(async move { relay_kept_datagrams(new, &mut kept).await.1 });
 
         queue
             .send(datagram("192.0.2.7:1000", b"one"))
@@ -1748,7 +1989,7 @@ mod tests {
         );
 
         drop(queue);
-        relay.await.unwrap().unwrap();
+        assert_eq!(relay.await.unwrap(), RelayEnd::Done);
         let closed = tokio::task::spawn_blocking(move || {
             old.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + BOUNDS.step)
         })
@@ -1763,16 +2004,161 @@ mod tests {
     #[tokio::test]
     async fn the_incoming_relay_ends_when_the_previous_generation_is_gone() {
         let (new, old) = TransferChannel::pair().unwrap();
-        let (_queue, routes) = tokio::sync::mpsc::channel(4);
-        let kept = FakeKept {
-            queue: routes,
-            ended: Arc::default(),
-        };
+        let (_queue, mut kept) = fake_kept(4);
         drop(old);
-        tokio::time::timeout(BOUNDS.step, relay_kept_datagrams(new, kept))
+        let (_, end) = tokio::time::timeout(BOUNDS.step, relay_kept_datagrams(new, &mut kept))
             .await
-            .expect("the relay ends")
+            .expect("the relay ends");
+        assert_eq!(end, RelayEnd::Closed);
+    }
+
+    /// Both relays at once, every datagram handed back, far more of them
+    /// than the channel holds either way: neither side ever waits on a
+    /// send while it cannot read, so all of them cross both ways and the
+    /// incoming relay ends with its queue, nothing dropped.
+    #[test]
+    fn the_two_relays_never_wait_on_each_other() {
+        let (old, new) = TransferChannel::pair().unwrap();
+        let outgoing = thread::spawn(move || {
+            relay_outgoing(&old, || false, |_| Some(Injection::SessionGone));
+        });
+        let count = 4_000;
+        let (queue, mut kept) = fake_kept(count);
+        let ended = Arc::clone(&kept.ended);
+        for i in 0..count {
+            let mut payload = vec![0x5A; 1_200];
+            payload[..8].copy_from_slice(&u64::try_from(i).unwrap().to_be_bytes());
+            queue
+                .try_send(ForwardedDatagram {
+                    key: session("192.0.2.7:1000"),
+                    payload,
+                })
+                .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .unwrap();
+        // The queue closes once every datagram came back, as the last
+        // route goes once its session ended.
+        let close = async move {
+            while ended.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(queue);
+        };
+        let ((_, end), ()) =
+            runtime.block_on(async { tokio::join!(relay_kept_datagrams(new, &mut kept), close) });
+        outgoing.join().unwrap();
+        assert_eq!(end, RelayEnd::Done);
+        let ended = kept.ended.lock().unwrap();
+        assert_eq!(ended.len(), count, "every datagram handed back");
+        assert!(ended
+            .iter()
+            .enumerate()
+            .all(|(i, d)| d.payload[..8] == u64::try_from(i).unwrap().to_be_bytes()));
+        assert!(kept.unrelayed.lock().unwrap().is_empty());
+    }
+
+    /// An incoming relay stopped by a frame out of turn keeps the routes:
+    /// until the outgoing side closes the channel, each datagram queued
+    /// for a kept session is counted and neither relayed nor served here,
+    /// and a `SESSION_ENDED` still ends its route.
+    #[test]
+    fn a_relay_stopped_by_a_frame_out_of_turn_holds_the_routes_until_the_close() {
+        let (new, old) = TransferChannel::pair().unwrap();
+        let (queue, mut kept) = fake_kept(4);
+        let (ended, unrelayed) = (Arc::clone(&kept.ended), Arc::clone(&kept.unrelayed));
+        let relay = thread::spawn(move || {
+            relay_after_commit(new, &mut kept, 0);
+            kept
+        });
+        send_raw(&old, Frame::Commit);
+        // Queued once the relay has read it, so the relay never had this
+        // datagram to send.
+        thread::sleep(SHORT);
+        queue
+            .blocking_send(datagram("192.0.2.7:1000", b"held"))
+            .unwrap();
+        wait_for("the held datagram counted", || {
+            !unrelayed.lock().unwrap().is_empty()
+        });
+        send_raw(
+            &old,
+            Frame::SessionEnded(datagram("192.0.2.7:2000", b"back")),
+        );
+        wait_for("the session ended", || !ended.lock().unwrap().is_empty());
+        assert!(!relay.is_finished(), "the routes stand until the close");
+        let nothing = old.recv_frame(MAX_FRAME_LEN, 0, Instant::now() + SHORT);
+        assert!(
+            matches!(nothing, Err(TransferChannelError::Timeout)),
+            "nothing relayed: {nothing:?}"
+        );
+        drop(old);
+        let kept = relay.join().unwrap();
+        assert_eq!(
+            *kept.unrelayed.lock().unwrap(),
+            vec![datagram("192.0.2.7:1000", b"held")]
+        );
+        assert_eq!(
+            *kept.ended.lock().unwrap(),
+            vec![datagram("192.0.2.7:2000", b"back")]
+        );
+    }
+
+    /// After `READY`, an `ABORT` that finds the channel full is sent again
+    /// until it is queued, and nothing resumes before: the incoming side,
+    /// which would read a bare close there as a commit, reads `ABORT`
+    /// whenever it reads again. A peer gone meanwhile ends the wait.
+    #[test]
+    fn after_ready_nothing_resumes_until_abort_is_queued() {
+        for reads_again in [true, false] {
+            let (old, new) = TransferChannel::pair().unwrap();
+            let log = log();
+            let (mut fake, _kept) = batch(1, &log);
+            // Far more kept sessions than the channel holds frames: their
+            // sends time out against a reader stalled after READY.
+            fake.kept = vec![session("192.0.2.7:1000"); 100_000];
+            let peer_log = Arc::clone(&log);
+            let peer = thread::spawn(move || {
+                send_raw(&new, hello(3));
+                for _ in 0..2 {
+                    receive_raw(&new);
+                }
+                send_raw(
+                    &new,
+                    Frame::Ready {
+                        items: 1,
+                        refused: Vec::new(),
+                    },
+                );
+                thread::sleep(SHORT * 5);
+                assert!(
+                    !peer_log.lock().unwrap().aborted,
+                    "resumed before ABORT was queued"
+                );
+                if !reads_again {
+                    return;
+                }
+                let mut declared = 0;
+                loop {
+                    match receive_raw(&new) {
+                        Received::Control(Frame::SessionKept(_)) => declared += 1,
+                        Received::Control(Frame::Abort) => break,
+                        _ => panic!("kept sessions, then ABORT"),
+                    }
+                }
+                assert!(declared > 0);
+            });
+            let outcome = run_outgoing(&old, 3, SHORT, || fake);
+            peer.join().unwrap();
+            assert_eq!(
+                outcome,
+                OutgoingOutcome::Aborted(OutgoingAbort::NotCommitted),
+                "reads again: {reads_again}"
+            );
+            assert!(log.lock().unwrap().aborted);
+        }
     }
 
     /// `channel` with its reading side shut down: its peer's next send

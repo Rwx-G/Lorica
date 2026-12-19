@@ -3413,8 +3413,9 @@ pub enum DatagramDropReason {
     /// datagram on that socket (Story 12.16).
     SlotOverflow,
     /// A datagram for a session the previous generation kept after a
-    /// live transfer, dropped because the bounded queue towards it was
-    /// full (Story 12.16 AC #10).
+    /// live transfer that could not be relayed to it: the bounded queue
+    /// towards it was full, or the relay stopped with it queued or in
+    /// hand (Story 12.16 AC #10).
     ForwardQueueFull,
 }
 

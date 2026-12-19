@@ -73,16 +73,21 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
+use lorica_config::models::DatagramDropReason;
+
 use super::adopt::Returns;
 use super::frame::{ForwardedDatagram, SlotDrops, UdpSessionKey};
 use crate::canonical;
+use crate::counters::StreamCounters;
 use crate::listener::LoopMode;
 use crate::udp::SessionKey;
 
 /// Client datagrams queued towards the sessions the old generation kept,
 /// at most, for one transfer: past it a datagram is dropped and counted
-/// `forward_queue_full`. The caller drains the queue onto the transfer
-/// channel as fast as the channel takes frames.
+/// `forward_queue_full`, as is every one the relay could not send
+/// ([`KeptSessions::unrelayed`]) or still queued when the set drops. The
+/// caller drains the queue onto the transfer channel as fast as the
+/// channel takes frames.
 pub const FORWARD_QUEUE_DATAGRAMS: usize = 1024;
 
 /// The holds standing in one worker.
@@ -667,7 +672,8 @@ pub(crate) fn session_key(named: &UdpSessionKey) -> SessionKey {
 /// generation as a [`super::Frame::Datagram`], where
 /// [`crate::StreamRuntimeHandle::inject_datagram`] hands it to its
 /// session. Dropping it ends every route: the old generation's drain is
-/// over, or its channel is gone.
+/// over, or its channel is gone. What is still queued then is counted
+/// `forward_queue_full`, never relayed.
 #[derive(Debug)]
 pub struct KeptSessions {
     registry: KeptRegistry,
@@ -675,6 +681,8 @@ pub struct KeptSessions {
     queue: mpsc::Receiver<ForwardedDatagram>,
     /// Where a datagram the old generation hands back is served.
     returns: Option<Returns>,
+    /// Where a datagram that could not be relayed is counted.
+    counters: Arc<StreamCounters>,
 }
 
 impl KeptSessions {
@@ -685,6 +693,7 @@ impl KeptSessions {
         registry: KeptRegistry,
         kept: Vec<(UdpSessionKey, SessionKey)>,
         returns: Option<Returns>,
+        counters: Arc<StreamCounters>,
     ) -> KeptSessions {
         let (sender, queue) = mpsc::channel(FORWARD_QUEUE_DATAGRAMS);
         let keys: HashMap<UdpSessionKey, SessionKey> = kept.into_iter().collect();
@@ -694,6 +703,7 @@ impl KeptSessions {
             keys,
             queue,
             returns,
+            counters,
         }
     }
 
@@ -720,6 +730,21 @@ impl KeptSessions {
         self.queue.recv().await
     }
 
+    /// The next queued datagram, if one is there, without waiting: for a
+    /// caller that holds the routes without relaying.
+    pub fn try_recv(&mut self) -> Option<ForwardedDatagram> {
+        self.queue.try_recv().ok()
+    }
+
+    /// `datagram`, taken from the queue, could not be relayed: counted
+    /// `forward_queue_full` on its stream, like one the full queue
+    /// refused.
+    pub fn unrelayed(&self, datagram: &ForwardedDatagram) {
+        self.counters
+            .stream(&datagram.key.stream_id)
+            .dropped(DatagramDropReason::ForwardQueueFull);
+    }
+
     /// The old generation said this session has ended and handed back
     /// `returned`, the datagram it could not take
     /// ([`super::Frame::SessionEnded`]): its client is served here from
@@ -744,7 +769,12 @@ impl KeptSessions {
 
 impl Drop for KeptSessions {
     fn drop(&mut self) {
+        // Routes first: no receive loop queues anything past this point,
+        // so the drain below ends.
         self.registry.remove(self.keys.values());
+        while let Ok(datagram) = self.queue.try_recv() {
+            self.unrelayed(&datagram);
+        }
     }
 }
 
@@ -885,6 +915,7 @@ mod tests {
             registry.clone(),
             vec![(mapped.clone(), here(&mapped, 9))],
             None,
+            Arc::new(StreamCounters::new()),
         );
         // The receive loop's canonical key of the same client, in this
         // generation's binding.
@@ -913,18 +944,36 @@ mod tests {
         assert_eq!(kept.recv().await, None, "no route left, nothing queued");
     }
 
+    /// A full queue refuses the next datagram; a dropped set releases
+    /// every route and counts what it still queued `forward_queue_full`,
+    /// as it counts one the relay could not send.
     #[tokio::test]
-    async fn a_full_queue_drops_and_a_dropped_set_releases_every_route() {
+    async fn a_full_queue_drops_and_a_dropped_set_releases_every_route_and_counts_its_queue() {
         let registry = KeptRegistry::default();
+        let counters = Arc::new(StreamCounters::new());
         let client = named("192.0.2.10:5353");
         let key = here(&client, 9);
-        let kept = KeptSessions::new(registry.clone(), vec![(client, key)], None);
+        let mut kept = KeptSessions::new(
+            registry.clone(),
+            vec![(client, key)],
+            None,
+            Arc::clone(&counters),
+        );
         for _ in 0..FORWARD_QUEUE_DATAGRAMS {
             assert_eq!(registry.route(&key, b"q"), Routed::Queued);
         }
         assert_eq!(registry.route(&key, b"q"), Routed::Full);
+        let unsent = kept.try_recv().expect("a queued datagram");
+        kept.unrelayed(&unsent);
         drop(kept);
         assert_eq!(registry.route(&key, b"q"), Routed::NotKept);
+        let dropped =
+            counters.snapshot().streams["dns"].dropped[&DatagramDropReason::ForwardQueueFull];
+        assert_eq!(
+            dropped,
+            u64::try_from(FORWARD_QUEUE_DATAGRAMS).unwrap(),
+            "the one not relayed and every one still queued"
+        );
     }
 
     /// An item finds this generation's binding by its stream and the

@@ -1506,6 +1506,140 @@ pub(crate) mod tests {
         }
     }
 
+    /// `bytes` in lowercase hexadecimal.
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The bytes `hex` spells.
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// One frame of each type, as this protocol version writes it. The
+    /// round trips above pass for any layout both sides share, so a
+    /// field moved, widened or reordered would pass them while
+    /// [`TRANSFER_PROTOCOL_VERSION`] stays the same, and two releases
+    /// that disagree on the layout would then transfer garbage. Changing
+    /// any of these vectors changes the wire format: bump the version in
+    /// the same change.
+    #[test]
+    fn every_frame_type_is_written_as_its_golden_bytes() {
+        assert_eq!(TRANSFER_PROTOCOL_VERSION, 1, "the version these bytes are");
+        let golden: Vec<(Frame, &str)> = vec![
+            (
+                Frame::Hello {
+                    version: TRANSFER_PROTOCOL_VERSION,
+                    slot: 3,
+                },
+                "0100000006000100000003",
+            ),
+            (
+                Frame::TcpConnection(Box::new(state())),
+                concat!(
+                    "020000010800000003037373680b5353482062617374696f6e02623100000000",
+                    "0000000704c000020a9c4004c0000201c3500104c0000201c3500620010db800",
+                    "000000000000000000000100160000000000000000040a00000a001600000002",
+                    "00000000000003e800000000000007d0000000006933c340075bcd1501000000",
+                    "006933c340078993d5010b706173737468726f756768010e64622e6578616d70",
+                    "6c652e636f6d0202683208687474702f312e3100010264620100000103737368",
+                    "00000000000927c0010000000218711a0000000001dcd6500001030000000000",
+                    "0000010100010000000000004000bfe000000000000000000001dcc70dc00000",
+                    "000b68656c6420616e73776572",
+                ),
+            ),
+            (
+                Frame::UdpSession(Box::new(session())),
+                concat!(
+                    "03000000f40000000103646e7303444e53036e7331000000000000000404c000",
+                    "020a14e904c000020a14e90004c00002010035040a0000350035000000010000",
+                    "0000000000780000000000000384000000006933c34000000005010000000069",
+                    "33c3400000000500000000000000000003000000000000000200000000000000",
+                    "040000000000000003000600000000000000000000ffffc000020a14e9000000",
+                    "0000000000010600000000000000000000ffffc0000201060000000000000000",
+                    "0000000000000000003500000000000000000000000000007530010000000218",
+                    "711a0000000001dcd650000200000005000000007175657279",
+                ),
+            ),
+            (Frame::End { tcp: 12, udp: 3 }, "04000000080000000c00000003"),
+            (
+                Frame::Ready {
+                    items: 12,
+                    refused: vec![0, 7, 8, 11],
+                },
+                "05000000060000000c8109",
+            ),
+            (Frame::Commit, "0600000000"),
+            (Frame::Committed, "0700000000"),
+            (Frame::Abort, "0800000000"),
+            (
+                Frame::Datagram(ForwardedDatagram {
+                    key: key(),
+                    payload: b"query".to_vec(),
+                }),
+                concat!(
+                    "090000003703646e73000000000000000404c000020100350620010db8000000",
+                    "00000000000000001014e90000000000000000000000057175657279",
+                ),
+            ),
+            (
+                Frame::SessionEnded(ForwardedDatagram {
+                    key: key(),
+                    payload: b"late".to_vec(),
+                }),
+                concat!(
+                    "0a0000003603646e73000000000000000404c000020100350620010db8000000",
+                    "00000000000000001014e90000000000000000000000046c617465",
+                ),
+            ),
+            (
+                Frame::SessionKept(key()),
+                concat!(
+                    "0b0000002e03646e73000000000000000404c000020100350620010db8000000",
+                    "00000000000000001014e90000000000000000",
+                ),
+            ),
+            (
+                Frame::SlotDrops(SlotDrops {
+                    stream_id: "dns".into(),
+                    socket: 4,
+                    slot: "[::]:53".parse().unwrap(),
+                    count: u32::MAX,
+                }),
+                concat!(
+                    "0c0000002b03646e730000000000000004060000000000000000000000000000",
+                    "000000350000000000000000ffffffff",
+                ),
+            ),
+        ];
+        for frame_type in FrameType::ALL {
+            assert!(
+                golden.iter().any(|(f, _)| f.frame_type() == frame_type),
+                "{frame_type:?} has no golden bytes"
+            );
+        }
+        let differing: Vec<String> = golden
+            .iter()
+            .filter_map(|(frame, expected)| {
+                let written = hex(&frame.encode().unwrap());
+                (written != *expected).then(|| format!("{:?}: {written}", frame.frame_type()))
+            })
+            .collect();
+        assert!(
+            differing.is_empty(),
+            "written otherwise:\n{}",
+            differing.join("\n")
+        );
+        for (frame, expected) in golden {
+            let fds = (0..frame.frame_type().fds()).map(|_| fd()).collect();
+            let (read, _) = decode(&unhex(expected), fds).unwrap();
+            assert_eq!(read, frame, "the golden bytes read back");
+        }
+    }
+
     #[test]
     fn every_direction_phase_and_an_ipv4_only_record_read_back() {
         for phase in [

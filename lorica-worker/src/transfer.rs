@@ -508,7 +508,9 @@ impl TransferBroker {
     /// Wait for the incoming supervisor `peer` until `give_up` is set or
     /// `accept_deadline` passes, then broker one pair per slot, each
     /// exchange bounded by `io_timeout` (BLOCKING). A connection from any
-    /// other process is closed unanswered and the wait goes on.
+    /// other process is closed unanswered and the wait goes on, within
+    /// the same bound: connections that keep coming never hold the
+    /// broker past it.
     ///
     /// # Errors
     ///
@@ -525,13 +527,15 @@ impl TransferBroker {
         // SAFETY: `geteuid` has no precondition and cannot fail.
         let own_uid = unsafe { libc::geteuid() };
         let conn = loop {
+            if give_up.load(Ordering::Acquire) || Instant::now() >= accept_deadline {
+                return Ok(Brokered::NotPulled);
+            }
             match socket::accept4(&self.listener, SockFlag::SOCK_CLOEXEC) {
                 Ok(conn) => {
                     let creds = socket::getsockopt(&conn, sockopt::PeerCredentials)
                         .map_err(TransferChannelError::Socket)?;
-                    if peer.known_by(Instant::now() + io_timeout)
-                        && peer.admits(creds.uid(), creds.pid(), own_uid)
-                    {
+                    let known_by = (Instant::now() + io_timeout).min(accept_deadline);
+                    if peer.known_by(known_by) && peer.admits(creds.uid(), creds.pid(), own_uid) {
                         break TransferChannel::from(conn);
                     }
                     tracing::warn!(
@@ -541,9 +545,6 @@ impl TransferBroker {
                     );
                 }
                 Err(Errno::EAGAIN | Errno::EINTR | Errno::ECONNABORTED) => {
-                    if give_up.load(Ordering::Acquire) || Instant::now() >= accept_deadline {
-                        return Ok(Brokered::NotPulled);
-                    }
                     std::thread::sleep(BROKER_ACCEPT_POLL);
                 }
                 Err(e) => return Err(TransferChannelError::Socket(e)),
@@ -930,6 +931,55 @@ mod tests {
         give_up.store(true, Ordering::Release);
         assert!(matches!(server.join().unwrap(), Ok(Brokered::NotPulled)));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Refused connections that never stop coming do not hold the broker
+    /// past its deadline: each one is answered by a close, and the
+    /// deadline is looked at before the next.
+    #[test]
+    fn a_steady_stream_of_refused_connections_still_ends_at_the_deadline() {
+        let path = broker_path("steady");
+        let broker = TransferBroker::bind(&path).unwrap();
+        let peer = BrokerPeer::new();
+        // Someone else's pid: every connection from here is refused.
+        peer.expect(Pid::from_raw(i32::MAX));
+        let bound = Duration::from_millis(300);
+        let started = Instant::now();
+        let server = std::thread::spawn(move || {
+            let give_up = AtomicBool::new(false);
+            broker.serve(
+                2,
+                &peer,
+                &give_up,
+                Instant::now() + bound,
+                Duration::from_secs(5),
+            )
+        });
+        // Several at once, so one always waits in the backlog and the
+        // accept never finds the queue empty; each gives up on its own
+        // after a while, so a broker that never ends fails the test
+        // rather than hanging it.
+        let connectors: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut refused = 0u32;
+                    // The broker removes its socket when it drops.
+                    while path.exists() && started.elapsed() < bound * 10 {
+                        if pull_transfer_channels(&path, 2, soon()).is_err() {
+                            refused += 1;
+                        }
+                    }
+                    refused
+                })
+            })
+            .collect();
+        let served = server.join().unwrap();
+        let took = started.elapsed();
+        assert!(matches!(served, Ok(Brokered::NotPulled)), "{served:?}");
+        assert!(took < bound * 4, "{took:?}");
+        let refused: u32 = connectors.into_iter().map(|c| c.join().unwrap()).sum();
+        assert!(refused > 0, "connections kept coming");
     }
 
     #[test]

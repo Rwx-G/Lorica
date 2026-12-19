@@ -139,9 +139,7 @@ pub(crate) use quiesce::UpgradeDrain;
 pub(crate) use table::StoreStreamTable;
 pub(crate) use watch::PlaneWatch;
 
-/// How long the driver waits for a worker's answer before it moves on,
-/// the two-phase reload's Prepare timeout.
-pub(crate) const STREAM_CTL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) use lorica_worker::stream_ctl::STREAM_CTL_ACK_TIMEOUT;
 
 /// How often a binding that failed on an error that may clear by itself
 /// (`address_in_use`, `address_not_available`) is retried.

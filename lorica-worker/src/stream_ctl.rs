@@ -72,6 +72,7 @@
 use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::sys::socket::{
@@ -81,6 +82,12 @@ use nix::sys::socket::{
 use crate::fd_passing::{
     recv_with_rights, FdKind, StreamProto, MAX_FDS, PAYLOAD_BUF_SIZE, U64_MAX_DIGITS,
 };
+
+/// How long the supervisor waits for a worker's answer to one message
+/// before it moves on, the two-phase reload's Prepare timeout. A worker's
+/// release after a live-transfer commit runs inside it, before its
+/// `transferred` answer (Story 12.16).
+pub const STREAM_CTL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Most sockets one `attach` message carries.
 pub const ATTACH_MAX_SOCKETS: usize = MAX_FDS;

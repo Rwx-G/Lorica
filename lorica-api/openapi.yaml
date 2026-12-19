@@ -12556,8 +12556,9 @@ components:
         `send_failed`: a send that found the socket's buffer full or
         failed; `slot_overflow`: dropped by the kernel on a full listen
         socket receive queue; `forward_queue_full`: after a live
-        transfer, a datagram for a session the previous generation kept,
-        dropped on a full queue towards it.
+        transfer, a datagram for a session the previous generation kept
+        that could not be relayed to it (a full queue towards it, or a
+        relay that stopped with it queued).
       enum: [request_oversize, response_oversize, source_datagram_rate, source_byte_rate, response_count_bound, response_byte_bound, binding_draining, send_failed, slot_overflow, forward_queue_full]
 
     StreamReadResponse:
