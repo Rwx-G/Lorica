@@ -8832,6 +8832,20 @@ async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_de
     let mut opted_out = preview_model("b-pinned", StreamProtocol::Tcp, 5433);
     opted_out.transfer_on_upgrade = false;
     store_preview_stream(&state, Some(&states), &opted_out).await;
+    let mut terminating = preview_model("c-tls", StreamProtocol::Tcp, 5434);
+    terminating.tls_mode = lorica_config::models::StreamTlsMode::Terminate;
+    terminating.tls_terminate = Some(lorica_config::models::StreamTlsTerminate {
+        certificate_ids: vec!["server".into()],
+        client_auth: None,
+    });
+    terminating.match_rules = vec![lorica_config::models::StreamMatchRule {
+        name: "db".into(),
+        matcher: lorica_config::models::StreamMatcher::Tls {
+            server_names: vec!["db.example.com".into()],
+            alpn: Vec::new(),
+        },
+    }];
+    store_preview_stream(&state, Some(&states), &terminating).await;
 
     let counters = lorica_stream::StreamCounters::new();
     let _open = [
@@ -8839,12 +8853,20 @@ async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_de
         counters.stream(&tcp.id).accept(),
         counters.stream(&tcp.id).accept(),
         counters.stream(&opted_out.id).accept(),
+        counters.stream(&terminating.id).accept(),
+        counters.stream(&terminating.id).accept(),
     ];
     let collector = crate::stream_metrics::StreamMetricsCollector::new();
     collector.apply_worker(1, &counters.snapshot());
+    // A gauge where the stream does not transfer is not counted: the
+    // decision is the preview's, not the worker's.
     collector.apply_worker_transfer_eligible(
         1,
-        std::collections::BTreeMap::from([(tcp.id.clone(), 2), (opted_out.id.clone(), 1)]),
+        std::collections::BTreeMap::from([
+            (tcp.id.clone(), 2),
+            (opted_out.id.clone(), 1),
+            (terminating.id.clone(), 1),
+        ]),
     );
 
     let split =
@@ -8861,11 +8883,24 @@ async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_de
     let on = crate::upgrade::upgrade_preview(&state, &collector)
         .await
         .expect("a preview");
+    let json = serde_json::to_value(&on).expect("the preview serializes");
+    let tls_entry = json["streams"]
+        .as_array()
+        .expect("a stream list")
+        .iter()
+        .find(|s| s["stream_id"] == terminating.id.as_str())
+        .expect("the terminating stream listed");
+    assert_eq!(
+        tls_entry["transfer"],
+        TransferDecision::NotEligible.as_str()
+    );
+    assert_eq!(tls_entry["drains_on_upgrade"], true);
     assert_eq!(
         split(on),
         vec![
             (tcp.id.clone(), TransferDecision::Transfer, 2, 1),
             (opted_out.id.clone(), TransferDecision::StreamSetting, 0, 1),
+            (terminating.id.clone(), TransferDecision::NotEligible, 0, 2),
         ],
         "the eligible gauge counts only where the stream transfers"
     );
@@ -8886,6 +8921,7 @@ async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_de
         vec![
             (tcp.id.clone(), TransferDecision::NodeSwitch, 0, 3),
             (opted_out.id.clone(), TransferDecision::NodeSwitch, 0, 1),
+            (terminating.id.clone(), TransferDecision::NodeSwitch, 0, 2),
         ],
         "the node switch is named before the stream's own"
     );

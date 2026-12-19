@@ -33,20 +33,26 @@ use chrono::Utc;
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
     Stream, StreamBackend, StreamEndReason, StreamMatchRule, StreamMatcher, StreamProtocol,
-    StreamRefusal, StreamTlsMode, StreamUpstreamTls,
+    StreamRefusal, StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls,
 };
 use lorica_stream::caps::admitted_cap;
+use lorica_stream::tcp::FORWARD_BUFFER_SIZE;
+use lorica_stream::transfer::frame::MAX_HELD_BYTES;
 use lorica_stream::transfer::{decode, DirectionPhase, Frame, TcpConnectionState};
 use lorica_stream::{
     Adoption, ControlTransport, Engines, InProcessPeer, NodeCapsRegions, ParkedBatch,
     ResolverCache, StreamCounters, StreamRuntime, StreamRuntimeHandle, StreamTable,
-    StreamTableSource, TcpEngine, TcpEngineParts, TransferRefusal,
+    StreamTableSource, TcpEngine, TcpEngineParts, TlsParts, TransferRefusal,
 };
+use lorica_tls::cert_resolver::{CertData, CertResolver, ResolvesServerCertByLocalIp};
+use lorica_tls::http_client::config_builder;
+use lorica_tls::{RootCertStore, ServerName, TlsConnector};
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{QuiesceReason, StreamCtlMsg, StreamSocket};
 use lorica_worker::stream_sockets::bind_tcp_stream_listener;
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use socket2::SockRef;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
@@ -98,6 +104,19 @@ fn table(streams: Vec<Stream>, backend: SocketAddr) -> StreamTable {
         })
         .collect();
     StreamTable::with_backends(streams, &links, vec![common::backend("b", backend)])
+}
+
+/// `stream`, its one link to backend `b` at `backend` serving its rule
+/// `rule`: a stream that reads its client's first bytes routes by rule.
+fn rule_table(stream: Stream, rule: &str, backend: SocketAddr) -> StreamTable {
+    let link = StreamBackend {
+        stream_id: stream.id.clone(),
+        backend_id: "b".into(),
+        backup: false,
+        rule: Some(rule.into()),
+        max_active: None,
+    };
+    StreamTable::with_backends(vec![stream], &[link], vec![common::backend("b", backend)])
 }
 
 /// FNV-1a, the checksum both ends compare.
@@ -159,7 +178,7 @@ async fn until(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 /// Whether `client` was closed: EOF or a reset, within [`EVENT_WAIT`].
-async fn closed(client: &mut TcpStream) -> bool {
+async fn closed<S: AsyncRead + Unpin>(client: &mut S) -> bool {
     let mut buf = [0u8; 64];
     loop {
         match tokio::time::timeout(EVENT_WAIT, client.read(&mut buf)).await {
@@ -187,37 +206,47 @@ struct Generation {
     /// A duplicate of each listener it attached, with its stream: what
     /// a hot upgrade hands the next generation.
     listeners: Vec<(String, SocketAddr, OwnedFd)>,
+    /// The certificates its terminating streams present.
+    resolver: Arc<CertResolver>,
 }
 
 impl Generation {
     /// A runtime serving `streams`, linked to backend `b` at `backend`,
     /// with a caps region for each stream.
     async fn start(streams: Vec<Stream>, backend: SocketAddr) -> Generation {
-        Generation::start_on(streams, backend, None, Gate::default()).await
+        Generation::start_on(table(streams, backend), None, Gate::default()).await
     }
 
-    /// [`Generation::start`] on a node with `reserved` ports, its source
-    /// controls and HTTPS PROXY trust those of `gate`.
+    /// A runtime serving `table`, with a caps region for each stream, on
+    /// a node with `reserved` ports, its source controls and HTTPS PROXY
+    /// trust those of `gate`.
     async fn start_on(
-        streams: Vec<Stream>,
-        backend: SocketAddr,
+        table: StreamTable,
         reserved: Option<ReservedPorts>,
         gate: Gate,
     ) -> Generation {
+        let streams: Vec<Stream> = table.streams().map(|s| Stream::clone(s)).collect();
         let source = Arc::new(Source::default());
-        *source.0.lock().unwrap() = table(streams.clone(), backend);
+        *source.0.lock().unwrap() = table;
         let counters = Arc::new(StreamCounters::new());
         let (observer, observed) = common::observer();
         let selector = Arc::new(Selector::first());
-        let engine = TcpEngine::new(TcpEngineParts {
-            selector: Arc::clone(&selector) as _,
-            breaker: Arc::new(Breaker::default()),
-            resolver: ResolverCache::new(Arc::new(Dns::default()), Arc::clone(&counters)),
-            counters: Arc::clone(&counters),
-            observer,
-            reserved_ports: reserved,
-            source_gate: Arc::new(gate),
-        });
+        let resolver = Arc::new(CertResolver::new());
+        let engine = TcpEngine::with_tls(
+            TcpEngineParts {
+                selector: Arc::clone(&selector) as _,
+                breaker: Arc::new(Breaker::default()),
+                resolver: ResolverCache::new(Arc::new(Dns::default()), Arc::clone(&counters)),
+                counters: Arc::clone(&counters),
+                observer,
+                reserved_ports: reserved,
+                source_gate: Arc::new(gate),
+            },
+            TlsParts {
+                resolver: Arc::clone(&resolver) as Arc<dyn ResolvesServerCertByLocalIp>,
+                public_roots: None,
+            },
+        );
         let (peer, transport) = ControlTransport::in_process_pair(8);
         let handle = StreamRuntime::spawn(
             transport,
@@ -239,6 +268,7 @@ impl Generation {
             seq: 0,
             bind_gen: next_bind_gen(),
             listeners: Vec::new(),
+            resolver,
         };
         for stream in &streams {
             generation.caps(stream).await;
@@ -400,6 +430,16 @@ struct Transfer {
 impl Transfer {
     /// `HELLO`, the park, every item, `END`.
     async fn start(old: &Generation, new: &Generation) -> Transfer {
+        Transfer::start_with(old, new, |_| {}).await
+    }
+
+    /// [`Transfer::start`], each item through `edit` before it is
+    /// offered.
+    async fn start_with(
+        old: &Generation,
+        new: &Generation,
+        mut edit: impl FnMut(&mut TcpConnectionState),
+    ) -> Transfer {
         assert!(matches!(
             carried(&Frame::Hello {
                 version: lorica_stream::transfer::TRANSFER_PROTOCOL_VERSION,
@@ -418,9 +458,10 @@ impl Transfer {
                 .map(|fd| fd.try_clone_to_owned().unwrap())
                 .collect();
             let (frame, fds) = decode(item.frame, fds).expect("an item frame");
-            let Frame::TcpConnection(state) = frame else {
+            let Frame::TcpConnection(mut state) = frame else {
                 panic!("a TCP connection frame, got {frame:?}");
             };
+            edit(&mut state);
             states.push(TcpConnectionState::clone(&state));
             adopted.push(adoption.offer_tcp(state, fds));
         }
@@ -1033,6 +1074,240 @@ async fn deadlines_cross_as_absolute_instants() {
     new.handle.stop();
 }
 
+/// A backend that echoes its one connection and, once its client's FIN
+/// arrives, reports the checksum and length of everything it received.
+async fn recording_echo() -> (SocketAddr, mpsc::UnboundedReceiver<(u64, usize)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (report, received) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            socket.write_all(&buf[..n]).await.unwrap();
+        }
+        let _ = report.send((checksum(&got), got.len()));
+        socket.shutdown().await.unwrap();
+    });
+    (addr, received)
+}
+
+/// The held-bytes row at its bounds: the upload direction holds
+/// [`MAX_HELD_BYTES`], the most a replayed ClientHello buffer leaves
+/// unwritten, past one forwarding buffer, and the download direction a
+/// whole forwarding buffer. The new generation writes each first, from a
+/// buffer as large as what it holds, then forwards; both ends see every
+/// byte once, in order.
+///
+/// The held bytes are set in the frame: on loopback the kernel takes a
+/// whole replayed ClientHello into the upstream socket's send buffer, so
+/// no stall leaves that much unwritten on its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_bytes_at_the_bound_of_each_direction_cross_whole() {
+    const {
+        assert!(
+            MAX_HELD_BYTES > FORWARD_BUFFER_SIZE,
+            "a replayed preamble outgrows one buffer"
+        )
+    };
+    let (backend, mut received) = recording_echo().await;
+    let mut old = Generation::start(vec![stream("s")], backend).await;
+    let mut new = Generation::start(vec![stream("s")], backend).await;
+    let listen = old.listen("s").await;
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    let before = pattern(5, 1_000);
+    echo_round(&mut client, &before).await;
+
+    let held_upload = pattern(6, MAX_HELD_BYTES);
+    let held_download = pattern(7, FORWARD_BUFFER_SIZE);
+    new.inherit(&old).await;
+    let transfer = Transfer::start_with(&old, &new, |state| {
+        state.forward.upload.phase = DirectionPhase::Writing(held_upload.clone());
+        state.forward.download.phase = DirectionPhase::Writing(held_download.clone());
+    })
+    .await;
+    assert_eq!(transfer.adopted, vec![Ok(())]);
+    assert_eq!(transfer.commit().await, 1);
+
+    let after = pattern(8, 100_000);
+    client.write_all(&after).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    tokio::time::timeout(EVENT_WAIT, client.read_to_end(&mut got))
+        .await
+        .expect("the download in time")
+        .unwrap();
+    // Download: what was held, then the echo of what the backend gets.
+    let uploaded = [before.as_slice(), &held_upload, &after].concat();
+    let downloaded = [held_download.as_slice(), &held_upload, &after].concat();
+    assert_eq!(got.len(), downloaded.len());
+    assert_eq!(checksum(&got), checksum(&downloaded));
+    assert_eq!(
+        common::next(&mut received, "the upload").await,
+        (checksum(&uploaded), uploaded.len())
+    );
+    let ended = common::next(&mut new.observed.records, "the end record").await;
+    assert_eq!(ended.bytes_upload, uploaded.len() as u64);
+    assert_eq!(
+        ended.bytes_download,
+        (before.len() + downloaded.len()) as u64
+    );
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// The pending-read row for a detect stream (Story 12.15): a connection
+/// still in its protocol detection read, before any forwarding loop, is
+/// not asked, and drains with the upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_in_its_detection_read_is_not_asked_and_drains() {
+    let backend = echo().await;
+    let mut detect = stream("d");
+    detect.tls_mode = StreamTlsMode::Detect;
+    detect.match_rules = vec![StreamMatchRule {
+        name: "ssh".into(),
+        matcher: StreamMatcher::Ssh {},
+    }];
+    // Far past the test: the read is still pending at the park.
+    detect.clienthello_timeout_ms = Some(60_000);
+    let mut old = Generation::start_on(
+        rule_table(detect.clone(), "ssh", backend),
+        None,
+        Gate::default(),
+    )
+    .await;
+    let mut new =
+        Generation::start_on(rule_table(detect, "ssh", backend), None, Gate::default()).await;
+    let listen = old.listen("d").await;
+
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    // Two bytes of an SSH banner: not enough to tell the protocol.
+    client.write_all(b"SS").await.unwrap();
+    old.accepted(1).await;
+    new.inherit(&old).await;
+    let transfer = Transfer::start(&old, &new).await;
+    assert!(transfer.states.is_empty(), "a detection read is not asked");
+    assert_eq!(transfer.commit().await, 0);
+    assert!(old.observed.transferred.try_recv().is_err());
+
+    old.quiesce(0).await;
+    assert!(closed(&mut client).await);
+    let ended = common::next(&mut old.observed.records, "the drained record").await;
+    assert_eq!(ended.end_reason, StreamEndReason::DrainedByUpgrade);
+    assert!(new.handle.tracker().is_empty());
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// A CA-issued server certificate for `name`, as the resolver's row, and
+/// the roots a client trusts it on.
+fn server_certificate(name: &str) -> (CertData, RootCertStore) {
+    let mut ca = CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name.push(DnType::CommonName, "Test CA");
+    let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let ca_cert = ca.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    let mut leaf = CertificateParams::new(vec![name.to_string()]).unwrap();
+    leaf.distinguished_name.push(DnType::CommonName, name);
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = leaf.signed_by(&key, &issuer).unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let row = CertData {
+        domain: name.to_string(),
+        san_domains: Vec::new(),
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        not_after_epoch: 4_102_444_800,
+        ocsp_response: None,
+    };
+    (row, roots)
+}
+
+/// The TLS row for a stream that terminates TLS: its connection, past
+/// the handshake and forwarding, is never asked to park, since its
+/// rustls state cannot cross, and drains with the upgrade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls_terminating_connection_is_not_asked_and_drains() {
+    const NAME: &str = "db.example.com";
+    let backend = echo().await;
+    let mut terminating = stream("t");
+    terminating.tls_mode = StreamTlsMode::Terminate;
+    terminating.tls_terminate = Some(StreamTlsTerminate {
+        certificate_ids: vec!["server".into()],
+        client_auth: None,
+    });
+    terminating.match_rules = vec![StreamMatchRule {
+        name: "db".into(),
+        matcher: StreamMatcher::Tls {
+            server_names: vec![NAME.into()],
+            alpn: Vec::new(),
+        },
+    }];
+    assert!(terminating.drains_on_upgrade());
+    let mut old = Generation::start_on(
+        rule_table(terminating.clone(), "db", backend),
+        None,
+        Gate::default(),
+    )
+    .await;
+    let mut new = Generation::start_on(
+        rule_table(terminating, "db", backend),
+        None,
+        Gate::default(),
+    )
+    .await;
+    let (row, roots) = server_certificate(NAME);
+    old.resolver.reload(vec![row.clone()]).unwrap();
+    new.resolver.reload(vec![row]).unwrap();
+    let listen = old.listen("t").await;
+
+    let config = Arc::new(
+        config_builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = TcpStream::connect(listen).await.unwrap();
+    let mut client = tokio::time::timeout(
+        EVENT_WAIT,
+        TlsConnector::from(config).connect(ServerName::try_from(NAME).unwrap(), tcp),
+    )
+    .await
+    .expect("the handshake in time")
+    .unwrap();
+    client.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    tokio::time::timeout(EVENT_WAIT, client.read_exact(&mut echoed))
+        .await
+        .expect("the echo in time")
+        .unwrap();
+    assert_eq!(&echoed, b"ping", "forwarding, decrypted");
+
+    new.inherit(&old).await;
+    let transfer = Transfer::start(&old, &new).await;
+    assert!(
+        transfer.states.is_empty(),
+        "a terminated connection is not asked"
+    );
+    assert_eq!(transfer.commit().await, 0);
+    assert!(old.observed.transferred.try_recv().is_err());
+
+    old.quiesce(0).await;
+    assert!(closed(&mut client).await);
+    let ended = common::next(&mut old.observed.records, "the drained record").await;
+    assert_eq!(ended.end_reason, StreamEndReason::DrainedByUpgrade);
+    assert!(new.handle.tracker().is_empty());
+    old.handle.stop();
+    new.handle.stop();
+}
+
 /// The HTTPS hairpin row (Story 12.15): a connection whose backend is
 /// this node's own HTTPS listener is never asked to park, since its HTTP
 /// side drains with the old generation anyway, and drains here.
@@ -1052,7 +1327,7 @@ async fn a_connection_to_the_https_hairpin_is_not_asked_and_drains() {
         .lock()
         .unwrap()
         .insert("127.0.0.1".parse().unwrap());
-    let mut old = Generation::start_on(vec![stream("h")], https, Some(reserved), gate).await;
+    let mut old = Generation::start_on(table(vec![stream("h")], https), Some(reserved), gate).await;
     let mut new = Generation::start(vec![stream("h")], https).await;
     let listen = old.listen("h").await;
 
