@@ -186,10 +186,12 @@ pub struct StreamDrainCounts {
     pub transferred: u64,
     /// Datagrams the kernel dropped on the stream's slot sockets that the
     /// generation counted `slot_overflow` over its life, summed over its
-    /// workers (Story 12.16). Each drop is counted by one generation
-    /// only, so this plus what the next generation serves is every drop
-    /// across the handover. Defaulted so a report written before the
-    /// field reads as none counted.
+    /// workers (Story 12.16). When the transfer reached the park, each
+    /// drop is counted by one generation only, so this plus what the
+    /// next generation serves is every drop across the handover; without
+    /// one, both count the drops of their overlap (the rule is in
+    /// `lorica_stream::transfer::slots`). Defaulted so a report written
+    /// before the field reads as none counted.
     #[serde(default)]
     pub slot_overflow: u64,
 }

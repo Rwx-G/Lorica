@@ -1173,9 +1173,13 @@ mod tests {
             (
                 StreamCtlMsg::Drained {
                     seq: 9,
-                    entries: vec![entry("s1", 3, 1), transferred("s:2", 0, 7, 2)],
+                    entries: vec![
+                        entry("s1", 3, 1),
+                        transferred("s:2", 0, 7, 2),
+                        overflowed("s3", 5),
+                    ],
                 },
-                "drained 9 3:1:0:s1 0:7:2:s:2",
+                "drained 9 3:1:0:0:s1 0:7:2:0:s:2 0:0:0:5:s3",
             ),
             (
                 StreamCtlMsg::DrainedEnd {

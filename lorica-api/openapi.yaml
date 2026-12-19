@@ -13152,11 +13152,14 @@ components:
                 description: >-
                   Datagrams the kernel dropped on the stream's slot sockets
                   that the replaced generation counted as `slot_overflow`
-                  over its life, summed over its workers. One generation
-                  counts each drop, so this plus the new generation's
+                  over its life, summed over its workers. When the live
+                  transfer reached the park, one generation counts each
+                  drop, so this plus the new generation's
                   `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}`
-                  is every drop across the handover. 0 in a report written
-                  before the field.
+                  is every drop across the handover; without a transfer,
+                  the drops of the overlap, while both generations read
+                  the same sockets, are counted by both. 0 in a report
+                  written before the field.
         transfer:
           type: object
           nullable: true

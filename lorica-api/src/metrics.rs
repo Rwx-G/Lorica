@@ -2574,10 +2574,12 @@ pub fn record_hot_upgrade_stream_connections(
 ///
 /// Recorded by the NEW supervisor, so the drops a replaced generation
 /// counted after the last scrape of its own
-/// `lorica_stream_datagrams_dropped_total` stay visible. Each drop is
-/// counted by one generation only, so this plus the survivor's
+/// `lorica_stream_datagrams_dropped_total` stay visible. When the live
+/// transfer reached the park, each drop is counted by one generation
+/// only, so this plus the survivor's
 /// `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}` is
-/// every drop across the handover. Same cardinality and pruning as
+/// every drop across the handover; without one, both generations count
+/// the drops of their overlap. Same cardinality and pruning as
 /// `lorica_hot_upgrade_stream_connections_total`.
 static HOT_UPGRADE_STREAM_SLOT_OVERFLOW_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     lorica_metrics::register_int_counter_vec(
