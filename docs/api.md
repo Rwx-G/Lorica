@@ -157,8 +157,9 @@ own:
 | AD CS authority | Configuring it is SuperAdmin, using it Operator; see [adcs.md](adcs.md#who-may-do-what) |
 | Certificates | Downloading one is Operator+, since a download can carry the private key |
 | Cluster (v1.7.0) | Fleet reads Operator+, fleet mutations SuperAdmin; both answer `409` on a node that is not a control plane. `GET /api/v1/cluster/status` is Viewer+. Leaving the fleet and break-glass are SuperAdmin, on the follower. See [cluster.md](cluster.md) |
-| Streams (v1.11.0) | Reads Viewer+, writes Operator, as for routes; the fd budget view (`/api/v1/streams/budget`) is Operator+. A named node on the stream access log (`?node=`) needs Operator+. See [streams.md](streams.md) |
-| System upgrade | Uploading a binary and its preview (`/api/v1/system/upgrade/preview`, v1.11.0) are SuperAdmin |
+| Streams (v1.11.0) | Reads Viewer+, writes Operator, as for routes; the fd budget view (`/api/v1/streams/budget`) is Operator+. A named node on the stream access log (`?node=`) needs Operator+. No automation scope and no MCP tier writes a stream, the 1.12.0 fields (`transparent`, `tls_mode: detect` and its rules, `transfer_on_upgrade`) included. See [streams.md](streams.md#management-plane-only) |
+| System upgrade | Uploading a binary, its preview (`/api/v1/system/upgrade/preview`, v1.11.0) and the last upgrade's report (`/api/v1/system/upgrade/report`, v1.12.0) are SuperAdmin. See [hot-upgrade.md](hot-upgrade.md#the-upgrade-preview) |
+| Notifications | Every write is SuperAdmin except acknowledging the problem alerts of this node's history (`POST /api/v1/notifications/history/acknowledge`, v1.12.0), which is Operator+ and, the history being the node's own, accepted on a follower outside break-glass |
 | Capture (v1.8.0) | Arming, editing, reading back and deleting a rule is SuperAdmin (the stored rule spells out what a node records); listing rules, stopping one and reading recent records is Operator+. See [capture.md](capture.md) |
 | Automation administration (v1.8.0, v1.9.0) | Tokens and OIDC issuers: SuperAdmin, audited. Route protection records (v1.10.2): Operator. The automation listener serves none of it, so a token can never mint a token |
 

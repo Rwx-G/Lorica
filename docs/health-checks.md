@@ -244,8 +244,8 @@ A `udp_template` or `udp_send_expect` probe (`udp_probe` in
    into a state change (below).
 4. Waits for datagrams until the deadline. Each one is matched whole and
    alone against the expected answers, read into a buffer that holds
-   the largest datagram UDP carries, so a `suffix` or `contains` answer
-   is matched on the whole datagram, never on a cut prefix. The first datagram that matches ends the probe healthy. One
+   the largest datagram UDP carries, so a `contains` answer is matched
+   on the whole datagram, never on a cut prefix. The first datagram that matches ends the probe healthy. One
    that does not match is not a failure by itself, since it may be a
    stray reply: the probe keeps waiting.
 5. Fails at once on an ICMP port unreachable (`connect_failed`), and at
