@@ -47,7 +47,7 @@ use lorica::stream_engine::{
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
     Backend, HealthCheck, HealthStatus, LoadBalancing, Stream, StreamBackend, StreamEndReason,
-    StreamProtocol,
+    StreamProtocol, CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD,
 };
 use lorica_stream::{
     BackendSelector, BreakerGate, Candidate, ConnectionRecord, ControlTransport, Engines,
@@ -401,7 +401,10 @@ impl Harness {
         let (observer, observed) = stream_common::observer();
         let engine = TcpEngine::new(TcpEngineParts {
             selector: Arc::new(StreamSelector::new(0)),
-            breaker: Arc::new(StreamBreakerGate::with_engine(BreakerEngine::local(5, 10))),
+            breaker: Arc::new(StreamBreakerGate::with_engine(BreakerEngine::local(
+                CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                CIRCUIT_BREAKER_COOLDOWN_S,
+            ))),
             resolver: ResolverCache::new(resolver, Arc::clone(&counters)),
             counters: Arc::clone(&counters),
             observer,

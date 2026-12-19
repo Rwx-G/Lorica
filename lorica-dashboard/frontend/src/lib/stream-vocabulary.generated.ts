@@ -544,6 +544,12 @@ export const STREAM_UPSTREAM_TLS_VECTORS: readonly { skip_verify: boolean; ca_ce
   {"ca_cert_pem":true,"client_certificate":true,"refused":true,"skip_verify":true},
 ];
 
+/** Consecutive failures of one backend after which the circuit breaker opens for its (route or stream, backend) pair: lorica-config's `CIRCUIT_BREAKER_FAILURE_THRESHOLD`, the same for every backend. */
+export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5;
+
+/** Seconds an open circuit breaker waits before one probe: lorica-config's `CIRCUIT_BREAKER_COOLDOWN_S`. */
+export const CIRCUIT_BREAKER_COOLDOWN_S = 10;
+
 /** The largest PEM bundle a stream takes, in bytes: lorica-config's `Stream::PEM_BUNDLE_MAX_BYTES`. */
 export const STREAM_PEM_BUNDLE_MAX_BYTES = 1048576;
 

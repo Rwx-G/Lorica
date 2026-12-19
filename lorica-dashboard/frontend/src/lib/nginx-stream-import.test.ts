@@ -15,6 +15,8 @@ import {
 } from './nginx-stream-import';
 import { NGINX_STREAM_DIRECTIVES, streamDirectiveEntry } from './nginx-stream-map';
 import {
+  CIRCUIT_BREAKER_COOLDOWN_S,
+  CIRCUIT_BREAKER_FAILURE_THRESHOLD,
   STREAM_FIELD_RANGES,
   STREAM_NAME_CHARACTERS,
   STREAM_NAME_MAX_LEN,
@@ -1263,6 +1265,13 @@ describe('nginx stream import: proxy_pass and backend addresses', () => {
 });
 
 describe('nginx stream import: the preview says what is imported', () => {
+  it("max_fails and fail_timeout name the breaker's own threshold and cooldown, which apply instead", () => {
+    const config = stream('        listen 9000;\n        proxy_pass pool;', '    upstream pool {\n        server 10.0.0.1:9000 max_fails=3 fail_timeout=30s;\n    }');
+    const [reported] = run(config).diagnostics.filter((d) => d.line === lineOf(config, 'max_fails'));
+    expect(reported.message).toContain(`after ${CIRCUIT_BREAKER_FAILURE_THRESHOLD} failures in a row`);
+    expect(reported.message).toContain(`${CIRCUIT_BREAKER_COOLDOWN_S} seconds later`);
+  });
+
   it('a mapped directive no stream reading it imports is annotated as reported', () => {
     const tcpOnly = stream('        listen 9000;\n        proxy_responses 2;\n        proxy_pass 10.0.0.9:9000;');
     expect(run(tcpOnly).annotations.find((a) => a.line === lineOf(tcpOnly, 'proxy_responses'))?.kind).toBe('reported');

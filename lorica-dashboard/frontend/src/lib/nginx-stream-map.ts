@@ -15,6 +15,8 @@
  * @license Apache-2.0
  */
 
+import { CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD } from './stream-vocabulary.generated';
+
 /**
  * Where nginx accepts a statement: directly in `stream {}`, in a stream
  * `server` or `upstream` block, as a parameter of an upstream `server`
@@ -59,6 +61,7 @@ const TLS_MANAGED = 'not imported: Lorica sets the protocol versions, ciphers, s
 const OUTBOUND_TLS = "not imported: TLS towards backends follows Lorica's one outbound TLS policy.";
 const SOCKET_TUNING = 'not imported: Lorica sets its listening sockets itself.';
 const LOGGING = 'not imported: the stream access log is always on, in its own format.';
+const BREAKER = `not imported: Lorica's circuit breaker opens a (stream, backend) pair after ${CIRCUIT_BREAKER_FAILURE_THRESHOLD} failures in a row and lets one probe through ${CIRCUIT_BREAKER_COOLDOWN_S} seconds later, the same for every backend, not per server.`;
 const RESOLVER = 'not imported: a backend given as a host name is resolved by the system resolver.';
 const REVOCATION =
   'not imported: Lorica reads no certificate revocation list; a stream that verifies certificates waits in the preview until that is acknowledged.';
@@ -94,13 +97,13 @@ export const NGINX_STREAM_DIRECTIVES: readonly NginxStreamDirectiveEntry[] = [
     'max_fails',
     ['upstream_server'],
     'warning',
-    "not imported: Lorica's circuit breaker watches every (stream, backend) pair with its own global failure threshold and cooldown, not per server.",
+    BREAKER,
   ),
   reported(
     'fail_timeout',
     ['upstream_server'],
     'warning',
-    "not imported: Lorica's circuit breaker watches every (stream, backend) pair with its own global failure threshold and cooldown, not per server.",
+    BREAKER,
   ),
   reported('down', ['upstream_server'], 'warning', 'not imported: a server marked down is left out; add it as a backend when it returns.'),
   reported('resolve', ['upstream_server'], 'info', RESOLVER),

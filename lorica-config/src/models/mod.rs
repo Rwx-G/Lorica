@@ -58,7 +58,7 @@ pub use automation_token::{
 pub use backend::{
     backend_address_host, backend_address_port, Backend, RouteBackend,
     BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN, BACKEND_WEIGHT_MAX,
-    BACKEND_WEIGHT_MIN,
+    BACKEND_WEIGHT_MIN, CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD,
 };
 pub use capture::{
     CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput, CaptureRedaction, CaptureRule,

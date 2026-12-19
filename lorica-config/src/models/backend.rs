@@ -92,6 +92,15 @@ pub struct Backend {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Consecutive failures of one backend, for one route or stream, after
+/// which the circuit breaker opens and that pair's traffic goes to the
+/// other backends. One value for every backend: there is no per-backend
+/// setting (an nginx `max_fails` is not imported for that reason).
+pub const CIRCUIT_BREAKER_FAILURE_THRESHOLD: u32 = 5;
+/// Seconds an open circuit breaker waits before letting one probe
+/// through to the backend; the probe closes it again or reopens it.
+pub const CIRCUIT_BREAKER_COOLDOWN_S: u64 = 10;
+
 /// Lowest load-balancing weight the management API accepts for a backend.
 pub const BACKEND_WEIGHT_MIN: i32 = 1;
 /// Highest load-balancing weight the management API accepts for a

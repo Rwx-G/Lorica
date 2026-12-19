@@ -693,7 +693,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // the Closed/Open/HalfOpen state machine so probe admission
         // never races across workers. See design § 7 WPAR-3.
         let breaker_registry: Arc<SupervisorBreakerRegistry> = Arc::new(
-            SupervisorBreakerRegistry::new(5, Duration::from_secs(10)).publishing_to(shmem_region),
+            SupervisorBreakerRegistry::new(
+                lorica_config::models::CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                Duration::from_secs(lorica_config::models::CIRCUIT_BREAKER_COOLDOWN_S),
+            )
+            .publishing_to(shmem_region),
         );
 
         // Shared shutdown flag. Set by the SIGTERM handler before

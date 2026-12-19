@@ -68,7 +68,8 @@ use lorica_config::models::{
     LifecycleState, ManagedBy, MtlsConfig, OnUdp, RouteBackend, Stream, StreamBackend,
     StreamMatchRule, StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol,
     StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls, UdpSettings, UpstreamServerName,
-    STREAM_NAME_MAX_LEN, TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+    CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD, STREAM_NAME_MAX_LEN,
+    TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
@@ -1855,6 +1856,15 @@ fn import_rules_module() -> String {
         out.push_str(&format!("  {vector},\n"));
     }
     out.push_str("];\n");
+    out.push_str(&format!(
+        "\n/** Consecutive failures of one backend after which the circuit breaker opens for \
+         its (route or stream, backend) pair: lorica-config's \
+         `CIRCUIT_BREAKER_FAILURE_THRESHOLD`, the same for every backend. */\n\
+         export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = {CIRCUIT_BREAKER_FAILURE_THRESHOLD};\n\
+         \n/** Seconds an open circuit breaker waits before one probe: lorica-config's \
+         `CIRCUIT_BREAKER_COOLDOWN_S`. */\n\
+         export const CIRCUIT_BREAKER_COOLDOWN_S = {CIRCUIT_BREAKER_COOLDOWN_S};\n"
+    ));
     out.push_str(&format!(
         "\n/** The largest PEM bundle a stream takes, in bytes: lorica-config's \
          `Stream::PEM_BUNDLE_MAX_BYTES`. */\n\

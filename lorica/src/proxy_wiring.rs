@@ -389,7 +389,10 @@ impl LoricaProxy {
             acme_challenge_store: None,
             alert_sender: None,
             log_store: lorica_api::server::LogStoreSlot::default(),
-            circuit_breaker_engine: BreakerEngine::local(5, 10),
+            circuit_breaker_engine: BreakerEngine::local(
+                lorica_config::models::CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                lorica_config::models::CIRCUIT_BREAKER_COOLDOWN_S,
+            ),
             basic_auth_cache: Arc::new(DashMap::new()),
             shmem: None,
             rate_limit_buckets: RateLimitEngine::authoritative(),
