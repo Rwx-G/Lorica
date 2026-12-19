@@ -60,12 +60,14 @@ use lorica_config::models::StreamRefusal;
 use lorica_config::models::{Backend, Certificate, LoadBalancing, Stream};
 use lorica_geoip::GeoIpResolver;
 use lorica_shmem::BreakerState;
+use lorica_stream::handler::HandlerFuture;
 use lorica_stream::seams::SeamFuture;
+use lorica_stream::transfer::{ForwardedDatagram, UdpSessionKey};
 use lorica_stream::{
-    Admission, BackendSelector, BreakerGate, Candidate, ClientIdentity, ConnectionObserver,
-    Datagram, DatagramHandler, Engines, Resolve, ResolveError, Resolved, ResolverCache,
-    SelectionRequest, SourceGate, StreamCounters, StreamTable, TcpEngine, TcpEngineParts, TlsParts,
-    UdpEngine, UdpEngineParts,
+    Admission, AdoptedUdp, BackendSelector, BreakerGate, Candidate, ClientIdentity,
+    ConnectionObserver, Datagram, DatagramHandler, Engines, Injection, Resolve, ResolveError,
+    Resolved, ResolverCache, SelectionRequest, SourceGate, StreamCounters, StreamTable, TcpEngine,
+    TcpEngineParts, TlsParts, TransferRefusal, UdpEngine, UdpEngineParts,
 };
 use lorica_tls::cert_resolver::{CertResolver, ResolvesServerCertByLocalIp};
 use lorica_waf::WafEngine;
@@ -456,6 +458,11 @@ struct ObservedUdp {
     observer: Arc<StreamLogObserver>,
 }
 
+// Every method is the engine's: a provided method left to the trait's
+// default here refuses what the engine does (a transferred session
+// adopted, a kept one declared or fed), in the binary only, where no
+// engine test sees it.
+#[deny(clippy::missing_trait_methods)]
 impl DatagramHandler for ObservedUdp {
     fn handle(&self, datagram: Datagram<'_>) {
         self.engine.handle(datagram);
@@ -464,6 +471,18 @@ impl DatagramHandler for ObservedUdp {
     fn table_changed(&self, table: &StreamTable) {
         self.engine.table_changed(table);
         self.observer.table_changed(table);
+    }
+
+    fn adopt(&self, adopted: AdoptedUdp) -> Result<HandlerFuture, TransferRefusal> {
+        self.engine.adopt(adopted)
+    }
+
+    fn inject(&self, datagram: &ForwardedDatagram) -> Injection {
+        self.engine.inject(datagram)
+    }
+
+    fn sessions_on(&self, streams: &HashSet<String>) -> Vec<UdpSessionKey> {
+        self.engine.sessions_on(streams)
     }
 }
 
