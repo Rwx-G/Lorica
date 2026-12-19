@@ -26,6 +26,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,15 @@ use ports::reserve_port;
 
 /// How long the old generation waits for its sessions to park.
 const PARK_WAIT: Duration = Duration::from_secs(10);
+
+/// Each generation numbers its bindings itself, and a hot upgrade's new
+/// supervisor never reuses the old one's numbers: no two generations of
+/// a test share one, so an item found by the old generation's number on
+/// the new side finds nothing.
+fn next_bind_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 /// How long a test waits for something that must not happen.
 const QUIET: Duration = Duration::from_millis(300);
 
@@ -272,6 +282,8 @@ struct Generation {
     selector: Arc<Selector>,
     observed: Observed,
     seq: u64,
+    /// The number this generation gives its bindings.
+    bind_gen: u64,
 }
 
 /// What one generation's runtime is built from.
@@ -382,6 +394,7 @@ impl Generation {
             selector,
             observed,
             seq: 0,
+            bind_gen: next_bind_gen(),
         };
         for stream in &streams {
             generation.caps(stream).await;
@@ -417,15 +430,15 @@ impl Generation {
         ));
     }
 
-    /// Attach `fd`, a slot socket on `addr`, for `stream_id` on binding
-    /// generation 1.
+    /// Attach `fd`, a slot socket on `addr`, for `stream_id` on this
+    /// generation's binding.
     async fn attach(&mut self, stream_id: &str, addr: SocketAddr, fd: OwnedFd) {
         let seq = self.next_seq();
         let attached = self
             .send(StreamCtlMsg::Attach {
                 seq,
                 stream_id: stream_id.into(),
-                bind_gen: 1,
+                bind_gen: self.bind_gen,
                 sockets: vec![StreamSocket {
                     proto: StreamProto::Udp,
                     addr,

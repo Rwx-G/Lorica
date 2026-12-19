@@ -392,7 +392,7 @@ impl Frame {
             Frame::SessionKept(key) => encode_key(&mut w, key)?,
             Frame::SlotDrops(drops) => {
                 w.text(&drops.stream_id)?;
-                w.u64(drops.bind_gen);
+                w.u64(drops.socket);
                 w.addr(drops.slot);
                 w.u32(drops.count);
             }
@@ -474,7 +474,7 @@ pub fn decode(bytes: &[u8], fds: Vec<OwnedFd>) -> Result<(Frame, Vec<OwnedFd>), 
         FrameType::SessionKept => Frame::SessionKept(decode_key(&mut r)?),
         FrameType::SlotDrops => Frame::SlotDrops(SlotDrops {
             stream_id: r.text()?,
-            bind_gen: r.u64()?,
+            socket: r.u64()?,
             slot: r.addr()?,
             count: r.u32()?,
         }),
@@ -647,7 +647,10 @@ pub struct UdpSessionState {
 pub struct UdpSessionKey {
     /// The session's stream.
     pub stream_id: String,
-    /// The binding generation its slot socket belongs to.
+    /// The binding generation its slot socket belongs to, in the old
+    /// generation's numbering: the old side finds its sessions by it,
+    /// the new side finds its own binding by `local` instead
+    /// ([`super::slots`]).
     pub bind_gen: u64,
     /// The local address the client targeted, canonical.
     pub local: SocketAddr,
@@ -667,13 +670,16 @@ pub struct ForwardedDatagram {
 
 /// One slot socket's overflow count (`SO_RXQ_OVFL`) as the old generation
 /// last read it, where it stopped counting `slot_overflow` on it: the
-/// new generation counts what the count moves by from there.
+/// new generation counts what the count moves by from there, on that
+/// same socket only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotDrops {
     /// The stream the slot socket serves.
     pub stream_id: String,
-    /// Its binding generation.
-    pub bind_gen: u64,
+    /// The socket's identity, its inode, the same in both generations
+    /// for a socket the new one inherited: a group bound afresh on the
+    /// same address is another socket with a count of its own.
+    pub socket: u64,
     /// The slot socket's own address.
     pub slot: SocketAddr,
     /// The kernel's count, a wrapping `u32`.
@@ -1476,7 +1482,7 @@ pub(crate) mod tests {
             Frame::SessionKept(key()),
             Frame::SlotDrops(SlotDrops {
                 stream_id: "dns".into(),
-                bind_gen: 4,
+                socket: 4,
                 slot: "[::]:53".parse().unwrap(),
                 count: u32::MAX,
             }),
@@ -1716,7 +1722,7 @@ pub(crate) mod tests {
             Frame::SessionKept(key()),
             Frame::SlotDrops(SlotDrops {
                 stream_id: "dns".into(),
-                bind_gen: 4,
+                socket: 4,
                 slot: "192.0.2.1:53".parse().unwrap(),
                 count: 7,
             }),

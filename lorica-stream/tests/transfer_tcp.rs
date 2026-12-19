@@ -25,6 +25,7 @@
 
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,15 @@ use common::{Breaker, Dns, Gate, Observed, Selector, Source, EVENT_WAIT};
 /// How long the old generation waits for its connections to park: they
 /// park at once, so this only bounds a loaded host.
 const PARK_WAIT: Duration = Duration::from_secs(10);
+
+/// Each generation numbers its bindings itself, and a hot upgrade's new
+/// supervisor never reuses the old one's numbers: no two generations of
+/// a test share one, so an item found by the old generation's number on
+/// the new side finds nothing.
+fn next_bind_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 // ---- fixtures --------------------------------------------------------------
 
@@ -172,6 +182,11 @@ struct Generation {
     selector: Arc<Selector>,
     observed: Observed,
     seq: u64,
+    /// The number this generation gives its bindings.
+    bind_gen: u64,
+    /// A duplicate of each listener it attached, with its stream: what
+    /// a hot upgrade hands the next generation.
+    listeners: Vec<(String, SocketAddr, OwnedFd)>,
 }
 
 impl Generation {
@@ -222,6 +237,8 @@ impl Generation {
             selector,
             observed,
             seq: 0,
+            bind_gen: next_bind_gen(),
+            listeners: Vec::new(),
         };
         for stream in &streams {
             generation.caps(stream).await;
@@ -260,20 +277,27 @@ impl Generation {
         ));
     }
 
-    /// A listener for `stream_id` on binding generation 1.
+    /// A listener for `stream_id` on this generation's binding.
     async fn listen(&mut self, stream_id: &str) -> SocketAddr {
-        let seq = self.next_seq();
         let fd = bind_tcp_stream_listener("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = SockRef::from(&fd)
             .local_addr()
             .unwrap()
             .as_socket()
             .unwrap();
+        self.listeners
+            .push((stream_id.into(), addr, fd.try_clone().unwrap()));
+        self.attach(stream_id, addr, fd).await;
+        addr
+    }
+
+    async fn attach(&mut self, stream_id: &str, addr: SocketAddr, fd: OwnedFd) {
+        let seq = self.next_seq();
         let attached = self
             .send(StreamCtlMsg::Attach {
                 seq,
                 stream_id: stream_id.into(),
-                bind_gen: 1,
+                bind_gen: self.bind_gen,
                 sockets: vec![StreamSocket {
                     proto: StreamProto::Tcp,
                     addr,
@@ -282,7 +306,29 @@ impl Generation {
             })
             .await;
         assert!(matches!(attached, StreamCtlMsg::Ack { count: 1, .. }));
-        addr
+    }
+
+    /// Attach `old`'s listeners on this generation's own bindings, as the
+    /// new supervisor's first reconcile does before the transfer.
+    async fn inherit(&mut self, old: &Generation) {
+        for (stream_id, addr, fd) in &old.listeners {
+            self.attach(stream_id, *addr, fd.try_clone().unwrap()).await;
+        }
+    }
+
+    /// Remove `stream_id`'s binding here, draining its connections for
+    /// `drain_ms`.
+    async fn detach(&mut self, stream_id: &str, drain_ms: u64) {
+        let seq = self.next_seq();
+        let detached = self
+            .send(StreamCtlMsg::Detach {
+                seq,
+                stream_id: stream_id.into(),
+                bind_gen: self.bind_gen,
+                drain_ms,
+            })
+            .await;
+        assert!(matches!(detached, StreamCtlMsg::Ack { .. }));
     }
 
     /// Reload this generation's table from `table`.
@@ -437,12 +483,14 @@ async fn a_committed_connection_keeps_forwarding_with_one_transferred_and_one_cu
     let before = pattern(1, 100_000);
     echo_round(&mut client, &before).await;
 
+    new.inherit(&old).await;
+
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(transfer.adopted, vec![Ok(())]);
     let state = &transfer.states[0];
     assert_eq!(state.hops, 0);
     assert_eq!(state.record.stream_id, "s");
-    assert_eq!(state.record.bind_gen, 1);
+    assert_eq!(state.record.bind_gen, old.bind_gen);
     assert_eq!(state.record.backend_id.as_deref(), Some("b"));
     assert_eq!(state.record.bytes_upload, before.len() as u64);
     assert_eq!(state.record.bytes_download, before.len() as u64);
@@ -495,6 +543,56 @@ async fn a_committed_connection_keeps_forwarding_with_one_transferred_and_one_cu
     );
     assert_eq!(new.selector.open_on("b"), 0);
     until("the new region empty", || new.admitted("s") == 0).await;
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// An adopted connection belongs to the new generation's own binding of
+/// the listener it was accepted on, not to the number the old one gave
+/// it: removing that binding drains it like a connection accepted here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adopted_connection_drains_with_the_new_generations_binding() {
+    let backend = echo().await;
+    let mut old = Generation::start(vec![stream("s")], backend).await;
+    let mut new = Generation::start(vec![stream("s")], backend).await;
+    assert_ne!(old.bind_gen, new.bind_gen);
+    let listen = old.listen("s").await;
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    echo_round(&mut client, &pattern(1, 1_000)).await;
+
+    new.inherit(&old).await;
+    let transfer = Transfer::start(&old, &new).await;
+    assert_eq!(transfer.adopted, vec![Ok(())]);
+    assert_eq!(transfer.states[0].record.bind_gen, old.bind_gen);
+    assert_eq!(transfer.commit().await, 1);
+    echo_round(&mut client, &pattern(2, 1_000)).await;
+
+    new.detach("s", 0).await;
+    assert!(closed(&mut client).await, "drained with the binding");
+    let ended = common::next(&mut new.observed.records, "the end record").await;
+    assert_eq!(ended.stream_id, "s");
+    until("the new tracker empty", || new.handle.tracker().is_empty()).await;
+    old.handle.stop();
+    new.handle.stop();
+}
+
+/// A connection whose listener the new generation does not hold stays
+/// in the old one: adopted here it would belong to no binding, and no
+/// removal or rebind would ever reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_whose_listener_is_not_attached_here_stays() {
+    let backend = echo().await;
+    let mut old = Generation::start(vec![stream("s")], backend).await;
+    let new = Generation::start(vec![stream("s")], backend).await;
+    let listen = old.listen("s").await;
+    let mut client = TcpStream::connect(listen).await.unwrap();
+    echo_round(&mut client, &pattern(1, 1_000)).await;
+
+    let transfer = Transfer::start(&old, &new).await;
+    assert_eq!(transfer.adopted, vec![Err(TransferRefusal::NotBound)]);
+    assert_eq!(transfer.commit().await, 0);
+    echo_round(&mut client, &pattern(2, 1_000)).await;
+    assert!(new.handle.tracker().is_empty());
     old.handle.stop();
     new.handle.stop();
 }
@@ -565,6 +663,8 @@ async fn held_bytes_in_both_directions_cross_and_are_written_first() {
     })
     .await;
 
+    new.inherit(&old).await;
+
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(transfer.adopted, vec![Ok(())]);
     let forward = &transfer.states[0].forward;
@@ -633,6 +733,8 @@ async fn a_half_closed_connection_crosses_and_ends_normally() {
     let mut first = vec![0u8; CHUNK];
     client.read_exact(&mut first).await.unwrap();
 
+    new.inherit(&old).await;
+
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(
         transfer.states[0].forward.upload.phase,
@@ -672,11 +774,12 @@ async fn a_connection_in_its_clienthello_read_is_not_asked_and_drains() {
         },
     }];
     let mut old = Generation::start(vec![passthrough.clone()], backend).await;
-    let new = Generation::start(vec![passthrough], backend).await;
+    let mut new = Generation::start(vec![passthrough], backend).await;
     let listen = old.listen("p").await;
 
     let mut client = TcpStream::connect(listen).await.unwrap();
     old.accepted(1).await;
+    new.inherit(&old).await;
     let transfer = Transfer::start(&old, &new).await;
     assert!(transfer.states.is_empty());
     assert_eq!(transfer.commit().await, 0);
@@ -707,7 +810,7 @@ async fn only_connections_of_streams_that_transfer_are_asked() {
     opted_out.transfer_on_upgrade = false;
     let streams = vec![stream("plain"), opted_out.clone(), stream("tls")];
     let mut old = Generation::start(streams.clone(), backend).await;
-    let new = Generation::start(streams, backend).await;
+    let mut new = Generation::start(streams, backend).await;
     let mut clients = Vec::new();
     for id in ["plain", "opted", "tls"] {
         let listen = old.listen(id).await;
@@ -727,6 +830,7 @@ async fn only_connections_of_streams_that_transfer_are_asked() {
         .park_for_transfer(false, PARK_WAIT)
         .await
         .is_empty());
+    new.inherit(&old).await;
     let transfer = Transfer::start(&old, &new).await;
     let parked: Vec<&str> = transfer
         .states
@@ -766,7 +870,7 @@ async fn an_item_the_new_region_cannot_admit_stays_and_drains_the_others_transfe
     let mut new_stream = stream("s");
     new_stream.max_connections = 2;
     let mut old = Generation::start(vec![old_stream], backend).await;
-    let new = Generation::start(vec![new_stream], backend).await;
+    let mut new = Generation::start(vec![new_stream], backend).await;
     let listen = old.listen("s").await;
     let mut clients = Vec::new();
     for n in 0..3u64 {
@@ -774,6 +878,8 @@ async fn an_item_the_new_region_cannot_admit_stays_and_drains_the_others_transfe
         echo_round(&mut client, &pattern(n, 10_000)).await;
         clients.push(client);
     }
+
+    new.inherit(&old).await;
 
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(transfer.states.len(), 3);
@@ -831,6 +937,8 @@ async fn an_aborted_transfer_resumes_every_connection_which_then_drains() {
         clients.push(client);
     }
 
+    new.inherit(&old).await;
+
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(transfer.adopted, vec![Ok(()), Ok(())]);
     assert_eq!(new.admitted("s"), 2);
@@ -884,6 +992,8 @@ async fn deadlines_cross_as_absolute_instants() {
     echo_round(&mut quiet, b"once").await;
     let last_activity = Instant::now();
     tokio::time::sleep(Duration::from_secs(1)).await;
+
+    new.inherit(&old).await;
 
     let transfer = Transfer::start(&old, &new).await;
     assert_eq!(transfer.states.len(), 2);
@@ -943,7 +1053,7 @@ async fn a_connection_to_the_https_hairpin_is_not_asked_and_drains() {
         .unwrap()
         .insert("127.0.0.1".parse().unwrap());
     let mut old = Generation::start_on(vec![stream("h")], https, Some(reserved), gate).await;
-    let new = Generation::start(vec![stream("h")], https).await;
+    let mut new = Generation::start(vec![stream("h")], https).await;
     let listen = old.listen("h").await;
 
     let mut client = TcpStream::connect(listen).await.unwrap();
@@ -956,6 +1066,8 @@ async fn a_connection_to_the_https_hairpin_is_not_asked_and_drains() {
         .expect("the echo in time")
         .unwrap();
     assert_eq!(&first, b"\r\n\r\n\0\r\nQUIT\n", "a PROXY v2 signature");
+
+    new.inherit(&old).await;
 
     let transfer = Transfer::start(&old, &new).await;
     assert!(transfer.states.is_empty(), "the hairpin is not asked");

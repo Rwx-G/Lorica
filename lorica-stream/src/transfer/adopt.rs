@@ -17,6 +17,7 @@
 //! its engine, whose task holds it unforwarded until the caller commits
 //! or aborts the whole transfer.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -29,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use super::frame::{ForwardedDatagram, Frame, TcpConnectionState, UdpSessionKey, UdpSessionState};
-use super::slots::{KeptRegistry, KeptSessions, SlotRegistry, FORWARD_QUEUE_DATAGRAMS};
+use super::slots::{Found, KeptRegistry, KeptSessions, SlotRegistry, FORWARD_QUEUE_DATAGRAMS};
 use crate::caps::CapsRegistry;
 use crate::handler::{Datagram, DatagramHandler, Engines, StreamHandler};
 use crate::local::BoundPorts;
@@ -72,11 +73,34 @@ pub enum TransferRefusal {
     /// A socket could not be registered with this runtime.
     #[error("a socket could not be registered")]
     Socket,
-    /// This worker holds no slot socket of the session's binding with
-    /// the address it answers from: its binding was not attached here,
-    /// or is gone.
-    #[error("no slot socket of the session's binding is attached here")]
+    /// No serving binding of the session's stream here has a slot
+    /// socket at the address it answers from: not attached here, or
+    /// draining or gone.
+    #[error("no serving slot socket of the stream at the session's address here")]
     SlotGone,
+    /// No serving binding of the connection's stream here has a listener
+    /// its local address reaches: not attached here, or gone.
+    #[error("no serving listener of the stream at the connection's address here")]
+    NotBound,
+}
+
+impl TransferRefusal {
+    /// The refusal's word in the incoming side's summary.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TransferRefusal::Unreadable => "unreadable",
+            TransferRefusal::Descriptors => "descriptors",
+            TransferRefusal::StreamGone => "stream_gone",
+            TransferRefusal::NotEligible => "not_eligible",
+            TransferRefusal::BackendGone => "backend_gone",
+            TransferRefusal::Caps(_) => "caps",
+            TransferRefusal::BackendAtCap => "backend_at_cap",
+            TransferRefusal::NoEngine => "no_engine",
+            TransferRefusal::Socket => "socket",
+            TransferRefusal::SlotGone => "slot_gone",
+            TransferRefusal::NotBound => "not_bound",
+        }
+    }
 }
 
 /// What every adopted connection's task waits for before it forwards.
@@ -136,6 +160,8 @@ pub struct Adoption {
     pub(crate) release: watch::Sender<Release>,
     pub(crate) items: u32,
     pub(crate) refused: Vec<u32>,
+    /// The refusals so far, by [`TransferRefusal::as_str`].
+    pub(crate) refusals: BTreeMap<&'static str, u32>,
     /// What serves a datagram the old generation hands back after the
     /// commit.
     pub(crate) returning: Returning,
@@ -153,7 +179,9 @@ impl std::fmt::Debug for Adoption {
 impl Adoption {
     /// Adopt one received connection, `fds` its client then its backend
     /// socket as they arrived: registered in this worker's tracker under
-    /// the binding generation it carries, admitted in this generation's
+    /// this generation's binding of the listener it was accepted on (its
+    /// record's `bind_gen` rewritten to it, see
+    /// [`super::slots`]), admitted in this generation's
     /// caps region (stream and source caps, no open charged to any
     /// rate, never pending), its backend link's slot claimed, its
     /// sockets registered with the stream runtime without a change to
@@ -172,15 +200,17 @@ impl Adoption {
         let index = self.items;
         self.items = self.items.saturating_add(1);
         let adopted = self.adopt(*state, fds);
-        if adopted.is_err() {
-            self.refused.push(index);
+        if let Err(refusal) = adopted {
+            self.refused_with(index, refusal);
         }
         adopted
     }
 
     /// Adopt one received session, `fds` its upstream socket: registered
-    /// in this worker's tracker under the binding generation it carries,
-    /// admitted in this generation's caps region as a connection is (no
+    /// in this worker's tracker under this generation's binding of the
+    /// slot socket it answers from (its record's `bind_gen` rewritten to
+    /// it, so its key is the one the receive loops look up), admitted in
+    /// this generation's caps region as a connection is (no
     /// open charged to any rate), its backend link's slot claimed, its
     /// upstream socket registered with the stream runtime as it came,
     /// still connected to the backend that knows its source port. It
@@ -202,8 +232,8 @@ impl Adoption {
         let index = self.items;
         self.items = self.items.saturating_add(1);
         let adopted = self.adopt_udp(*state, fds);
-        if adopted.is_err() {
-            self.refused.push(index);
+        if let Err(refusal) = adopted {
+            self.refused_with(index, refusal);
         }
         adopted
     }
@@ -213,8 +243,19 @@ impl Adoption {
     /// the caller's to drop. A session refused here is kept by the old
     /// generation, which declares it by its key before `COMMIT`.
     pub fn refuse_item(&mut self) {
-        self.refused.push(self.items);
+        let index = self.items;
         self.items = self.items.saturating_add(1);
+        self.refused_with(index, TransferRefusal::Unreadable);
+    }
+
+    fn refused_with(&mut self, index: u32, refusal: TransferRefusal) {
+        self.refused.push(index);
+        *self.refusals.entry(refusal.as_str()).or_default() += 1;
+    }
+
+    /// How many items were refused, per reason.
+    pub fn refusals(&self) -> &BTreeMap<&'static str, u32> {
+        &self.refusals
     }
 
     /// Items received so far, refused ones included.
@@ -244,6 +285,19 @@ impl Adoption {
     /// returned queue, never to a backend from here (Story 12.16 AC #10).
     /// Call it before releasing this side's [`super::SlotReadHold`].
     pub fn commit(self, kept: Vec<UdpSessionKey>) -> KeptSessions {
+        // A session whose address no live binding here reaches gets no
+        // route: no receive loop here reads its client's datagrams.
+        let kept = kept
+            .into_iter()
+            .filter_map(|named| {
+                let key = self.slots.translate(&named);
+                if key.is_none() {
+                    debug!(stream_id = %named.stream_id, local = %named.local,
+                           "a kept session's address is reached by no binding here");
+                }
+                Some((named, key?))
+            })
+            .collect();
         let kept = KeptSessions::new(
             self.kept.clone(),
             kept,
@@ -259,7 +313,11 @@ impl Adoption {
         drop(self);
     }
 
-    fn adopt(&self, state: TcpConnectionState, fds: Vec<OwnedFd>) -> Result<(), TransferRefusal> {
+    fn adopt(
+        &self,
+        mut state: TcpConnectionState,
+        fds: Vec<OwnedFd>,
+    ) -> Result<(), TransferRefusal> {
         let [client, backend]: [OwnedFd; 2] =
             fds.try_into().map_err(|_| TransferRefusal::Descriptors)?;
         let stream = self
@@ -270,6 +328,11 @@ impl Adoption {
             return Err(TransferRefusal::NotEligible);
         }
         let engine = self.tcp.as_ref().ok_or(TransferRefusal::NoEngine)?;
+        state.record.bind_gen = self
+            .slots
+            .serving(&stream.id, state.record.local, false)
+            .ok_or(TransferRefusal::NotBound)?
+            .bind_gen;
         let (client, backend) = {
             let _runtime = self.runtime.enter();
             let register = |fd: OwnedFd| TcpStream::from_std(std::net::TcpStream::from(fd)).ok();
@@ -293,27 +356,32 @@ impl Adoption {
         Ok(())
     }
 
-    fn adopt_udp(&self, state: UdpSessionState, fds: Vec<OwnedFd>) -> Result<(), TransferRefusal> {
+    fn adopt_udp(
+        &self,
+        mut state: UdpSessionState,
+        fds: Vec<OwnedFd>,
+    ) -> Result<(), TransferRefusal> {
         let [upstream]: [OwnedFd; 1] = fds.try_into().map_err(|_| TransferRefusal::Descriptors)?;
-        let record = &state.record;
         let stream = self
             .table
-            .stream(&record.stream_id)
+            .stream(&state.record.stream_id)
             .ok_or(TransferRefusal::StreamGone)?;
         if stream.protocol != StreamProtocol::Udp || stream.drains_on_upgrade() {
             return Err(TransferRefusal::NotEligible);
         }
         let engine = self.udp.as_ref().ok_or(TransferRefusal::NoEngine)?;
-        let slot = self
+        let found = self
             .slots
-            .find(&stream.id, record.bind_gen, state.slot)
+            .serving(&stream.id, state.slot, true)
             .ok_or(TransferRefusal::SlotGone)?;
+        let slot = found.socket.ok_or(TransferRefusal::SlotGone)?;
+        state.record.bind_gen = found.bind_gen;
         let upstream = {
             let _runtime = self.runtime.enter();
             UdpSocket::from_std(std::net::UdpSocket::from(upstream))
                 .map_err(|_| TransferRefusal::Socket)?
         };
-        let tracked = self.tracker.register(record.bind_gen, stream);
+        let tracked = self.tracker.register(state.record.bind_gen, stream);
         let task = engine.adopt(AdoptedUdp {
             state,
             upstream,
@@ -349,7 +417,13 @@ impl Returning {
     /// a receive loop drops a datagram of a stream that left.
     fn serve(&self, returned: &ForwardedDatagram) {
         let key = &returned.key;
-        let Some((socket, draining)) = self.slots.reaching(&key.stream_id, key.bind_gen, key.local)
+        // The key is the old generation's: its binding is found here by
+        // the address it reaches.
+        let Some(Found {
+            bind_gen,
+            draining,
+            socket: Some(socket),
+        }) = self.slots.reaching(&key.stream_id, key.local)
         else {
             debug!(stream_id = %key.stream_id, client = %key.client,
                    "a datagram handed back reaches no slot socket here: dropped");
@@ -378,7 +452,7 @@ impl Returning {
             local: as_read(key.local),
             wildcard: slot.ip().is_unspecified(),
             socket: &socket,
-            bind_gen: key.bind_gen,
+            bind_gen,
             snapshot: &snapshot,
             table: &table,
             tracker: &self.tracker,

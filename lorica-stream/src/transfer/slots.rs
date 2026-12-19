@@ -41,6 +41,22 @@
 //!   transfer is over, then counts each slot socket from the count the
 //!   old generation sent, or from its own first datagram when none came.
 //!
+//! # Which binding a transferred item lands on
+//!
+//! Each generation numbers its bindings itself: the new supervisor gives
+//! every binding a fresh `bind_gen`, inherited sockets included, so the
+//! old generation's `bind_gen` in a frame names nothing here. What both
+//! generations share is the socket: a binding is found by its stream and
+//! the address of a socket it attached (the slot socket a session
+//! answers from, the listener a connection was accepted on, exactly or
+//! as a wildcard on its port), and an item adopted, a session kept or a
+//! slot count carried takes this generation's `bind_gen` from it. The
+//! old generation's keys travel back unchanged, so the old side finds
+//! its own sessions by its own `bind_gen`. A slot count is the one
+//! exception to the address: it belongs to the kernel socket, so it is
+//! carried only onto the same socket, named by its inode; a group bound
+//! afresh on the same address starts its count at its first datagram.
+//!
 //! A drop is counted by the generation that first reads a datagram
 //! queued after it, once. Left out: a hot upgrade that never reaches the
 //! park (the node's switch off, no channel, no `HELLO` in time) hands no
@@ -49,6 +65,8 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::os::fd::AsFd;
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
@@ -311,18 +329,74 @@ struct SlotKey {
     addr: SocketAddr,
 }
 
+/// The socket behind one entry: a UDP slot socket, held weakly, or a
+/// TCP listener, alive while its binding's loops have not stopped.
+#[derive(Debug)]
+enum Attached {
+    /// A slot socket and its identity ([`SlotDrops::socket`]).
+    Udp(Weak<UdpSocket>, Option<u64>),
+    Tcp,
+}
+
+/// `socket`'s inode, which a duplicate of its descriptor shares, in this
+/// process or the next generation's.
+fn socket_identity(socket: &UdpSocket) -> Option<u64> {
+    let fd = socket.as_fd().try_clone_to_owned().ok()?;
+    std::fs::File::from(fd)
+        .metadata()
+        .ok()
+        .map(|meta| meta.ino())
+}
+
 #[derive(Debug)]
 struct Slot {
-    socket: Weak<UdpSocket>,
+    socket: Attached,
     /// What its binding's loops do.
     mode: watch::Receiver<LoopMode>,
     overflow: Arc<SlotOverflow>,
 }
 
-/// Every UDP slot socket this worker attached, by stream, binding and
-/// the socket's own address: where an adopted session finds the socket
-/// it answers its client from, where a datagram handed back is served,
-/// and each socket's overflow count. Holds no socket alive.
+impl Slot {
+    /// Its loops' mode, `None` once they stopped or its socket is gone.
+    fn live_mode(&self) -> Option<LoopMode> {
+        let mode = *self.mode.borrow();
+        let held = match &self.socket {
+            Attached::Udp(socket, _) => socket.strong_count() > 0,
+            Attached::Tcp => true,
+        };
+        (held && mode != LoopMode::Stopped).then_some(mode)
+    }
+
+    fn udp(&self) -> Option<Arc<UdpSocket>> {
+        match &self.socket {
+            Attached::Udp(socket, _) => socket.upgrade(),
+            Attached::Tcp => None,
+        }
+    }
+
+    fn identity(&self) -> Option<u64> {
+        match &self.socket {
+            Attached::Udp(_, identity) => *identity,
+            Attached::Tcp => None,
+        }
+    }
+}
+
+/// A binding found by a socket address: this generation's `bind_gen`,
+/// whether its loops drain, and its UDP slot socket.
+#[derive(Debug, Clone)]
+pub(crate) struct Found {
+    pub(crate) bind_gen: u64,
+    pub(crate) draining: bool,
+    pub(crate) socket: Option<Arc<UdpSocket>>,
+}
+
+/// Every socket this worker attached, by stream, binding and the
+/// socket's own address: how an item from the old generation finds this
+/// generation's binding (see the module doc), where an adopted session
+/// finds the slot socket it answers its client from, where a datagram
+/// handed back is served, and each slot socket's overflow count. Holds
+/// no socket alive.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SlotRegistry(Arc<Mutex<HashMap<SlotKey, Slot>>>);
 
@@ -346,16 +420,12 @@ impl SlotRegistry {
         let Ok(addr) = socket.local_addr() else {
             return overflow;
         };
-        let mut slots = self.slots();
-        slots.retain(|_, slot| slot.socket.strong_count() > 0);
-        slots.insert(
-            SlotKey {
-                stream_id: stream_id.to_string(),
-                bind_gen,
-                addr,
-            },
+        self.record(
+            stream_id,
+            bind_gen,
+            addr,
             Slot {
-                socket: Arc::downgrade(socket),
+                socket: Attached::Udp(Arc::downgrade(socket), socket_identity(socket)),
                 mode,
                 overflow: Arc::clone(&overflow),
             },
@@ -363,54 +433,101 @@ impl SlotRegistry {
         overflow
     }
 
-    /// The slot socket of `stream_id`'s binding `bind_gen` bound to
-    /// `addr`, if this worker still holds it.
-    pub(crate) fn find(
+    /// Record the TCP listener bound to `addr`, attached for
+    /// `stream_id`'s binding `bind_gen` whose loops follow `mode`: how a
+    /// connection accepted on it finds this generation's binding.
+    pub(crate) fn insert_listener(
         &self,
         stream_id: &str,
         bind_gen: u64,
         addr: SocketAddr,
-    ) -> Option<Arc<UdpSocket>> {
-        self.slots()
-            .get(&SlotKey {
+        mode: watch::Receiver<LoopMode>,
+    ) {
+        self.record(
+            stream_id,
+            bind_gen,
+            addr,
+            Slot {
+                socket: Attached::Tcp,
+                mode,
+                overflow: Arc::default(),
+            },
+        );
+    }
+
+    fn record(&self, stream_id: &str, bind_gen: u64, addr: SocketAddr, slot: Slot) {
+        let mut slots = self.slots();
+        slots.retain(|_, slot| slot.live_mode().is_some());
+        slots.insert(
+            SlotKey {
                 stream_id: stream_id.to_string(),
                 bind_gen,
                 addr,
-            })
-            .and_then(|slot| slot.socket.upgrade())
+            },
+            slot,
+        );
     }
 
-    /// The slot socket of `stream_id`'s binding `bind_gen` a datagram to
-    /// `local` reaches: the one bound to it, or else the wildcard one on
-    /// its port. `None` once this worker no longer holds it or its loops
-    /// have stopped; otherwise whether they drain.
-    pub(crate) fn reaching(
-        &self,
-        stream_id: &str,
-        bind_gen: u64,
-        local: SocketAddr,
-    ) -> Option<(Arc<UdpSocket>, bool)> {
+    /// The binding of `stream_id` whose socket `local` reaches, by
+    /// address only (see the module doc): a socket bound to `local`
+    /// before a wildcard one on its port, a serving binding before a
+    /// draining one, the newest first. `udp` asks for a slot socket, else
+    /// a listener. `None` when no binding of the stream with such a
+    /// socket runs here.
+    fn at(&self, stream_id: &str, local: SocketAddr, udp: bool) -> Option<Found> {
+        let local = canonical(local);
         let slots = self.slots();
-        let slot = slots
-            .get(&SlotKey {
-                stream_id: stream_id.to_string(),
-                bind_gen,
-                addr: local,
+        slots
+            .iter()
+            .filter(|(key, slot)| {
+                key.stream_id == stream_id && matches!(slot.socket, Attached::Udp(..)) == udp
             })
-            .or_else(|| {
-                slots.iter().find_map(|(key, slot)| {
-                    (key.stream_id == stream_id
-                        && key.bind_gen == bind_gen
-                        && key.addr.port() == local.port()
-                        && key.addr.ip().is_unspecified())
-                    .then_some(slot)
-                })
-            })?;
-        let mode = *slot.mode.borrow();
-        if mode == LoopMode::Stopped {
-            return None;
-        }
-        Some((slot.socket.upgrade()?, mode == LoopMode::Draining))
+            .filter_map(|(key, slot)| {
+                let addr = canonical(key.addr);
+                let exact = addr == local;
+                let wildcard = addr.ip().is_unspecified() && addr.port() == local.port();
+                let mode = slot.live_mode()?;
+                (exact || wildcard).then_some((
+                    exact,
+                    mode == LoopMode::Serving,
+                    key.bind_gen,
+                    slot,
+                ))
+            })
+            .max_by_key(|(exact, serving, bind_gen, _)| (*exact, *serving, *bind_gen))
+            .map(|(_, serving, bind_gen, slot)| Found {
+                bind_gen,
+                draining: !serving,
+                socket: slot.udp(),
+            })
+    }
+
+    /// The serving binding of `stream_id` an adopted item lands on: the
+    /// one with the slot socket bound to `slot` for a session (`udp`), or
+    /// the listener a connection to `local` was accepted on. Not one
+    /// that drains: its drain has already marked its connections.
+    pub(crate) fn serving(&self, stream_id: &str, local: SocketAddr, udp: bool) -> Option<Found> {
+        self.at(stream_id, local, udp)
+            .filter(|found| !found.draining)
+    }
+
+    /// The slot socket of `stream_id` a datagram to `local` reaches, with
+    /// its binding: serving or draining, `None` once none runs here.
+    pub(crate) fn reaching(&self, stream_id: &str, local: SocketAddr) -> Option<Found> {
+        self.at(stream_id, local, true)
+            .filter(|found| found.socket.is_some())
+    }
+
+    /// The engine's key of a session the old generation kept, in the
+    /// binding here whose receive loops read its client's datagrams
+    /// ([`SlotRegistry::reaching`], a draining one included), or `None`
+    /// when none of its stream reaches its address.
+    pub(crate) fn translate(&self, named: &UdpSessionKey) -> Option<SessionKey> {
+        let found = self.reaching(&named.stream_id, named.local)?;
+        Some(SessionKey {
+            bind_gen: found.bind_gen,
+            ..session_key(named)
+        })
     }
 
     /// Each slot socket this worker still holds whose overflow count is
@@ -418,11 +535,11 @@ impl SlotRegistry {
     pub(crate) fn drops(&self) -> Vec<SlotDrops> {
         self.slots()
             .iter()
-            .filter(|(_, slot)| slot.socket.strong_count() > 0)
+            .filter(|(_, slot)| slot.udp().is_some())
             .filter_map(|(key, slot)| {
                 Some(SlotDrops {
                     stream_id: key.stream_id.clone(),
-                    bind_gen: key.bind_gen,
+                    socket: slot.identity()?,
                     slot: key.addr,
                     count: (*slot.overflow.last())?,
                 })
@@ -431,15 +548,19 @@ impl SlotRegistry {
     }
 
     /// Count `drops.slot` from the count the previous generation handed
-    /// over. A slot socket this worker does not hold is skipped: its
-    /// count starts at its first datagram, if it ever comes.
+    /// over, on the same socket only (see the module doc), under
+    /// whichever binding of its stream holds it here. A slot socket this
+    /// worker does not hold is skipped: its count starts at its first
+    /// datagram, if it ever comes.
     pub(crate) fn carry(&self, drops: &SlotDrops) {
         let slots = self.slots();
-        if let Some(slot) = slots.get(&SlotKey {
-            stream_id: drops.stream_id.clone(),
-            bind_gen: drops.bind_gen,
-            addr: drops.slot,
-        }) {
+        let same = slots.iter().find(|(key, slot)| {
+            key.stream_id == drops.stream_id
+                && key.addr == drops.slot
+                && slot.identity() == Some(drops.socket)
+                && slot.live_mode().is_some()
+        });
+        if let Some((_, slot)) = same {
             slot.overflow.carry(drops.count);
         }
     }
@@ -457,7 +578,9 @@ pub(crate) enum Routed {
     Full,
 }
 
-type Route = (String, mpsc::Sender<ForwardedDatagram>);
+/// The old generation's key of a kept session, which it finds the
+/// session by, and the queue towards it.
+type Route = (UdpSessionKey, mpsc::Sender<ForwardedDatagram>);
 
 #[derive(Debug, Default)]
 struct Routes {
@@ -479,7 +602,7 @@ impl KeptRegistry {
             return Routed::NotKept;
         }
         let routes = self.0.by_key.read().unwrap_or_else(PoisonError::into_inner);
-        let Some((stream_id, queue)) = routes.get(key) else {
+        let Some((named, queue)) = routes.get(key) else {
             return Routed::NotKept;
         };
         // Reserved first, so a full queue costs no copy of the payload.
@@ -488,10 +611,9 @@ impl KeptRegistry {
         };
         slot.send(ForwardedDatagram {
             key: UdpSessionKey {
-                stream_id: stream_id.clone(),
-                bind_gen: key.bind_gen,
                 local: key.local,
                 client: key.client,
+                ..named.clone()
             },
             payload: payload.to_vec(),
         });
@@ -509,7 +631,7 @@ impl KeptRegistry {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         for (named, key) in keys {
-            routes.insert(*key, (named.stream_id.clone(), queue.clone()));
+            routes.insert(*key, (named.clone(), queue.clone()));
         }
         self.0.count.store(routes.len(), Ordering::Release);
     }
@@ -556,19 +678,16 @@ pub struct KeptSessions {
 }
 
 impl KeptSessions {
+    /// `kept` pairs each key the old generation declared with the
+    /// engine's key of the same session in this generation's binding
+    /// ([`SlotRegistry::translate`]), which the receive loops look up.
     pub(crate) fn new(
         registry: KeptRegistry,
-        kept: Vec<UdpSessionKey>,
+        kept: Vec<(UdpSessionKey, SessionKey)>,
         returns: Option<Returns>,
     ) -> KeptSessions {
         let (sender, queue) = mpsc::channel(FORWARD_QUEUE_DATAGRAMS);
-        let keys: HashMap<UdpSessionKey, SessionKey> = kept
-            .into_iter()
-            .map(|named| {
-                let key = session_key(&named);
-                (named, key)
-            })
-            .collect();
+        let keys: HashMap<UdpSessionKey, SessionKey> = kept.into_iter().collect();
         registry.add(&keys, &sender);
         KeptSessions {
             registry,
@@ -749,19 +868,42 @@ mod tests {
         assert_eq!(overflow.observe(0, true), 0, "a step back counts nothing");
     }
 
+    /// The engine's key of `named` in this generation's binding
+    /// `bind_gen`.
+    fn here(named: &UdpSessionKey, bind_gen: u64) -> SessionKey {
+        SessionKey {
+            bind_gen,
+            ..session_key(named)
+        }
+    }
+
     #[tokio::test]
     async fn a_kept_session_queues_its_datagrams_until_it_ends() {
         let registry = KeptRegistry::default();
         let mapped = named("[::ffff:192.0.2.10]:5353");
-        let mut kept = KeptSessions::new(registry.clone(), vec![mapped.clone()], None);
-        // The receive loop's canonical key of the same client.
-        let key = session_key(&named("192.0.2.10:5353"));
+        let mut kept = KeptSessions::new(
+            registry.clone(),
+            vec![(mapped.clone(), here(&mapped, 9))],
+            None,
+        );
+        // The receive loop's canonical key of the same client, in this
+        // generation's binding.
+        let key = here(&named("192.0.2.10:5353"), 9);
+        assert_eq!(
+            registry.route(&session_key(&named("192.0.2.10:5353")), b"x"),
+            Routed::NotKept,
+            "the old generation's binding names nothing here"
+        );
         assert_eq!(registry.route(&key, b"q1"), Routed::Queued);
-        let other = session_key(&named("192.0.2.11:5353"));
+        let other = here(&named("192.0.2.11:5353"), 9);
         assert_eq!(registry.route(&other, b"x"), Routed::NotKept);
         let forwarded = kept.recv().await.unwrap();
         assert_eq!(forwarded.payload, b"q1");
         assert_eq!(forwarded.key.client, key.client);
+        assert_eq!(
+            forwarded.key.bind_gen, mapped.bind_gen,
+            "the old generation finds its session by its own binding"
+        );
         assert!(kept.ended(ForwardedDatagram {
             key: mapped.clone(),
             payload: b"late".to_vec(),
@@ -774,13 +916,115 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_drops_and_a_dropped_set_releases_every_route() {
         let registry = KeptRegistry::default();
-        let kept = KeptSessions::new(registry.clone(), vec![named("192.0.2.10:5353")], None);
-        let key = session_key(&named("192.0.2.10:5353"));
+        let client = named("192.0.2.10:5353");
+        let key = here(&client, 9);
+        let kept = KeptSessions::new(registry.clone(), vec![(client, key)], None);
         for _ in 0..FORWARD_QUEUE_DATAGRAMS {
             assert_eq!(registry.route(&key, b"q"), Routed::Queued);
         }
         assert_eq!(registry.route(&key, b"q"), Routed::Full);
         drop(kept);
         assert_eq!(registry.route(&key, b"q"), Routed::NotKept);
+    }
+
+    /// An item finds this generation's binding by its stream and the
+    /// address of the socket both generations share, never by the old
+    /// generation's `bind_gen`: an exact address before a wildcard, a
+    /// serving binding before a draining one, the newest first, a stopped
+    /// one never; a listener and a slot socket apart.
+    #[tokio::test]
+    async fn a_binding_is_found_by_its_socket_address_not_its_number() {
+        let registry = SlotRegistry::default();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let (serving, serving_mode) = watch::channel(LoopMode::Serving);
+        registry.insert("dns", 41, &socket, serving_mode);
+
+        let found = registry.serving("dns", addr, true).expect("the slot");
+        assert_eq!(found.bind_gen, 41);
+        assert!(!found.draining);
+        assert!(
+            registry.serving("dns", addr, false).is_none(),
+            "no listener"
+        );
+        assert!(registry.serving("other", addr, true).is_none());
+
+        let old = UdpSessionKey {
+            stream_id: "dns".into(),
+            bind_gen: 3,
+            local: addr,
+            client: "127.0.0.1:5353".parse().unwrap(),
+        };
+        assert_eq!(registry.translate(&old), Some(here(&old, 41)));
+
+        // A wildcard listener on the port, then a newer binding of the
+        // same address: the exact and newest one wins.
+        let (_listener, listener_mode) = watch::channel(LoopMode::Serving);
+        let wildcard: SocketAddr = format!("[::]:{}", addr.port()).parse().unwrap();
+        registry.insert_listener("dns", 40, wildcard, listener_mode);
+        assert_eq!(registry.serving("dns", addr, false).unwrap().bind_gen, 40);
+        let (newer, newer_mode) = watch::channel(LoopMode::Serving);
+        registry.insert("dns", 42, &socket, newer_mode);
+        assert_eq!(registry.serving("dns", addr, true).unwrap().bind_gen, 42);
+
+        // Draining, a binding is reached but adopts nothing; stopped, it
+        // is gone.
+        newer.send_replace(LoopMode::Draining);
+        serving.send_replace(LoopMode::Draining);
+        assert!(registry.serving("dns", addr, true).is_none());
+        let reached = registry.reaching("dns", addr).expect("still reached");
+        assert!(reached.draining);
+        assert_eq!(reached.bind_gen, 42);
+        assert_eq!(
+            registry.translate(&old),
+            Some(here(&old, 42)),
+            "a draining binding's loops still read a kept client"
+        );
+        newer.send_replace(LoopMode::Stopped);
+        serving.send_replace(LoopMode::Stopped);
+        assert!(registry.reaching("dns", addr).is_none());
+        assert_eq!(registry.translate(&old), None);
+    }
+
+    /// The old generation's count lands on the socket it inherited,
+    /// whatever its `bind_gen` here, and never on another socket of the
+    /// same address: what the old side's registry hands over names the
+    /// socket the new side's finds.
+    #[tokio::test]
+    async fn a_carried_count_lands_on_the_same_socket_only() {
+        let old = SlotRegistry::default();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (_old_mode, receiver) = watch::channel(LoopMode::Serving);
+        let old_overflow = old.insert("dns", 3, &socket, receiver);
+        old_overflow.observe(10, true);
+        let [drops] = <[SlotDrops; 1]>::try_from(old.drops()).expect("one slot");
+
+        // The same socket, as the next generation receives it: another
+        // descriptor of it, another `bind_gen`.
+        let inherited = Arc::new(
+            UdpSocket::from_std(std::net::UdpSocket::from(
+                socket.as_fd().try_clone_to_owned().unwrap(),
+            ))
+            .unwrap(),
+        );
+        let new = SlotRegistry::default();
+        let (_new_mode, receiver) = watch::channel(LoopMode::Serving);
+        let overflow = new.insert("dns", 41, &inherited, receiver);
+        new.carry(&drops);
+        assert_eq!(overflow.observe(14, true), 4, "counted from the carried 10");
+
+        // Another socket on that address is another count.
+        let fresh = SlotRegistry::default();
+        let (_fresh_mode, receiver) = watch::channel(LoopMode::Serving);
+        let fresh_overflow = fresh.insert("dns", 41, &inherited, receiver);
+        fresh.carry(&SlotDrops {
+            socket: drops.socket.wrapping_add(1),
+            ..drops
+        });
+        assert_eq!(
+            fresh_overflow.observe(14, true),
+            0,
+            "its first datagram, no carry"
+        );
     }
 }

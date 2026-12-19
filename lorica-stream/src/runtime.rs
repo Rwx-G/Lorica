@@ -520,6 +520,7 @@ impl StreamRuntimeHandle {
             release: watch::channel(Release::Held).0,
             items: 0,
             refused: Vec::new(),
+            refusals: BTreeMap::new(),
             returning: Returning {
                 runtime: self.runtime.clone(),
                 engines: self.engines.clone(),
@@ -989,7 +990,17 @@ impl StreamRuntime {
                         binding.mode.subscribe(),
                     ))
                 }
-                AdoptedSocket::Tcp(_) => None,
+                AdoptedSocket::Tcp(listener) => {
+                    if let Ok(addr) = listener.local_addr() {
+                        self.transfers.slots.insert_listener(
+                            &stream_id,
+                            bind_gen,
+                            addr,
+                            binding.mode.subscribe(),
+                        );
+                    }
+                    None
+                }
             };
             binding.loops.push(tokio::spawn(listener::run(
                 socket,

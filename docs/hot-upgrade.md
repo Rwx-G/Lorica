@@ -226,7 +226,11 @@ exactly one generation at every moment, never by both and never by
 neither:
 
 - an item the new worker refuses goes back to the old one, which drains
-  it; the rest of the batch still crosses;
+  it; the rest of the batch still crosses. The new worker logs one
+  warning per pair with how many it refused and why. It finds the
+  binding an item lands on by the inherited socket it came through,
+  never by the old generation's binding number, so an item whose
+  listener or slot socket it does not serve is one of these;
 - a handover that fails before the acknowledgement (a new worker that
   never says hello, one too slow for `stream_transfer_timeout_ms` on a
   step, one that dies, a count that does not match, more kept UDP

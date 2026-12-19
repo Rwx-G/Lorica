@@ -81,6 +81,7 @@
 //! end-to-end image enables the feature to check that a failed transfer
 //! drains what it held.
 
+use std::collections::BTreeMap;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -197,6 +198,8 @@ pub trait IncomingAdoption {
     fn items(&self) -> u32;
     /// The `READY` frame.
     fn ready_frame(&self) -> Frame;
+    /// How many items it refused, per reason word.
+    fn refusals(&self) -> BTreeMap<&'static str, u32>;
     /// What a commit leaves to relay: the sessions the outgoing side
     /// kept.
     type Committed;
@@ -594,6 +597,18 @@ fn incoming<A: IncomingAdoption>(
         return aborted(Some(adoption), IncomingAbort::ReadyNotSent);
     }
     let items = adoption.items();
+    let refusals = adoption.refusals();
+    if !refusals.is_empty() {
+        // One line per worker pair: what stays with the old generation,
+        // and why.
+        tracing::warn!(
+            slot,
+            items,
+            refused = refusals.values().sum::<u32>(),
+            reasons = %refusal_summary(&refusals),
+            "live transfer: this worker refused items, which stay with the old generation"
+        );
+    }
     let mut kept = Vec::new();
     let mut deadline = Instant::now() + bounds.decision;
     loop {
@@ -632,6 +647,15 @@ fn incoming<A: IncomingAdoption>(
             Ok(_) | Err(_) => return aborted(Some(adoption), IncomingAbort::Violation),
         }
     }
+}
+
+/// `reason=count` per refusal reason, in the words' order.
+fn refusal_summary(refusals: &BTreeMap<&'static str, u32>) -> String {
+    refusals
+        .iter()
+        .map(|(reason, count)| format!("{reason}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A [`ParkedBatch`] with the stream runtime it parked on, which its
@@ -725,6 +749,10 @@ impl IncomingAdoption for Adoption {
 
     fn ready_frame(&self) -> Frame {
         Adoption::ready_frame(self)
+    }
+
+    fn refusals(&self) -> BTreeMap<&'static str, u32> {
+        Adoption::refusals(self).clone()
     }
 
     type Committed = KeptSessions;
@@ -1146,6 +1174,14 @@ mod tests {
             }
         }
 
+        fn refusals(&self) -> BTreeMap<&'static str, u32> {
+            let refused = u32::try_from(self.refused.len()).unwrap();
+            (refused > 0)
+                .then_some(("refused", refused))
+                .into_iter()
+                .collect()
+        }
+
         type Committed = ();
 
         fn commit(self, kept: Vec<UdpSessionKey>) {
@@ -1164,6 +1200,12 @@ mod tests {
         fn abort(self) {
             self.log.lock().unwrap().aborted = true;
         }
+    }
+
+    #[test]
+    fn the_refusal_summary_counts_each_reason() {
+        let refusals = BTreeMap::from([("slot_gone", 3), ("caps", 1)]);
+        assert_eq!(refusal_summary(&refusals), "caps=1, slot_gone=3");
     }
 
     fn send_raw(channel: &TransferChannel, frame: Frame) {
@@ -1744,7 +1786,7 @@ mod tests {
     fn slot_drops() -> SlotDrops {
         SlotDrops {
             stream_id: "dns".into(),
-            bind_gen: 1,
+            socket: 1,
             slot: "192.0.2.1:53".parse().unwrap(),
             count: 7,
         }
