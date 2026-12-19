@@ -881,3 +881,31 @@ server {
     expect(route._tlsBackendAddresses).toEqual(['vault.internal:443']);
   });
 });
+
+describe('parseNginxConfig: includes in stream blocks', () => {
+  it('asks for an include in stream, a stream server, upstream or map as for an HTTP one', () => {
+    const config = `stream {
+    include /etc/nginx/stream/upstreams.conf;
+    upstream app {
+        include /etc/nginx/stream/app-servers.conf;
+    }
+    map $ssl_preread_server_name $u {
+        include /etc/nginx/stream/names.map;
+    }
+    server {
+        listen 443;
+        include /etc/nginx/stream/common.conf;
+        proxy_pass $u;
+    }
+}
+`;
+    const lines = config.split('\n');
+    const includes = parseNginxConfig(config).diagnostics.filter((d) => d.directive === 'include');
+    expect(includes.map((d) => [d.level, d.line, d.message])).toEqual(
+      ['upstreams.conf', 'app-servers.conf', 'names.map', 'common.conf'].map((file) => {
+        const path = `/etc/nginx/stream/${file}`;
+        return ['error', lines.findIndex((l) => l.includes(path)) + 1, `Unresolved include: ${path}. Paste file contents to resolve.`];
+      }),
+    );
+  });
+});

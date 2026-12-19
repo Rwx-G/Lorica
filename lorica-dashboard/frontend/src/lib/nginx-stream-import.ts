@@ -56,12 +56,14 @@ import {
   attachmentRouteLinksOf,
   attachmentStreamOf,
   backendAddressHost,
+  backendAddressKey,
   checkBackendAttachments,
   needsLocalBackendFlag,
   type AttachmentStreamSource,
 } from './stream-attachments';
 import {
   STREAM_MATCH_RULE_NAME_MAX_LEN,
+  STREAM_NAME_CHARACTERS,
   STREAM_NAME_MAX_LEN,
   type StreamAttachmentBackend,
   type StreamAttachmentLink,
@@ -112,9 +114,9 @@ export interface HttpImportPlan {
 
 /**
  * The stored configuration the import is checked against. A list the
- * API did not answer is `null`: the attachment rule is then left to the
- * server, which refuses a link it does not allow when the stream is
- * created.
+ * API did not answer is `null`: a stored backend cannot then be judged
+ * by the attachment rule, and a stream that would link one is blocked
+ * (`stored_lists_unread`) rather than share it unchecked.
  */
 export interface ExistingConfig {
   backends: readonly BackendResponse[];
@@ -131,7 +133,13 @@ export type StreamImportBlocker =
   /** PROXY accept with no trusted peer (`set_real_ip_from`). */
   | { kind: 'proxy_trusted_cidrs'; message: string }
   /** A backend on a local or cloud instance metadata address: the operator acknowledges it, which sets `allow_local_backend`. */
-  | { kind: 'local_backend'; message: string; addresses: string[] };
+  | { kind: 'local_backend'; message: string; addresses: string[] }
+  /**
+   * A backend that exists at the address of one the stream links, while
+   * the stored streams or routes could not be read: whether the stream
+   * may share it is not known, so the stream waits for a reload.
+   */
+  | { kind: 'stored_lists_unread'; message: string; addresses: string[] };
 
 /** A certificate path of the configuration and the stored certificates it may name. */
 export interface CertificateChoice {
@@ -199,7 +207,8 @@ export interface NginxStreamImport {
   /**
    * Whether the reuse of stored backends and the `refusals` were judged
    * against every stored stream and route; false when a list could not
-   * be read, leaving the attachment rule to the server.
+   * be read, which blocks each stream linking a backend that exists
+   * (`stored_lists_unread`).
    */
   attachmentsChecked: boolean;
 }
@@ -341,11 +350,17 @@ function parseListen(value: string): ParsedListen | string {
 // Names and certificates
 // ---------------------------------------------------------------------------
 
-/** `text` in the alphabet of stream and rule names: lowercase letters, digits, `-` and `_`. */
+const NAME_CHARACTERS: ReadonlySet<string> = new Set(STREAM_NAME_CHARACTERS);
+
+/**
+ * `text` in the alphabet the server takes in stream and rule names
+ * (`STREAM_NAME_CHARACTERS`): lowercased, each run of other characters
+ * one `-`, none at either end.
+ */
 function nameWords(text: string): string {
-  return text
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '-')
+  return [...text.toLowerCase()]
+    .map((c) => (NAME_CHARACTERS.has(c) ? c : '-'))
+    .join('')
     .replace(/-{2,}/g, '-')
     .replace(/^-+|-+$/g, '');
 }
@@ -459,6 +474,15 @@ export function streamBlockers(request: CreateStreamRequest): StreamImportBlocke
     });
   }
   return blockers;
+}
+
+/**
+ * The blockers of `draft` once its create body is `request`: those the
+ * body decides (`streamBlockers`), recomputed, and the one it does not
+ * (`stored_lists_unread`), kept from the import.
+ */
+export function blockersOf(draft: StreamImportDraft, request: CreateStreamRequest): StreamImportBlocker[] {
+  return [...streamBlockers(request), ...draft.blockers.filter((blocker) => blocker.kind === 'stored_lists_unread')];
 }
 
 // ---------------------------------------------------------------------------
@@ -607,11 +631,25 @@ class Importer {
   }
 
   /**
+   * An `include` the paste has not expanded yet: the parser reports it,
+   * and the wizard asks for the file it names, as it does for the HTTP
+   * side.
+   */
+  private annotateInclude(line: number): void {
+    if (this.annotations.some((a) => a.line === line && a.directive === 'include')) return;
+    this.annotations.push({ line, directive: 'include', kind: 'reported', text: 'unresolved include: paste the file it names' });
+  }
+
+  /**
    * The entry of a statement, its line annotated; an unknown statement
    * and one the map only reports yield their diagnostic here and
    * `undefined`, so the caller maps what is left.
    */
   private entryFor(context: NginxStreamContext, name: string, line: number, where: string): NginxStreamDirectiveEntry | undefined {
+    if (name === 'include') {
+      this.annotateInclude(line);
+      return undefined;
+    }
     const entry = streamDirectiveEntry(context, name);
     this.annotate(line, name, entry);
     if (!entry) {
@@ -716,8 +754,7 @@ class Importer {
       const special = entry.value === '' || entry.key === 'default' || entry.key === 'include';
       if (special) {
         if (entry.key === 'include') {
-          this.annotate(entry.line, 'include', undefined);
-          this.report('error', entry.line, 'include', `Unresolved include in map ${map.variable}: ${entry.value}. Paste file contents to resolve.`);
+          this.annotateInclude(entry.line);
           continue;
         }
         this.entryFor('map', entry.key, entry.line, `in map ${map.variable}`);
@@ -896,7 +933,7 @@ class Importer {
       else udp[key] = value;
     };
 
-    if (l.ipv6 && !l.others.some((p) => p.name === 'ipv6only' && p.value === 'off')) {
+    if (l.ipv6 && isUnspecified(l.address) && !l.others.some((p) => p.name === 'ipv6only' && p.value === 'off')) {
       this.report('info', listen.line, 'listen', `listen ${listen.value}: nginx binds IPv6 only here (ipv6only=on); Lorica binds :: dual-stack.`);
     }
     if (l.proxyProtocol) {
@@ -1143,13 +1180,21 @@ class Importer {
     const last = (name: string) => proxySsl.filter((d) => d.name === name).at(-1);
     const on = last('proxy_ssl');
     const certificate = directives.filter((d) => d.name === 'proxy_ssl_certificate').at(-1);
+    const keys = directives.filter((d) => d.name === 'proxy_ssl_certificate_key');
+    const certificateDirectives = [...(certificate ? [certificate] : []), ...keys];
     if (on?.value.trim() !== 'on') {
-      for (const d of [...proxySsl.filter((d) => d.name !== 'proxy_ssl'), ...(certificate ? [certificate] : [])]) {
+      for (const d of [...proxySsl.filter((d) => d.name !== 'proxy_ssl'), ...certificateDirectives]) {
         this.report('warning', d.line, d.name, `${d.name} has no effect without proxy_ssl on: not imported on ${where}.`);
       }
       return;
     }
     const tls: StreamUpstreamTls = {};
+    // Put first: the field holds this object, filled below, and a stream it
+    // does not apply to gets no certificate choice to answer.
+    if (!put('upstream_tls', tls, on)) {
+      for (const d of [...proxySsl.filter((d) => d !== on), ...certificateDirectives]) notApplicable(d);
+      return;
+    }
     const verify = last('proxy_ssl_verify');
     tls.skip_verify = verify?.value.trim() !== 'on';
     if (verify?.value.trim() === 'on') {
@@ -1179,9 +1224,8 @@ class Importer {
       else {
         this.report('warning', certificate.line, certificate.name, `proxy_ssl_certificate ${certificate.value}: no stored certificate is chosen for it on ${where}; choose one in the preview.`);
       }
-    }
-    if (!put('upstream_tls', tls, on)) {
-      for (const d of proxySsl.filter((d) => d !== on)) notApplicable(d);
+    } else {
+      for (const d of keys) notApplicable(d, ' without a proxy_ssl_certificate');
     }
   }
 
@@ -1200,9 +1244,13 @@ class Importer {
     notApplicable: (d: NginxDirective, why?: string) => void,
   ): void {
     const certificates = directives.filter((d) => d.name === 'ssl_certificate');
+    const keys = directives.filter((d) => d.name === 'ssl_certificate_key');
     if (tlsMode !== 'terminate') {
-      for (const d of certificates) notApplicable(d, ', which terminates no TLS');
+      for (const d of [...certificates, ...keys]) notApplicable(d, ', which terminates no TLS');
       return;
+    }
+    if (certificates.length === 0) {
+      for (const d of keys) notApplicable(d, ' without an ssl_certificate');
     }
     const ids: string[] = [];
     for (const d of certificates) {
@@ -1406,14 +1454,17 @@ function sameSocket(a: CreateStreamRequest, b: CreateStreamRequest): boolean {
 
 /**
  * Decide, for each backend draft, whether it reuses a backend at its
- * address: the first stored one, then the one the HTTP side of the
- * import creates, that the attachment rule lets serve every link the
- * draft makes, beside the links that backend already has or the HTTP
- * side gives it. A refusal the draft's own create would meet too (a
- * local address, a backup with no primary) is the stream's, not the
- * reuse's, and does not stop it. Then note, on each stream draft, what
- * the server would still refuse, and report weights that differ from a
- * reused backend's, which stay.
+ * address (one host and port, `backendAddressKey`): the first stored
+ * one, then the one the HTTP side of the import creates, that the
+ * attachment rule lets serve every link the draft makes, beside the
+ * links that backend already has or the HTTP side gives it. A refusal
+ * the draft's own create would meet too (a local address, a backup with
+ * no primary) is the stream's, not the reuse's, and does not stop it.
+ * With the stored streams or routes unread, a stored backend cannot be
+ * judged: the streams linking a draft at its address are blocked
+ * (`stored_lists_unread`) rather than share it unchecked. Then note, on
+ * each stream draft, what the server would still refuse, and report
+ * weights that differ from a reused backend's, which stay.
  *
  * @returns Whether every stored stream and route was read.
  */
@@ -1435,14 +1486,18 @@ function resolveExisting(
       backend_id: 'id' in backend ? backend.id : httpBackendId(backend.address),
     })),
   ];
-  const candidatesAt = (address: string): ReuseCandidate[] => [
-    ...existing.backends
-      .filter((b) => b.address === address)
-      .map((b) => ({ view: attachmentBackendOf(b), weight: b.weight, stored: true })),
-    ...http.backends
-      .filter((b) => b.address === address)
-      .map((b) => ({ view: createdBackendView(httpBackendId(b.address), b), weight: b.weight, stored: false })),
-  ];
+  const candidatesAt = (address: string): ReuseCandidate[] => {
+    const key = backendAddressKey(address);
+    const at = (other: string) => backendAddressKey(other) === key;
+    return [
+      ...existing.backends
+        .filter((b) => at(b.address))
+        .map((b) => ({ view: attachmentBackendOf(b), weight: b.weight, stored: true })),
+      ...http.backends
+        .filter((b) => at(b.address))
+        .map((b) => ({ view: createdBackendView(httpBackendId(b.address), b), weight: b.weight, stored: false })),
+    ];
+  };
   const draftStreams = streams.map((d) => attachmentStreamOf({ ...d.request, id: draftStreamId(d) }));
   const draftLinks = streams.flatMap((d) => attachmentLinksOf({ ...d.request, id: draftStreamId(d) }));
   /** Backend key to the id it resolves to: a stored backend's when reused, the key itself otherwise. */
@@ -1457,9 +1512,15 @@ function resolveExisting(
     checkBackendAttachments({ backends: [backend], streams: allStreams, stream_backends: links, route_backends: routeLinks });
 
   const reused = new Map<string, StreamAttachmentBackend>();
+  /** The drafts with a stored backend at their address that the rule could not judge, the stored lists unread. */
+  const unjudged = new Set<string>();
   for (const draft of backends) {
     const candidates = candidatesAt(draft.request.address);
     if (candidates.length === 0) continue;
+    if (!checked && candidates.some((candidate) => candidate.stored)) {
+      unjudged.add(draft.key);
+      continue;
+    }
     const fresh = checkBackendAttachments({
       backends: [draftBackendView(draft)],
       streams: draftStreams,
@@ -1470,12 +1531,10 @@ function resolveExisting(
     const refused: { candidate: ReuseCandidate; reason: string }[] = [];
     for (const candidate of candidates) {
       const id = candidate.view.id;
-      const conflict = checked
-        ? check(candidate.view, [
-            ...linksNow().filter((link) => link.backend_id !== draft.key),
-            ...draftLinks.filter((link) => link.backend_id === draft.key).map((link) => ({ ...link, backend_id: id })),
-          ])
-        : null;
+      const conflict = check(candidate.view, [
+        ...linksNow().filter((link) => link.backend_id !== draft.key),
+        ...draftLinks.filter((link) => link.backend_id === draft.key).map((link) => ({ ...link, backend_id: id })),
+      ]);
       const own = conflict !== null && fresh !== null && fresh.rule === conflict.rule && fresh.stream === conflict.stream;
       if (conflict !== null && !own) {
         refused.push({ candidate, reason: attachmentReason(conflict) });
@@ -1524,6 +1583,14 @@ function resolveExisting(
   for (const draft of backends) views.set(draft.key, reused.get(draft.key) ?? draftBackendView(draft));
   for (const draft of streams) {
     const keys = linkedBackendKeys(draft.request);
+    const waiting = [...new Set(keys.filter((key) => unjudged.has(key)).map(backendDraftAddress))];
+    if (waiting.length > 0) {
+      draft.blockers.push({
+        kind: 'stored_lists_unread',
+        addresses: waiting,
+        message: `Backend ${waiting.join(', ')} exists in Lorica, and the stored streams or routes could not be read to check whether stream "${draft.request.name}" may share it: reload the import once they can be read, or leave the stream out.`,
+      });
+    }
     const backendViews = keys.map((key) => views.get(key)).filter((v): v is StreamAttachmentBackend => v !== undefined);
     // A local backend is a blocker the operator acknowledges; the rest is judged as if they had.
     const id = draftStreamId(draft);

@@ -233,7 +233,10 @@ of a pasted configuration beside its `http {}` ones (since 1.12.0). It
 applies the table above: every statement inside `stream {}`, at its top
 or in a `server`, an `upstream` or a `map`, becomes the Lorica fields
 its row names, or is reported with its line. Nothing is dropped
-silently. The analysis step annotates each stream line, the preview
+silently. An `include` anywhere in `stream {}` (at its top, in a
+`server`, an `upstream` or a `map`) is asked for as an HTTP one is: the
+analysis step holds the import until the file it names is pasted and
+the configuration parsed again. The analysis step annotates each stream line, the preview
 lists every stream and backend the import would create before anything
 is applied, and the HTTP side of the import is unchanged.
 
@@ -258,7 +261,10 @@ What it makes:
   and every portless backend are created with their active check off:
   nginx's own checks are passive, and a check is chosen per backend after
   import ([Active health checks](#active-health-checks)).
-- **Existing backends.** One at the same address is reused only when
+- **Existing backends.** One at the same address (the same host and
+  port: an IP literal compared in its canonical form, so
+  `[2001:db8::1]:80` and `[2001:0db8:0:0::1]:80` are one address, and
+  the port as a number) is reused only when
   the attachment rule allows every link the import would give it,
   beside the routes and streams it already serves (a UDP stream's
   backends, the check kind, ported against portless, a backend an
@@ -267,9 +273,12 @@ What it makes:
   `check_backend_attachments`, replayed from vectors it renders
   (`STREAM_ATTACHMENT_VECTORS` in `stream-vocabulary.generated.ts`),
   never copied. When the stored streams or routes cannot be read, the
-  preview says so, a backend at the same address is reused unchecked,
-  and the server refuses a link it does not allow when the stream is
-  created. A weight that differs from a reused backend's is reported and
+  rule cannot be judged against a stored backend: no stored backend is
+  reused, and each stream that links one at an address where a backend
+  exists is blocked until the import is reloaded with the lists readable
+  (or the stream is left out). The preview says so on the stream. At an
+  address where no backend is stored, a backend the HTTP side of the
+  import creates is still judged, against what the import holds. A weight that differs from a reused backend's is reported and
   the existing weight stays: the weight belongs to the backend, which
   routes and other streams share.
 - **One address, both sides of the import.** A backend the HTTP side of

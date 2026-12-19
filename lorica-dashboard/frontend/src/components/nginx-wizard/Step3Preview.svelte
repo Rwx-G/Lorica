@@ -136,7 +136,7 @@
     </p>
     {#if !attachmentsChecked}
       <p class="stream-import-blocker">
-        The stored streams or routes could not be read: a stored backend at the same address is reused without checking which streams and routes it may serve, and the server refuses a link it does not allow when the stream is created.
+        The stored streams or routes could not be read: whether a stream may share a backend that exists at the same address cannot be checked, so each such stream is held back until the import is reloaded (or left out).
       </p>
     {/if}
     <div class="stream-import-list">

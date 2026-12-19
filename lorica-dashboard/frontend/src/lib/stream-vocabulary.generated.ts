@@ -153,6 +153,9 @@ export const STREAM_NAME_MAX_LEN = 64;
 /** The longest name of a stream's rule, in bytes: lorica-config's `Stream::MATCH_RULE_NAME_MAX_LEN`. */
 export const STREAM_MATCH_RULE_NAME_MAX_LEN = 64;
 
+/** The characters a stream name and a rule name may hold, from lorica-config's `Stream::validate`: each printable ASCII character it accepts in a name, in code point order. */
+export const STREAM_NAME_CHARACTERS = "-0123456789_abcdefghijklmnopqrstuvwxyz";
+
 /** The health check kinds that probe over UDP, from lorica-config's `HealthCheck::probes_over_udp`. */
 export const STREAM_UDP_HEALTH_CHECK_KINDS = ['udp_template', 'udp_send_expect'] as const;
 

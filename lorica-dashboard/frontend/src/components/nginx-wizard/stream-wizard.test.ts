@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { convertToLoricaRoutes, parseNginxConfig } from '../../lib/nginx-parser';
 import { importNginxStreams } from '../../lib/nginx-stream-import';
 import { streamDirectiveEntry } from '../../lib/nginx-stream-map';
+import { STREAM_BADGES } from '../../lib/streams';
 import { httpImportPlan } from './import-pipeline';
 import Step2Analysis from './Step2Analysis.svelte';
 import StreamPreviewCard from './StreamPreviewCard.svelte';
@@ -133,5 +134,20 @@ describe('StreamPreviewCard', () => {
     });
     await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'c2' } });
     expect(onChooseCertificate).toHaveBeenCalledWith('/etc/ssl/other.example.com.crt', 'c2');
+  });
+
+  it.each([
+    ['proxy_ssl on, nginx verifying nothing by default', '        proxy_ssl on;\n', true],
+    ['proxy_ssl_verify on', '        proxy_ssl on;\n        proxy_ssl_verify on;\n', false],
+    ['no upstream TLS', '', false],
+  ])('badges a stream that does not verify its backends (%s)', (_, tls, badged) => {
+    const parsed = parseNginxConfig(`stream {\n    server {\n        listen 9000;\n${tls}        proxy_pass 10.0.0.90:9443;\n    }\n}\n`);
+    const imported = importNginxStreams(parsed, { existingStreamNames: [], certificates: [] });
+    render(StreamPreviewCard, {
+      props: { draft: imported.streams[0], edit: { include: true }, backends: imported.backends, certificates: [], onEdit: () => {}, onChooseCertificate: () => {} },
+    });
+    const badge = screen.queryByText(STREAM_BADGES.unverified_upstream.label);
+    if (badged) expect(badge).toHaveAttribute('title', STREAM_BADGES.unverified_upstream.help);
+    else expect(badge).toBeNull();
   });
 });

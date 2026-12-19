@@ -3,7 +3,7 @@
 // run of the importer (after a certificate choice) keeps it.
 
 import type { CreateStreamRequest } from '../../lib/api';
-import { streamBlockers, type StreamImportDraft } from '../../lib/nginx-stream-import';
+import { blockersOf, type StreamImportDraft } from '../../lib/nginx-stream-import';
 
 /** The operator's answer to a stream's blockers, and whether the stream is applied at all. */
 export interface StreamEdit {
@@ -34,7 +34,7 @@ export function editedDraft(draft: StreamImportDraft, edit: StreamEdit | undefin
   if (edit.source_allow_cidrs !== undefined) request.source_allow_cidrs = edit.source_allow_cidrs;
   if (edit.proxy_protocol_trusted_cidrs !== undefined) request.proxy_protocol_trusted_cidrs = edit.proxy_protocol_trusted_cidrs;
   if (edit.source_session_cap !== undefined) request.udp = { ...request.udp, source_session_cap: edit.source_session_cap };
-  return { ...draft, request, blockers: streamBlockers(request) };
+  return { ...draft, request, blockers: blockersOf(draft, request) };
 }
 
 /** Whether every stream the operator keeps can be applied: none of them is blocked. */

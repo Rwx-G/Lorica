@@ -11,7 +11,7 @@ import {
   type StreamImportContext,
 } from './nginx-stream-import';
 import { NGINX_STREAM_DIRECTIVES, streamDirectiveEntry } from './nginx-stream-map';
-import { STREAM_NAME_MAX_LEN, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
+import { STREAM_NAME_CHARACTERS, STREAM_NAME_MAX_LEN, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
 
 function run(config: string, context: Partial<StreamImportContext> = {}) {
   const parsed = parseNginxConfig(config);
@@ -292,6 +292,14 @@ stream {
     expect(out.streams.map((s) => [s.request.name, s.request.listen_address])).toEqual([['stream-80', '::']]);
     const merged = out.diagnostics.filter((d) => d.message.includes('one stream on ::'));
     expect(merged.map((d) => [d.level, d.line])).toEqual([['info', lineOf(config, second)]]);
+  });
+
+  it('nginx binding IPv6 only is reported for the [::] wildcard alone', () => {
+    const ipv6only = (config: string) => run(config).diagnostics.filter((d) => d.message.includes('binds IPv6 only'));
+    const wildcard = stream('        listen [::]:80;\n        proxy_pass 10.0.0.8:80;');
+    expect(ipv6only(wildcard).map((d) => [d.level, d.line])).toEqual([['info', lineOf(wildcard, 'listen [::]')]]);
+    expect(ipv6only(stream('        listen [::]:80 ipv6only=off;\n        proxy_pass 10.0.0.8:80;'))).toEqual([]);
+    expect(ipv6only(stream('        listen [2001:db8::1]:80;\n        proxy_pass 10.0.0.8:80;'))).toEqual([]);
   });
 
   it('v4 and v6 wildcards of one port with other parameters stay two streams, the conflict reported', () => {
@@ -634,6 +642,50 @@ stream {
     expect(out.streams[0].request.upstream_tls).toBeUndefined();
     expect(out.diagnostics.map((d) => d.directive)).toEqual(['proxy_ssl']);
   });
+
+  it('proxy_ssl_certificate on a stream upstream TLS does not apply to offers no certificate to choose', () => {
+    // UDP: no upstream TLS. The certificate and its key are reported with proxy_ssl, and nothing asks for a choice.
+    const config = stream(
+      '        listen 10.0.0.1:9000 udp;\n        proxy_ssl on;\n        proxy_ssl_certificate /etc/ssl/client.example.net.pem;\n        proxy_ssl_certificate_key /etc/ssl/client.key;\n        proxy_pass 10.0.0.90:9443;',
+    );
+    const out = run(config, { certificates: certs });
+    const [s] = out.streams;
+    expect(s.request.upstream_tls).toBeUndefined();
+    expect(s.certificates).toEqual([]);
+    const reported = out.diagnostics.filter((d) => d.directive?.startsWith('proxy_ssl'));
+    expect(reported.map((d) => [d.directive, d.line]).sort()).toEqual(
+      [
+        ['proxy_ssl', lineOf(config, 'proxy_ssl on')],
+        ['proxy_ssl_certificate', lineOf(config, 'proxy_ssl_certificate ')],
+        ['proxy_ssl_certificate_key', lineOf(config, 'proxy_ssl_certificate_key')],
+      ].sort(),
+    );
+    expect(reported.every((d) => d.message.includes('does not apply to'))).toBe(true);
+    expect(out.diagnostics.some((d) => d.message.includes('choose one'))).toBe(false);
+  });
+
+  it('a certificate key whose certificate is not used is reported on its line', () => {
+    const noTls = stream('        listen 9000;\n        ssl_certificate_key /etc/ssl/key.pem;\n        proxy_ssl_certificate_key /etc/ssl/client.key;\n        proxy_pass 10.0.0.90:9443;');
+    expect(run(noTls).diagnostics.map((d) => [d.directive, d.line]).sort()).toEqual(
+      [
+        ['proxy_ssl_certificate_key', lineOf(noTls, 'proxy_ssl_certificate_key')],
+        ['ssl_certificate_key', lineOf(noTls, '  ssl_certificate_key')],
+      ].sort(),
+    );
+    // TLS on both sides, but neither certificate given: each key has nothing to go with.
+    const keysAlone = stream('        listen 9443 ssl;\n        ssl_certificate_key /etc/ssl/key.pem;\n        proxy_ssl on;\n        proxy_ssl_certificate_key /etc/ssl/client.key;\n        proxy_pass 10.0.0.90:9443;');
+    const out = run(keysAlone);
+    const keys = out.diagnostics.filter((d) => d.directive?.endsWith('_key'));
+    expect(keys.map((d) => [d.directive, d.line, d.message.includes('without')]).sort()).toEqual(
+      [
+        ['proxy_ssl_certificate_key', lineOf(keysAlone, 'proxy_ssl_certificate_key'), true],
+        ['ssl_certificate_key', lineOf(keysAlone, '  ssl_certificate_key'), true],
+      ].sort(),
+    );
+    // With its certificate a key is read silently.
+    const paired = terminate('/etc/letsencrypt/live/app.example.com/fullchain.pem');
+    expect(run(paired, { certificates: certs }).diagnostics.filter((d) => d.directive?.startsWith('ssl_certificate'))).toEqual([]);
+  });
 });
 
 describe('nginx stream import: names and backends', () => {
@@ -645,7 +697,20 @@ describe('nginx stream import: names and backends', () => {
     const name = out.streams[0].request.name;
     expect(name.length).toBeLessThanOrEqual(STREAM_NAME_MAX_LEN);
     expect(name.endsWith('-2')).toBe(true);
-    expect(name).toMatch(/^[a-z0-9_-]+$/);
+    expect([...name].every((c) => STREAM_NAME_CHARACTERS.includes(c))).toBe(true);
+  });
+
+  it('a name keeps each character the server takes, lowercased, and turns any other into -', () => {
+    // Every printable ASCII character but those nginx reads as syntax, in an upstream name.
+    const printable = Array.from({ length: 0x7f - 0x21 }, (_, i) => String.fromCharCode(0x21 + i)).filter(
+      (c) => !'#;{}$\\\'"'.includes(c),
+    );
+    for (const c of printable) {
+      const upstream = `a${c}b`;
+      const out = run(stream(`        listen 9001;\n        proxy_pass ${upstream};`, `    upstream ${upstream} {\n        server 10.0.0.91:9001;\n    }`));
+      const kept = STREAM_NAME_CHARACTERS.includes(c.toLowerCase()) ? c.toLowerCase() : '-';
+      expect(out.streams[0].request.name, upstream).toBe(`a${kept}b-9001`);
+    }
   });
 
   it('a UDP stream never shares a backend draft with a TCP stream', () => {
@@ -763,12 +828,41 @@ describe('nginx stream import: existing backends and the attachment rule', () =>
     expect(reported[0].message).toContain('weight 1');
   });
 
-  it('a stream and route list the API did not answer leave the rule to the server', () => {
+  it.each([
+    ['streams', { streams: null }],
+    ['routes', { routes: null }],
+  ] as const)('with the stored %s unread, a stream linking a stored backend is blocked, not given it', (_, unread) => {
     const out = run(dns, {
-      existing: existing([storedBackend('b1', '10.0.0.53:53', { health_check_enabled: true })], { streams: null }),
+      existing: existing([storedBackend('b1', '10.0.0.53:53', { health_check_enabled: true })], unread),
     });
     expect(out.attachmentsChecked).toBe(false);
-    expect(out.backends[0].existingId).toBe('b1');
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.backends[0].notReused).toEqual([]);
+    const blocker = out.streams[0].blockers.find((b) => b.kind === 'stored_lists_unread');
+    expect(blocker).toMatchObject({ addresses: ['10.0.0.53:53'] });
+    expect(blocker?.message).toContain('reload');
+  });
+
+  it('with the stored lists unread, a stream whose backends exist nowhere is not blocked', () => {
+    const out = run(pg(), { existing: existing([storedBackend('b1', '10.0.0.9:5432')], { streams: null, routes: null }) });
+    expect(out.attachmentsChecked).toBe(false);
+    expect(out.streams[0].blockers).toEqual([]);
+  });
+
+  it.each([
+    ['[2001:db8::1]:80', '[2001:0db8:0:0::1]:80'],
+    ['[2001:db8::1]:80', '[2001:DB8::1]:080'],
+    ['10.0.0.5:5432', '10.0.0.5:05432'],
+  ])('a stored backend at %s is the one the import names %s', (stored, imported) => {
+    const out = run(stream(`        listen 9000;\n        proxy_pass ${imported};`), { existing: existing([storedBackend('b1', stored)]) });
+    expect(out.backends.map((b) => b.existingId)).toEqual(['b1']);
+  });
+
+  it('a stored backend at another port or host is not the one the import names', () => {
+    const out = run(stream('        listen 9000;\n        proxy_pass [2001:db8::1]:80;'), {
+      existing: existing([storedBackend('b1', '[2001:db8::1]:81'), storedBackend('b2', '[2001:db8::2]:80'), storedBackend('b3', 'db.example.com:80')]),
+    });
+    expect(out.backends.map((b) => b.existingId)).toEqual([null]);
   });
 
   it('a local backend blocks the stream until the operator acknowledges it', () => {

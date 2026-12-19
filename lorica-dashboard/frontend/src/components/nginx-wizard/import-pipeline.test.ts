@@ -390,8 +390,8 @@ stream {
 `;
 
   /** The routes, the backend checks the wizard derives from them (nothing stored), and the stream import planned against them. */
-  function plan(willCreate: (address: string) => boolean = () => true) {
-    const parsed = parseNginxConfig(config);
+  function plan(willCreate: (address: string) => boolean = () => true, text = config) {
+    const parsed = parseNginxConfig(text);
     const routes = convertToLoricaRoutes(parsed);
     const checks: BackendCheck[] = [...new Set(routes.flatMap((r) => r.backend_addresses))].map((address) => ({
       address,
@@ -445,6 +445,15 @@ stream {
       ['pg-5432', ['id-10.0.0.5:5432-1']],
       ['stream-53-udp', ['id-10.0.0.53:53-3']],
     ]);
+  });
+
+  it('an address the two sides spell differently is one address, created once', async () => {
+    const { createBackend, createStream } = mockCreates();
+    const { routes, checks, imported, apply } = plan(() => true, config.replace('server 10.0.0.5:5432;', 'server 10.0.0.5:05432;'));
+    expect(imported.backends.find((b) => b.key === '10.0.0.5:05432')?.reusesHttpBackend).toBe(true);
+    await runImport(routes, checks, [], { canCreatePresets: false }, apply);
+    expect(createBackend.mock.calls.filter(([body]) => body.address.startsWith('10.0.0.5:'))).toHaveLength(1);
+    expect(createStream.mock.calls.find(([body]) => body.name === 'pg-5432')?.[0].backend_ids).toEqual(['id-10.0.0.5:5432-1']);
   });
 
   it('a stream whose shared backend the HTTP side failed to create is not sent, and the backend is not created again', async () => {

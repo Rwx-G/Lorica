@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 
 import { parseNginxConfig } from '../../lib/nginx-parser';
+import type { BackendResponse } from '../../lib/api';
 import { importNginxStreams } from '../../lib/nginx-stream-import';
 import { UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from '../../lib/stream-vocabulary.generated';
 import { cidrList, editedDraft, streamsReady } from './stream-preview';
@@ -34,6 +35,20 @@ describe('stream preview edits', () => {
   it('trusted PROXY peers unblock a PROXY accepting stream', () => {
     const [proxy] = drafts('        listen 443 proxy_protocol;\n        proxy_pass 10.0.0.9:443;');
     expect(editedDraft(proxy, { include: true, proxy_protocol_trusted_cidrs: ['192.0.2.10/32'] }).blockers).toEqual([]);
+  });
+
+  it('an edit keeps the blocker of a stored backend the unread lists could not judge, which no answer here lifts', () => {
+    const parsed = parseNginxConfig('stream {\n    server {\n        listen 10.0.0.1:53 udp;\n        proxy_pass 10.0.0.53:53;\n    }\n}\n');
+    const stored = { id: 'b1', address: '10.0.0.53:53', weight: 100, health_check_enabled: false, health_check: { kind: 'tcp_connect' } } as BackendResponse;
+    const [dns] = importNginxStreams(parsed, {
+      existingStreamNames: [],
+      certificates: [],
+      existing: { backends: [stored], streams: null, routes: [] },
+    }).streams;
+    expect(dns.blockers.map((b) => b.kind)).toEqual(['stored_lists_unread']);
+    const edited = editedDraft(dns, { include: true, source_allow_cidrs: ['192.0.2.0/24'], source_session_cap: 10 });
+    expect(edited.blockers.map((b) => b.kind)).toEqual(['stored_lists_unread']);
+    expect(streamsReady([edited], {})).toBe(false);
   });
 
   it('a blocked stream blocks the apply until it is left out', () => {

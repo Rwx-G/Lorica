@@ -39,7 +39,9 @@
 //!
 //! And what the nginx import (Story 12.17) needs to name streams and to
 //! reuse a backend that exists: the name bounds `STREAM_NAME_MAX_LEN` and
-//! `Stream::MATCH_RULE_NAME_MAX_LEN`, and the attachment rule as vector
+//! `Stream::MATCH_RULE_NAME_MAX_LEN`, the characters a name takes
+//! (`Stream::validate` probed with each printable ASCII character), and
+//! the attachment rule as vector
 //! sets `stream-attachments.ts` replays: how a backend address reads
 //! (`backend_address_host`, `backend_address_port`), which hosts need
 //! `allow_local_backend` (`needs_local_backend_flag`), which check kinds
@@ -716,6 +718,35 @@ fn cidr_stream() -> Stream {
     )
 }
 
+/// The characters a name is tried with: every printable ASCII one.
+fn name_candidates() -> impl Iterator<Item = char> {
+    (0x20u8..=0x7e).map(char::from)
+}
+
+/// Whether `Stream::validate` accepts a stream named `name`.
+fn stream_name_accepted(name: &str) -> bool {
+    let mut stream = cidr_stream();
+    stream.name = name.to_string();
+    stream.validate().is_ok()
+}
+
+/// Whether `Stream::validate` accepts a passthrough stream whose one
+/// `tls` rule is named `name`.
+fn rule_name_accepted(name: &str) -> bool {
+    let mut stream = cidr_stream();
+    stream.tls_mode = StreamTlsMode::Passthrough;
+    stream.match_rules = vec![tls_rule(name)];
+    stream.validate().is_ok()
+}
+
+/// The characters of `name_candidates` a stream name accepts after an
+/// `a`, in code point order: the alphabet the import builds names in.
+fn name_characters() -> Vec<char> {
+    name_candidates()
+        .filter(|c| stream_name_accepted(&format!("a{c}")))
+        .collect()
+}
+
 /// `CIDR_ENTRIES` with what `parse_cidr` reads and what `Stream::validate`
 /// answers for a stream holding the entry alone in `source_deny_cidrs`
 /// (the allowlist is checked by the same function), then alone in
@@ -1355,6 +1386,13 @@ fn rendered_module() -> String {
         Stream::MATCH_RULE_NAME_MAX_LEN
     ));
     out.push_str(&format!(
+        "\n/** The characters a stream name and a rule name may hold, from lorica-config's \
+         `Stream::validate`: each printable ASCII character it accepts in a name, in code point \
+         order. */\n\
+         export const STREAM_NAME_CHARACTERS = {};\n",
+        json!(name_characters().iter().collect::<String>())
+    ));
+    out.push_str(&format!(
         "\n/** The health check kinds that probe over UDP, from lorica-config's \
          `HealthCheck::probes_over_udp`. */\n\
          export const STREAM_UDP_HEALTH_CHECK_KINDS = {} as const;\n",
@@ -1978,6 +2016,24 @@ fn the_attachment_vectors_are_all_rendered() {
     assert_eq!(rendered("  {\"host\":"), local_host_vectors().len());
     assert_eq!(rendered("  {\"case\":"), attachment_witnesses().len());
     assert_eq!(rendered("  {\"entry\":"), cidr_vectors().len());
+}
+
+/// `STREAM_NAME_CHARACTERS` serves stream and rule names alike: a rule
+/// name takes exactly the characters a stream name takes, each refusal
+/// is the character's (the probes validate with a plain letter), and
+/// the alphabet holds the `-` the import joins words with.
+#[test]
+fn the_name_alphabet_is_one_for_streams_and_rules() {
+    assert!(stream_name_accepted("ab") && rule_name_accepted("ab"));
+    for c in name_candidates() {
+        let name = format!("a{c}");
+        assert_eq!(
+            stream_name_accepted(&name),
+            rule_name_accepted(&name),
+            "{c:?}"
+        );
+    }
+    assert!(name_characters().contains(&'-'));
 }
 
 /// A refusal in the CIDR vectors is the entry's: the stream they give it

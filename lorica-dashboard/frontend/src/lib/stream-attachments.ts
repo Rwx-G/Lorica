@@ -92,6 +92,22 @@ export function isPortlessBackendAddress(address: string): boolean {
   return 'portless' in check && check.portless;
 }
 
+/**
+ * What two backend addresses share when they name one host and port:
+ * the host read as an IP address and made canonical (`canonicalIp`), or
+ * the name as written, and the port as a number, so `[2001:db8::1]:80`
+ * and `[2001:0db8:0:0::1]:80` are one. An address whose port is no
+ * number is its own key.
+ */
+export function backendAddressKey(address: string): string {
+  const host = backendAddressHost(address);
+  const ip = canonicalIp(host);
+  const hostKey = ip === null ? `name ${host}` : 'v4' in ip ? `v4 ${ip.v4.join('.')}` : `v6 ${ip.v6.join(':')}`;
+  if (isPortlessBackendAddress(address)) return hostKey;
+  const port = address.slice(address.lastIndexOf(':') + 1);
+  return /^[0-9]+$/.test(port) ? `${hostKey} port ${Number(port)}` : `address ${address}`;
+}
+
 // ---------------------------------------------------------------------------
 // The rule
 // ---------------------------------------------------------------------------

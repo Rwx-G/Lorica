@@ -8,6 +8,7 @@ import {
   attachmentRouteLinksOf,
   attachmentStreamOf,
   backendAddressHost,
+  backendAddressKey,
   checkBackendAttachments,
   isPortlessBackendAddress,
   needsLocalBackendFlag,
@@ -38,6 +39,30 @@ describe('the attachment rule, as Rust renders it', () => {
     for (const { conflict } of STREAM_ATTACHMENT_VECTORS) {
       if (conflict?.stream) expect(attachmentReason(conflict)).toContain(`"${conflict.stream}"`);
     }
+  });
+});
+
+describe('one backend address, however it is spelled', () => {
+  it.each([
+    ['[2001:db8::1]:80', '[2001:0db8:0:0::1]:80'],
+    ['[2001:db8::1]:80', '[2001:DB8::1]:080'],
+    ['[::ffff:192.0.2.1]:80', '[::ffff:c000:201]:80'],
+    // canonicalIp: an IPv4-mapped address is the IPv4 address it carries.
+    ['192.0.2.1:80', '[::ffff:192.0.2.1]:80'],
+    ['192.0.2.1:5432', '192.0.2.1:05432'],
+    ['[2001:db8::1]', '[2001:0db8::1]'],
+    ['db.example.com:80', 'db.example.com:0080'],
+  ])('%s and %s are one', (a, b) => {
+    expect(backendAddressKey(a)).toBe(backendAddressKey(b));
+  });
+
+  it.each([
+    ['[2001:db8::1]:80', '[2001:db8::1]:81'],
+    ['[2001:db8::1]:80', '[2001:db8::2]:80'],
+    ['[2001:db8::1]:80', '[2001:db8::1]'],
+    ['db.example.com:80', 'db2.example.com:80'],
+  ])('%s and %s are two', (a, b) => {
+    expect(backendAddressKey(a)).not.toBe(backendAddressKey(b));
   });
 });
 

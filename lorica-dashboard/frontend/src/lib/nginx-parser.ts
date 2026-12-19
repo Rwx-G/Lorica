@@ -629,12 +629,7 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
   },
 
   include: (_v, _r, d, line) => {
-    d.push({
-      level: 'error',
-      line,
-      message: `Unresolved include: ${_v}. Paste file contents to resolve.`,
-      directive: 'include',
-    });
+    d.push(unresolvedInclude(_v, line));
   },
 
   ssl_certificate: (v, r) => {
@@ -681,6 +676,27 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
 // ---------------------------------------------------------------------------
 // Tokenizer - line-based parser
 // ---------------------------------------------------------------------------
+
+/**
+ * The diagnostic of an `include` not expanded yet. The wizard reads the
+ * path back from its message and offers to paste the file it names.
+ */
+function unresolvedInclude(path: string, line: number): NginxDiagnostic {
+  return {
+    level: 'error',
+    line,
+    message: `Unresolved include: ${path}. Paste file contents to resolve.`,
+    directive: 'include',
+  };
+}
+
+/** The blocks of `stream {}` whose statements the stream importer reads. */
+const STREAM_BLOCK_TYPES: ReadonlySet<BlockType | undefined> = new Set<BlockType | undefined>([
+  'stream',
+  'stream_server',
+  'stream_upstream',
+  'stream_map',
+]);
 
 /** Represents a block type during parsing. */
 type BlockType =
@@ -1088,6 +1104,13 @@ export function parseNginxConfig(text: string): NginxParseResult {
 
       const currentFrame = blockStack[blockStack.length - 1];
       const directive: NginxDirective = { name: nameLower, value, line: effectiveLine };
+
+      // An include read by the stream blocks is asked for as the HTTP
+      // side asks for its own, through the same paste; the stream
+      // importer leaves it to this diagnostic.
+      if (nameLower === 'include' && STREAM_BLOCK_TYPES.has(currentFrame?.type)) {
+        diagnostics.push(unresolvedInclude(value, effectiveLine));
+      }
 
       // Duplicate detection (only within server blocks, skip repeatable directives)
       const repeatableDirectives = new Set([

@@ -18,6 +18,7 @@ import {
   type HttpImportPlan,
   type StreamImportDraft,
 } from '../../lib/nginx-stream-import';
+import { backendAddressKey } from '../../lib/stream-attachments';
 import type { ApplyResult, BackendCheck, CertEntry } from './types';
 
 /**
@@ -350,6 +351,8 @@ export async function runStreamImport(
   httpBackendIds: ReadonlyMap<string, string> = new Map(),
 ): Promise<void> {
   const needed = new Set(plan.streams.flatMap((draft) => linkedBackendKeys(draft.request)));
+  // A draft reuses the HTTP backend at its host and port, however each side spells them.
+  const httpIdAt = new Map([...httpBackendIds].map(([address, id]) => [backendAddressKey(address), id]));
   const ids = new Map<string, string>();
   const failed = new Set<string>();
   for (const draft of plan.backends.filter((b) => needed.has(b.key))) {
@@ -358,7 +361,7 @@ export async function runStreamImport(
       continue;
     }
     if (draft.reusesHttpBackend) {
-      const id = httpBackendIds.get(draft.request.address);
+      const id = httpIdAt.get(backendAddressKey(draft.request.address));
       if (id === undefined) failed.add(draft.key);
       else ids.set(draft.key, id);
       continue;
