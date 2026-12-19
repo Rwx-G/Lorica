@@ -50,13 +50,13 @@ for i in $(seq 1 30); do
 done
 
 # Seed the upgrade signing-key PATH (a fixed location) directly into the
-# config store. The PUT /settings API does not expose
-# upgrade_signing_pubkey_path, so the operator-configures-the-key path is
-# the config store itself; the e2e seeds the path row here and the
-# test-runner drops the runtime-generated public key at that path. The
-# upgrade handler reads this row fresh from the DB on every request
-# (get_global_settings), so no reload is needed. Retry until migrations
-# have created the global_settings table.
+# config store. PUT /api/v1/settings accepts upgrade_signing_pubkey_path
+# too, but it needs an admin session, which this entrypoint never holds;
+# seeding the row here has it in place before the test-runner logs in,
+# and the test-runner drops the runtime-generated public key at that
+# path. The upgrade handler reads this row fresh from the DB on every
+# request (get_global_settings), so no reload is needed. Retry until
+# migrations have created the global_settings table.
 DB=/var/lib/lorica/lorica.db
 PUBKEY_PATH=/shared/upgrade-pubkey.hex
 for i in $(seq 1 30); do

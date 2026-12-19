@@ -121,7 +121,7 @@ ok "session ready"
 # Generate a throwaway Ed25519 keypair and drop the public key at the
 # path the lorica container was seeded to read
 # (upgrade_signing_pubkey_path = $PUBKEY_HEX_PATH, seeded into the config
-# store by the entrypoint - the settings API does not expose that field).
+# store by the entrypoint, which holds no session for the settings API).
 # The 32-byte raw verifying key is the last 32 bytes of the DER
 # SubjectPublicKeyInfo (12-byte header + 32-byte key for Ed25519). The
 # upgrade handler reads the file fresh on each request, so writing it

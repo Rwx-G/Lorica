@@ -53,6 +53,9 @@ NOT_THE_SUITE: dict[str, str] = {
 
 
 def in_suite(path: str) -> bool:
+    # Python bytecode is a build product, ignored by git and by the runner image.
+    if "/__pycache__/" in f"/{path}" or path.endswith(".pyc"):
+        return False
     return not any(path == skip or (skip.endswith("/") and path.startswith(skip)) for skip in NOT_THE_SUITE)
 
 
