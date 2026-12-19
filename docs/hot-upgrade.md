@@ -177,8 +177,10 @@ stream connection of the node drain.
   it.** An upgrade from 1.11.x to 1.12.0 drains: the 1.11.x generation
   has no transfer channel to offer. A hot rollback from 1.12.0 to
   1.11.x drains too: the 1.11.x binary never asks for one, and the
-  1.12.0 generation stops waiting for it at once when it decides to
-  drain. So the first upgrade that transfers is from 1.12.0 to a later
+  1.12.0 generation stops offering it once the new binary is ready,
+  without delaying the handoff (its log line names `not_pulled`, or
+  `node_switch` when the node's switch is off, which is named first).
+  So the first upgrade that transfers is from 1.12.0 to a later
   release.
 - **The same worker count on both sides.** The new generation asks for
   one channel per worker; with another count than the old one runs
@@ -351,14 +353,19 @@ upgrade is decided per worker pair (`lorica-stream/src/transfer/slots.rs`):
 - **When the transfer reaches the park**, the old worker counts until
   it parks, then counts nothing on any slot socket for the rest of its
   life and hands each socket's last count to the new worker, which
-  counts nothing until its transfer is over and then counts from that
-  count. Every drop is counted once, by one generation, with no gap,
-  whether or not the transfer then commits.
+  counts nothing on any slot socket until its transfer is over and then
+  counts from that count. Every drop is counted once, by one generation,
+  with no gap, whether or not the transfer then commits. A count lands
+  only on the kernel socket it was read on (matched by inode), and a
+  socket the old worker never read a datagram on has no count to hand
+  over: the new worker counts either from its own first datagram, as
+  after a bind.
 - **When it does not** (the node's switch off, no channel, no hello
   from the new worker in time), no count is handed over: the new worker
-  counts from the first datagram it reads, and the old one goes on
-  counting until its quiesce, so between the two both count the drops
-  of a socket they both read.
+  counts from the first datagram it reads once its transfer is over (at
+  once when it was given no channel), and the old one goes on counting
+  until its quiesce, so between the two both count the drops of a
+  socket they both read.
 
 Only the new process's metrics are served once it took over: the old
 supervisor stops serving its API at the handoff. So each old worker
@@ -982,7 +989,10 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   on every write of the stream (its `Stream::validate` requires the
   default on UDP), while it reads and serves the stream as stored, so
   any save of that stream fails with that refusal, and its dashboard
-  hides the field, so the form cannot clear it either. The way out is
+  hides the field, so the form cannot clear it either. A 1.11.x
+  follower runs the same validation on every stream of a replicated
+  configuration, so it refuses every round while such a stream exists
+  (below). The way out is
   an API update of the stream with `close_on_backend_down: false`,
   under 1.12.0 before the rollback or under 1.11.x after it.
 - **A `detect` stream binds and ends every connection
@@ -1054,18 +1064,25 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   format**, as it is towards 1.10.x: 1.11.x reads the chunked listener
   table. The e2e scenario `12.1-ac3-rollback-hot-1.11.2` hot-downgrades
   to 1.11.2 a node holding a `p2c` stream, under HTTP traffic, and
-  requires that no request fails and that the stream still forwards; its
+  requires that no request fails and that the stream still forwards
+  (`least_conn` there); `12.16-ac5-rollback-1.11.2-drains` and
+  `12.16-ac5-forward-from-1.11.2-drains` ride the same round trip with a
+  TCP connection and a UDP session open each way, which must drain. Its
   cold twin, `12.1-ac3-rollback-cold-1.11.2`, runs 1.11.2 on a migrated
-  database holding a `p2c` route, a `p2c` stream and a transparent stream,
-  and back.
+  database holding a `p2c` route, a `p2c` stream, a transparent stream,
+  a UDP-checked and a port-checked backend and a `detect` stream, checks
+  each point above it covers (the 1.11.x edits included), and goes back.
 
 In a fleet, rolling the control plane alone back to 1.11.x stops
 configuration replication until it runs 1.12.0 again: its blobs carry
 the canonical format 3, which every 1.12.0 follower refuses. The nodes
 keep serving. A fleet rolled back whole to 1.11.x stops replicating too
 while a `detect` stream links backends, since every 1.11.x follower
-refuses its rule links. `docs/cluster.md`, "From 1.11.x to 1.12.0", has
-the reasons, the way out and the upgrade order.
+refuses its rule links, and while a UDP stream sets
+`close_on_backend_down`, since every 1.11.x follower refuses the stream.
+`docs/cluster.md`, "From 1.11.x to 1.12.0", has the reasons, the way out
+and the upgrade order for the `detect` case; the way out of the other
+is the update above.
 
 ## Metrics to watch
 
