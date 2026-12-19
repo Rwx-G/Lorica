@@ -251,8 +251,9 @@ pub struct ConnectionRecord {
     /// What TLS the connection read, terminated or originated (Story
     /// 12.4 D-m); `None` on a stream with no TLS at all and on UDP.
     pub tls: Option<TlsRecord>,
-    /// The application protocol detection named (Story 12.15); `None`
-    /// until that story fills it, and on a stream that does not detect.
+    /// On a `detect` stream, the kind of the matcher that chose the
+    /// connection's rule (Story 12.15); `None` on any other stream and on
+    /// a connection nothing was detected for.
     pub detected_protocol: Option<String>,
 }
 

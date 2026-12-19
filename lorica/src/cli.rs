@@ -111,7 +111,9 @@ pub(crate) struct Cli {
 
     /// Path to a CRL (Certificate Revocation List) file in PEM or DER format.
     /// When set, upstream server certificates are checked against this CRL.
-    /// Requires a service restart after updating the CRL file.
+    /// An updated file is picked up without a restart: upstream TLS
+    /// connections re-check its modification time periodically and reload
+    /// it when it changed.
     #[arg(long)]
     pub(crate) upstream_crl_file: Option<String>,
 

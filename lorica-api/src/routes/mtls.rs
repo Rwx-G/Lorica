@@ -9,6 +9,7 @@ use lorica_config::validation::route::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::server::AppState;
 
 /// Per-route mTLS configuration: trusted CA bundle and optional org allowlist.
@@ -213,7 +214,7 @@ pub struct ValidateMtlsPemResponse {
 /// bundle so the operator can confirm BEFORE committing the route.
 pub async fn validate_mtls_pem(
     Extension(_state): Extension<AppState>,
-    Json(body): Json<ValidateMtlsPemRequest>,
+    JsonBody(body): JsonBody<ValidateMtlsPemRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let req = MtlsConfigRequest {
         ca_cert_pem: body.ca_cert_pem,

@@ -377,7 +377,7 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
     section: 'source',
     label: 'Transparent (connect from the client address)',
     kind: 'bool',
-    help: "Backends see the client's own address, the PROXY-carried one behind a trusted load balancer. Excludes source addresses; needs CAP_NET_RAW in the workers and policy routing outside Lorica, else the stream fails to bind.",
+    help: "Backends see the client's own address, the PROXY-carried one behind a trusted load balancer. Excludes source addresses; needs CAP_NET_RAW or CAP_NET_ADMIN in the workers and policy routing outside Lorica, else the stream fails to bind.",
   },
   allow_local_backend: {
     section: 'source',

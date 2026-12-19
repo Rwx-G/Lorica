@@ -18,6 +18,7 @@ import {
   unboundCounts,
   type StreamBadgeKind,
 } from './streams';
+import { SCALAR_SPECS } from './stream-form';
 import { STREAM_BIND_FAILURE_KINDS } from './stream-vocabulary.generated';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
 import networkTabSource from '../components/settings-tabs/NetworkTab.svelte?raw';
@@ -181,6 +182,17 @@ describe('streamBadges', () => {
     const [b] = streamBadges(stream({ transparent: true }), st).filter((badge) => badge.kind === 'failed_bind');
     expect(b.help).toBe(`this node, transparent_capability, port 5432, ${BIND_FAILURE_REMEDY.transparent_capability}`);
     expect(b.help).toContain('CAP_NET_RAW');
+  });
+
+  // The kernel lets a socket set IP_TRANSPARENT under either capability
+  // (`probe_transparent_capability` in lorica-worker's stream_sockets.rs),
+  // so no text the operator reads may name one alone as the requirement.
+  it('names both capabilities that let a worker bind transparently', () => {
+    const texts = [STREAM_BADGES.transparent.help, BIND_FAILURE_REMEDY.transparent_capability ?? '', SCALAR_SPECS.transparent.help ?? ''];
+    for (const text of texts) {
+      expect(text).toContain('CAP_NET_RAW');
+      expect(text).toContain('CAP_NET_ADMIN');
+    }
   });
 
   it('names the two Settings controls an untrusted hairpin needs, as the Settings page labels them', () => {

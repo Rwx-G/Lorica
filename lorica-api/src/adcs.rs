@@ -80,6 +80,7 @@ use crate::audit::{AuditContext, ClientConnectInfo};
 use crate::cluster::ClusterRuntime;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -459,7 +460,7 @@ pub async fn put_adcs_authority(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AdcsAuthorityRequest>,
+    JsonBody(body): JsonBody<AdcsAuthorityRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     refuse_on_follower(&state)?;
     let (request, password): (ValidatedRequest, Option<Secret>) = body.validate()?;

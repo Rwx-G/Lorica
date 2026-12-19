@@ -1,57 +1,16 @@
 <script lang="ts">
   import { currentPath, navigate } from '../lib/router';
   import { api } from '../lib/api';
-  import { auth, canWriteRole } from '../lib/auth';
-  import { clusterStatus, isClustered } from '../lib/cluster';
+  import { auth } from '../lib/auth';
+  import { clusterStatus } from '../lib/cluster';
+  import { NAV_ITEMS, navAccess, navItemShown } from '../lib/nav';
   import { showToast } from '../lib/toast';
   import PasswordChangeForm from './PasswordChangeForm.svelte';
   import Modal from './Modal.svelte';
   import Icon from './Icon.svelte';
-  import type { IconName } from '../lib/icons';
-
-  // `cluster: true` hides the entry on a standalone install: an
-  // operator who never clustered must not see fleet navigation.
-  // `operator: true` hides the entry from a Viewer: every read on that
-  // page sits at the Operator floor, so a Viewer would open a page of
-  // 403s.
-  type NavItem =
-    | { path: string; label: string; icon: IconName; cluster?: boolean; operator?: boolean }
-    | { section: string; cluster?: boolean };
-
-  const navItems: NavItem[] = [
-    { path: '/', label: 'Overview', icon: 'grid' },
-    { section: 'Infrastructure' },
-    { path: '/backends', label: 'Backends', icon: 'server' },
-    { path: '/certificates', label: 'Certificates', icon: 'lock' },
-    { path: '/routes', label: 'Routes', icon: 'route' },
-    { path: '/streams', label: 'Streams', icon: 'stream' },
-    { section: 'Security' },
-    { path: '/security', label: 'Security', icon: 'shield' },
-    { path: '/probes', label: 'Probes', icon: 'radio' },
-    { section: 'Monitoring' },
-    { path: '/sla', label: 'SLA', icon: 'activity' },
-    { path: '/logs', label: 'Logs', icon: 'list' },
-    { path: '/capture', label: 'Capture', icon: 'aperture', operator: true },
-    { path: '/loadtest', label: 'Load Test', icon: 'zap' },
-    { section: 'Fleet', cluster: true },
-    { path: '/cluster', label: 'Cluster', icon: 'cluster', cluster: true },
-    { section: 'System' },
-    { path: '/system', label: 'System', icon: 'cpu' },
-    { path: '/settings', label: 'Settings', icon: 'settings' },
-  ];
 
   let path = $state('/');
-  const clustered = $derived(isClustered($clusterStatus));
-  // Fleet entries need a cluster AND an Operator: every fleet read
-  // sits at that floor since the Epic 9 close, so a Viewer would open
-  // a page of 403s.
-  const visibleItems = $derived(
-    navItems.filter(
-      (i) =>
-        (!i.cluster || (clustered && $canWriteRole)) &&
-        (!('operator' in i) || !i.operator || $canWriteRole),
-    ),
-  );
+  const visibleItems = $derived(NAV_ITEMS.filter((i) => navItemShown(i, $navAccess)));
 
   currentPath.subscribe((v) => {
     path = v;

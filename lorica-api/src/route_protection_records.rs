@@ -38,7 +38,7 @@
 //! replicates and no automation listener runs there), and its read-only
 //! gate refuses the clear like any other configuration write.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::Json;
 use lorica_config::models::RouteProtectionRecord;
 use lorica_config::route_selection::serves_all_of;
@@ -47,6 +47,7 @@ use serde::Serialize;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::PathParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use crate::target::{RouteGuard, RouteTarget, SettledRow};
@@ -258,7 +259,7 @@ pub async fn clear_route_protection_record(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let actor = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     let cleared = db_blocking(&state.store, move |store| {

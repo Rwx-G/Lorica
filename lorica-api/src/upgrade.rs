@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
-use axum::extract::{Extension, Multipart};
+use axum::extract::Extension;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -41,6 +41,7 @@ use thiserror::Error;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::{multipart_refusal, MultipartBody};
 use crate::metrics::record_hot_upgrade;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
@@ -909,7 +910,7 @@ pub async fn upgrade_binary(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    mut multipart: Multipart,
+    MultipartBody(mut multipart): MultipartBody,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let public_key: Vec<u8> = match load_signing_public_key(&state).await {
         Ok(key) => key,
@@ -934,7 +935,7 @@ pub async fn upgrade_binary(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| ApiError::BadRequest(format!("malformed multipart upload: {e}")))?
+        .map_err(|e| multipart_refusal("malformed multipart upload", e))?
     {
         let name: Option<String> = field.name().map(str::to_string);
         match name.as_deref() {
@@ -943,15 +944,17 @@ pub async fn upgrade_binary(
                 // contiguous owned buffer, so a `.to_vec()` here would
                 // duplicate the whole (up to 128 MiB) upload for no reason
                 // (audit M5). `Bytes` derefs to `&[u8]` for every consumer.
-                let bytes = field.bytes().await.map_err(|e| {
-                    ApiError::BadRequest(format!("failed to read binary part: {e}"))
-                })?;
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| multipart_refusal("failed to read binary part", e))?;
                 binary = Some(bytes);
             }
             Some("signature") => {
-                let text = field.text().await.map_err(|e| {
-                    ApiError::BadRequest(format!("failed to read signature part: {e}"))
-                })?;
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| multipart_refusal("failed to read signature part", e))?;
                 signature_hex = Some(text);
             }
             _ => {}

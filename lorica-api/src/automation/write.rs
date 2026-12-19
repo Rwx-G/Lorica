@@ -202,7 +202,7 @@
 
 use std::collections::BTreeSet;
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use lorica_automation_policy::admin_setting;
@@ -222,6 +222,7 @@ use super::scope::scope_str;
 use crate::audit::ClientConnectInfo;
 use crate::backends::{CreateBackendRequest, UpdateBackendRequest};
 use crate::error::{json_data, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::preview::{previewed, DryRunQuery, WriteMode};
 use crate::routes::{CreateRouteRequest, UpdateRouteRequest};
 use crate::server::AppState;
@@ -950,8 +951,8 @@ pub async fn create_route(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<CreateRouteRequest>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<CreateRouteRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::RoutesRead)?;
     refuse_withheld(&body)?;
@@ -1000,9 +1001,9 @@ pub async fn update_route(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<UpdateRouteRequest>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<UpdateRouteRequest>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::RoutesRead)?;
     refuse_withheld(&body)?;
@@ -1045,8 +1046,8 @@ pub async fn delete_route(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::RoutesRead)?;
     let actor = audit_context(&principal, &connect_info, &headers);
@@ -1085,9 +1086,9 @@ pub async fn bind_certificate(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<BindCertificateRequest>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<BindCertificateRequest>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::RoutesRead)?;
     let actor = audit_context(&principal, &connect_info, &headers);
@@ -1129,8 +1130,8 @@ pub async fn create_backend(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<CreateBackendRequest>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<CreateBackendRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::BackendsRead)?;
     ensure_backend_address_granted(&principal, "address", &body.address)?;
@@ -1172,9 +1173,9 @@ pub async fn update_backend(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<UpdateBackendRequest>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<UpdateBackendRequest>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::BackendsRead)?;
     if let Some(address) = body.address.as_deref() {
@@ -1214,8 +1215,8 @@ pub async fn delete_backend(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_preview_readable(&principal, dry_run.mode(), AutomationScope::BackendsRead)?;
     let actor = audit_context(&principal, &connect_info, &headers);
@@ -1259,8 +1260,8 @@ pub async fn renew_certificate(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(dry_run): Query<DryRunQuery>,
+    PathParams(id): PathParams<String>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     ensure_preview_readable(
         &principal,
@@ -1413,8 +1414,8 @@ pub async fn update_settings(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Query(dry_run): Query<DryRunQuery>,
-    Json(body): Json<SettingsPatch>,
+    QueryParams(dry_run): QueryParams<DryRunQuery>,
+    JsonBody(body): JsonBody<SettingsPatch>,
 ) -> Result<Json<Value>, ApiError> {
     ensure_settings_allowlisted(&body)?;
     let bounds = tier_bounds(&body);

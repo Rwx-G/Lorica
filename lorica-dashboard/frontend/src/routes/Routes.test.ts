@@ -1,10 +1,24 @@
-import { render, screen, fireEvent } from '@testing-library/svelte';
+import { render, screen, fireEvent, within } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-import { auth } from '../lib/auth';
+import { auth, type Role } from '../lib/auth';
 import { api, type CertificateResponse, type RouteResponse } from '../lib/api';
-import { clusterStatus } from '../lib/cluster';
+import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { navAccess, pageOffered, type NavAccess } from '../lib/nav';
+import { routeLogsHref, routeSlaHref } from '../lib/route-links';
 import Routes from './Routes.svelte';
+
+/** Pages a test withholds from every session, on top of what the sidebar decides. */
+const { withheldPages } = vi.hoisted(() => ({ withheldPages: new Set<string>() }));
+
+vi.mock('../lib/nav', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../lib/nav')>();
+  return {
+    ...actual,
+    pageOffered: (path: string, access: NavAccess) => !withheldPages.has(path) && actual.pageOffered(path, access),
+  };
+});
 
 function route(overrides: Partial<RouteResponse> = {}): RouteResponse {
   return {
@@ -90,6 +104,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  withheldPages.clear();
   clusterStatus.set(null);
   auth.set({ status: 'unauthenticated' });
 });
@@ -251,6 +266,52 @@ describe('Routes page freshness', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await vi.waitFor(() => expect(api.listRoutes).toHaveBeenCalledTimes(2));
     expect(screen.getByText('shop.example.com')).toBeInTheDocument();
+  });
+});
+
+function controlPlane(): ClusterStatus {
+  return {
+    role: 'control_plane',
+    build_version: '1.12.0',
+    node_id: 'cp',
+    node_name: 'control',
+    control_plane: null,
+    connection_state: null,
+    applied_config_generation: 1,
+    applied_config_hash: 'abc',
+    break_glass_until: null,
+    fleet: [],
+  };
+}
+
+describe('Routes page: access log and SLA of a route (backlog #101)', () => {
+  const roles: Role[] = ['viewer', 'operator', 'super_admin'];
+
+  for (const role of roles) {
+    for (const cluster of [null, controlPlane()]) {
+      it(`links a ${role}${cluster ? ' on a control plane' : ''} to the pages the sidebar offers, filtered on the route`, async () => {
+        auth.set({ status: 'authenticated', username: 'user01', role });
+        clusterStatus.set(cluster);
+        render(Routes);
+        const row = (await screen.findByText('shop.example.com')).closest('tr') as HTMLElement;
+        const access = get(navAccess);
+
+        const logs = within(row).queryByRole('link', { name: 'Access log of shop.example.com/' });
+        if (pageOffered('/logs', access)) expect(logs).toHaveAttribute('href', routeLogsHref('shop.example.com'));
+        else expect(logs).toBeNull();
+        const sla = within(row).queryByRole('link', { name: 'SLA of shop.example.com/' });
+        if (pageOffered('/sla', access)) expect(sla).toHaveAttribute('href', routeSlaHref('route-1'));
+        else expect(sla).toBeNull();
+      });
+    }
+  }
+
+  it('offers neither link where the sidebar withholds the pages', async () => {
+    withheldPages.add('/logs').add('/sla');
+    render(Routes);
+    const row = (await screen.findByText('shop.example.com')).closest('tr') as HTMLElement;
+    expect(within(row).queryByRole('link')).toBeNull();
+    expect(within(row).getByRole('button', { name: 'Edit shop.example.com/' })).toBeInTheDocument();
   });
 });
 

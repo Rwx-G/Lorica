@@ -35,6 +35,7 @@ import { certificateHref } from './cert-links';
 import type { CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
 import { settingsSectionHref } from './settings-sections';
+import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
 import { bindFailures, describeBindFailure, ratesBetween, type CounterSample } from './streams';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
@@ -198,7 +199,7 @@ export interface RouteSlaHour {
   /** Routes that served requests. */
   routes: number;
   /** Of those, the routes below their target. */
-  breaches: number;
+  breaches: SlaSummary[];
 }
 
 /**
@@ -216,7 +217,7 @@ export function routeSlaHour(summaries: readonly SlaSummary[]): RouteSlaHour {
     successPct: requests > 0 ? (successful / requests) * 100 : null,
     avgLatencyMs: requests > 0 ? latency / requests : null,
     routes: hourly.length,
-    breaches: hourly.filter((s) => !s.meets_target).length,
+    breaches: hourly.filter((s) => !s.meets_target),
   };
 }
 
@@ -796,9 +797,13 @@ function trafficLines(inputs: AttentionInputs): Draft[] {
       drafts.push({ kind: 'backends_degraded', text: `${plural(health.degraded, 'backend')} degraded`, href: '#/backends' });
     }
   }
-  const routeBreaches = inputs.routeSla ? routeSlaHour(inputs.routeSla).breaches : 0;
-  if (routeBreaches > 0) {
-    drafts.push({ kind: 'route_sla_breach', text: `${plural(routeBreaches, 'route')} below the SLA target over the last hour`, href: '#/sla' });
+  const routeBreaches = inputs.routeSla ? routeSlaHour(inputs.routeSla).breaches : [];
+  if (routeBreaches.length > 0) {
+    drafts.push({
+      kind: 'route_sla_breach',
+      text: `${plural(routeBreaches.length, 'route')} below the SLA target over the last hour`,
+      href: routeBreaches.length === 1 ? routeSlaHref(routeBreaches[0].route_id) : '#/sla',
+    });
   }
   return drafts;
 }

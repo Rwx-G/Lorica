@@ -26,7 +26,6 @@
 //! it the same way since Story 12.9 Lot G, the pull marked as a stream
 //! pull.
 
-use axum::extract::{Path, Query};
 use axum::response::IntoResponse;
 use axum::Extension;
 use axum::Json;
@@ -39,6 +38,7 @@ use serde::Deserialize;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -489,8 +489,8 @@ pub(crate) async fn local_route_sla(
 pub async fn get_route_sla(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(route_id): Path<String>,
-    Query(node): Query<NodeQuery>,
+    PathParams(route_id): PathParams<String>,
+    QueryParams(node): QueryParams<NodeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(node) = foreign_node(&node.node) {
         let pull = SlaPull {
@@ -522,8 +522,8 @@ pub struct BucketQuery {
 pub async fn get_route_sla_buckets(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(route_id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<BucketQuery>,
+    PathParams(route_id): PathParams<String>,
+    QueryParams(query): QueryParams<BucketQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(node) = foreign_node(&query.node) {
         let pull = SlaPull {
@@ -578,7 +578,7 @@ pub async fn get_route_sla_buckets(
 /// GET /api/v1/sla/routes/:id/config - return the per-route SLA target / latency / status thresholds.
 pub async fn get_sla_config(
     Extension(state): Extension<AppState>,
-    Path(route_id): Path<String>,
+    PathParams(route_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = db_blocking(&state.store, move |store| {
         store
@@ -637,8 +637,8 @@ pub async fn update_sla_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(route_id): Path<String>,
-    Json(body): Json<UpdateSlaConfig>,
+    PathParams(route_id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateSlaConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_route_id = route_id.clone();
     let (before_config, config) = db_blocking(&state.store, move |store| {
@@ -738,8 +738,8 @@ fn parse_export_range(query: &ExportQuery) -> (chrono::DateTime<Utc>, chrono::Da
 /// GET /api/v1/sla/routes/:id/export - download passive SLA buckets as JSON or CSV.
 pub async fn export_sla_data(
     Extension(state): Extension<AppState>,
-    Path(route_id): Path<String>,
-    axum::extract::Query(query): axum::extract::Query<ExportQuery>,
+    PathParams(route_id): PathParams<String>,
+    QueryParams(query): QueryParams<ExportQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     let (from, to) = parse_export_range(&query);
 
@@ -822,7 +822,7 @@ pub async fn clear_route_sla(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(route_id): Path<String>,
+    PathParams(route_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_route_id = route_id.clone();
     db_blocking(&state.store, move |store| {
@@ -1010,7 +1010,7 @@ fn in_periods(periods: &[lorica_bench::results::SlaWindow], window: &str) -> boo
 pub async fn get_sla_overview(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(query): Query<OverviewQuery>,
+    QueryParams(query): QueryParams<OverviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let periods = overview_periods(query.window.as_deref())?;
     if let Some(node) = foreign_node(&query.node) {
@@ -1072,8 +1072,8 @@ pub(crate) async fn local_stream_sla(
 pub async fn get_stream_sla(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(stream_id): Path<String>,
-    Query(node): Query<NodeQuery>,
+    PathParams(stream_id): PathParams<String>,
+    QueryParams(node): QueryParams<NodeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(node) = foreign_node(&node.node) {
         let pull = SlaPull {
@@ -1176,7 +1176,7 @@ fn stream_sla_overview_rows(
 pub async fn get_stream_sla_overview(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(query): Query<OverviewQuery>,
+    QueryParams(query): QueryParams<OverviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let periods = overview_periods(query.window.as_deref())?;
     if let Some(node) = foreign_node(&query.node) {
@@ -1216,8 +1216,8 @@ pub struct StreamBucketQuery {
 pub async fn get_stream_sla_buckets(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(stream_id): Path<String>,
-    Query(query): Query<StreamBucketQuery>,
+    PathParams(stream_id): PathParams<String>,
+    QueryParams(query): QueryParams<StreamBucketQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(node) = foreign_node(&query.node) {
         let pull = SlaPull {
@@ -1261,7 +1261,7 @@ pub async fn get_stream_sla_buckets(
 /// GET /api/v1/sla/streams/:id/config - return the stream's SLA target and connect latency bound.
 pub async fn get_stream_sla_config(
     Extension(state): Extension<AppState>,
-    Path(stream_id): Path<String>,
+    PathParams(stream_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let config = db_blocking(&state.store, move |store| {
         ensure_stream_held(store, &stream_id)?;
@@ -1294,8 +1294,8 @@ pub async fn update_stream_sla_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(stream_id): Path<String>,
-    Json(body): Json<UpdateStreamSlaConfig>,
+    PathParams(stream_id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateStreamSlaConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_stream_id = stream_id.clone();
     let (before_config, config) = db_blocking(&state.store, move |store| {
@@ -1352,8 +1352,8 @@ pub async fn update_stream_sla_config(
 /// GET /api/v1/sla/streams/:id/export - download passive stream SLA buckets as JSON or CSV.
 pub async fn export_stream_sla_data(
     Extension(state): Extension<AppState>,
-    Path(stream_id): Path<String>,
-    Query(query): Query<ExportQuery>,
+    PathParams(stream_id): PathParams<String>,
+    QueryParams(query): QueryParams<ExportQuery>,
 ) -> Result<axum::response::Response, ApiError> {
     let (from, to) = parse_export_range(&query);
     let is_csv = query
@@ -1441,7 +1441,7 @@ pub async fn clear_stream_sla(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(stream_id): Path<String>,
+    PathParams(stream_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_stream_id = stream_id.clone();
     db_blocking(&state.store, move |store| {

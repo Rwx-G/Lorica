@@ -2,11 +2,11 @@
 
 use std::sync::atomic::Ordering;
 
-use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::PathParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -26,7 +26,7 @@ pub async fn purge_route_cache(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if matches!(state.mode, crate::server::Mode::Supervisor { .. }) {
         return Err(ApiError::ServiceUnavailable(
@@ -163,7 +163,7 @@ pub async fn delete_ban(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(ip): Path<String>,
+    PathParams(ip): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let removed = if let Some(bl) = state.ban_list() {
         bl.remove(&ip).is_some()

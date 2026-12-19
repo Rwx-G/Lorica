@@ -600,6 +600,9 @@ run_oha() {
 # the stream UPGRADE_STREAM, then this tree's binary posted, signed, as an
 # upgrade of the node they cross, then the load stopped once the replaced
 # generation has finished. Both tools run in the client, on one clock.
+# What each run leaves (the tools' outputs, the checker's log, the
+# stream's log rows) is kept in UPGRADE_EVIDENCE.
+UPGRADE_EVIDENCE="results/perf-${TS}.upgrade"
 run_upgrade() {
     local m="$1" attempt="$2" rep="$3" arm="$4" svc
     svc=$(service_of "$arm")
@@ -621,6 +624,10 @@ run_upgrade() {
     in_client sh -c 'for i in $(seq 1 1200); do [ -s /tmp/upgrade-load.json ] && exit 0; sleep 0.1; done; exit 1' \
         || echo "  the checked connections wrote no result within 120 s of the stop"
     in_client sh -c 'grep "^TRANSFER_CHECK" /tmp/upgrade-load.log | tail -n 4' || true
+    in_client sh -c 'mkdir -p "$1" && for f in upgrade-load.json upgrade-load.log upgrade.json; do
+        cp "/tmp/$f" "$1/$2.$f" 2>/dev/null || true; done' sh "/${UPGRADE_EVIDENCE}" "a${attempt}.r${rep}"
+    api "$svc" GET "/api/v1/stream-logs?stream_id=${UPGRADE_STREAM}&limit=1000" \
+        > "${UPGRADE_EVIDENCE}/a${attempt}.r${rep}.stream-logs.json" || true
     analyse record --runs "$RUNS" --measurement "$m" --attempt "$attempt" --rep "$rep" --arm "$arm" \
         --kind upgrade --file /tmp/upgrade-load.json --upgrade-file /tmp/upgrade.json \
         --connections "$UPGRADE_CONNECTIONS" --stream-id "$UPGRADE_STREAM"
@@ -760,6 +767,10 @@ if wanted tcp-upgrade; then
         "upgrade_steady_s=${UPGRADE_STEADY_S}" "upgrade_after_s=${UPGRADE_AFTER_S}" \
         "upgrade_binary_bytes=$(in_client stat -c %s /upgrade/lorica-bin | tr -d '\r')"
     measure tcp-upgrade run_upgrade gated "$PERF_REPS" lorica
+    # The checked backend's connection events and every generation's log.
+    perf_compose logs --no-color perf-backend > "${UPGRADE_EVIDENCE}/backend.log" 2>&1 || true
+    perf_compose exec -T perf-lorica cat /tmp/lorica.log > "${UPGRADE_EVIDENCE}/lorica.log" 2>&1 || true
+    echo "Upgrade evidence in tests-e2e-docker/${UPGRADE_EVIDENCE}/"
 fi
 
 guard "end of the phase"

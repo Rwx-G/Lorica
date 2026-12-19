@@ -27,7 +27,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{Extension, Query};
+use axum::extract::Extension;
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -46,6 +46,7 @@ use strum::VariantArray as _;
 
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::QueryParams;
 use crate::log_store::{
     like_operand, pause_between_retention_chunks, LogStore, RetentionOutcome, RowCappedTable,
     LIKE_ESCAPE, LOG_RETENTION_CHUNK,
@@ -157,7 +158,9 @@ pub struct StreamLogEntry {
     /// client certificates; null when the stream does not verify. The
     /// subject is never logged, as on HTTP (Resolved 4).
     pub client_cert: Option<String>,
-    /// The protocol Phase 2 detection found; null until Story 12.15.
+    /// On a `detect` stream, the kind of the matcher that chose the
+    /// connection's rule (Story 12.15); null on any other stream and on
+    /// a connection nothing was detected for.
     pub detected_protocol: Option<String>,
     /// A [`StreamEndKind`] word; empty on a row that records no end
     /// ([`StreamLogEntryKind::records_ends`]).
@@ -1101,8 +1104,8 @@ async fn node_stream_logs(
 pub async fn get_stream_logs(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(node): Query<crate::sla::NodeQuery>,
-    Query(params): Query<StreamLogsQuery>,
+    QueryParams(node): QueryParams<crate::sla::NodeQuery>,
+    QueryParams(params): QueryParams<StreamLogsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let filter = params.filter()?;
     if let Some(node) = node.node.filter(|node| !node.is_empty()) {
@@ -1189,7 +1192,7 @@ fn to_csv(entries: &[StreamLogEntry]) -> String {
 /// ceiling.
 pub async fn export_stream_logs(
     Extension(state): Extension<AppState>,
-    Query(params): Query<StreamLogExportQuery>,
+    QueryParams(params): QueryParams<StreamLogExportQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let format = params.format.as_deref().unwrap_or("csv").to_lowercase();
     if format != "csv" && format != "json" {

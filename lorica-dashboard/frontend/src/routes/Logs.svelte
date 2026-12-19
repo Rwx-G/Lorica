@@ -18,6 +18,7 @@
     readFleetPages,
     toDatetimeLocal,
   } from '../lib/log-view';
+  import { hostFilterOf } from '../lib/route-links';
   import { currentQuery } from '../lib/router';
   import { logsViewOf, streamOf, type LogsView } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
@@ -26,7 +27,7 @@
 
   // HTTP access log or stream access log (Story 12.9), as the link that
   // opened the page asks; the stream table may arrive filtered on one
-  // stream.
+  // stream, the HTTP one on one route's host.
   const openedWith = get(currentQuery);
   let view = $state<LogsView>(logsViewOf(openedWith));
   const linkedStream = streamOf(openedWith);
@@ -43,7 +44,7 @@
 
   // Filters
   let searchText = $state('');
-  let filterRoute = $state('');
+  let filterRoute = $state(hostFilterOf(openedWith));
   let filterClientIp = $state('');
   let filterStatusCategory = $state('');
   let filterTimeRange = $state('');

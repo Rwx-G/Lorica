@@ -85,6 +85,17 @@ def cmd_load(args: argparse.Namespace) -> int:
             super().check(data)
             counter.add(len(data))
 
+    # When each connection ended and how: a connection the proxy closes
+    # is placed against the upgrade's times.
+    ended: list[dict] = []
+    tcp_connection = transfer_check.tcp_connection
+
+    def timed_connection(*args: object, **kwargs: object) -> dict:
+        res = tcp_connection(*args, **kwargs)
+        ended.append({"conn": res["conn"], "ended_at": time.time(), "ok": res["ok"], "kind": res["kind"],
+                      "reason": res["reason"], "c2b": res["c2b"], "b2c": res["b2c"]})
+        return res
+
     wait_for_stop = transfer_check.Run.wait_for_stop
 
     def wait_and_mark(run: transfer_check.Run) -> None:
@@ -92,6 +103,7 @@ def cmd_load(args: argparse.Namespace) -> int:
         marks["stopped_at"] = time.time()
 
     transfer_check.Verifier = CountingVerifier
+    transfer_check.tcp_connection = timed_connection
     transfer_check.Run.wait_for_stop = wait_and_mark
 
     checker_args = transfer_check.build_parser().parse_args([
@@ -107,6 +119,7 @@ def cmd_load(args: argparse.Namespace) -> int:
         "tick_s": TICK_S,
         "received": counter.snapshot(),
         "summary": summary,
+        "connections": sorted(ended, key=lambda c: c["conn"]),
     })
     return 0 if summary["result"] == "PASS" else 1
 

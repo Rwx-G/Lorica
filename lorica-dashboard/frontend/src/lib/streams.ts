@@ -155,7 +155,7 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
   transparent: {
     label: 'transparent',
     tone: 'orange',
-    help: "Backend connections leave from the client's own address, which needs CAP_NET_RAW in every worker of the nodes binding the stream and policy routing outside Lorica.",
+    help: "Backend connections leave from the client's own address, which needs CAP_NET_RAW or CAP_NET_ADMIN in every worker of the nodes binding the stream and policy routing outside Lorica.",
   },
   drains_on_upgrade: {
     label: 'drains on upgrade',
@@ -228,7 +228,7 @@ export const BIND_FAILURE_REMEDY: Readonly<Record<StreamBindFailureKind, string 
   fd_budget: null,
   source_ports: null,
   transparent_capability:
-    "the node's workers lack CAP_NET_RAW, which a transparent stream needs: grant it with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
+    "the node's workers hold neither CAP_NET_RAW nor CAP_NET_ADMIN, one of which a transparent stream needs: grant CAP_NET_RAW with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
   hairpin_untrusted:
     "the stream forwards to this node's HTTPS listener over loopback (the HTTPS hairpin), which always sends a PROXY v2 header, and that listener does not trust it: on this node, in Settings, Network, PROXY protocol, set HTTPS listener to required or optional and add the loopback address (127.0.0.1 or ::1) to PROXY protocol trusted peers (CIDR)",
   other: null,

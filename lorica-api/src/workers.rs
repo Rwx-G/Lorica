@@ -173,6 +173,8 @@ struct WorkerSnapshot {
     request_counts: Vec<(String, u32, u64)>,
     /// (category, action) -> cumulative count
     waf_counts: Vec<(String, String, u64)>,
+    /// Per-route request latency histograms, cumulative.
+    request_latency: Vec<crate::metrics::RouteLatency>,
 }
 
 impl Default for AggregatedMetrics {
@@ -202,6 +204,7 @@ impl AggregatedMetrics {
         backend_connections: HashMap<String, u64>,
         request_counts: Vec<(String, u32, u64)>,
         waf_counts: Vec<(String, String, u64)>,
+        request_latency: Vec<crate::metrics::RouteLatency>,
         capture: CaptureGauges,
         waf_body_scan_inflight_bytes: u64,
     ) {
@@ -219,6 +222,7 @@ impl AggregatedMetrics {
                 backend_connections,
                 request_counts,
                 waf_counts,
+                request_latency,
             },
         );
     }
@@ -383,6 +387,35 @@ impl AggregatedMetrics {
         merged
     }
 
+    /// Sum of the request latency histograms across all workers, per
+    /// route: bucket by bucket, then the sums and the counts.
+    pub async fn merged_request_latency(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::metrics::RouteLatency> {
+        let map = self.inner.read().await;
+        let mut merged: std::collections::BTreeMap<String, crate::metrics::RouteLatency> =
+            std::collections::BTreeMap::new();
+        for latency in map.values().flat_map(|w| &w.request_latency) {
+            let route = merged
+                .entry(latency.route_id.clone())
+                .or_insert_with(|| crate::metrics::RouteLatency {
+                    route_id: latency.route_id.clone(),
+                    cumulative_counts: vec![0; latency.cumulative_counts.len()],
+                    ..crate::metrics::RouteLatency::default()
+                });
+            for (total, count) in route
+                .cumulative_counts
+                .iter_mut()
+                .zip(&latency.cumulative_counts)
+            {
+                *total += count;
+            }
+            route.sum_seconds += latency.sum_seconds;
+            route.count += latency.count;
+        }
+        merged
+    }
+
     /// Sum of WAF event counts across all workers, grouped by (category, action).
     pub async fn merged_waf_counts(&self) -> HashMap<(String, String), u64> {
         let map = self.inner.read().await;
@@ -495,6 +528,7 @@ mod tests {
             HashMap::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             capture,
             waf_body_scan_inflight_bytes,
         )
@@ -605,6 +639,7 @@ mod tests {
             vec![("10.0.0.1".to_string(), 120, 600, BanReason::WafFlood)],
             HashMap::new(),
             HashMap::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             CaptureGauges::default(),

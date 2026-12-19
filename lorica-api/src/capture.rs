@@ -13,7 +13,7 @@
 //! submitted `ttl_seconds`, and the two capture counters, which are
 //! per-process runtime state rather than configuration.
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,6 +28,7 @@ use lorica_config::models::{
 use crate::capture_ring::{node_capture_ring, CAPTURE_RING_CAPACITY};
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::{AppState, Mode};
 
@@ -274,7 +275,7 @@ pub async fn list_capture_rules(
 /// GET /api/v1/capture/rules/{id} - one capture rule.
 pub async fn get_capture_rule(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule = db_blocking(&state.store, move |store| {
         store
@@ -291,7 +292,7 @@ pub async fn create_capture_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CaptureRuleRequest>,
+    JsonBody(body): JsonBody<CaptureRuleRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let rule = validated(rule_from_request(
         uuid::Uuid::new_v4().to_string(),
@@ -338,8 +339,8 @@ pub async fn update_capture_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<CaptureRuleRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<CaptureRuleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule = db_blocking(&state.store, move |store| {
         let stored = store
@@ -380,7 +381,7 @@ pub async fn delete_capture_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule_id = id.clone();
     db_blocking(&state.store, move |store| store.delete_capture_rule(&id)).await?;
@@ -416,7 +417,7 @@ pub async fn disable_capture_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule = db_blocking(&state.store, move |store| {
         store.set_capture_rule_enabled(&id, false)?;
@@ -495,8 +496,8 @@ pub struct RecentCaptureQuery {
 /// has evicted the record.
 pub async fn download_recent_capture(
     Extension(state): Extension<AppState>,
-    Path(request_id): Path<String>,
-    Query(query): Query<RecentCaptureQuery>,
+    PathParams(request_id): PathParams<String>,
+    QueryParams(query): QueryParams<RecentCaptureQuery>,
 ) -> Result<Response, ApiError> {
     require_local_ring(&state)?;
     let entry = node_capture_ring()

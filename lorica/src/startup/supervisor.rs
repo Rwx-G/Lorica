@@ -78,6 +78,23 @@ fn capture_gauges_from(
     }
 }
 
+/// The request latency histograms a worker reported, in the shape the
+/// aggregator sums.
+fn request_latency_from(
+    report: &lorica_command::MetricsReport,
+) -> Vec<lorica_api::metrics::RouteLatency> {
+    report
+        .request_latency_entries
+        .iter()
+        .map(|entry| lorica_api::metrics::RouteLatency {
+            route_id: entry.route_id.clone(),
+            cumulative_counts: entry.cumulative_counts.clone(),
+            sum_seconds: entry.sum_seconds,
+            count: entry.count,
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Supervisor mode (Unix only): forks workers, runs API server, monitors workers
 // ---------------------------------------------------------------------------
@@ -2410,6 +2427,7 @@ fn spawn_worker_channel_task(
                                         backend_conns,
                                         req_counts,
                                         waf_counts,
+                                        request_latency_from(&report),
                                         capture_gauges_from(&report),
                                         report.waf_body_scan_inflight_bytes,
                                     )
@@ -3484,6 +3502,7 @@ async fn pull_all_metrics_via_rpc(
                             backend_conns,
                             req_counts,
                             waf_counts,
+                            request_latency_from(&report),
                             capture_gauges_from(&report),
                             report.waf_body_scan_inflight_bytes,
                         )
@@ -4833,5 +4852,92 @@ mod supervisor_tests {
 
         assert_eq!(channel_count_after_settling(&f.dispatcher).await, 1);
         assert!(f.legacy_rx.try_recv().is_ok());
+    }
+
+    /// A latency a worker times crosses the wire in its metrics report
+    /// and lands in the aggregate the supervisor's `/metrics` renders
+    /// (`lorica_api::tests` covers the rendering). The worker side is
+    /// the real report builder answering over a real RPC socketpair;
+    /// the supervisor side reads the answer as both ingestion sites do.
+    /// Not the whole pull: it also applies every generic counter of the
+    /// report to this process's registry, which other tests read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_latency_a_worker_records_reaches_the_supervisor_aggregate() {
+        use lorica::proxy_wiring::worker_rpc::WorkerMetricsCtx;
+        use lorica::proxy_wiring::BackendConnections;
+        use lorica_command::{response, CommandType, Response, RpcEndpoint};
+        use std::sync::atomic::AtomicU64;
+
+        let route = "worker-reported-latency";
+        lorica_api::metrics::record_request(route, 200, 0.02);
+        lorica_api::metrics::record_request(route, 502, 2.0);
+
+        let (supervisor_side, worker_side) =
+            tokio::net::UnixStream::pair().expect("socketpair");
+        let (supervisor_endpoint, _supervisor_incoming) = RpcEndpoint::new(supervisor_side);
+        let (worker_endpoint, mut worker_incoming) = RpcEndpoint::new(worker_side);
+        let ctx = WorkerMetricsCtx::new(
+            Arc::new(lorica_api::ban::BanMap::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(BackendConnections::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let _worker = tokio::spawn(async move {
+            let _endpoint = worker_endpoint;
+            while let Some(request) = worker_incoming.recv().await {
+                assert_eq!(request.command_type(), CommandType::MetricsRequest);
+                let report = ctx.build_report(1);
+                let _ = request
+                    .reply(Response::ok_with(
+                        0,
+                        response::Payload::MetricsReport(report),
+                    ))
+                    .await;
+            }
+        });
+
+        let answer = supervisor_endpoint
+            .request(
+                lorica_command::Command::new(CommandType::MetricsRequest, 0),
+                Duration::from_millis(1_000),
+            )
+            .await
+            .expect("the worker answers");
+        let Some(response::Payload::MetricsReport(report)) = answer.payload else {
+            panic!("not a metrics report: {answer:?}");
+        };
+        let aggregated = lorica_api::workers::AggregatedMetrics::new();
+        aggregated
+            .update_worker(
+                1,
+                report.cache_hits,
+                report.cache_misses,
+                report.active_connections,
+                Vec::new(),
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                request_latency_from(&report),
+                capture_gauges_from(&report),
+                report.waf_body_scan_inflight_bytes,
+            )
+            .await;
+
+        let observed = lorica_api::metrics::snapshot_request_latency()
+            .into_iter()
+            .find(|latency| latency.route_id == route)
+            .expect("the worker observed the route");
+        let merged = aggregated.merged_request_latency().await;
+        assert_eq!(
+            merged.get(route),
+            Some(&observed),
+            "the supervisor holds what the worker timed: {merged:?}"
+        );
+        assert_eq!(observed.count, 2, "{observed:?}");
     }
 }

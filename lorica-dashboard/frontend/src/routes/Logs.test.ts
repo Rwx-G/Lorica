@@ -12,6 +12,7 @@ import {
   type FleetAccessRow,
 } from '../lib/cluster';
 import { toDatetimeLocal } from '../lib/log-view';
+import { routeHostFilter, routeLogsHref } from '../lib/route-links';
 import { hash } from '../lib/router';
 import { streamLogsHref } from '../lib/stream-links';
 import { toasts } from '../lib/toast';
@@ -185,6 +186,15 @@ describe('Logs page, HTTP / Streams switch (Story 12.9)', () => {
     expect(screen.getByRole('button', { name: 'Streams' })).toHaveAttribute('aria-pressed', 'true');
     await waitFor(() => expect(api.getStreamLogs).toHaveBeenCalled());
     expect(vi.mocked(api.getStreamLogs).mock.calls[0][0]).toMatchObject({ stream_id: 'pg-id' });
+  });
+
+  it('opens on the HTTP table filtered on the host a Routes page link names', async () => {
+    hash.set(routeLogsHref('*.shop.example.com').slice(1));
+    render(Logs);
+    expect(screen.getByRole('button', { name: 'HTTP' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByPlaceholderText('Filter by host...')).toHaveValue(routeHostFilter('*.shop.example.com'));
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
+    expect(vi.mocked(api.getLogs).mock.calls[0][0]).toMatchObject({ route: routeHostFilter('*.shop.example.com') });
   });
 });
 

@@ -37,6 +37,7 @@ pub mod connections;
 pub mod db;
 pub mod dns_providers;
 pub mod error;
+pub mod extract;
 pub mod loadtest;
 pub mod log_sinks;
 pub mod log_store;

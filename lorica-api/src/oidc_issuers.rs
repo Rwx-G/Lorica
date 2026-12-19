@@ -55,7 +55,7 @@
 
 use std::collections::BTreeMap;
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -69,6 +69,7 @@ use lorica_config::models::{
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -249,7 +250,7 @@ pub async fn create_oidc_issuer(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateOidcIssuerRequest>,
+    JsonBody(body): JsonBody<CreateOidcIssuerRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let CreateOidcIssuerRequest {
         issuer,
@@ -326,7 +327,7 @@ pub async fn delete_oidc_issuer(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<StatusCode, ApiError> {
     let lookup = id.clone();
     let removed = db_blocking(&state.store, move |store| {

@@ -1,12 +1,13 @@
 //! Global settings, notification channels, and per-user UI preferences endpoints.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{db_blocking, log_db_blocking};
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -551,7 +552,7 @@ pub async fn update_settings(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<UpdateSettingsRequest>,
+    JsonBody(body): JsonBody<UpdateSettingsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // The management router runs this request as one unit a hung-up
@@ -1945,7 +1946,7 @@ pub async fn create_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateNotificationRequest>,
+    JsonBody(body): JsonBody<CreateNotificationRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let channel: lorica_config::models::NotificationChannel = body
         .channel
@@ -1994,7 +1995,7 @@ pub async fn test_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let notification_id = id.clone();
     let nc = db_blocking(&state.store, move |store| {
@@ -2236,8 +2237,8 @@ pub async fn update_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<CreateNotificationRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<CreateNotificationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let channel: lorica_config::models::NotificationChannel = body
         .channel
@@ -2350,7 +2351,7 @@ pub async fn delete_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let notification_id = id.clone();
     db_blocking(&state.store, move |store| {
@@ -2408,8 +2409,8 @@ pub async fn update_preference(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdatePreferenceRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdatePreferenceRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let value: lorica_config::models::PreferenceValue = body
         .value
@@ -2475,7 +2476,7 @@ pub async fn delete_preference(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let preference_id = id.clone();
     db_blocking(&state.store, move |store| store.delete_user_preference(&id)).await?;

@@ -550,6 +550,10 @@ export const CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5;
 /** Seconds an open circuit breaker waits before one probe: lorica-config's `CIRCUIT_BREAKER_COOLDOWN_S`. */
 export const CIRCUIT_BREAKER_COOLDOWN_S = 10;
 
+/** The shortest and the longest interval between two resolutions of a stream backend's host name, in seconds, which its record's TTL is clamped to: lorica-stream's `resolver::DNS_MIN_INTERVAL` and `DNS_MAX_INTERVAL`. */
+export const STREAM_DNS_MIN_INTERVAL_S = 5;
+export const STREAM_DNS_MAX_INTERVAL_S = 60;
+
 /** The largest PEM bundle a stream takes, in bytes: lorica-config's `Stream::PEM_BUNDLE_MAX_BYTES`. */
 export const STREAM_PEM_BUNDLE_MAX_BYTES = 1048576;
 

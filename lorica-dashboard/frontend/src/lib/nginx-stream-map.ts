@@ -15,7 +15,12 @@
  * @license Apache-2.0
  */
 
-import { CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD } from './stream-vocabulary.generated';
+import {
+  CIRCUIT_BREAKER_COOLDOWN_S,
+  CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+  STREAM_DNS_MAX_INTERVAL_S,
+  STREAM_DNS_MIN_INTERVAL_S,
+} from './stream-vocabulary.generated';
 
 /**
  * Where nginx accepts a statement: directly in `stream {}`, in a stream
@@ -62,7 +67,7 @@ const OUTBOUND_TLS = "not imported: TLS towards backends follows Lorica's one ou
 const SOCKET_TUNING = 'not imported: Lorica sets its listening sockets itself.';
 const LOGGING = 'not imported: the stream access log is always on, in its own format.';
 const BREAKER = `not imported: Lorica's circuit breaker opens a (stream, backend) pair after ${CIRCUIT_BREAKER_FAILURE_THRESHOLD} failures in a row and lets one probe through ${CIRCUIT_BREAKER_COOLDOWN_S} seconds later, the same for every backend, not per server.`;
-const RESOLVER = 'not imported: a backend given as a host name is resolved by the system resolver.';
+const RESOLVER = `not imported: a backend given as a host name is resolved by the system resolver, again at its record's TTL clamped between ${STREAM_DNS_MIN_INTERVAL_S} and ${STREAM_DNS_MAX_INTERVAL_S} seconds.`;
 const REVOCATION =
   'not imported: Lorica reads no certificate revocation list; a stream that verifies certificates waits in the preview until that is acknowledged.';
 

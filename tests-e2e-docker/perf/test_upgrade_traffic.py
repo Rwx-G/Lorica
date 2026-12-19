@@ -72,6 +72,11 @@ class Load(unittest.TestCase):
         self.assertEqual(out["tick_s"], upgrade_traffic.TICK_S)
         self.assertGreater(out["stopped_at"], out["started_at"] + 1.0)
         self.assertGreater(sum(out["received"][: int(1.0 / out["tick_s"])]), 0)
+        # Each connection's end, timed on the same clock as the ticks.
+        self.assertEqual([c["conn"] for c in out["connections"]], [1, 2, 3])
+        for conn in out["connections"]:
+            self.assertTrue(conn["ok"], conn)
+            self.assertGreaterEqual(conn["ended_at"], out["stopped_at"])
 
 
 class FakeNode:

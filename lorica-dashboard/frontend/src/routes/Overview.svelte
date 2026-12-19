@@ -644,8 +644,8 @@
         <Card
           title="Route SLA (1h)"
           value={routeHour ? percent(routeHour.successPct) : '-'}
-          color={routeHour && routeHour.breaches > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
-          detail={routeHour ? `breaches ${routeHour.breaches}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
+          color={routeHour && routeHour.breaches.length > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
+          detail={routeHour ? `breaches ${routeHour.breaches.length}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
           href="#/sla"
           tooltip="Successful requests over SLA requests, every route together; a breach is a route below its own target. {SLA_SCOPE}"
         />

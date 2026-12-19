@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::log_store::NotificationAcknowledgement;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
@@ -96,7 +97,7 @@ pub async fn acknowledge_notification_history(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AcknowledgeRequest>,
+    JsonBody(body): JsonBody<AcknowledgeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let now = Utc::now();
     let up_to = DateTime::parse_from_rfc3339(&body.up_to)
@@ -414,15 +415,12 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        // axum's own rejection, as the OpenAPI document says: plain text,
-        // not an `ErrorResponse`.
-        let content_type = response
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        assert!(content_type.starts_with("text/plain"), "{content_type}");
+        // The extractor's refusal is an `ErrorResponse` naming the field,
+        // as the OpenAPI document says.
+        let refusal = body_json(response).await;
+        assert_eq!(refusal["error"]["code"], "unprocessable_entity");
+        let message = refusal["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("acknowledged_by"), "{refusal}");
         let log_store = state.log_store.clone().expect("log store");
         assert_eq!(
             log_store.notification_acknowledgement().expect("read"),

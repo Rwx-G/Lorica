@@ -8,13 +8,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use chrono::Utc;
 use lorica_cluster::NodeState;
 use lorica_config::models::{ClusterNode, NodeStatus, Role};
 use lorica_stream::BindStateKind;
 
 use crate::cluster::{ClusterRuntime, ControlPlaneRuntime};
+use crate::extract::PathParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -191,7 +192,7 @@ async fn a_revoke_whose_client_is_dropped_after_the_commit_is_still_audited_and_
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
-            Path("n0".to_string()),
+            PathParams("n0".to_string()),
         ),
     );
     assert!(dropped.await.is_err(), "the revoke could not finish yet");
@@ -240,7 +241,7 @@ async fn an_activation_whose_client_is_dropped_after_the_commit_is_still_audited
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
-            Path("n0".to_string()),
+            PathParams("n0".to_string()),
         ),
     );
     assert!(
@@ -280,7 +281,7 @@ async fn an_activation_dropped_before_its_write_still_writes_and_refreshes() {
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
-            Path("n0".to_string()),
+            PathParams("n0".to_string()),
         ),
     );
     assert!(dropped.await.is_err(), "the store write could not run yet");
@@ -735,7 +736,7 @@ async fn an_activation_records_the_stream_ports_the_node_starts_binding() {
         http::HeaderMap::new(),
         Extension(fixture.state.clone()),
         Extension(super_admin()),
-        Path("n0".to_string()),
+        PathParams("n0".to_string()),
     )
     .await
     .expect("activated");

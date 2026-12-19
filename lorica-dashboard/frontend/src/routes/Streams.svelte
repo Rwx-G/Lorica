@@ -13,6 +13,7 @@
   import { canWrite } from '../lib/auth';
   import { nodeRole } from '../lib/cluster';
   import { formatBytes } from '../lib/format';
+  import { navAccess, pageOffered } from '../lib/nav';
   import { streamLogsHref, streamSlaHref } from '../lib/stream-links';
   import {
     BIND_STATE_BADGE,
@@ -53,6 +54,11 @@
   let loading = $state(true);
   /** When the bind states and counters on screen were read. */
   let lastRefresh: Date | null = $state(null);
+
+  // A stream's access log and SLA links, for the sessions the sidebar
+  // offers those pages to.
+  const logsOffered = $derived(pageOffered('/logs', $navAccess));
+  const slaOffered = $derived(pageOffered('/sla', $navAccess));
 
   let searchQuery = $state('');
   let groupFilter = $state('');
@@ -399,12 +405,16 @@
                   >
                     <Icon name={$canWrite ? 'edit' : 'eye'} />
                   </button>
-                  <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
-                    <Icon name="list" />
-                  </a>
-                  <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
-                    <Icon name="activity" />
-                  </a>
+                  {#if logsOffered}
+                    <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
+                      <Icon name="list" />
+                    </a>
+                  {/if}
+                  {#if slaOffered}
+                    <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
+                      <Icon name="activity" />
+                    </a>
+                  {/if}
                   {#if $canWrite}
                     <button
                       class="btn-icon btn-icon-power"

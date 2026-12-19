@@ -5,7 +5,7 @@
 //! per-pattern ACL list and the "trigger a full re-export now"
 //! convenience endpoint.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -134,7 +135,7 @@ pub async fn create_acl(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateAclRequest>,
+    JsonBody(body): JsonBody<CreateAclRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let pattern = validate_pattern(&body.hostname_pattern)?;
     let acl = CertExportAcl {
@@ -212,7 +213,7 @@ pub async fn delete_acl(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = db_blocking(&state.store, move |store| {
         store.delete_cert_export_acl(&id)?;
@@ -328,7 +329,7 @@ pub async fn delete_orphan(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(name): Path<String>,
+    PathParams(name): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (settings, certs) = db_blocking(&state.store, move |store| {
         let settings = store.get_global_settings()?;

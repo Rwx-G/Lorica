@@ -8172,6 +8172,7 @@ async fn test_unban_in_worker_mode_reaches_every_worker() {
         std::collections::HashMap::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         crate::workers::CaptureGauges::default(),
         0,
     )
@@ -8208,6 +8209,107 @@ async fn test_unban_in_worker_mode_reaches_every_worker() {
         .await
         .expect("test setup");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// Report `latency` for `worker_id` as its metrics report would, every
+/// other figure zero.
+async fn report_request_latency(
+    agg: &crate::workers::AggregatedMetrics,
+    worker_id: u32,
+    latency: Vec<crate::metrics::RouteLatency>,
+) {
+    agg.update_worker(
+        worker_id,
+        0,
+        0,
+        0,
+        Vec::new(),
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        latency,
+        crate::workers::CaptureGauges::default(),
+        0,
+    )
+    .await;
+}
+
+/// Under `--workers` the requests are timed in the workers, whose
+/// registries nobody scrapes: the supervisor's `/metrics` renders the
+/// latency histogram they report, summed across them, in place of its
+/// own. Before, the family was absent and the dashboard's p50/p95/p99
+/// panel stayed empty on every multi-worker node.
+// `get_metrics` refreshes system counters under `block_in_place`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_worker_request_latency_reaches_the_supervisor_metrics() {
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    // A request this process timed itself: in supervisor mode it is not
+    // the node's latency and must not show next to the workers'.
+    crate::metrics::record_request("supervisor-own-latency", 200, 0.002);
+
+    // Each worker's histogram is built against the exporter's own
+    // bounds, so the bucket layout is not one this test types.
+    let worker_histogram = |observations: &[f64]| -> crate::metrics::RouteLatency {
+        let bounds: &[f64] = crate::metrics::HTTP_REQUEST_DURATION_BUCKETS_S;
+        crate::metrics::RouteLatency {
+            route_id: "route-worker-latency".to_string(),
+            cumulative_counts: bounds
+                .iter()
+                .map(|bound| observations.iter().filter(|o| *o <= bound).count() as u64)
+                .collect(),
+            sum_seconds: observations.iter().sum(),
+            count: observations.len() as u64,
+        }
+    };
+    let agg = Arc::clone(state.aggregated_metrics().expect("supervisor mode"));
+    report_request_latency(&agg, 1, vec![worker_histogram(&[0.003, 0.2])]).await;
+    report_request_latency(&agg, 2, vec![worker_histogram(&[0.003])]).await;
+    let expected = worker_histogram(&[0.003, 0.2, 0.003]);
+
+    let router = app(state, session_store, rate_limiter);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let text = String::from_utf8_lossy(&body);
+
+    let family = "lorica_http_request_duration_seconds";
+    assert_eq!(
+        text.matches(&format!("# TYPE {family} histogram")).count(),
+        1,
+        "the family is exposed once: {text}"
+    );
+    assert!(
+        !text.contains("supervisor-own-latency"),
+        "the supervisor's own timings are not the node's: {text}"
+    );
+    for (bound, count) in crate::metrics::HTTP_REQUEST_DURATION_BUCKETS_S
+        .iter()
+        .zip(&expected.cumulative_counts)
+    {
+        let line = format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"{bound}\"}} {count}");
+        assert!(text.contains(&line), "missing `{line}`: {text}");
+    }
+    let total = expected.count;
+    for line in [
+        format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"+Inf\"}} {total}"),
+        format!("{family}_count{{route_id=\"route-worker-latency\"}} {total}"),
+        format!(
+            "{family}_sum{{route_id=\"route-worker-latency\"}} {}",
+            expected.sum_seconds
+        ),
+    ] {
+        assert!(text.contains(&line), "missing `{line}`: {text}");
+    }
 }
 
 // ---- Hot binary upgrade (Story 8.4) ----

@@ -56,7 +56,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -75,6 +75,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::routes::crud::{selector_roster, validate_group_name, validate_node_selector};
 use crate::server::AppState;
@@ -1610,7 +1611,7 @@ pub async fn list_streams(
 /// GET /api/v1/streams/{id} - one stream with its backend ids.
 pub async fn get_stream(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let response = db_blocking(&state.store, move |store| {
         let stream = store
@@ -1629,7 +1630,7 @@ pub async fn create_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateStreamRequest>,
+    JsonBody(body): JsonBody<CreateStreamRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     create_stream_as(&state, &audit_ctx, body).await
@@ -1822,8 +1823,8 @@ pub async fn update_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateStreamRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateStreamRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     update_stream_as(&state, &audit_ctx, id, body).await
@@ -2057,7 +2058,7 @@ pub async fn delete_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     delete_stream_as(&state, &audit_ctx, id).await

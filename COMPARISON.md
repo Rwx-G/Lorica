@@ -246,7 +246,7 @@
 | Passive SLA monitoring | Y | N | N | N | N | N | N | N |
 | Active SLA probes | Y | P | Y | Paid | Y | Paid | Y | Y |
 | Prometheus metrics | Y | P | Plug | Plug | Y | Paid | Y | Y |
-| Grafana dashboard shipped with the project | P | N | N | Plug | Y | Paid | N | N |
+| Grafana dashboard shipped with the project | Y | N | N | Plug | Y | Paid | N | N |
 | Real-time access logs (WS) | Y | N | N | N | N | P | N | N |
 | Built-in load testing | Y | N | N | N | N | N | N | N |
 | SLA breach alerts | Y | N | N | N | N | N | N | N |
@@ -260,7 +260,7 @@
 ### Lorica Notes
 
 - **OpenTelemetry tracing and OTLP log export** - both need a binary built with `--features otel`; the `.deb`, the `.rpm` and the Dockerfile build without it, hence `P`, as a feature that needs a rebuild is not counted built in for anyone else. W3C `traceparent` propagation is always on.
-- **Grafana dashboard** - a template sits in the repository (`dist/grafana/lorica-dashboard.json`). The packages do not install it, and most of its queries name metrics as `lorica_lorica_*` where Lorica exports `lorica_*` (`lorica-metrics/src/lib.rs`, `NAMESPACE`), so those panels stay empty, hence `P`.
+- **Grafana dashboard** - `dist/grafana/lorica-dashboard.json` covers the HTTP plane: request rate, latency percentiles, 4xx and 5xx rates, active connections, backend health and EWMA scores, certificate expiry, WAF events, host CPU and memory. It has no panel for streams, the cluster, ACME or the automation plane, whose families `/metrics` exports all the same, and the packages do not install it: it is imported by hand. Since 1.12.0 every query names a metric Lorica exports, which a test holds, and the latency panel fills under `--workers` as well; before, most queries named `lorica_lorica_*` and those panels stayed empty.
 - **Prometheus, Sozu** - Sozu exports StatsD; Prometheus needs an external `statsd_exporter`, hence `Plug`.
 - **Layer-4 access log** (v1.11.0) - one row per TCP connection, UDP session and refusal, with one end reason from a closed set. Sozu logs TCP sessions but not UDP, hence `P`. Traefik's access log covers HTTP only up to 3.8.3; a TCP access log ([PR #11998](https://github.com/traefik/traefik/pull/11998)) was merged on 2026-12-15 for its next minor release, not yet published. caddy-l4 writes one undocumented debug-level line per connection and per UDP session with addresses, bytes and duration but no end reason, hence `Plug`.
 - **Other columns** - Traefik's OTLP log export sits behind `experimental.otlpLogs`, hence `P`. BunkerWeb's access log has no JSON format (its `LOG_FORMAT` has no room for `escape=json`; only the ModSecurity audit log is JSON), hence `P` on structured logs. Its Grafana dashboard reads the PRO Prometheus exporter, hence `Paid`. HAProxy and Caddy ship no Grafana dashboard; the popular HAProxy ones on grafana.com are community-made. Sozu's active HTTP and TCP health checks per cluster earn the `Y` that the same kind of check earns Traefik, Caddy and HAProxy on active probes. Pingora's `P` on capture rests on its body-filter and `logging` hooks. Sozu 2.3.8 only passes a W3C `traceparent` along, creates no spans and has no OTLP exporter, and even that needs a cargo feature its release builds leave out, hence `N` on tracing.

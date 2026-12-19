@@ -34,7 +34,7 @@
 
 use std::collections::BTreeSet;
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::routes::crud::{managed_row_conflict, refuse_client_managed_by};
 use crate::server::AppState;
@@ -416,7 +417,7 @@ pub async fn create_backend(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateBackendRequest>,
+    JsonBody(body): JsonBody<CreateBackendRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     create_backend_as(
@@ -545,7 +546,7 @@ pub(crate) async fn create_backend_as(
 pub async fn get_backend(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let backend = db_blocking(&state.store, move |store| {
         store
@@ -567,8 +568,8 @@ pub async fn update_backend(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateBackendRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateBackendRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     update_backend_as(
@@ -833,7 +834,7 @@ pub async fn delete_backend(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     delete_backend_as(

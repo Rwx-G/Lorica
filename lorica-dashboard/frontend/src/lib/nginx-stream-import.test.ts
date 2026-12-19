@@ -17,6 +17,8 @@ import { NGINX_STREAM_DIRECTIVES, streamDirectiveEntry } from './nginx-stream-ma
 import {
   CIRCUIT_BREAKER_COOLDOWN_S,
   CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+  STREAM_DNS_MAX_INTERVAL_S,
+  STREAM_DNS_MIN_INTERVAL_S,
   STREAM_FIELD_RANGES,
   STREAM_NAME_CHARACTERS,
   STREAM_NAME_MAX_LEN,
@@ -1270,6 +1272,12 @@ describe('nginx stream import: the preview says what is imported', () => {
     const [reported] = run(config).diagnostics.filter((d) => d.line === lineOf(config, 'max_fails'));
     expect(reported.message).toContain(`after ${CIRCUIT_BREAKER_FAILURE_THRESHOLD} failures in a row`);
     expect(reported.message).toContain(`${CIRCUIT_BREAKER_COOLDOWN_S} seconds later`);
+  });
+
+  it("resolver names the bounds the stream resolver clamps a record's TTL to, which apply instead", () => {
+    const config = stream('        listen 9000;\n        resolver 192.0.2.53;\n        proxy_pass 10.0.0.9:9000;');
+    const [reported] = run(config).diagnostics.filter((d) => d.line === lineOf(config, 'resolver'));
+    expect(reported.message).toContain(`clamped between ${STREAM_DNS_MIN_INTERVAL_S} and ${STREAM_DNS_MAX_INTERVAL_S} seconds`);
   });
 
   it('a mapped directive no stream reading it imports is annotated as reported', () => {

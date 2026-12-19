@@ -1,7 +1,23 @@
 openapi: 3.0.3
 info:
   title: Lorica API
-  description: REST API for Lorica reverse proxy management
+  description: >-
+    REST API for Lorica reverse proxy management.
+
+
+    Every operation refuses a request it cannot read before the
+    operation runs, with the `ErrorResponse` envelope and the status
+    the request's fault decides. A JSON body that parses but does not
+    fit the operation's schema (an unknown field, a wrong type, a
+    missing required field) is 422 `unprocessable_entity`, its message
+    naming the field; a body that is not JSON is 400 `bad_request`; a
+    request without a JSON `Content-Type` is 415
+    `unsupported_media_type`; a body over the operation's size limit
+    is 413 `payload_too_large`. A path parameter or query parameter
+    that does not parse as its type, a missing required query
+    parameter, or a query key the operation does not know where it
+    refuses unknown keys, is 400 `bad_request` naming it; so is an
+    upload that is not `multipart/form-data`.
   version: "1.11.3"
   license:
     name: Apache-2.0
@@ -6196,12 +6212,12 @@ paths:
           description: >-
             The body carries a field other than `up_to`, or `up_to` is
             missing or not a string. The JSON extractor refuses it before
-            the handler runs, so the answer is its plain-text message, not
-            an `ErrorResponse`.
+            the handler runs, with `error.code` `unprocessable_entity` and
+            a message naming the field.
           content:
-            text/plain:
+            application/json:
               schema:
-                type: string
+                $ref: "#/components/schemas/ErrorResponse"
         "429":
           $ref: "#/components/responses/RateLimited"
         "503":
@@ -11787,8 +11803,10 @@ components:
             connection leaves from the node's own. TCP only (422 on a UDP
             stream), and exclusive with `source_addresses` (422). Needs
             policy routing configured outside Lorica. A node whose
-            workers lack `CAP_NET_RAW` holds the stream failed with the
-            bind failure kind `transparent_capability`. Not settable from
+            process may not set `IP_TRANSPARENT` (it needs `CAP_NET_RAW`
+            or `CAP_NET_ADMIN`, asked of the kernel once when the process
+            starts) holds the stream failed with the bind failure kind
+            `transparent_capability`. Not settable from
             the automation or MCP surfaces, which write no stream.
         allow_local_backend:
           type: boolean
@@ -15130,7 +15148,10 @@ components:
 
   responses:
     BadRequest:
-      description: Bad request
+      description: >-
+        The request could not be understood (a malformed parameter or
+        value, a body that is not JSON), or, on an operation that
+        predates the 400/422 split, a value refused on its merits
       content:
         application/json:
           schema:
@@ -15157,7 +15178,10 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Unprocessable:
-      description: The body parsed but a model rule refuses its content
+      description: >-
+        The body parsed but does not fit the operation's schema (an
+        unknown field, a wrong type, a missing required field, the
+        message naming it), or a model rule refuses its content
       content:
         application/json:
           schema:

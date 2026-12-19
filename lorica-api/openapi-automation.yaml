@@ -25,6 +25,21 @@ info:
     reachable by no token, including a token carrying every scope in the
     enum: refusing outright is what keeps a path added without a
     declaration from silently inheriting the widest grant.
+
+
+    Every operation refuses a request it cannot read before the
+    operation runs, with the `ErrorResponse` envelope and the status
+    the request's fault decides. A JSON body that parses but does not
+    fit the operation's schema (an unknown field, a wrong type, a
+    missing required field) is 422 `unprocessable_entity`, its message
+    naming the field; a body that is not JSON is 400 `bad_request`; a
+    request without a JSON `Content-Type` is 415
+    `unsupported_media_type`; a body over the operation's size limit
+    is 413 `payload_too_large`. A path parameter or query parameter
+    that does not parse as its type, a missing required query
+    parameter, or a query key the operation does not know where it
+    refuses unknown keys, is 400 `bad_request` naming it; so is an
+    upload that is not `multipart/form-data`.
   version: "1.11.3"
   license:
     name: Apache-2.0

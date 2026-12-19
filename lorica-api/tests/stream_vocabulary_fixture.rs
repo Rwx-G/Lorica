@@ -51,10 +51,14 @@
 //! CIDR entry of a stream reads (`parse_cidr`) and whether
 //! `Stream::validate` refuses it in a source list or the PROXY trust
 //! list, which the import checks an `allow`, `deny` or
-//! `set_real_ip_from` entry against before it carries one over.
+//! `set_real_ip_from` entry against before it carries one over. And the
+//! bounds lorica-stream's resolver clamps a record's TTL to
+//! (`DNS_MIN_INTERVAL`, `DNS_MAX_INTERVAL`), which the import's resolver
+//! diagnostic names.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use chrono::Utc;
 use lorica_config::connection_filter::parse_cidr;
@@ -71,6 +75,7 @@ use lorica_config::models::{
     CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD, STREAM_NAME_MAX_LEN,
     TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
+use lorica_stream::resolver::{DNS_MAX_INTERVAL, DNS_MIN_INTERVAL};
 use lorica_stream::{BindFailureKind, BindStateKind, CeilingBound};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1554,6 +1559,17 @@ fn range_json<T: Into<u64> + Copy>(range: &RangeInclusive<T>) -> Value {
     json!({ "min": min, "max": max })
 }
 
+/// `interval` in seconds. A fraction would be dropped from the module
+/// without a word, so an interval that is not whole turns the render red.
+fn whole_seconds(interval: Duration) -> u64 {
+    assert_eq!(
+        interval.subsec_nanos(),
+        0,
+        "{interval:?} is not a whole number of seconds"
+    );
+    interval.as_secs()
+}
+
 /// The listen addresses whose conflicts are pinned: both wildcards, two
 /// literals of each family, loopback of each, and other spellings of the
 /// IPv6 wildcard and of a literal.
@@ -1864,6 +1880,15 @@ fn import_rules_module() -> String {
          \n/** Seconds an open circuit breaker waits before one probe: lorica-config's \
          `CIRCUIT_BREAKER_COOLDOWN_S`. */\n\
          export const CIRCUIT_BREAKER_COOLDOWN_S = {CIRCUIT_BREAKER_COOLDOWN_S};\n"
+    ));
+    out.push_str(&format!(
+        "\n/** The shortest and the longest interval between two resolutions of a stream \
+         backend's host name, in seconds, which its record's TTL is clamped to: lorica-stream's \
+         `resolver::DNS_MIN_INTERVAL` and `DNS_MAX_INTERVAL`. */\n\
+         export const STREAM_DNS_MIN_INTERVAL_S = {};\n\
+         export const STREAM_DNS_MAX_INTERVAL_S = {};\n",
+        whole_seconds(DNS_MIN_INTERVAL),
+        whole_seconds(DNS_MAX_INTERVAL)
     ));
     out.push_str(&format!(
         "\n/** The largest PEM bundle a stream takes, in bytes: lorica-config's \

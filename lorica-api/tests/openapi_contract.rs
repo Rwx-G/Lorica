@@ -897,13 +897,13 @@ fn automation_write_routes() -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The type a handler's `Json<...>` extractor deserialises, or `None`
+/// The type a handler's `JsonBody<...>` extractor deserialises, or `None`
 /// when the handler takes no JSON body.
 fn handler_body_struct(module_src: &str, handler: &str) -> Option<String> {
     let opening = format!("pub async fn {handler}(");
     let at = module_src.find(&opening)?;
     let (parameters, _) = balanced_span(module_src, at + opening.len() - 1);
-    let (_, after) = parameters.split_once("Json<")?;
+    let (_, after) = parameters.split_once("JsonBody<")?;
     let (name, _) = after.split_once('>')?;
     Some(name.trim().to_string())
 }
@@ -988,7 +988,7 @@ fn every_automation_write_accepts_exactly_the_field_names_this_surface_committed
                 // The one bodiless POST: an action on a named resource.
                 continue;
             }
-            panic!("{method} {path}: `{handler}` takes no `Json<...>` body, so its field set cannot be pinned");
+            panic!("{method} {path}: `{handler}` takes no `JsonBody<...>` body, so its field set cannot be pinned");
         };
         if struct_name == ALLOWLISTED_BODY.0 {
             // The settings patch is committed to by the allowlist the

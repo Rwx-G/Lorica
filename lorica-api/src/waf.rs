@@ -14,12 +14,13 @@
 
 //! WAF security events API for the management dashboard.
 
-use axum::extract::{Extension, Query};
+use axum::extract::Extension;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{db_blocking, log_db_blocking};
 use crate::error::{json_data, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_waf::WafEvent;
@@ -111,7 +112,7 @@ fn category_counts(pairs: Vec<(String, u64)>) -> Vec<CategoryCount> {
 /// GET /api/v1/waf/events - list recent WAF events
 pub async fn get_waf_events(
     Extension(state): Extension<AppState>,
-    Query(params): Query<WafEventsQuery>,
+    QueryParams(params): QueryParams<WafEventsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(50).min(WAF_EVENTS_MAX_ROWS);
     let rule_count = state.waf_rule_count.unwrap_or(0);
@@ -284,8 +285,8 @@ pub async fn toggle_waf_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    axum::extract::Path(rule_id): axum::extract::Path<u32>,
-    Json(body): Json<RuleToggleRequest>,
+    PathParams(rule_id): PathParams<u32>,
+    JsonBody(body): JsonBody<RuleToggleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state
         .waf_engine
@@ -421,7 +422,7 @@ pub async fn create_custom_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateCustomRuleRequest>,
+    JsonBody(body): JsonBody<CreateCustomRuleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state
         .waf_engine
@@ -545,7 +546,7 @@ pub async fn delete_custom_rule(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    axum::extract::Path(rule_id): axum::extract::Path<u32>,
+    PathParams(rule_id): PathParams<u32>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state
         .waf_engine
@@ -883,7 +884,7 @@ pub async fn toggle_blocklist(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<BlocklistToggleRequest>,
+    JsonBody(body): JsonBody<BlocklistToggleRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let engine = state
         .waf_engine

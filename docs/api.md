@@ -100,6 +100,20 @@ method Operator minimum, is in
   malformed parameter, a body that does not parse); `422` means it was
   understood and refused on its merits (a value over its cap, a reference to
   no row). Handlers written before that split answer `400` for both.
+- **A request the API cannot read.** An endpoint refuses a request it
+  cannot read before the handler runs, with the same error envelope.
+  For a JSON body: `422 unprocessable_entity` for a body that parses
+  but does not fit (an unknown field, a wrong type, a missing field;
+  the message names it), `400 bad_request` for a body that is not JSON,
+  `415 unsupported_media_type` without `Content-Type: application/json`,
+  and `413 payload_too_large` over the endpoint's size limit. A path or
+  query parameter that does not parse as its type, a missing required
+  query parameter, or an unknown query key where the endpoint refuses
+  them (the automation API's `?dry_run=`), is `400 bad_request` naming
+  it; so is an upload that is not `multipart/form-data`, and a part
+  over the upload's limit is `413 payload_too_large`. Since 1.12.0;
+  before, these answered a plain-text body. The automation API answers
+  them the same way.
 - **429.** Login and the state-mutating endpoints carry per-endpoint
   rate limits, keyed by client address (with the user, for some); a
   refusal answers `429` with `Retry-After`.

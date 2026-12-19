@@ -4,7 +4,7 @@
 //! present and falls back to the in-process [`LogBuffer`] otherwise.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Extension, Query};
+use axum::extract::Extension;
 use axum::response::IntoResponse;
 use axum::Json;
 use futures_util::{SinkExt, StreamExt};
@@ -14,6 +14,7 @@ use tokio::sync::broadcast;
 
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::QueryParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -209,7 +210,7 @@ struct LogsResponse {
 /// GET /api/v1/logs - return access log entries matching the supplied filters.
 pub async fn get_logs(
     Extension(state): Extension<AppState>,
-    Query(params): Query<LogsQuery>,
+    QueryParams(params): QueryParams<LogsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if let Some(ref store) = state.log_store {
         // SQLite read off the tokio worker (audit M-7 / backlog #23) :
@@ -403,7 +404,7 @@ pub(crate) const EXPORT_MAX_ENTRIES: usize = 100_000;
 /// GET /api/v1/logs/export - download matching access logs as CSV (default) or JSON.
 pub async fn export_logs(
     Extension(state): Extension<AppState>,
-    Query(params): Query<LogExportQuery>,
+    QueryParams(params): QueryParams<LogExportQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let format = params.format.as_deref().unwrap_or("csv").to_lowercase();
 

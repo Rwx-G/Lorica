@@ -200,9 +200,12 @@ pub struct Stream {
     /// Story 12.13): the address a PROXY header carried when PROXY accept
     /// supplied one, else the peer's. A PROXY `LOCAL` or `UNKNOWN` header
     /// carries no client address, and that connection leaves from the
-    /// node's own. Excludes `source_addresses`. Needs `CAP_NET_RAW` in the
-    /// workers and policy routing configured outside Lorica: a node
-    /// without the capability holds the stream failed. TCP only.
+    /// node's own. Excludes `source_addresses`. Needs a process that may
+    /// set `IP_TRANSPARENT` (`CAP_NET_RAW` or `CAP_NET_ADMIN`, asked of
+    /// the kernel once when the process starts, so a capability granted
+    /// later takes a restart) and policy routing configured outside
+    /// Lorica: a node without the capability holds the stream failed.
+    /// TCP only.
     #[serde(default)]
     pub transparent: bool,
     /// Whether a backend on a local address (loopback, link-local,
@@ -325,7 +328,8 @@ pub struct Stream {
     pub upstream_tls: Option<StreamUpstreamTls>,
 
     /// Whether a hot upgrade hands this stream's open TCP connections
-    /// to the new generation rather than draining them (Story 12.16).
+    /// or UDP sessions to the new generation rather than draining them
+    /// (Story 12.16).
     /// It takes effect only beside the node-wide
     /// `stream_transfer_on_upgrade` and on a stream the upgrade does not
     /// drain anyway ([`Stream::drains_on_upgrade`]); accepted, and

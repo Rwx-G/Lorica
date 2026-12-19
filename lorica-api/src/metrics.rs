@@ -38,13 +38,22 @@ static HTTP_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     )
 });
 
+/// The upper bounds, in seconds, of the request latency histogram. A
+/// worker ships its cumulative bucket counts in this order and the
+/// supervisor renders them against it: both are the same binary.
+pub const HTTP_REQUEST_DURATION_BUCKETS_S: &[f64] =
+    &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
+
+/// The one label of the request latency histogram.
+const ROUTE_ID_LABEL: &str = "route_id";
+
 /// HTTP request latency histogram in seconds. Labels: route_id.
 static HTTP_REQUEST_DURATION_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
     lorica_metrics::register_histogram_vec(
         "http_request_duration_seconds",
         "HTTP request latency in seconds",
-        &["route_id"],
-        vec![0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0],
+        &[ROUTE_ID_LABEL],
+        HTTP_REQUEST_DURATION_BUCKETS_S.to_vec(),
     )
 });
 
@@ -1162,6 +1171,107 @@ pub fn record_request(route_id: &str, status_code: u16, latency_seconds: f64) {
     HTTP_REQUEST_DURATION_SECONDS
         .with_label_values(&[route_id])
         .observe(latency_seconds);
+}
+
+/// One route's request latency histogram, cumulative since the process
+/// that observed it started.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RouteLatency {
+    /// The route the requests matched, as [`record_request`] labels it.
+    pub route_id: String,
+    /// The count of requests at or under each bound of
+    /// [`HTTP_REQUEST_DURATION_BUCKETS_S`], in its order.
+    pub cumulative_counts: Vec<u64>,
+    /// The sum of every observed latency, in seconds.
+    pub sum_seconds: f64,
+    /// Every observed request, the `+Inf` bucket.
+    pub count: u64,
+}
+
+/// This process's request latency histogram, one entry per route.
+///
+/// Under `--workers` the requests are observed in the workers, whose
+/// registries the supervisor does not scrape: each worker ships this in
+/// its metrics report, and the supervisor's `/metrics` renders the sum
+/// ([`crate::workers::AggregatedMetrics::merged_request_latency`]).
+pub fn snapshot_request_latency() -> Vec<RouteLatency> {
+    use lorica_metrics::prometheus::core::Collector;
+    HTTP_REQUEST_DURATION_SECONDS
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .filter_map(|metric| {
+            let route_id: String = metric
+                .get_label()
+                .iter()
+                .find(|pair| pair.name() == ROUTE_ID_LABEL)?
+                .value()
+                .to_string();
+            let histogram = metric.get_histogram();
+            Some(RouteLatency {
+                route_id,
+                cumulative_counts: histogram
+                    .get_bucket()
+                    .iter()
+                    .map(|bucket| bucket.cumulative_count())
+                    .collect(),
+                sum_seconds: histogram.get_sample_sum(),
+                count: histogram.get_sample_count(),
+            })
+        })
+        .collect()
+}
+
+/// Put the workers' merged request latency in `families` in place of
+/// this process's own family, named and described as the registered
+/// histogram is. It replaces rather than joins: one family may not be
+/// exposed twice. No family at all when no worker observed a request.
+fn replace_request_latency_family(
+    families: &mut Vec<lorica_metrics::prometheus::proto::MetricFamily>,
+    merged: &std::collections::BTreeMap<String, RouteLatency>,
+) {
+    use lorica_metrics::prometheus::core::Collector;
+    use lorica_metrics::prometheus::proto;
+
+    let Some(desc) = HTTP_REQUEST_DURATION_SECONDS.desc().into_iter().next() else {
+        return;
+    };
+    families.retain(|family| family.name() != desc.fq_name);
+    if merged.is_empty() {
+        return;
+    }
+    let metrics: Vec<proto::Metric> = merged
+        .values()
+        .map(|latency| {
+            let mut route = proto::LabelPair::default();
+            route.set_name(ROUTE_ID_LABEL.to_string());
+            route.set_value(latency.route_id.clone());
+            let mut histogram = proto::Histogram::default();
+            histogram.set_sample_count(latency.count);
+            histogram.set_sample_sum(latency.sum_seconds);
+            histogram.set_bucket(
+                HTTP_REQUEST_DURATION_BUCKETS_S
+                    .iter()
+                    .zip(&latency.cumulative_counts)
+                    .map(|(bound, count)| {
+                        let mut bucket = proto::Bucket::default();
+                        bucket.set_upper_bound(*bound);
+                        bucket.set_cumulative_count(*count);
+                        bucket
+                    })
+                    .collect(),
+            );
+            let mut metric = proto::Metric::from_label(vec![route]);
+            metric.set_histogram(histogram);
+            metric
+        })
+        .collect();
+    let mut family = proto::MetricFamily::default();
+    family.set_name(desc.fq_name.clone());
+    family.set_help(desc.help.clone());
+    family.set_field_type(proto::MetricType::HISTOGRAM);
+    family.set_metric(metrics);
+    families.push(family);
 }
 
 /// Update the active connections gauge.
@@ -3294,7 +3404,15 @@ pub async fn get_metrics(Extension(state): Extension<AppState>) -> impl IntoResp
     // Encode and return
     let encoder = TextEncoder::new();
     let content_type = encoder.format_type().to_string();
-    let metric_families = REGISTRY.gather();
+    let mut metric_families = REGISTRY.gather();
+    // In supervisor mode the requests are timed in the workers, so the
+    // latency histogram is theirs, summed.
+    if let Some(agg) = state.aggregated_metrics() {
+        replace_request_latency_family(
+            &mut metric_families,
+            &agg.merged_request_latency().await,
+        );
+    }
     let mut buffer = Vec::new();
     if let Err(e) = encoder.encode(&metric_families, &mut buffer) {
         return (
@@ -3366,6 +3484,32 @@ mod tests {
         }
     }
 
+    /// What a worker ships of its latency histogram is what it
+    /// observed: one entry per route, a cumulative count per bound of
+    /// the registered histogram, the sum and the count.
+    #[test]
+    fn the_request_latency_snapshot_is_what_the_process_observed() {
+        let route = "snapshot-latency-route";
+        let observations = [0.0005, 0.02, 0.02, 7.0];
+        for latency in observations {
+            record_request(route, 200, latency);
+        }
+
+        let snapshot = snapshot_request_latency();
+        let latency = snapshot
+            .iter()
+            .find(|latency| latency.route_id == route)
+            .expect("the route was observed");
+        let expected: Vec<u64> = HTTP_REQUEST_DURATION_BUCKETS_S
+            .iter()
+            .map(|bound| observations.iter().filter(|o| *o <= bound).count() as u64)
+            .collect();
+        assert_eq!(latency.cumulative_counts, expected);
+        assert_eq!(latency.count, observations.len() as u64);
+        let sum: f64 = observations.iter().sum();
+        assert!((latency.sum_seconds - sum).abs() < 1e-9, "{latency:?}");
+    }
+
     // ---- Traffic-capture gauges under --workers ----
 
     /// The tests below all drive the process-global gauges the workers
@@ -3403,6 +3547,7 @@ mod tests {
             Vec::new(),
             std::collections::HashMap::new(),
             std::collections::HashMap::new(),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             crate::workers::CaptureGauges {

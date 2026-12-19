@@ -22,7 +22,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "targets": [
         {
-          "expr": "sum(rate(lorica_lorica_http_requests_total[5m])) by (route_id)",
+          "expr": "sum(rate(lorica_http_requests_total[5m])) by (route_id)",
           "legendFormat": "{{ route_id }}",
           "datasource": "${DS_PROMETHEUS}"
         }
@@ -34,17 +34,17 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum(rate(lorica_lorica_http_request_duration_seconds_bucket[5m])) by (le))",
+          "expr": "histogram_quantile(0.50, sum(rate(lorica_http_request_duration_seconds_bucket[5m])) by (le))",
           "legendFormat": "p50",
           "datasource": "${DS_PROMETHEUS}"
         },
         {
-          "expr": "histogram_quantile(0.95, sum(rate(lorica_lorica_http_request_duration_seconds_bucket[5m])) by (le))",
+          "expr": "histogram_quantile(0.95, sum(rate(lorica_http_request_duration_seconds_bucket[5m])) by (le))",
           "legendFormat": "p95",
           "datasource": "${DS_PROMETHEUS}"
         },
         {
-          "expr": "histogram_quantile(0.99, sum(rate(lorica_lorica_http_request_duration_seconds_bucket[5m])) by (le))",
+          "expr": "histogram_quantile(0.99, sum(rate(lorica_http_request_duration_seconds_bucket[5m])) by (le))",
           "legendFormat": "p99",
           "datasource": "${DS_PROMETHEUS}"
         }
@@ -67,7 +67,7 @@
       "gridPos": { "h": 8, "w": 8, "x": 4, "y": 8 },
       "targets": [
         {
-          "expr": "lorica_lorica_backend_health",
+          "expr": "lorica_backend_health",
           "format": "table",
           "instant": true,
           "datasource": "${DS_PROMETHEUS}"
@@ -80,7 +80,7 @@
       "gridPos": { "h": 8, "w": 6, "x": 12, "y": 8 },
       "targets": [
         {
-          "expr": "lorica_lorica_certificate_expiry_days",
+          "expr": "lorica_certificate_expiry_days",
           "legendFormat": "{{ domain }}",
           "datasource": "${DS_PROMETHEUS}"
         }
@@ -104,7 +104,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
       "targets": [
         {
-          "expr": "sum(rate(lorica_lorica_waf_events_total[5m])) by (category, action)",
+          "expr": "sum(rate(lorica_waf_events_total[5m])) by (category, action)",
           "legendFormat": "{{ category }} ({{ action }})",
           "datasource": "${DS_PROMETHEUS}"
         }
@@ -116,7 +116,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
       "targets": [
         {
-          "expr": "lorica_lorica_ewma_score_us",
+          "expr": "lorica_ewma_score_us",
           "legendFormat": "{{ backend_address }}",
           "datasource": "${DS_PROMETHEUS}"
         }
@@ -159,7 +159,7 @@
       "gridPos": { "h": 6, "w": 12, "x": 12, "y": 24 },
       "targets": [
         {
-          "expr": "sum(rate(lorica_lorica_http_requests_total{status_code=~\"4..|5..\"}[5m])) by (status_code)",
+          "expr": "sum(rate(lorica_http_requests_total{status_code=~\"4..|5..\"}[5m])) by (status_code)",
           "legendFormat": "HTTP {{ status_code }}",
           "datasource": "${DS_PROMETHEUS}"
         }

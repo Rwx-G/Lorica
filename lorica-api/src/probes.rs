@@ -14,7 +14,6 @@
 
 //! Active SLA probe configuration endpoints (CRUD plus per-probe history).
 
-use axum::extract::{Path, Query};
 use axum::Extension;
 use axum::Json;
 use chrono::Utc;
@@ -24,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -109,7 +109,7 @@ pub async fn list_probes(
 /// List probes for a specific route.
 pub async fn list_probes_for_route(
     Extension(state): Extension<AppState>,
-    Path(route_id): Path<String>,
+    PathParams(route_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let probes = db_blocking(&state.store, move |store| {
         store
@@ -156,7 +156,7 @@ pub async fn create_probe(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateProbe>,
+    JsonBody(body): JsonBody<CreateProbe>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     let probe = db_blocking(&state.store, move |store| {
         // Verify route exists
@@ -236,8 +236,8 @@ pub async fn update_probe(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateProbe>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateProbe>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (before_probe, probe) = db_blocking(&state.store, move |store| {
         let mut probe = store
@@ -299,7 +299,7 @@ pub async fn delete_probe(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let db_id = id.clone();
     let before_probe = db_blocking(&state.store, move |store| {
@@ -337,8 +337,8 @@ pub struct ProbeHistoryQuery {
 /// GET /api/v1/probes/:id/history - return up to `limit` recent probe execution results.
 pub async fn probe_history(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
-    Query(params): Query<ProbeHistoryQuery>,
+    PathParams(id): PathParams<String>,
+    QueryParams(params): QueryParams<ProbeHistoryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(100).min(1000);
     let results = db_blocking(&state.store, move |store| {
@@ -365,8 +365,8 @@ pub async fn probe_history(
 pub async fn get_active_sla(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(route_id): Path<String>,
-    Query(node): Query<crate::sla::NodeQuery>,
+    PathParams(route_id): PathParams<String>,
+    QueryParams(node): QueryParams<crate::sla::NodeQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // `?node=`: one follower's active windows (Story 9.7 AC #5).
     if let Some(node) = node.node.as_deref().filter(|n| !n.is_empty()) {

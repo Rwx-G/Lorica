@@ -145,7 +145,7 @@ directives it links.
 | [`server`][n-server] `... backup` | [`backup`][h-backup] | `backup_backend_ids` |
 | [`server`][n-server] `... max_conns=` | [`maxconn`][h-server-maxconn] on a `server` (excess is queued) | `backend_max_active` (excess is refused, `backend_cap`) |
 | [`server`][n-server] `... max_fails=`, `... fail_timeout=` | [`observe layer4`][h-observe] | not imported: Lorica's circuit breaker opens a (stream, backend) pair after 5 failures in a row and lets one probe through 10 seconds later, the same for every backend, not per server ([Passive failure detection](#passive-failure-detection-and-retries)) |
-| [`server`][n-server] `... resolve` + [`resolver`][n-resolver], [`resolver_timeout`][n-resolver-timeout] | [`resolvers`][h-resolvers] on a `server` | not imported: a backend given as a host name is resolved by the system resolver, again at its record's TTL ([DNS re-resolution](#dns-re-resolution)) |
+| [`server`][n-server] `... resolve` + [`resolver`][n-resolver], [`resolver_timeout`][n-resolver-timeout] | [`resolvers`][h-resolvers] on a `server` | not imported: a backend given as a host name is resolved by the system resolver, again at its record's TTL clamped between 5 and 60 seconds ([DNS re-resolution](#dns-re-resolution)) |
 | [`server`][n-server] `... down` | [`disabled`](https://docs.haproxy.org/3.4/configuration.html#5.2-disabled) on a `server` | not imported: a server marked down is left out; add it as a backend when it returns |
 | [`server`][n-server] `... service=` | an SRV label as the address of a `server` or a [`server-template`](https://docs.haproxy.org/3.4/configuration.html#4.2-server-template) with [`resolvers`][h-resolvers] ([DNS resolution](https://docs.haproxy.org/3.4/configuration.html#5.3)) | not imported: Lorica does not read DNS SRV records; the server is left out |
 | [`server`][n-server] `... slow_start=` (commercial subscription) | [`slowstart`](https://docs.haproxy.org/3.4/configuration.html#5.2-slowstart) on a `server`, in the community edition | not imported: Lorica has no slow start |
@@ -1938,9 +1938,15 @@ bound shortens a session's life, it bounds no reflection.
 The defaults, ranges and survey notes are on `UdpSettings`
 (`lorica-config/src/models/stream.rs`); the values that have a
 counterpart elsewhere are compared under
-[Defaults compared](#defaults-compared). No surveyed product bounds
-response bytes, rates per source, or the session count per listener by
-default.
+[Defaults compared](#defaults-compared). By default no surveyed product
+bounds the response bytes a backend may return or rates new sessions per
+source address. The session count is capped by default per listener in
+caddy-l4 (its flow table) and Sozu 2.3.8 (`max_flows`, derived from the
+file-descriptor limit), and only indirectly elsewhere: per upstream
+cluster in Envoy (its connection circuit breaker), per worker process in
+nginx (`worker_connections`, shared with every other connection), and
+not at all in Traefik; HAProxy Enterprise documents a `udp-lb` `maxconn`
+without stating its default (checked on 2026-12-19).
 
 - **`response_bytes_ratio` and DNS.** A DNSSEC or large TXT answer (DKIM
   keys) to a query of about 50 bytes, inside the 1,232-byte EDNS buffer

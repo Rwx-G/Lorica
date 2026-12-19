@@ -46,6 +46,7 @@ import {
 } from './overview';
 import { splitHash } from './router';
 import { settingsSectionHref, settingsSectionOf, type SettingsSection } from './settings-sections';
+import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
 
@@ -509,6 +510,15 @@ describe('needsAttention', () => {
     expect(sla.href).toBe(streamSlaHref('s1'));
   });
 
+  it('links one route SLA breach to that route, and several to the SLA page', () => {
+    const [one] = needsAttention({ now: NOW, ...RAISES.route_sla_breach });
+    expect(one.href).toBe(routeSlaHref('r1'));
+    const base = RAISES.route_sla_breach.routeSla![0];
+    const [two] = needsAttention({ now: NOW, routeSla: [base, { ...base, route_id: 'r2' }] });
+    expect(two.text).toBe('2 routes below the SLA target over the last hour');
+    expect(two.href).toBe('#/sla');
+  });
+
   it('counts the data disk once when it is the root one', () => {
     const full = disk('root', 95);
     const [line] = needsAttention({ now: NOW, system: system(full, { ...full, mount_label: 'data' }) });
@@ -595,7 +605,7 @@ describe('figures', () => {
     expect(hour.successPct).toBeCloseTo((1000 / 1010) * 100);
     expect(hour.avgLatencyMs).toBeCloseTo(20, 0);
     expect(hour.routes).toBe(2);
-    expect(hour.breaches).toBe(1);
+    expect(hour.breaches.map((s) => s.route_id)).toEqual(['quiet']);
   });
 
   it('lists the certificate sources by their labels, only those present', () => {
