@@ -161,7 +161,8 @@ l4w_cleanup() {
 scenario_12_17_iv1_nginx_reference_import() {
     local applied client map pair doc service address id port tally t1 t2 t3 answer one two three counted proxied
     applied="${L4_RESULTS}-l4w-applied"
-    trap 'l4w_cleanup "$applied"' EXIT
+    # Expanded now: the trap runs once the function, and its locals, are gone.
+    trap "l4w_cleanup '${applied}'" EXIT
     l4w_cleanup "$applied"
     : > "$applied"
     client=$(l4s_client_ip)
