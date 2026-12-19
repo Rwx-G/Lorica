@@ -38,6 +38,14 @@
 # no --skip-* and no --only-* flag is the release run: there, every row of
 # the registry must report, pending rows included (Story 12.12 D-m).
 #
+# Every runner ends on `E2E-RESULT <profile> <passed> <failed>`, the
+# profile being the one announced before it (Story 12.18). The report
+# fails a line under another profile, a line that counts a failure, and
+# a profile that printed none. On the release run it also generates the
+# CONTRIBUTING.md e2e profile table from those lines, writes the file so
+# regenerated to results/CONTRIBUTING.md, and fails when the committed
+# table differs.
+#
 # L4 lanes: `L4_LANE=1..4 ./run.sh --only-l4` runs the L4 phase as an
 # isolated lane (its own compose project, subnets and results files; see
 # l4/lib.sh), so several lanes run at once on one Docker host. A lane is
@@ -171,8 +179,13 @@ echo "Logging this run to tests-e2e-docker/${RESULTS_LOG}"
 EXIT_CODE=0
 
 # Mark the start of a phase for the L4 report: a scenario line belongs to
-# the profile of the last marker before it (Story 12.12 D-c).
+# the profile of the last marker before it (Story 12.12 D-c). Each runner
+# of the phase gets the name as E2E_PROFILE and ends on an
+# `E2E-RESULT <profile> <passed> <failed>` line that must name it (Story
+# 12.18): a phase with its own runner announces its own profile.
+E2E_PROFILE=""
 announce_profile() {
+    E2E_PROFILE="$1"
     echo "L4-PROFILE $1"
 }
 
@@ -252,7 +265,7 @@ if [ "$RUN_PHASE_1" = true ]; then
         sleep 2
     done
 
-    docker compose run --rm test-runner || EXIT_CODE=$?
+    docker compose run --rm -e "E2E_PROFILE=$E2E_PROFILE" test-runner || EXIT_CODE=$?
 fi
 
 # ---- Phase 2: Worker isolation tests ----
@@ -278,7 +291,7 @@ if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose run --rm test-runner-workers || EXIT_CODE=$?
+    docker compose run --rm -e "E2E_PROFILE=$E2E_PROFILE" test-runner-workers || EXIT_CODE=$?
 fi
 
 # ---- Phase 2b: GeoIP profile (Story 2.7; Story 12.8 IV1 and IV2) ----
@@ -309,7 +322,7 @@ if [ "$SKIP_GEOIP" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    if ! docker compose --profile geoip run --rm geoip-smoke; then
+    if ! docker compose --profile geoip run --rm -e "E2E_PROFILE=$E2E_PROFILE" geoip-smoke; then
         EXIT_CODE=1
         dump_node_log lorica-geoip
     fi
@@ -340,7 +353,7 @@ if [ "$SKIP_CERT_EXPORT" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile cert-export run --rm cert-export-smoke || EXIT_CODE=$?
+    docker compose --profile cert-export run --rm -e "E2E_PROFILE=$E2E_PROFILE" cert-export-smoke || EXIT_CODE=$?
 fi
 
 # ---- Phase 4: AI-bot deny-list profile (single-process + workers) ----
@@ -369,7 +382,7 @@ if [ "$SKIP_AI_BOT" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile ai-bot run --rm ai-bot-smoke || EXIT_CODE=$?
+    docker compose --profile ai-bot run --rm -e "E2E_PROFILE=$E2E_PROFILE" ai-bot-smoke || EXIT_CODE=$?
 
     if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
@@ -393,7 +406,7 @@ if [ "$SKIP_AI_BOT" = false ] && [ "$EXIT_CODE" = "0" ]; then
             sleep 2
         done
 
-        docker compose --profile ai-bot-workers run --rm ai-bot-smoke-workers || EXIT_CODE=$?
+        docker compose --profile ai-bot-workers run --rm -e "E2E_PROFILE=$E2E_PROFILE" ai-bot-smoke-workers || EXIT_CODE=$?
     fi
 fi
 
@@ -422,7 +435,7 @@ if [ "$SKIP_RBAC" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile rbac run --rm rbac-smoke || EXIT_CODE=$?
+    docker compose --profile rbac run --rm -e "E2E_PROFILE=$E2E_PROFILE" rbac-smoke || EXIT_CODE=$?
 
     if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
@@ -446,7 +459,7 @@ if [ "$SKIP_RBAC" = false ] && [ "$EXIT_CODE" = "0" ]; then
             sleep 2
         done
 
-        docker compose --profile rbac-workers run --rm rbac-smoke-workers || EXIT_CODE=$?
+        docker compose --profile rbac-workers run --rm -e "E2E_PROFILE=$E2E_PROFILE" rbac-smoke-workers || EXIT_CODE=$?
     fi
 fi
 
@@ -476,7 +489,7 @@ if [ "$SKIP_AUDIT" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile audit run --rm audit-smoke || EXIT_CODE=$?
+    docker compose --profile audit run --rm -e "E2E_PROFILE=$E2E_PROFILE" audit-smoke || EXIT_CODE=$?
 fi
 
 # ---- Phase 7: Hot binary-upgrade profile (Story 8.4, IV1/IV3) -------
@@ -505,7 +518,7 @@ if [ "$SKIP_HOT_UPGRADE" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile hot-upgrade run --rm hot-upgrade-smoke || EXIT_CODE=$?
+    docker compose --profile hot-upgrade run --rm -e "E2E_PROFILE=$E2E_PROFILE" hot-upgrade-smoke || EXIT_CODE=$?
 fi
 
 # ---- Phase 8: Log-sinks profile (Story 9.8, IV1/IV2/IV3) ------------
@@ -535,7 +548,7 @@ if [ "$SKIP_LOG_SINKS" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile log-sinks run --rm log-sinks-smoke || EXIT_CODE=$?
+    docker compose --profile log-sinks run --rm -e "E2E_PROFILE=$E2E_PROFILE" log-sinks-smoke || EXIT_CODE=$?
 fi
 
 # ---- Phase 8b: Log-sinks profile, worker mode (backlog #53) ----------
@@ -571,7 +584,7 @@ if [ "$SKIP_LOG_SINKS_WORKERS" = false ] && [ "$SKIP_LOG_SINKS" = false ] \
         sleep 2
     done
 
-    if ! docker compose --profile log-sinks-workers run --rm log-sinks-workers-smoke; then
+    if ! docker compose --profile log-sinks-workers run --rm -e "E2E_PROFILE=$E2E_PROFILE" log-sinks-workers-smoke; then
         EXIT_CODE=1
         dump_node_log lorica-log-sinks-workers
     fi
@@ -604,7 +617,7 @@ if [ "$SKIP_ACME" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    if ! docker compose --profile acme run --rm acme-smoke; then
+    if ! docker compose --profile acme run --rm -e "E2E_PROFILE=$E2E_PROFILE" acme-smoke; then
         EXIT_CODE=1
         dump_node_log lorica-acme
         dump_node_log pebble 40
@@ -640,7 +653,7 @@ if [ "$SKIP_CAPTURE" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile capture run --rm capture-smoke || EXIT_CODE=$?
+    docker compose --profile capture run --rm -e "E2E_PROFILE=$E2E_PROFILE" capture-smoke || EXIT_CODE=$?
 fi
 
 # ---- Phase 10b: Capture profile, worker mode (Epic 10 e2e section) ---
@@ -682,10 +695,10 @@ if [ "$SKIP_CAPTURE_WORKERS" = false ] && [ "$SKIP_CAPTURE" = false ] \
         sleep 2
     done
 
-    docker compose --profile capture-workers run --rm capture-smoke-workers || EXIT_CODE=$?
+    docker compose --profile capture-workers run --rm -e "E2E_PROFILE=$E2E_PROFILE" capture-smoke-workers || EXIT_CODE=$?
 
     if [ "$EXIT_CODE" = "0" ]; then
-        docker compose --profile capture-workers run --rm capture-workers-smoke || EXIT_CODE=$?
+        docker compose --profile capture-workers run --rm -e "E2E_PROFILE=$E2E_PROFILE" capture-workers-smoke || EXIT_CODE=$?
     fi
 fi
 
@@ -718,7 +731,7 @@ if [ "$SKIP_MCP" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    if ! docker compose --profile mcp run --rm mcp-smoke; then
+    if ! docker compose --profile mcp run --rm -e "E2E_PROFILE=$E2E_PROFILE" mcp-smoke; then
         EXIT_CODE=1
         dump_node_log lorica-mcp
     fi
@@ -756,7 +769,7 @@ if [ "$SKIP_ADCS" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep "$ADCS_READY_INTERVAL_S"
     done
 
-    if ! docker compose --profile adcs run --rm adcs-smoke; then
+    if ! docker compose --profile adcs run --rm -e "E2E_PROFILE=$E2E_PROFILE" adcs-smoke; then
         EXIT_CODE=1
         dump_node_log lorica-adcs
         dump_node_log ces 40
@@ -812,7 +825,7 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
         sleep 2
     done
 
-    docker compose --profile cluster run --rm cluster-smoke || EXIT_CODE=$?
+    docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" cluster-smoke || EXIT_CODE=$?
 
     # ---- Restart phase (backlog #77) ----
     # Nothing in this profile ever crossed a process boundary, so
@@ -825,14 +838,15 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
         echo "=== Lorica E2E Tests (cluster restart phase) ==="
         echo ""
+        announce_profile cluster-restart
 
         docker compose --profile cluster restart lorica-edge-a
-        docker compose --profile cluster run --rm cluster-restart-smoke follower \
+        docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" cluster-restart-smoke follower \
             || EXIT_CODE=$?
 
         if [ "$EXIT_CODE" = "0" ]; then
             docker compose --profile cluster restart lorica-cp
-            docker compose --profile cluster run --rm cluster-restart-smoke control-plane \
+            docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" cluster-restart-smoke control-plane \
                 || EXIT_CODE=$?
         fi
     fi
@@ -850,6 +864,7 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
         echo "=== Lorica E2E Tests (automation phase) ==="
         echo ""
+        announce_profile automation
 
         docker compose --profile cluster stop lorica-edge-a
         docker compose --profile cluster run --rm -T --no-deps --entrypoint sh lorica-edge-a \
@@ -857,7 +872,7 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
             || true
         docker compose --profile cluster start lorica-edge-a
 
-        docker compose --profile cluster run --rm automation-smoke || EXIT_CODE=$?
+        docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" automation-smoke || EXIT_CODE=$?
     fi
 
     # ---- MCP phase (Story 11.2 IV3, backlog #91) ----
@@ -868,8 +883,9 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
         echo ""
         echo "=== Lorica E2E Tests (cluster mcp phase) ==="
         echo ""
+        announce_profile cluster-mcp
 
-        if ! docker compose --profile cluster run --rm cluster-mcp-smoke; then
+        if ! docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" cluster-mcp-smoke; then
             EXIT_CODE=1
             dump_node_log lorica-cp
         fi
@@ -878,7 +894,11 @@ if [ "$SKIP_CLUSTER" = false ] && [ "$EXIT_CODE" = "0" ]; then
     # ---- Revocation, last: it is terminal for a node, so everything
     # that needs a live follower has already run.
     if [ "$EXIT_CODE" = "0" ]; then
-        docker compose --profile cluster run --rm cluster-revocation-smoke || EXIT_CODE=$?
+        echo ""
+        echo "=== Lorica E2E Tests (cluster revocation phase) ==="
+        echo ""
+        announce_profile cluster-revocation
+        docker compose --profile cluster run --rm -e "E2E_PROFILE=$E2E_PROFILE" cluster-revocation-smoke || EXIT_CODE=$?
     fi
 fi
 
@@ -887,9 +907,13 @@ fi
 # profile of the L4 registry is the whole pre-existing suite, and a run
 # that skipped part of it proves nothing about it. Each profile starts
 # with PROXY accept off (the default), and the two sections that turn it
-# on (geoip, workers) put it back. What "unchanged" means is a review of
-# the diff of tests-e2e-docker/ since v1.10.7 (Story 12.12 Lot O), which
-# no run can do, hence PARTIAL.
+# on (geoip, workers) put it back. "Unchanged" is checked against the
+# 1.11.2 harness (Story 12.18): test-runner/l4/unchanged.py compares every
+# file of l4/unchanged/reference.tsv with the working tree and passes a
+# difference only on a reviewed entry of l4/unchanged/reviewed.tsv whose
+# hash is the file's current one. It prints the scenario line, which the
+# report judges; it runs in the report's image, with this directory
+# mounted read-only.
 SUITE_COMPLETE=$RUN_PHASE_1
 for skipped in "$SKIP_WORKERS" "$SKIP_GEOIP" "$SKIP_CERT_EXPORT" "$SKIP_AI_BOT" \
     "$SKIP_RBAC" "$SKIP_AUDIT" "$SKIP_HOT_UPGRADE" "$SKIP_LOG_SINKS" "$SKIP_LOG_SINKS_WORKERS" \
@@ -899,7 +923,10 @@ done
 if [ "$SUITE_COMPLETE" = true ]; then
     announce_profile suite
     if [ "$EXIT_CODE" = "0" ]; then
-        echo "L4-SCENARIO 12.8-iv3-proxy-off-suite-unchanged PARTIAL every pre-existing profile passed with PROXY accept off -- not automated: that no pre-existing assertion changed is the review of git diff v1.10.7 -- tests-e2e-docker/ (Story 12.12 Lot O)"
+        MSYS_NO_PATHCONV=1 $L4_COMPOSE --profile l4-report run --rm -T --entrypoint python3 \
+            l4-report /tests/l4/unchanged.py --harness /harness \
+            --context "every pre-existing profile passed with PROXY accept off" \
+            || echo "run.sh: the harness check did not run; the report reads 12.8-iv3 as missing"
     else
         echo "L4-SCENARIO 12.8-iv3-proxy-off-suite-unchanged FAIL a pre-existing phase failed (exit ${EXIT_CODE}); the phases after it did not run"
     fi
@@ -915,28 +942,6 @@ if [ "$SKIP_L4" = false ] && [ "$EXIT_CODE" = "0" ]; then
         L4_ARGS="--keep"
     fi
     bash l4/run-l4.sh $L4_ARGS || EXIT_CODE=$?
-fi
-
-# ---- L4 report: every scenario line of the run against the registry --
-# Runs whatever failed before it, so a failing run still shows which
-# scenarios reported. The host user's uid makes results/ files the
-# user's own; MSYS_NO_PATHCONV keeps Git Bash from rewriting /results.
-REPORT_ARGS="--log /results/$(basename "$RESULTS_LOG") --markdown /results/l4-summary${L4_LANE:+-lane-$L4_LANE}.md"
-if [ "$STRICT_REPORT" = true ]; then
-    REPORT_ARGS="$REPORT_ARGS --strict"
-fi
-# L4_LOTS (l4/run-l4.sh) selects part of the registry; never on a release
-# run, which the report refuses.
-if [ -n "${L4_LOTS:-}" ]; then
-    REPORT_ARGS="$REPORT_ARGS --lots ${L4_LOTS}"
-fi
-if [ "$ONLY_PERF" = false ]; then
-    echo ""
-    echo "=== L4 scenario report ==="
-    if ! MSYS_NO_PATHCONV=1 $L4_COMPOSE --profile l4-report run --rm -T \
-            --user "$(id -u):$(id -g)" l4-report $REPORT_ARGS; then
-        EXIT_CODE=1
-    fi
 fi
 
 # Cleanup unless --keep. An --only-l4 or --only-perf run started nothing
@@ -955,7 +960,10 @@ fi
 # Last, with the other projects gone (see the header). The release run
 # passes PERF_RELEASE_RUN=1, which holds it to the larger cpuset layout.
 # --perf-advisory reports the verdicts and never fails the run on them.
+# Its runner ends on the `perf` profile's E2E-RESULT line.
 if [ "$SKIP_PERF" = false ] && [ "$EXIT_CODE" = "0" ]; then
+    echo ""
+    announce_profile perf
     PERF_ARGS=""
     [ -n "$BUILD_FLAG" ] && PERF_ARGS="$PERF_ARGS --build"
     [ "$KEEP" = true ] && PERF_ARGS="$PERF_ARGS --keep"
@@ -963,6 +971,36 @@ if [ "$SKIP_PERF" = false ] && [ "$EXIT_CODE" = "0" ]; then
     PERF_RELEASE_RUN=0
     [ "$STRICT_REPORT" = true ] && PERF_RELEASE_RUN=1
     PERF_RELEASE_RUN=$PERF_RELEASE_RUN bash perf/run-perf.sh $PERF_ARGS || EXIT_CODE=$?
+fi
+
+# ---- Report: every scenario line against the registry, every profile's
+# E2E-RESULT line, and on the release run the CONTRIBUTING.md profile
+# table against them. After the performance phase, so the table has its
+# line; it runs whatever failed before it, so a failing run still shows
+# which scenarios reported. The release run also writes
+# results/CONTRIBUTING.md, the file with its table regenerated from this
+# run, to copy over ../CONTRIBUTING.md when the table moved. The host
+# user's uid makes results/ files the user's own; MSYS_NO_PATHCONV keeps
+# Git Bash from rewriting /results.
+REPORT_ARGS="--log /results/$(basename "$RESULTS_LOG") --markdown /results/l4-summary${L4_LANE:+-lane-$L4_LANE}.md"
+if [ "$STRICT_REPORT" = true ]; then
+    REPORT_ARGS="$REPORT_ARGS --strict --contributing /l4/CONTRIBUTING.md --contributing-table /results/CONTRIBUTING.md"
+fi
+# L4_LOTS (l4/run-l4.sh) selects part of the registry; never on a release
+# run, which the report refuses.
+if [ -n "${L4_LOTS:-}" ]; then
+    REPORT_ARGS="$REPORT_ARGS --lots ${L4_LOTS}"
+fi
+if [ "$ONLY_PERF" = false ]; then
+    echo ""
+    echo "=== L4 scenario report ==="
+    if ! MSYS_NO_PATHCONV=1 $L4_COMPOSE --profile l4-report run --rm -T \
+            --user "$(id -u):$(id -g)" l4-report $REPORT_ARGS; then
+        EXIT_CODE=1
+    fi
+    if [ "$KEEP" = false ]; then
+        $L4_COMPOSE $L4_ALL_PROFILES down --remove-orphans
+    fi
 fi
 
 if [ "$EXIT_CODE" = "0" ]; then

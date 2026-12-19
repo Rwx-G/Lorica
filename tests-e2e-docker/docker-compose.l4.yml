@@ -436,7 +436,10 @@ services:
 
   # Not a test service: runs test-runner/l4/report.py over the run's log
   # (Story 12.12 D-c). run.sh invokes it with the host user's uid so the
-  # Markdown it writes into results/ belongs to that user.
+  # Markdown it writes into results/ belongs to that user. run.sh also
+  # runs test-runner/l4/unchanged.py in it (Story 12.18), which reads this
+  # directory as /harness; the release run's report reads CONTRIBUTING.md
+  # for the profile table.
   l4-report:
     build:
       context: ./test-runner
@@ -447,6 +450,8 @@ services:
     volumes:
       - ./l4/scenarios.tsv:/l4/scenarios.tsv:ro
       - ../docs/prd/epic-12-v1.11.0.md:/l4/prd.md:ro
+      - ../CONTRIBUTING.md:/l4/CONTRIBUTING.md:ro
+      - ./:/harness:ro
       - ./results:/results
 
 volumes:

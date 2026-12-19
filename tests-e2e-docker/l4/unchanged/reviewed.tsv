@@ -1,0 +1,24 @@
+# Reviewed differences between the pre-existing suite's harness and its
+# v1.11.2 content (Story 12.18, 12.8 IV3), read by test-runner/l4/unchanged.py.
+# One entry per file that differs: its path relative to tests-e2e-docker/,
+# the hash of the content that was reviewed (unchanged.py prints the current
+# one; `absent` for a deleted file) and why it differs, in one line. An edit
+# to the file after its review makes the entry stale, which fails the check.
+path	sha256	reason
+baseline/Dockerfile	daa47147bc82758226645a387a698ea02c9bb25b75a769549e3dea78834440cd	Story 12.13: the default release of the image moves from 1.10.7 to 1.11.2, the baseline of the hot rollback and of the perf phase; the hot-upgrade-baseline service passes 1.11.2 explicitly as well
+docker-compose.yml	ab17e5ccdcbe39aec58c5f6e9eaf297497859068cfa87be3742087193b2921bf	Stories 12.13 and 12.16, hot-upgrade services only: hot-upgrade-baseline fetches 1.11.2 instead of 1.10.7; the node image is built with the transfer-fault-injection feature; the smoke gets NET_ADMIN for netem and the transfer backends' addresses; two new services (hot-upgrade-xfer-backend, hot-upgrade-dns) serve the live-transfer phases
+entrypoint-hot-upgrade.sh	050e232d6d4ae0fc570192e0389f5a01976394f9214d21c05942826fe1846897	Story 12.16: the node's log moves from /tmp to the shared volume, where the smoke reads the old supervisor's handoff lines; same command line
+run.sh	b42309d0e71aaf824f1dd8cd24fc8b15136103cccbcd32f010ea76cf3120f900	Story 12.18 Lot 3: E2E_PROFILE passed to every runner, a profile announced for each cluster runner and for perf, the 12.8 IV3 line from test-runner/l4/unchanged.py, the report moved after the perf phase with the CONTRIBUTING.md table check on the release run; no phase, readiness wait or skip flag changed
+test-runner/helpers.sh	99452db17c9f8a6fe9ad42dfb419556c7b2c49222ade5e391946d7d83caac606	Story 12.18 Lot 2: print_results ends on the E2E-RESULT line (e2e_result_line); no assertion changed
+test-runner/run-acme-smoke.sh	0485c36a71b695261e54c6acbda2392d506a167ac2b09d1a708fcca6345578d0	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-ai-bot-smoke.sh	e001812fbbba5cc84b231a7b635143430f6167659c2a17fcceda9083ffe35ac6	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-bot-smoke.sh	dffebb97b7ba5ec25b0bc3e5669fc84b9960f42603e49823270659d48276adb4	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-capture-smoke.sh	937b865a8039e405798085ce20f0a8bc6087b98fe0cdcce37dfadbff572f126e	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-capture-workers-smoke.sh	3c4dce04d68a1941d080a505109b0a69225f9edb5b5db7884bf16653c5522751	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-geoip-smoke.sh	cd291ece58e0f07abc2814f66758cbd503cf5dc1dd361598d821fd5857ba7643	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-hot-upgrade-smoke.sh	c8995e6e5038e4ce7e92583b6cd126884757cc96c3878a419e322fdf39c35461	Story 12.16 (db69c6d0, f22290ac): the live-transfer phases appended; the 12.11 SSH and UDP streams opt out of the transfer (transfer_on_upgrade false) so they keep proving the drain, their preview checks also expect transfer stream_setting, and one check that no transferred row was written is added; Story 12.13 (9c309334): the 12.1 AC #3 hot rollback targets 1.11.2 instead of 1.10.7
+test-runner/run-log-sinks-smoke.sh	b0449056ad13f6afdf3cb61bcfcb89dfb9204af4147ce5fda55deb51e2d50eb5	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-log-sinks-workers-smoke.sh	fe774b331c1c2e5158847df441d3f9843e5103e5cbde7b54f5518684c8abb48a	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-otel-smoke.sh	5dcabd7c4e42ec9c2be308b675a69eec1d0ec10d20bf287f736b5d27c937e397	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-rdns-smoke.sh	64112ecc284e069b54e6f6828f56899746636f6568b34a2a6f271009bb1ca519	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed
+test-runner/run-tests.sh	7ab435c4943c4ac49e4669babe7f50bd6e1f6e83174b5afd38754df5e19d72fa	Story 12.18 Lot 2: the script's own summary ends on the E2E-RESULT line; no assertion changed

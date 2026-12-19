@@ -2823,8 +2823,10 @@ phase of record ran on `6e1cf980`.
 The other three PARTIALs are outside the matrix and planned so: binding
 port 853 with the capability the systemd unit grants (the unit is not
 booted in e2e), the pre-existing suite unchanged with PROXY accept off
-(the review of the test diff since 1.10.7), and the dashboard's stream
-form (its request body, not a click).
+(at 1.11.0, the review of the test diff since 1.10.7; since 1.12.0 a
+mechanical check against the 1.11.2 harness, in which a difference
+passes only on a reviewed entry, so the row is full), and the
+dashboard's stream form (its request body, not a click).
 
 Against nginx `stream`, on the larger layout (proxy on 2 CPUs with 2
 workers):
