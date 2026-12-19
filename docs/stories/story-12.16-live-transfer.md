@@ -2,7 +2,7 @@
 title: 'Story 12.16: Live transfer across hot upgrades'
 type: 'feature'
 created: '2026-12-13'
-status: 'in-review'
+status: 'done'
 baseline_commit: 'fb8c3a988b26ea06c267d27828c6ef8495600279'
 route: 'dispatch'
 review_loop_iteration: 1
@@ -187,7 +187,7 @@ As an operator, I want an upgrade to hand my SSH connections and UDP sessions to
 - Found in the code, not in this spec, and documented: (1) the slot options are set at bind and never after, so slot sockets a 1.11.x generation bound and handed to 1.12.0 keep 1.11.x's buffer and carry no `SO_RXQ_OVFL` until the stream is bound again or the node restarts; overflow on them is not counted. (2) "The effective size is read back and reported" is a log line at each `attach` only (a warning below twice `SLOT_RECEIVE_BUFFER`), on no API or metric; with most distributions' default `net.core.rmem_max` it fires on every UDP stream. (3) `stream_transfer_timeout_ms` bounds every outgoing step (the `HELLO` wait, the park, the items, `READY`, `COMMITTED`), not `READY` alone; the supervisor bounds each worker's answer by four timeouts plus the ack timeout, and the incoming side waits by the longest the setting allows. (4) Eligible is narrower than "forwarding phase": a connection whose client has not yet sent enough bytes to rule out a PROXY signature declines the park and drains (a server-first protocol before the client speaks), and so does one still writing a replayed ClientHello past one buffer. (5) `GenerationTransfer.applied` is true whenever the switch was on and the channels were taken, even if every pair then aborted; only the per-stream `transferred` counts say what crossed. (6) The brokering socket checks no peer credentials; the threat model states the filesystem trust it shares with `transfer.sock`.
 - Left out: the e2e image does not yet build with `transfer-fault-injection` (only `lorica/Cargo.toml` declares the feature), which Lot 6 owns, so the docs say the feature exists for the end-to-end suite without claiming the image uses it. `docs/streams.md` keeps its one forward reference to Story 12.17.
 
-**Lot 6 (2026-12-18, Romain G.).** The IVs as scenarios of the `hot-upgrade` profile, written on the checker, backends, DNS server and netem helpers already in the profile (`test-runner/l4/transfer_check.py`, `transfer_lib.sh`, `hot-upgrade-xfer-backend`, `hot-upgrade-dns`, `NET_ADMIN` on the runner). Written, not yet run: the suite waits for the Rust side to settle.
+**Lot 6 (2026-12-18, Romain G.).** The IVs as scenarios of the `hot-upgrade` profile, written on the checker, backends, DNS server and netem helpers already in the profile (`test-runner/l4/transfer_check.py`, `transfer_lib.sh`, `hot-upgrade-xfer-backend`, `hot-upgrade-dns`, `NET_ADMIN` on the runner). Written before the Rust side settled; first run 2026-12-19, see the closing note.
 
 - Fault per upgrade: the old supervisor `execv`s the staged file, so every generation inherits the first one's environment, and nothing sets a variable for one upgrade. Each upgrade of the 12.16 section therefore stages a signed two-line script that sets or clears `LORICA_TRANSFER_FAULT` and `exec`s the published binary (`/shared/lorica-bin`, the same path in both containers); `none` clears it, so a fault never leaks into a later upgrade. The upload path verifies the signature and digest and nothing else, so a script stages like a binary. Only the `lorica-hot-upgrade` service builds with `--features transfer-fault-injection` (its `LORICA_FEATURES` build argument in `docker-compose.yml`); the release `Dockerfile` and `dist/` are untouched.
 - The node's log moved to the shared volume (`/shared/lorica-hot-upgrade.log`, `entrypoint-hot-upgrade.sh`), so the smoke reads the old supervisor's `hot upgrade: no live transfer` line.
@@ -258,6 +258,8 @@ As an operator, I want an upgrade to hand my SSH connections and UDP sessions to
 - B9: the CI lint job fails when lorica's features, as the release builds the binaries and with otel, include `transfer-fault-injection`. Read with `-i lorica`, since a plain `-e features` tree does not list the root's own features.
 - B10: `docs/hot-upgrade.md` states the aggregate (slot sockets per stream, address and worker, about twice the buffer each under a flood) against `net.ipv4.udp_mem`; residual risk 23 in the threat model.
 - B11: the CHANGELOG entry is split into short bullets, and the claim about datagrams in hand is dropped.
+
+**Closing verification (2026-12-19, Romain G.).** At `4479ed7a`, after the review round: every `cargo fmt`, `cargo clippy` and `cargo test` line of `.github/workflows/ci.yml` passes, the frontend gates pass (check, lint, 2159 tests), the `hot-upgrade` e2e profile passes 108 of 108 (12.16 IV1 to IV5, the 12.11 scenarios, the hot rollback to 1.11.2 and the upgrade back from it, both draining what they find), and the L4 phase (`--only-l4 --build`, at `0e0a34ef`, before the review round touched only transfer code and tests) passes with no FAIL. Nothing deferred.
 
 ## Spec Change Log
 
