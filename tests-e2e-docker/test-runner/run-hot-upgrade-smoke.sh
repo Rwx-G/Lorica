@@ -1056,8 +1056,17 @@ x_setting() {
 x_tcp_stream() {
     k_stream "{\"name\":\"$1\",\"protocol\":\"tcp\",\"listen_address\":\"0.0.0.0\",\"port_first\":$2,\"backend_ids\":[\"$3\"]${4:+,$4}}"
 }
+# With the default bounds a UDP session ends on the answer to each request
+# (one response owed per request, 64 requests per session; Story 12.5
+# D-b), so a request/response client opens a new backend session per
+# query and nothing lives across an upgrade. Two responses owed per
+# request are never all received from a backend that answers once, and
+# no request bound means no retirement: the session lives until its idle
+# timeout. Bounded responses keep the stream relay_in_flight rather than
+# close, so a session the old generation keeps after a refused adoption
+# (IV3) is not closed at its quiesce.
 x_udp_stream() {
-    k_stream "{\"name\":\"$1\",\"protocol\":\"udp\",\"listen_address\":\"0.0.0.0\",\"port_first\":$2,\"backend_ids\":[\"$3\"],\"udp\":{\"source_session_cap\":64}${4:+,$4}}"
+    k_stream "{\"name\":\"$1\",\"protocol\":\"udp\",\"listen_address\":\"0.0.0.0\",\"port_first\":$2,\"backend_ids\":[\"$3\"],\"udp\":{\"source_session_cap\":64,\"responses_per_request\":2,\"requests_per_session\":null}${4:+,$4}}"
 }
 # The preview of stream $1 as one compact object.
 x_preview_of() {
@@ -1174,8 +1183,8 @@ x_iv1_iv2() {
     else
         k_fail "$X_IV1" "preview of the ssh stream: ${p}"
     fi
-    p=$(x_preview_of "$dns_sid" | jq -c '{established, on_upgrade, transfer}')
-    if [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer"}' ]; then
+    p=$(x_preview_of "$dns_sid" | jq -c '{established, on_upgrade, transfer, transfer_eligible}')
+    if [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer","transfer_eligible":1}' ]; then
         k_ok "$X_IV2" "preview: the dns stream ${p}"
     else
         k_fail "$X_IV2" "preview of the dns stream: ${p}"
@@ -1444,8 +1453,8 @@ x_iv3_udp() {
         --max-missing -1 --linger 2 --backend-query "${X_XFER_IP}:${XFER_UDP_BACKEND_PORT}"
     xfer_wait_ready iv3u || k_fail "$X_IV3U" "the UDP client did not start"
     sleep 3
-    p=$(x_preview_of "$sid" | jq -c '{established, on_upgrade, transfer}')
-    if [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer"}' ]; then
+    p=$(x_preview_of "$sid" | jq -c '{established, on_upgrade, transfer, transfer_eligible}')
+    if [ "$p" = '{"established":1,"on_upgrade":"transfer","transfer":"transfer","transfer_eligible":1}' ]; then
         k_ok "$X_IV3U" "preview: ${p}"
     else
         k_fail "$X_IV3U" "preview: ${p}"
@@ -1592,6 +1601,11 @@ x_iv4() {
     [ "$(printf '%s' "$p" | jq -c '{on_upgrade, transfer}')" = '{"on_upgrade":"transfer","transfer":"transfer"}' ] \
         && k_ok "$X_IV4" "preview: the tcp stream ${p}" \
         || k_fail "$X_IV4" "preview of the tcp stream: ${p}"
+    p=$(x_preview_of "$udp_sid")
+    [ "$(printf '%s' "$p" | jq -c '{established, on_upgrade, transfer, transfer_eligible}')" \
+        = '{"established":8,"on_upgrade":"transfer","transfer":"transfer","transfer_eligible":8}' ] \
+        && k_ok "$X_IV4" "preview: the udp stream ${p}" \
+        || k_fail "$X_IV4" "preview of the udp stream: ${p}"
 
     # Each generation's slot overflow count over its life arrives in the
     # drain report its successor receives (StreamDrainCounts.slot_overflow),
@@ -1765,6 +1779,17 @@ case "$X_DRAIN_BEFORE" in
     *) x_setting worker_drain_timeout_s "$X_DRAIN_BEFORE" >/dev/null ;;
 esac
 trap - PIPE
+
+# A failed transfer scenario is diagnosed from the generations' own
+# account of each transfer, which only the node's log holds.
+for name in $K_ALL; do
+    if [ -n "${K_FAILED[$name]:-}" ]; then
+        log "live transfer lines and warnings of the node log, for the failed 12.16 scenarios:"
+        sed 's/\x1b\[[0-9;]*m//g' "$LORICA_LOG" 2>/dev/null \
+            | grep -E 'live transfer|hot upgrade|WARN|ERROR' | tail -n 200 | cut -c1-400 | sed 's/^/  [node] /'
+        break
+    fi
+done
 
 for name in $K_ALL; do
     k_line "$name"
