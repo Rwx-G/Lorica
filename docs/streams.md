@@ -272,6 +272,15 @@ What it makes:
   created. A weight that differs from a reused backend's is reported and
   the existing weight stays: the weight belongs to the backend, which
   routes and other streams share.
+- **One address, both sides of the import.** A backend the HTTP side of
+  the same import creates is a candidate too, after the stored ones, so
+  an address both sides use is created once. The same rule decides,
+  counting the links the imported routes will give it and those they
+  give a stored backend: a UDP stream's backend still never serves a
+  route, and an HTTP backend is created with its active check on, which
+  a UDP stream refuses. Unticking "Will be created" for a backend on the
+  analysis step plans the streams again: the stream side then creates
+  its own.
 - **TLS rules.** `ssl_preread on` with a `map` on
   `$ssl_preread_server_name` makes a passthrough stream with one `tls`
   rule per target of the map, holding every name mapped to it, since a
@@ -343,9 +352,10 @@ reported). A value outside a field's range is sent as read: the server
 refuses it and the results show that item failed with the server's
 message. Applying runs the HTTP side first (its backends, certificates
 and routes), then creates the backends of the streams kept that reuse
-no stored one, then the streams, and reports each item: a stream the
-server refuses fails alone, and the others are applied; a stream one of
-whose backends could not be created is not sent.
+none, stored or created by the HTTP side, then the streams, and reports
+each item: a stream the server refuses fails alone, and the others are
+applied; a stream one of whose backends could not be created, on either
+side, is not sent.
 
 ### Defaults compared
 

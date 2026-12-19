@@ -80,8 +80,32 @@ export interface StreamImportContext {
   certificates: readonly ImportCertificate[];
   /** What exists already, which a backend draft may reuse; absent, every backend draft is created. */
   existing?: ExistingConfig;
+  /** What the HTTP side of the same import creates and links, applied before the streams. */
+  http?: HttpImportPlan;
   /** The certificate the operator chose for a path in the preview, by path, over the path's own match. */
   certificateChoices?: Readonly<Record<string, string>>;
+}
+
+/**
+ * What the HTTP side of the same import creates before the streams are
+ * applied: a backend it creates is a reuse candidate for a backend draft
+ * at the same address, as a stored one is, so one import creates each
+ * address once; its route links count against the attachment rule as
+ * the server will hold them when the streams are created.
+ */
+export interface HttpImportPlan {
+  /** The create bodies of the backends it creates. */
+  backends: readonly CreateBackendRequest[];
+  /**
+   * The backend links of the routes it creates, as `route_backends` will
+   * hold them (a route's own list, not its path rules'): a stored
+   * backend by id, a backend it creates by address.
+   */
+  routeLinks: readonly {
+    /** The route's label, its hostname and path. */
+    route: string;
+    backend: { id: string } | { address: string };
+  }[];
 }
 
 /**
@@ -144,9 +168,16 @@ export interface BackendImportDraft {
   request: CreateBackendRequest;
   /** The upstream `server` or `proxy_pass` lines it comes from. */
   lines: number[];
-  /** The stored backend at the same address the draft reuses, every attachment rule allowing it; `null` creates one. */
+  /** The stored backend at the same address the draft reuses, every attachment rule allowing it; `null` when it reuses none. */
   existingId: string | null;
-  /** The stored backends at the same address not reused, each with why. */
+  /**
+   * Whether the draft reuses the backend the HTTP side of this import
+   * creates at its address ({@link HttpImportPlan}), every attachment
+   * rule allowing it: the apply creates nothing for it and links the id
+   * that create answers. A draft that reuses neither creates one.
+   */
+  reusesHttpBackend: boolean;
+  /** The backends at the same address not reused, each with why: a stored one by id, the HTTP side's by `http:` and its address. */
   notReused: { id: string; reason: string }[];
 }
 
@@ -560,7 +591,7 @@ class BackendPool {
     const request: CreateBackendRequest = { address };
     if (weight !== undefined) request.weight = weight;
     if (protocol === 'udp' || !hasPort(address)) request.health_check_enabled = false;
-    this.drafts.push({ key, protocol, request, lines: [line], existingId: null, notReused: [] });
+    this.drafts.push({ key, protocol, request, lines: [line], existingId: null, reusesHttpBackend: false, notReused: [] });
     this.linkTo(key, stream, rule);
     return key;
   }
@@ -1381,16 +1412,30 @@ class Importer {
 /** The id a draft stream is given in an attachment snapshot. */
 const draftStreamId = (draft: StreamImportDraft) => `draft:${draft.request.name}`;
 
-/** A backend draft as the attachment rule reads the backend its create body makes. */
-function draftBackendView(draft: BackendImportDraft): StreamAttachmentBackend {
+/** The id the backend the HTTP side of the import creates at `address` is given in an attachment snapshot. */
+const httpBackendId = (address: string) => `http:${address}`;
+
+/** The backend `request` creates, as the attachment rule reads it, under `id`. */
+function createdBackendView(id: string, request: CreateBackendRequest): StreamAttachmentBackend {
   return {
-    id: draft.key,
-    address: draft.request.address,
+    id,
+    address: request.address,
     managed: false,
-    health_check_enabled: draft.request.health_check_enabled ?? true,
-    health_check: { kind: draft.request.health_check?.kind ?? 'tcp_connect' },
-    health_check_port: draft.request.health_check_port ?? null,
+    health_check_enabled: request.health_check_enabled ?? true,
+    health_check: { kind: request.health_check?.kind ?? 'tcp_connect' },
+    health_check_port: request.health_check_port ?? null,
   };
+}
+
+/** A backend draft as the attachment rule reads the backend its create body makes. */
+const draftBackendView = (draft: BackendImportDraft) => createdBackendView(draft.key, draft.request);
+
+/** A backend at a draft's address the draft may reuse: a stored one, or one the HTTP side of the import creates. */
+interface ReuseCandidate {
+  view: StreamAttachmentBackend;
+  /** `undefined` for the server default. */
+  weight: number | undefined;
+  stored: boolean;
 }
 
 /** Two drafts whose listens are one socket for Lorica: the IPv4 and IPv6 wildcards, or one address, of one protocol on overlapping ports. */
@@ -1404,13 +1449,15 @@ function sameSocket(a: CreateStreamRequest, b: CreateStreamRequest): boolean {
 }
 
 /**
- * Decide, for each backend draft, whether it reuses a stored backend at
- * its address: the first one the attachment rule lets serve every link
- * the draft makes, beside the links that backend already has. A refusal
- * the draft's own create would meet too (a local address, a backup with
- * no primary) is the stream's, not the reuse's, and does not stop it.
- * Then note, on each stream draft, what the server would still refuse,
- * and report weights that differ from a reused backend's, which stay.
+ * Decide, for each backend draft, whether it reuses a backend at its
+ * address: the first stored one, then the one the HTTP side of the
+ * import creates, that the attachment rule lets serve every link the
+ * draft makes, beside the links that backend already has or the HTTP
+ * side gives it. A refusal the draft's own create would meet too (a
+ * local address, a backup with no primary) is the stream's, not the
+ * reuse's, and does not stop it. Then note, on each stream draft, what
+ * the server would still refuse, and report weights that differ from a
+ * reused backend's, which stay.
  *
  * @returns Whether every stored stream and route was read.
  */
@@ -1418,12 +1465,28 @@ function resolveExisting(
   streams: readonly StreamImportDraft[],
   backends: readonly BackendImportDraft[],
   existing: ExistingConfig,
+  http: HttpImportPlan,
   report: (level: NginxDiagnostic['level'], line: number, directive: string, message: string) => void,
 ): boolean {
   const checked = existing.streams !== null && existing.routes !== null;
   const storedStreams = (existing.streams ?? []).map(attachmentStreamOf);
   const storedLinks = (existing.streams ?? []).flatMap(attachmentLinksOf);
-  const routeLinks = (existing.routes ?? []).flatMap(attachmentRouteLinksOf);
+  const routeLinks = [
+    ...(existing.routes ?? []).flatMap(attachmentRouteLinksOf),
+    // A route not yet created goes by its label (hostname and path), which a refusal names.
+    ...http.routeLinks.map(({ route, backend }) => ({
+      route_id: route,
+      backend_id: 'id' in backend ? backend.id : httpBackendId(backend.address),
+    })),
+  ];
+  const candidatesAt = (address: string): ReuseCandidate[] => [
+    ...existing.backends
+      .filter((b) => b.address === address)
+      .map((b) => ({ view: attachmentBackendOf(b), weight: b.weight, stored: true })),
+    ...http.backends
+      .filter((b) => b.address === address)
+      .map((b) => ({ view: createdBackendView(httpBackendId(b.address), b), weight: b.weight, stored: false })),
+  ];
   const draftStreams = streams.map((d) => attachmentStreamOf({ ...d.request, id: draftStreamId(d) }));
   const draftLinks = streams.flatMap((d) => attachmentLinksOf({ ...d.request, id: draftStreamId(d) }));
   /** Backend key to the id it resolves to: a stored backend's when reused, the key itself otherwise. */
@@ -1437,8 +1500,9 @@ function resolveExisting(
   const check = (backend: StreamAttachmentBackend, links: StreamAttachmentLink[]) =>
     checkBackendAttachments({ backends: [backend], streams: allStreams, stream_backends: links, route_backends: routeLinks });
 
+  const reused = new Map<string, StreamAttachmentBackend>();
   for (const draft of backends) {
-    const candidates = existing.backends.filter((b) => b.address === draft.request.address);
+    const candidates = candidatesAt(draft.request.address);
     if (candidates.length === 0) continue;
     const fresh = checkBackendAttachments({
       backends: [draftBackendView(draft)],
@@ -1447,49 +1511,61 @@ function resolveExisting(
       route_backends: [],
     });
     const draftStreamIds = new Set(draftLinks.filter((link) => link.backend_id === draft.key).map((link) => link.stream_id));
+    const refused: { candidate: ReuseCandidate; reason: string }[] = [];
     for (const candidate of candidates) {
+      const id = candidate.view.id;
       const conflict = checked
-        ? check(attachmentBackendOf(candidate), [
+        ? check(candidate.view, [
             ...linksNow().filter((link) => link.backend_id !== draft.key),
-            ...draftLinks.filter((link) => link.backend_id === draft.key).map((link) => ({ ...link, backend_id: candidate.id })),
+            ...draftLinks.filter((link) => link.backend_id === draft.key).map((link) => ({ ...link, backend_id: id })),
           ])
         : null;
       const own = conflict !== null && fresh !== null && fresh.rule === conflict.rule && fresh.stream === conflict.stream;
       if (conflict !== null && !own) {
-        draft.notReused.push({ id: candidate.id, reason: attachmentReason(conflict) });
+        refused.push({ candidate, reason: attachmentReason(conflict) });
         continue;
       }
       // A backend serves one rule of a stream: the store's key, not the rule's.
-      const sharing = draftLinks.find((link) => idOf(link.backend_id) === candidate.id && draftStreamIds.has(link.stream_id));
+      const sharing = draftLinks.find((link) => idOf(link.backend_id) === id && draftStreamIds.has(link.stream_id));
       if (sharing) {
         const name = draftStreams.find((stream) => stream.id === sharing.stream_id)?.name ?? sharing.stream_id;
-        draft.notReused.push({ id: candidate.id, reason: `it already serves another rule of stream "${name}" in this import` });
+        refused.push({ candidate, reason: `it already serves another rule of stream "${name}" in this import` });
         continue;
       }
-      draft.existingId = candidate.id;
-      resolved.set(draft.key, candidate.id);
+      if (candidate.stored) draft.existingId = id;
+      else draft.reusesHttpBackend = true;
+      resolved.set(draft.key, id);
+      reused.set(draft.key, candidate.view);
       if (draft.request.weight !== undefined && draft.request.weight !== candidate.weight) {
+        const weight = candidate.weight ?? 'default';
         report(
           'warning',
           draft.lines[0],
           'server',
-          `Backend ${draft.request.address} exists with weight ${candidate.weight} and is reused: the imported weight ${draft.request.weight} is not applied, the existing weight stays.`,
+          candidate.stored
+            ? `Backend ${draft.request.address} exists with weight ${weight} and is reused: the imported weight ${draft.request.weight} is not applied, the existing weight stays.`
+            : `Backend ${draft.request.address} is created by the HTTP side of this import with weight ${weight}, and the stream reuses it: the imported weight ${draft.request.weight} is not applied.`,
         );
       }
       break;
     }
-    if (draft.existingId === null) {
-      for (const { reason } of draft.notReused) {
-        report('info', draft.lines[0], 'server', `Backend ${draft.request.address} exists but is not reused, as ${reason}: a new backend is created at the same address.`);
+    draft.notReused = refused.map(({ candidate, reason }) => ({ id: candidate.view.id, reason }));
+    if (!reused.has(draft.key)) {
+      for (const { candidate, reason } of refused) {
+        report(
+          'info',
+          draft.lines[0],
+          'server',
+          candidate.stored
+            ? `Backend ${draft.request.address} exists but is not reused, as ${reason}: a new backend is created at the same address.`
+            : `Backend ${draft.request.address}, which the HTTP side of this import creates, is not reused, as ${reason}: a second backend is created at the same address.`,
+        );
       }
     }
   }
 
   const views = new Map<string, StreamAttachmentBackend>();
-  for (const draft of backends) {
-    const stored = draft.existingId === null ? undefined : existing.backends.find((b) => b.id === draft.existingId);
-    views.set(draft.key, stored ? attachmentBackendOf(stored) : draftBackendView(draft));
-  }
+  for (const draft of backends) views.set(draft.key, reused.get(draft.key) ?? draftBackendView(draft));
   for (const draft of streams) {
     const keys = linkedBackendKeys(draft.request);
     const backendViews = keys.map((key) => views.get(key)).filter((v): v is StreamAttachmentBackend => v !== undefined);
@@ -1546,9 +1622,16 @@ export function importNginxStreams(parsed: NginxParseResult, context: StreamImpo
   const report = (level: NginxDiagnostic['level'], line: number, directive: string, message: string) =>
     importer.diagnostics.push({ level, line, message, directive });
   reportSharedSockets(importer.streams, report);
-  const attachmentsChecked = context.existing
-    ? resolveExisting(importer.streams, importer.pool.drafts, context.existing, report)
-    : true;
+  const attachmentsChecked =
+    context.existing || context.http
+      ? resolveExisting(
+          importer.streams,
+          importer.pool.drafts,
+          context.existing ?? { backends: [], streams: [], routes: [] },
+          context.http ?? { backends: [], routeLinks: [] },
+          report,
+        )
+      : true;
   const seen = new Set<string>();
   const diagnostics = importer.diagnostics.filter((d) => {
     const key = `${d.line}\u0000${d.message}`;

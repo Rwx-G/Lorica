@@ -12,32 +12,8 @@
  * replays.
  */
 
+import { ipv4Octets, ipv6Groups } from './ip-parse';
 import { UDP_EXPOSED_SOURCE_SESSION_CAP_MAX } from './stream-vocabulary.generated';
-
-/** The octets of `text` when it is four decimal numbers from 0 to 255 without leading zeros, the spelling Rust's `Ipv4Addr` reads; null otherwise. */
-function ipv4Octets(text: string): number[] | null {
-  const parts = text.split('.');
-  if (parts.length !== 4 || !parts.every((part) => /^(0|[1-9][0-9]{0,2})$/.test(part))) return null;
-  const octets = parts.map(Number);
-  return octets.every((octet) => octet <= 255) ? octets : null;
-}
-
-/** The eight 16-bit groups of `text` as an IPv6 address, or null. The browser's URL parser reads it, and writes it back in hex groups with one run of zero groups as `::`. */
-function ipv6Groups(text: string): number[] | null {
-  if (!/^[0-9a-f:.]+$/i.test(text)) return null;
-  let host: string;
-  try {
-    host = new URL(`http://[${text}]/`).hostname;
-  } catch {
-    return null;
-  }
-  const groupsOf = (part: string) => (part === '' ? [] : part.split(':').map((group) => parseInt(group, 16)));
-  const [head, tail] = host.slice(1, -1).split('::');
-  if (tail === undefined) return groupsOf(head);
-  const before = groupsOf(head);
-  const after = groupsOf(tail);
-  return [...before, ...new Array<number>(8 - before.length - after.length).fill(0), ...after];
-}
 
 /** Loopback or RFC 1918, from the first two octets of an IPv4 address. */
 function isUnexposedIpv4(first: number, second: number): boolean {
@@ -54,7 +30,7 @@ function isUnexposedIpv4(first: number, second: number): boolean {
 export function isExposedUdpListenAddress(address: string): boolean {
   const octets = ipv4Octets(address);
   if (octets !== null) return !isUnexposedIpv4(octets[0], octets[1]);
-  const groups = address.includes(':') ? ipv6Groups(address) : null;
+  const groups = ipv6Groups(address);
   if (groups === null) return true;
   const zeroUpTo = (end: number) => groups.slice(0, end).every((group) => group === 0);
   if (zeroUpTo(5) && groups[5] === 0xffff) return !isUnexposedIpv4(groups[6] >> 8, groups[6] & 0xff);

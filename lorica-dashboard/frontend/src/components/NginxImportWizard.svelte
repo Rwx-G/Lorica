@@ -20,7 +20,7 @@
   import Step4Results from './nginx-wizard/Step4Results.svelte';
   import { WIZARD_STEP_LABELS } from './nginx-wizard/maps';
   import type { ApplyResult, BackendCheck, CertEntry, IncludeEntry } from './nginx-wizard/types';
-  import { importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
+  import { httpImportPlan, importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
   import { isSuperAdmin } from '../lib/auth';
   import './nginx-wizard/wizard.css';
   import Icon from './Icon.svelte';
@@ -90,15 +90,17 @@
     streamEdits = {};
   }
 
-  // Run the stream importer on the current parse, with what exists and
-  // the certificates the operator chose; their other answers are kept
-  // apart in streamEdits and survive the new run.
+  // Run the stream importer on the current parse, with what exists, what
+  // the HTTP side of the import creates, and the certificates the
+  // operator chose; their other answers are kept apart in streamEdits and
+  // survive the new run.
   function importStreams() {
     if (!parseResult) return;
     streamImport = importNginxStreams(parseResult, {
       existingStreamNames,
       certificates: storedCertificates,
       certificateChoices,
+      http: httpImportPlan(importRoutes, backendChecks),
       ...(existingConfig ? { existing: existingConfig } : {}),
     });
   }
@@ -218,9 +220,8 @@
       streams: streamsRes.data?.streams ?? null,
       routes: routesRes.data?.routes ?? null,
     };
-    importStreams();
-
     recomputeBackendChecks();
+    importStreams();
     step = 2;
   }
 
@@ -319,6 +320,7 @@
           {tlsAddressesPreview}
           {hasBlockingErrors}
           onReparse={reparseWithIncludes}
+          onBackendPlanChange={importStreams}
           onBack={() => { step = 1; }}
           onContinue={goToPreview}
         />

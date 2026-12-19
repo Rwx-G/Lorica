@@ -20,6 +20,8 @@
     tlsAddressesPreview: Set<string>;
     hasBlockingErrors: boolean;
     onReparse: () => void;
+    /** A backend's "Will be created" box changed: the stream drafts may reuse it, or no longer. */
+    onBackendPlanChange: () => void;
     onBack: () => void;
     onContinue: () => void;
   }
@@ -36,6 +38,7 @@
     tlsAddressesPreview,
     hasBlockingErrors,
     onReparse,
+    onBackendPlanChange,
     onBack,
     onContinue,
   }: Props = $props();
@@ -281,7 +284,14 @@
               <span class="badge badge-success">Exists in Lorica</span>
             {:else}
               <label class="backend-create-label">
-                <input type="checkbox" bind:checked={backendChecks[i].willCreate} />
+                <input
+                  type="checkbox"
+                  checked={check.willCreate}
+                  onchange={(e) => {
+                    backendChecks[i].willCreate = e.currentTarget.checked;
+                    onBackendPlanChange();
+                  }}
+                />
                 <span class="badge badge-create">Will be created</span>
               </label>
             {/if}

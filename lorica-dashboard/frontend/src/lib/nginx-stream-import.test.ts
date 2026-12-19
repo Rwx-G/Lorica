@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { BackendResponse, StreamResponse } from './api';
+import type { BackendResponse, CreateBackendRequest, StreamResponse } from './api';
 import { parseNginxConfig } from './nginx-parser';
 import {
   certificateCandidates,
@@ -712,6 +712,68 @@ describe('nginx stream import: existing backends and the attachment rule', () =>
     // A proxy_bind source of one family and a backend literal of the other.
     const out = run(stream('        listen 9000;\n        proxy_bind 192.0.2.1;\n        proxy_pass [2001:db8::9]:9000;'), { existing: existing([]) });
     expect(out.streams[0].refusals).toEqual([expect.stringContaining('none of the source addresses')]);
+  });
+});
+
+describe('nginx stream import: backends the HTTP side of the import creates', () => {
+  const dns = stream('        listen 10.0.0.1:53 udp;\n        proxy_pass 10.0.0.53:53;');
+  const pg = (weight = '') =>
+    stream('        listen 5432;\n        proxy_pass pg;', `    upstream pg {\n        server 10.0.0.5:5432${weight};\n    }`);
+  const created = (address: string, fields: Partial<CreateBackendRequest> = {}): CreateBackendRequest => ({ address, name: address, ...fields });
+
+  it('reuses the backend the HTTP side creates at the same address, so the address is created once', () => {
+    const out = run(pg(), {
+      existing: existing([]),
+      http: { backends: [created('10.0.0.5:5432')], routeLinks: [{ route: 'app.example.com/', backend: { address: '10.0.0.5:5432' } }] },
+    });
+    expect(out.backends.map((b) => [b.key, b.existingId, b.reusesHttpBackend, b.notReused])).toEqual([['10.0.0.5:5432', null, true, []]]);
+    expect(out.streams[0].refusals).toEqual([]);
+  });
+
+  it('is judged without the stored lists too', () => {
+    const out = run(pg(), { http: { backends: [created('10.0.0.5:5432')], routeLinks: [] } });
+    expect(out.backends[0].reusesHttpBackend).toBe(true);
+    expect(out.attachmentsChecked).toBe(true);
+  });
+
+  it('a UDP draft does not reuse it when it serves a route of the import, and a second backend is created', () => {
+    const out = run(dns, {
+      existing: existing([]),
+      http: {
+        backends: [created('10.0.0.53:53', { health_check_enabled: false })],
+        routeLinks: [{ route: 'dns.example.com/', backend: { address: '10.0.0.53:53' } }],
+      },
+    });
+    expect(out.backends[0].reusesHttpBackend).toBe(false);
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.backends[0].notReused).toEqual([{ id: 'http:10.0.0.53:53', reason: expect.stringContaining('route dns.example.com/') }]);
+    const info = out.diagnostics.filter((d) => d.message.includes('which the HTTP side of this import creates'));
+    expect(info.map((d) => [d.level, d.line])).toEqual([['info', lineOf(dns, 'proxy_pass')]]);
+    expect(out.streams[0].refusals).toEqual([]);
+  });
+
+  it('a UDP draft does not reuse it with the TCP check an HTTP backend is created with', () => {
+    const out = run(dns, { existing: existing([]), http: { backends: [created('10.0.0.53:53')], routeLinks: [] } });
+    expect(out.backends[0].reusesHttpBackend).toBe(false);
+    expect(out.backends[0].notReused[0].reason).toContain('does not probe over UDP');
+  });
+
+  it('a stored backend an imported route links is not shared with a UDP draft either', () => {
+    const out = run(dns, {
+      existing: existing([storedBackend('b1', '10.0.0.53:53')]),
+      http: { backends: [], routeLinks: [{ route: 'dns.example.com/', backend: { id: 'b1' } }] },
+    });
+    expect(out.backends[0].existingId).toBeNull();
+    expect(out.backends[0].notReused).toEqual([{ id: 'b1', reason: expect.stringContaining('route dns.example.com/') }]);
+  });
+
+  it('Weight conflict: the imported weight is reported as not applied to the shared backend', () => {
+    const config = pg(' weight=5');
+    const out = run(config, { existing: existing([]), http: { backends: [created('10.0.0.5:5432')], routeLinks: [] } });
+    expect(out.backends[0].reusesHttpBackend).toBe(true);
+    const reported = out.diagnostics.filter((d) => d.message.includes('created by the HTTP side of this import'));
+    expect(reported.map((d) => [d.level, d.line])).toEqual([['warning', lineOf(config, 'weight=5')]]);
+    expect(reported[0].message).toContain('weight default');
   });
 });
 

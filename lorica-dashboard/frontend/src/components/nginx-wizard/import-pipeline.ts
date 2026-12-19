@@ -12,7 +12,12 @@ import {
   type RouteFormState,
 } from '../../lib/route-form';
 import type { LoricaRouteImport, PathRuleImport } from '../../lib/nginx-parser';
-import { linkedBackendKeys, type BackendImportDraft, type StreamImportDraft } from '../../lib/nginx-stream-import';
+import {
+  linkedBackendKeys,
+  type BackendImportDraft,
+  type HttpImportPlan,
+  type StreamImportDraft,
+} from '../../lib/nginx-stream-import';
 import type { ApplyResult, BackendCheck, CertEntry } from './types';
 
 /**
@@ -271,6 +276,38 @@ export function importedBackendTls(
   return { tls, skipVerify };
 }
 
+/**
+ * What the HTTP side of the import creates and links, as `runImport`
+ * applies it: the backends the operator left to create, and the links of
+ * each route to the backends of its own list that will exist (a stored
+ * one, or one created here; one left uncreated is not linked).
+ */
+export function httpImportPlan(
+  importRoutes: readonly LoricaRouteImport[],
+  backendChecks: readonly BackendCheck[],
+): HttpImportPlan {
+  const { tls, skipVerify } = importedBackendTls(importRoutes);
+  const backends = backendChecks
+    .filter((check) => check.willCreate && !check.exists)
+    .map(
+      (check): CreateBackendRequest => ({
+        address: check.address,
+        name: check.address,
+        tls_upstream: tls.has(check.address) || undefined,
+        tls_skip_verify: skipVerify.has(check.address) || undefined,
+      }),
+    );
+  const created = new Set(backends.map((backend) => backend.address));
+  const routeLinks = importRoutes.flatMap((route) =>
+    route.backend_addresses.flatMap((address) => {
+      const stored = backendChecks.find((check) => check.address === address && check.exists && check.existingId);
+      const backend = stored?.existingId ? { id: stored.existingId } : created.has(address) ? { address } : null;
+      return backend ? [{ route: `${route.hostname}${route.path_prefix}`, backend }] : [];
+    }),
+  );
+  return { backends, routeLinks };
+}
+
 /** The streams the operator keeps, as edited in the preview, and the backend drafts of the import. */
 export interface StreamApply {
   streams: readonly StreamImportDraft[];
@@ -299,17 +336,31 @@ export function withBackendIds(request: CreateStreamRequest, ids: ReadonlyMap<st
 
 /**
  * Apply the streams last: create the backend drafts they link that reuse
- * no stored backend, then each stream with its links. A stream one of
- * whose backends could not be created is not sent; any other stream the
- * server refuses fails alone, with the server's message.
+ * no backend, then each stream with its links. A draft that reuses the
+ * backend the HTTP side created links the id `httpBackendIds` holds for
+ * its address. A stream one of whose backends could not be created, on
+ * either side, is not sent; any other stream the server refuses fails
+ * alone, with the server's message.
+ *
+ * @param httpBackendIds - The id of each backend the HTTP side created, by address
  */
-export async function runStreamImport(plan: StreamApply, appendResult: (r: ApplyResult) => void): Promise<void> {
+export async function runStreamImport(
+  plan: StreamApply,
+  appendResult: (r: ApplyResult) => void,
+  httpBackendIds: ReadonlyMap<string, string> = new Map(),
+): Promise<void> {
   const needed = new Set(plan.streams.flatMap((draft) => linkedBackendKeys(draft.request)));
   const ids = new Map<string, string>();
   const failed = new Set<string>();
   for (const draft of plan.backends.filter((b) => needed.has(b.key))) {
     if (draft.existingId !== null) {
       ids.set(draft.key, draft.existingId);
+      continue;
+    }
+    if (draft.reusesHttpBackend) {
+      const id = httpBackendIds.get(draft.request.address);
+      if (id === undefined) failed.add(draft.key);
+      else ids.set(draft.key, id);
       continue;
     }
     const res = await api.createBackend({ ...draft.request, name: draft.request.address });
@@ -350,8 +401,8 @@ export async function runStreamImport(plan: StreamApply, appendResult: (r: Apply
  *   3. Resolve security-header presets.
  *   4. Provision/import TLS certificates.
  *   5. Create routes, attaching certificate_id when available.
- *   6. Create the stream backends that reuse no stored one, then the
- *      streams (`runStreamImport`).
+ *   6. Create the stream backends that reuse no backend, stored or
+ *      created in step 2, then the streams (`runStreamImport`).
  *
  * Returns the ordered list of ApplyResult entries. Mutates
  * `importRoutes[i].security_headers` as a side-effect of preset resolution.
@@ -371,6 +422,7 @@ export async function runImport(
   const { tls: tlsAddresses, skipVerify: tlsSkipVerifyAddresses } = importedBackendTls(importRoutes);
 
   const backendIdMap = new Map<string, string>();
+  const createdIds = new Map<string, string>();
 
   // An existing backend the import reaches over TLS, or without
   // checking its certificate, is switched to it.
@@ -391,26 +443,19 @@ export async function runImport(
   }
 
   // Create new backends
-  for (const check of backendChecks) {
-    if (check.willCreate && !check.exists) {
-      const body: CreateBackendRequest = {
-        address: check.address,
-        name: check.address,
-        tls_upstream: tlsAddresses.has(check.address) || undefined,
-        tls_skip_verify: tlsSkipVerifyAddresses.has(check.address) || undefined,
-      };
-      const res = await api.createBackend(body);
-      if (res.error) {
-        appendResult({
-          type: 'backend',
-          label: check.address,
-          success: false,
-          error: res.error.message,
-        });
-      } else if (res.data) {
-        backendIdMap.set(check.address, res.data.id);
-        appendResult({ type: 'backend', label: check.address, success: true });
-      }
+  for (const body of httpImportPlan(importRoutes, backendChecks).backends) {
+    const res = await api.createBackend(body);
+    if (res.error) {
+      appendResult({
+        type: 'backend',
+        label: body.address,
+        success: false,
+        error: res.error.message,
+      });
+    } else if (res.data) {
+      backendIdMap.set(body.address, res.data.id);
+      createdIds.set(body.address, res.data.id);
+      appendResult({ type: 'backend', label: body.address, success: true });
     }
   }
 
@@ -500,7 +545,7 @@ export async function runImport(
     }
   }
 
-  if (streams && streams.streams.length > 0) await runStreamImport(streams, appendResult);
+  if (streams && streams.streams.length > 0) await runStreamImport(streams, appendResult, createdIds);
 
   return applyResults;
 }

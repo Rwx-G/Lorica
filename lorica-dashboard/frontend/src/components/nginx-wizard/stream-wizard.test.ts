@@ -4,8 +4,10 @@ import { describe, it, expect, vi } from 'vitest';
 import { convertToLoricaRoutes, parseNginxConfig } from '../../lib/nginx-parser';
 import { importNginxStreams } from '../../lib/nginx-stream-import';
 import { streamDirectiveEntry } from '../../lib/nginx-stream-map';
+import { httpImportPlan } from './import-pipeline';
 import Step2Analysis from './Step2Analysis.svelte';
 import StreamPreviewCard from './StreamPreviewCard.svelte';
+import type { BackendCheck } from './types';
 
 const CONFIG = `http {
     server {
@@ -46,6 +48,7 @@ describe('Step2Analysis with streams', () => {
         tlsAddressesPreview: new Set<string>(),
         hasBlockingErrors: false,
         onReparse: () => {},
+        onBackendPlanChange: () => {},
         onBack: () => {},
         onContinue: () => {},
       },
@@ -54,6 +57,32 @@ describe('Step2Analysis with streams', () => {
     expect(annotationOf(container, 'listen 5432')).toBe(streamListen);
     expect(annotationOf(container, 'listen 80')).not.toBe(streamListen);
     expect(screen.getByText('1 stream(s) to import')).toBeInTheDocument();
+  });
+
+  it('reports a change of the backends to create once the check holds it, for the streams to be planned again', async () => {
+    const parseResult = parseNginxConfig(CONFIG);
+    const backendChecks: BackendCheck[] = [{ address: '10.0.0.8:8080', exists: false, willCreate: true }];
+    const seen: boolean[] = [];
+    render(Step2Analysis, {
+      props: {
+        configText: CONFIG,
+        parseResult,
+        importRoutes: convertToLoricaRoutes(parseResult),
+        streamImport: null,
+        unresolvedIncludes: [],
+        certEntries: [],
+        backendChecks,
+        tlsSkipVerifyAddressesPreview: new Set<string>(),
+        tlsAddressesPreview: new Set<string>(),
+        hasBlockingErrors: false,
+        onReparse: () => {},
+        onBackendPlanChange: () => seen.push(backendChecks[0].willCreate),
+        onBack: () => {},
+        onContinue: () => {},
+      },
+    });
+    await fireEvent.click(screen.getByRole('checkbox'));
+    expect(seen).toEqual([false]);
   });
 });
 
@@ -75,6 +104,18 @@ describe('StreamPreviewCard', () => {
     expect(screen.getByText('blocked')).toBeInTheDocument();
     await fireEvent.click(screen.getByRole('checkbox', { name: /allow_local_backend/ }));
     expect(onEdit).toHaveBeenCalledWith({ allow_local_backend: true });
+  });
+
+  it('shows a backend the stream shares with an imported route as such', () => {
+    const parsed = parseNginxConfig(CONFIG.replace('10.0.0.5:5432', '10.0.0.8:8080'));
+    const routes = convertToLoricaRoutes(parsed);
+    const http = httpImportPlan(routes, [{ address: '10.0.0.8:8080', exists: false, willCreate: true }]);
+    const imported = importNginxStreams(parsed, { existingStreamNames: [], certificates: [], http });
+    render(StreamPreviewCard, {
+      props: { draft: imported.streams[0], edit: { include: true }, backends: imported.backends, certificates: [], onEdit: () => {}, onChooseCertificate: () => {} },
+    });
+    expect(screen.getByText('Created for an imported route')).toBeInTheDocument();
+    expect(screen.queryByText('Will be created')).toBeNull();
   });
 
   it('offers the certificates a path matches first, and reports the choice', async () => {

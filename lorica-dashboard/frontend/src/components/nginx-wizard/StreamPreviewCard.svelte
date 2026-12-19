@@ -126,13 +126,15 @@
             <code class="backend-addr">{backendDraftAddress(link.key)}</code>
             {#if backend?.existingId}
               <span class="badge badge-success">Exists in Lorica</span>
+            {:else if backend?.reusesHttpBackend}
+              <span class="badge badge-success">Created for an imported route</span>
             {:else}
               <span class="badge badge-create">Will be created</span>
             {/if}
             {#if link.backup}<span class="badge badge-tls">backup</span>{/if}
-            {#if backend?.request.weight !== undefined && !backend.existingId}<span class="step-hint">weight {backend.request.weight}</span>{/if}
+            {#if backend?.request.weight !== undefined && !backend.existingId && !backend.reusesHttpBackend}<span class="step-hint">weight {backend.request.weight}</span>{/if}
           </div>
-          {#if backend && !backend.existingId && backend.notReused.length > 0}
+          {#if backend && !backend.existingId && !backend.reusesHttpBackend && backend.notReused.length > 0}
             <p class="step-hint stream-import-reason">
               Not reused: {backend.notReused.map((n) => n.reason).join('; ')}.
             </p>

@@ -13,6 +13,7 @@ import { convertToLoricaRoutes, parseNginxConfig, type LoricaRouteImport } from 
 import { importNginxStreams, type ExistingConfig } from '../../lib/nginx-stream-import';
 import {
   buildCreateRequest,
+  httpImportPlan,
   importedBackendTls,
   nearestBuiltinPreset,
   resolveSecurityPresets,
@@ -353,5 +354,122 @@ describe('runImport streams', () => {
         ids,
       ).match_rules,
     ).toEqual([{ name: 'web', matcher: { kind: 'tls', server_names: ['a.example.com'] }, backend_ids: ['b1'], backend_max_active: { b1: 10 } }]);
+  });
+});
+
+describe('runImport: one address on the HTTP and the stream side', () => {
+  const config = `http {
+    server {
+        listen 80;
+        server_name app.example.com;
+        location / {
+            proxy_pass http://10.0.0.5:5432;
+        }
+    }
+    server {
+        listen 80;
+        server_name dns.example.com;
+        location / {
+            proxy_pass http://10.0.0.53:53;
+        }
+    }
+}
+stream {
+    upstream pg {
+        server 10.0.0.5:5432;
+    }
+    server {
+        listen 10.0.0.1:5432;
+        proxy_pass pg;
+    }
+    server {
+        listen 10.0.0.1:53 udp;
+        proxy_pass 10.0.0.53:53;
+    }
+}
+`;
+
+  /** The routes, the backend checks the wizard derives from them (nothing stored), and the stream import planned against them. */
+  function plan(willCreate: (address: string) => boolean = () => true) {
+    const parsed = parseNginxConfig(config);
+    const routes = convertToLoricaRoutes(parsed);
+    const checks: BackendCheck[] = [...new Set(routes.flatMap((r) => r.backend_addresses))].map((address) => ({
+      address,
+      exists: false,
+      willCreate: willCreate(address),
+    }));
+    const imported = importNginxStreams(parsed, {
+      existingStreamNames: [],
+      certificates: [],
+      existing: { backends: [], streams: [], routes: [] },
+      http: httpImportPlan(routes, checks),
+    });
+    return { routes, checks, imported, apply: { streams: imported.streams, backends: imported.backends } };
+  }
+
+  function mockCreates() {
+    const createBackend = vi
+      .spyOn(api, 'createBackend')
+      .mockImplementation(async (body) => ({ data: { id: `id-${body.address}-${createBackend.mock.calls.length}` } as BackendResponse }));
+    vi.spyOn(api, 'createRoute').mockImplementation(async (body) => ({ data: { id: `r-${body.hostname}` } as RouteResponse }));
+    const createStream = vi
+      .spyOn(api, 'createStream')
+      .mockImplementation(async (body) => ({ data: { id: `s-${body.name}` } as StreamWriteResponse }));
+    return { createBackend, createStream };
+  }
+
+  it('plans each route link to a backend that will exist, and the backends left to create', () => {
+    const { routes, checks } = plan((address) => address !== '10.0.0.53:53');
+    expect(httpImportPlan(routes, checks)).toEqual({
+      backends: [{ address: '10.0.0.5:5432', name: '10.0.0.5:5432' }],
+      routeLinks: [{ route: 'app.example.com/', backend: { address: '10.0.0.5:5432' } }],
+    });
+    const stored = checks.map((check) => ({ ...check, exists: true, willCreate: false, existingId: `b-${check.address}` }));
+    expect(httpImportPlan(routes, stored).routeLinks.map((link) => link.backend)).toEqual([
+      { id: 'b-10.0.0.5:5432' },
+      { id: 'b-10.0.0.53:53' },
+    ]);
+  });
+
+  it('creates an address both sides use once, and links the stream to the backend the HTTP side created', async () => {
+    const { createBackend, createStream } = mockCreates();
+    const { routes, checks, imported, apply } = plan();
+    expect(imported.backends.map((b) => [b.key, b.reusesHttpBackend])).toEqual([
+      ['10.0.0.5:5432', true],
+      ['10.0.0.53:53', false],
+    ]);
+    await runImport(routes, checks, [], { canCreatePresets: false }, apply);
+    // The UDP stream's backend serves no route, and an HTTP backend is created with a TCP check: a second one is created.
+    expect(createBackend.mock.calls.map(([body]) => body.address)).toEqual(['10.0.0.5:5432', '10.0.0.53:53', '10.0.0.53:53']);
+    expect(createStream.mock.calls.map(([body]) => [body.name, body.backend_ids])).toEqual([
+      ['pg-5432', ['id-10.0.0.5:5432-1']],
+      ['stream-53-udp', ['id-10.0.0.53:53-3']],
+    ]);
+  });
+
+  it('a stream whose shared backend the HTTP side failed to create is not sent, and the backend is not created again', async () => {
+    const { createBackend, createStream } = mockCreates();
+    createBackend.mockImplementation(async (body) =>
+      body.address === '10.0.0.5:5432'
+        ? { error: { code: 'validation', message: 'refused' } }
+        : { data: { id: `id-${body.address}-${createBackend.mock.calls.length}` } as BackendResponse },
+    );
+    const { routes, checks, apply } = plan();
+    const results = await runImport(routes, checks, [], { canCreatePresets: false }, apply);
+    expect(createBackend.mock.calls.filter(([body]) => body.address === '10.0.0.5:5432')).toHaveLength(1);
+    expect(createStream.mock.calls.map(([body]) => body.name)).toEqual(['stream-53-udp']);
+    expect(results.find((r) => r.label === 'pg-5432')).toMatchObject({
+      success: false,
+      error: expect.stringContaining('10.0.0.5:5432'),
+    });
+  });
+
+  it('a backend the operator does not let the HTTP side create is created by the stream side', async () => {
+    const { createBackend, createStream } = mockCreates();
+    const { routes, checks, imported, apply } = plan((address) => address !== '10.0.0.5:5432');
+    expect(imported.backends.find((b) => b.key === '10.0.0.5:5432')?.reusesHttpBackend).toBe(false);
+    await runImport(routes, checks, [], { canCreatePresets: false }, apply);
+    expect(createBackend.mock.calls.filter(([body]) => body.address === '10.0.0.5:5432')).toHaveLength(1);
+    expect(createStream.mock.calls[0][0].backend_ids).toEqual([expect.stringMatching(/^id-10\.0\.0\.5:5432-/)]);
   });
 });
