@@ -31,13 +31,29 @@ L4W_FIXTURE=/tests/l4/nginx-stream-reference.json
 # addresses, refuses one left unmapped, creates the backends then the
 # streams, as runStreamImport does, and prints `backend <id>` per
 # backend as soon as it exists (so the caller can delete it whatever
-# happens next), then `stream <port_first> <id>` per stream.
+# happens next), then `stream <port_first> <id>` per stream. A create
+# answered with anything but an id stops it with the status, the answer
+# and the body sent, on stderr. Substitution and both checks visit
+# object keys as well as strings: a link cap is keyed by its backend.
 L4W_APPLY_SCRIPT='
 fixture=$1 addresses=$2
-doc=$(jq --argjson m "$addresses" "walk(if type == \"string\" and \$m[.] != null then \$m[.] else . end)" "$fixture")
-left=$(printf "%s" "$doc" | jq -r "[.. | strings | select(test(\"^(192\\\\.0\\\\.2\\\\.|198\\\\.51\\\\.100\\\\.)\"))] | unique | join(\" \")")
+defs="def subst(\$m): walk(if type == \"object\" then with_entries(.key |= (\$m[.] // .)) elif type == \"string\" then (\$m[.] // .) else . end); def texts: .. | if type == \"object\" then keys[] elif type == \"string\" then . else empty end;"
+create() {
+    local out status answer id
+    out=$(api_try POST "$1" "$2")
+    status=$(printf "%s\n" "$out" | head -n 1)
+    answer=$(printf "%s\n" "$out" | tail -n +2)
+    id=$(printf "%s" "$answer" | jq -r ".data.id // empty" 2>/dev/null || true)
+    if [ "$status" != 2xx ] || [ -z "$id" ]; then
+        echo "POST $1 answered ${status}: ${answer} (sent ${2})" >&2
+        exit 1
+    fi
+    printf "%s" "$id"
+}
+doc=$(jq --argjson m "$addresses" "$defs subst(\$m)" "$fixture")
+left=$(printf "%s" "$doc" | jq -r "$defs [texts | select(test(\"^(192\\\\.0\\\\.2\\\\.|198\\\\.51\\\\.100\\\\.)\"))] | unique | join(\" \")")
 if [ -n "$left" ]; then
-    echo "the fixture holds addresses the scenario does not map: $left"
+    echo "the fixture holds addresses the scenario does not map: $left" >&2
     exit 1
 fi
 ids="{}"
@@ -45,27 +61,33 @@ count=$(printf "%s" "$doc" | jq ".backends | length")
 for i in $(seq 0 $((count - 1))); do
     ref=$(printf "%s" "$doc" | jq -r ".backends[$i].ref")
     body=$(printf "%s" "$doc" | jq -c ".backends[$i].body")
-    id=$(api POST /api/v1/backends "$body" | jq -r .data.id)
+    id=$(create /api/v1/backends "$body")
     echo "backend $id"
     ids=$(printf "%s" "$ids" | jq -c --arg r "$ref" --arg id "$id" ". + {(\$r): \$id}")
 done
 count=$(printf "%s" "$doc" | jq ".streams | length")
 for i in $(seq 0 $((count - 1))); do
-    body=$(printf "%s" "$doc" | jq -c --argjson m "$ids" ".streams[$i].body | walk(if type == \"string\" and \$m[.] != null then \$m[.] else . end)")
-    unresolved=$(printf "%s" "$body" | jq -r "[.. | strings | select(startswith(\"<BACKEND:\"))] | join(\" \")")
+    body=$(printf "%s" "$doc" | jq -c --argjson m "$ids" "$defs .streams[$i].body | subst(\$m)")
+    unresolved=$(printf "%s" "$body" | jq -r "$defs [texts | select(startswith(\"<BACKEND:\"))] | join(\" \")")
     if [ -n "$unresolved" ]; then
-        echo "a stream links a backend the fixture does not create: $unresolved"
+        echo "a stream links a backend the fixture does not create: $unresolved" >&2
         exit 1
     fi
-    id=$(api POST /api/v1/streams "$body" | jq -r .data.id)
+    id=$(create /api/v1/streams "$body")
     echo "stream $(printf "%s" "$body" | jq -r .port_first) $id"
 done
 '
 
-# The client side of the traffic, run in the client: `tally <port> <n>`
-# opens <n> connections one after the other and prints the count per
-# backend name, `name=count ...` (read with l4s_count); `proxied <port> <source>` sends a PROXY v1
-# header carrying <source>, then a line, and prints the line answered;
+# The source outside the reference's client network: a container on
+# `l4` that is not the client, so the UDP stream's allowlist and the
+# PROXY stream's trusted peers both leave it out.
+L4W_OUTSIDER=tcp-backend-3
+
+# The client side of the traffic, run in the client or the outsider:
+# `tally <port> <n>` opens <n> connections one after the other and
+# prints the count per backend name, `name=count ...` (read with
+# l4s_count); `proxied <port> <source>` sends a PROXY v1 header carrying
+# <source>, then a line, and prints the line answered, or `closed`;
 # `dns <port> <name>` sends one A query over UDP and prints the first
 # address answered, or `none`.
 L4W_CLIENT='import socket, struct, sys
@@ -130,6 +152,10 @@ l4w_client() {
     l4_client python3 -c "$L4W_CLIENT" "$@" | tr -d '\r'
 }
 
+l4w_outsider() {
+    l4_compose exec -T "$L4W_OUTSIDER" python3 -c "$L4W_CLIENT" "$@" | tr -d '\r'
+}
+
 l4w_hello() {
     l4_client python3 /tests/l4/tls_backend.py hello --host l4-node --port "$1" --sni "$2" | tr -d '\r'
 }
@@ -153,19 +179,24 @@ l4w_cleanup() {
 # round robin over three backends weighted 3, 1 and 1 (one smooth
 # weighted round robin per stream in each worker, so 100 sequential
 # connections land 60, 20 and 20 within a few per worker); a DNS query
-# answered through the UDP stream that admits the client's network only;
+# answered through the UDP stream that admits the client's network only,
+# and left unanswered from the outsider, counted `source_denied`;
 # one.nginxref.test passed through to tls-raw-1 and two.nginxref.test to
 # tls-raw-2, each ClientHello byte for byte, and an unmapped name closed
 # and counted `no_match`; a PROXY v1 header from the trusted client
-# relayed to tcp-backend-proxy as the source it carried.
+# relayed to tcp-backend-proxy as the source it carried, and the same
+# header from the outsider closed with nothing answered, counted
+# `proxy_header_invalid`.
 scenario_12_17_iv1_nginx_reference_import() {
-    local applied client map pair doc service address id port tally t1 t2 t3 answer one two three counted proxied
+    local applied client outsider map pair doc service address id port tally t1 t2 t3 answer denied_answer denied one two three counted proxied untrusted invalid
     applied="${L4_RESULTS}-l4w-applied"
     # Expanded now: the trap runs once the function, and its locals, are gone.
     trap "l4w_cleanup '${applied}'" EXIT
     l4w_cleanup "$applied"
     : > "$applied"
     client=$(l4s_client_ip)
+    outsider=$(l4s_ip "$L4W_OUTSIDER")
+    [ -n "$outsider" ] && [ "$outsider" != "$client" ] || fail "the outsider ${L4W_OUTSIDER} has no address of its own: '${outsider}', client ${client}"
     map="{"
     for pair in $L4W_ADDRESSES; do
         doc=${pair%%=*}
@@ -197,6 +228,10 @@ scenario_12_17_iv1_nginx_reference_import() {
 
     answer=$(l4w_client dns 7762 a.iv2.test)
     [ "$answer" = 192.0.2.1 ] || fail "a.iv2.test through the UDP stream answered ${answer}"
+    denied_answer=$(l4w_outsider dns 7762 b.iv2.test)
+    [ "$denied_answer" = none ] || fail "b.iv2.test from ${outsider}, outside the allowlist, was answered ${denied_answer}"
+    denied=$(l4s_wait_reason_count "$(l4w_stream_id "$applied" 7762)" source_denied 1)
+    [ "${denied:-0}" -ge 1 ] || fail "the query from ${outsider} was not counted source_denied"
 
     one=$(l4w_hello 7763 one.nginxref.test)
     two=$(l4w_hello 7763 two.nginxref.test)
@@ -221,6 +256,10 @@ scenario_12_17_iv1_nginx_reference_import() {
 
     proxied=$(l4w_client proxied 7764 203.0.113.7)
     case "$proxied" in name=tcp-backend-proxy\ *" src=203.0.113.7") ;; *) fail "the trusted client's PROXY source did not reach the backend: ${proxied}" ;; esac
+    untrusted=$(l4w_outsider proxied 7764 203.0.113.7)
+    [ "$untrusted" = closed ] || fail "a PROXY header from ${outsider}, outside set_real_ip_from, was not refused: ${untrusted}"
+    invalid=$(l4s_wait_reason_count "$(l4w_stream_id "$applied" 7764)" proxy_header_invalid 1)
+    [ "${invalid:-0}" -ge 1 ] || fail "the header from ${outsider} was not counted proxy_header_invalid"
 
-    pass "the reference import applied ($(grep -c '^backend ' "$applied") backends, $(grep -c '^stream ' "$applied") streams, all bound): weights 3/1/1 over 100 connections ${t1}/${t2}/${t3}; a.iv2.test over UDP answered ${answer}; one.nginxref.test to tls-raw-1, two.nginxref.test to tls-raw-2, three.nginxref.test closed and ${counted} no_match counted; PROXY source 203.0.113.7 relayed: '${proxied}'"
+    pass "the reference import applied ($(grep -c '^backend ' "$applied") backends, $(grep -c '^stream ' "$applied") streams, all bound): weights 3/1/1 over 100 connections ${t1}/${t2}/${t3}; a.iv2.test over UDP answered ${answer}, from ${outsider} unanswered and ${denied} source_denied counted; one.nginxref.test to tls-raw-1, two.nginxref.test to tls-raw-2, three.nginxref.test closed and ${counted} no_match counted; PROXY source 203.0.113.7 relayed: '${proxied}', from ${outsider} closed and ${invalid} proxy_header_invalid counted"
 }
