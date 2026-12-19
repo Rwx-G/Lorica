@@ -343,10 +343,12 @@ drain report (`slot_overflow` in each stream's counts), and the new
 process serves the sum as
 `lorica_hot_upgrade_stream_slot_overflow_total{stream_id}`, drops the
 old one counted after the last scrape of its own metrics included.
-With a transfer, that counter plus the served `slot_overflow` is every
-drop across the handover, each once; without one, the drops of the
-overlap above are in both. The kernel's `UdpRcvbufErrors` counts every
-drop host-wide, whatever the generation.
+With a transfer that reached the park, that counter plus the served
+`slot_overflow` is every drop across the handover, each once. Without
+one, the old worker's count in the report includes the drops of the
+overlap above, which the new worker counted as well, so the sum counts
+those drops twice. The kernel's `UdpRcvbufErrors` counts every drop
+host-wide, whatever the generation.
 
 **A session the old generation keeps is still served, and never opened
 twice.** A session that cannot cross stays with the old worker: one the
@@ -550,7 +552,10 @@ ended (`idle`, `deadline`, or `killed` when a worker had to be
 `SIGKILL`ed), the workers that sent no report, `http_cut`, and per
 stream the connections `closed` by the upgrade, those `finished` on
 their own during it and, since 1.12.0, those `transferred` to the new
-generation. Since 1.12.0 it also carries `transfer`: `applied`
+generation and `slot_overflow`, the datagrams the kernel dropped on the
+stream's full slot sockets that the old generation counted over its
+life, summed over its workers (0 in a report written without the
+field). Since 1.12.0 it also carries `transfer`: `applied`
 (the node's switch was on and the new binary took its channels, so the
 transfer ran, however far each pair went), `skipped` (`node_switch`
 or `not_pulled`, the new binary took no channel: a 1.11.x binary,
@@ -585,8 +590,9 @@ preview: when the previous generation drained and how it ended, whether
 the live transfer ran (or why not, or that the previous binary had
 none) with "N of M worker pairs committed" and the idle and aborted
 pairs by reason, and per stream the transferred, closed and finished
-counts. The dashboard's binary upgrade panel shows the same, each abort
-reason in words.
+counts and the slot overflow (its `SLOT OVERFLOW` column). The
+dashboard's binary upgrade panel shows the same, each abort reason in
+words, the slot overflow as "Datagrams lost to a full slot".
 
 ## Chained upgrades and stops
 
@@ -1059,6 +1065,20 @@ the reasons, the way out and the upgrade order.
   kept that the bounded queue towards it could not take. Who counts
   `slot_overflow` across an upgrade, and what the served counter then
   holds, is in [Live transfer](#udp-slot-reads-overflow-and-kept-sessions).
+- `lorica_hot_upgrade_stream_slot_overflow_total{stream_id}` (since
+  1.12.0) - per stream, the datagrams the kernel dropped on its full
+  slot sockets that the replaced generation counted as `slot_overflow`
+  over its life, recorded from its drain report, so the drops it counted
+  after the last scrape of its own metrics are visible. A family of its
+  own rather than an outcome of
+  `lorica_hot_upgrade_stream_connections_total`, which counts
+  connections and sessions, not datagrams. A series exists only once a
+  replaced generation counted a drop on the stream, so never for a TCP
+  stream; a deleted stream's series is removed. When the transfer
+  reached the park, it plus the new process's
+  `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}` is
+  every drop across the handover; without a transfer the drops of the
+  overlap are in both (see [Live transfer](#udp-slot-reads-overflow-and-kept-sessions)).
 - `lorica_stream_udp_slot_rcvbuf_bytes{stream_id}` (since 1.12.0) - a
   UDP stream's slot socket receive buffer in force, the least over the
   node's workers: below what a transfer's pause times the stream's
