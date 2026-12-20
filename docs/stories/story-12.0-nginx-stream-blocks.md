@@ -1,7 +1,7 @@
 # Story 12.0: The nginx importer stops misreading `stream {}` blocks
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P1
 **Author:** Romain G.
 **Depends on:** nothing. First story of the 1.11.0 cycle after the `lorica-fleet` extraction.

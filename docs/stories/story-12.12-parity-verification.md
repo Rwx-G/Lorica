@@ -1,7 +1,7 @@
 # Story 12.12: Parity Verification
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P0
 **Author:** Romain G.
 **Verified on:** `feat/v1.11.0` at `6e460a61` (2026-11-18). No stream

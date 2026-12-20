@@ -1,7 +1,7 @@
 # Story 12.7: TCP Health Checks that Speak the Protocol
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P1
 **Author:** Romain G.
 **Depends on:**
