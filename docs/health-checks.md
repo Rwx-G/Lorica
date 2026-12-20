@@ -104,10 +104,13 @@ answers an unauthenticated `PING` with it, which proves the server is up
 and speaking its protocol. Any other answer, `-LOADING` while the
 dataset loads included, is a failure.
 
-`dns` sends one fixed query and accepts any DNS response carrying that
-query's transaction ID, whatever its response code: the check proves
-that the server answers, not that a name resolves. Its expected answers
-are prefixes of the response header, so the probe parses no DNS. A
+`dns` sends one query for the root name servers, under a transaction ID
+each probe draws afresh, and accepts any DNS response carrying that ID
+back, whatever its response code: the check proves that the server
+answers, not that a name resolves. An answer to another query, or a
+datagram forged by a sender who did not see this one, does not count.
+Its expected answers are prefixes of the response header, so the probe
+parses no DNS. A
 template is never applied by default: a backend has no protocol until a
 stream links it, and a DNS check on a syslog, game or WireGuard backend
 would take it out of the pool. A UDP backend is checked only once an
@@ -178,7 +181,7 @@ and adds "on port N" when a check port is set.
 
 | Template | Sends | Expects, any of | What it proves | Suggested for port |
 |---|---|---|---|---|
-| `dns` | `Lo\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01` (hex `4c6f000000010000000000000000020001`) | prefix `Lo\x80`, prefix `Lo\x81`, prefix `Lo\x82`, prefix `Lo\x83`, prefix `Lo\x84`, prefix `Lo\x85`, prefix `Lo\x86`, prefix `Lo\x87` | DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves) | 53 |
+| `dns` | `\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01` (hex `0000000000010000000000000000020001`), bytes 0 to 1 drawn afresh by each probe and expected back in the answer | prefix `\x00\x00\x80`, prefix `\x00\x00\x81`, prefix `\x00\x00\x82`, prefix `\x00\x00\x83`, prefix `\x00\x00\x84`, prefix `\x00\x00\x85`, prefix `\x00\x00\x86`, prefix `\x00\x00\x87` | DNS: a query for the root name servers under a transaction ID each probe draws afresh, answered by any DNS response carrying that ID back, whatever its response code (the server answers, whether or not a name resolves) | 53 |
 
 | Limit | Meaning | Value |
 |---|---|---|
@@ -351,10 +354,16 @@ With checks disabled, a backend may carry any kind: nothing runs it.
 The rules are those of `check_backend_attachments`
 (`lorica-config/src/models/stream.rs`), run on every write path: the
 management API for backends and streams, the replica apply and the
-import. The `close_on_backend_down` one is the exception: it is
-`check_range_close_backends`, run on the management writes alone, since
+import. Two are exceptions, held on the management writes alone. The
+`close_on_backend_down` one is `check_range_close_backends`, since
 1.11.x accepted the setting over unchecked backends and a follower or an
-import must keep taking a configuration that holds one.
+import must keep taking a configuration that holds one. And the two
+check-kind rules (a UDP stream's backend with a check that is not a UDP
+kind, a route's or a TCP stream's backend with a UDP kind), since a
+node rolled back to 1.11.x can leave a backend that breaks them (see
+"Rolling back" below): the replica apply and the import keep it, a
+follower logs it once per replica round, and the health loop does not
+probe it.
 
 ## How often a backend is probed, and when it changes state
 
@@ -368,12 +377,33 @@ import must keep taking a configuration that holds one.
   that setting changes no stored backend.
 - Probes run concurrently, at most `health_max_concurrent_probes` at a
   time. A backend that is draining (`Closing`) is not probed.
+- A cycle ends when the last of its probes ends, and the next one starts
+  only then. Every probe is bounded by its own timeout (a send/expect or
+  UDP check's `timeout_ms`, at most `PROBE_TIMEOUT_MS_MAX` in
+  `lorica-config/src/models/health_check.rs`), so a cycle lasts at most
+  the longest timeout among the probes it runs, more when more backends
+  are due than `health_max_concurrent_probes` and some wait for a free
+  slot. Meanwhile no
+  backend is probed and no drain is checked: a backend that neither
+  answers nor refuses, a silent UDP backend for one, delays every other
+  backend's next probe by up to its own timeout each time it is due, so
+  a backend may be probed less often than its interval while another
+  one times out.
 - A backend changes state only when `HEALTH_FLIP_THRESHOLD`
   (`lorica/src/health.rs`) consecutive probes report the same new state,
   so one lost probe moves nothing. A hung backend is therefore marked
   `down` after that many of its own intervals, plus the timeout of the
-  last probe. A confirmed change reloads the proxy configuration and
-  refreshes the stream plane's backend table.
+  last probe. The probes counted are those of the check in force: an
+  edit of the check (its kind, path, template, payload or timeout) or of
+  the address it probes (the backend's address or `health_check_port`)
+  starts the count over. A confirmed change reloads the proxy
+  configuration and refreshes the stream plane's backend table, and a
+  change to `down` sends the `backend_down` alert once it is stored.
+- A backend whose enabled check does not fit its links (see "Which check
+  fits which backend") is not probed and keeps its state, as with
+  passive detection alone: a probe of the wrong kind would mark a
+  healthy backend down. One `warn` line names it when it is first set
+  aside, and one `info` line when it fits again and is probed.
 - The loop writes only the health state, or only the lifecycle state, of
   the backend it changes: an edit saved while a cycle was running is
   never overwritten.
@@ -516,6 +546,20 @@ path set there), so after re-upgrade the UDP check must be picked
 again. And a backend such a check had marked down before the rollback
 stays down under 1.11.x, which never probes it again.
 `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x", has the details.
+
+Linking such a backend under 1.11.x does not rewrite it either, and
+1.11.x, which reads its check as off, does not hold the link to the
+check-kind rules: a UDP-checked backend moved from its UDP stream to a
+route or a TCP stream, or a port-checked TCP backend linked to a UDP
+stream, comes back on re-upgrade with an enabled check that does not
+fit its links. 1.12.0 tolerates that row where it was not written
+here: followers keep replicating (each logs the backend once per
+round), and the health loop does not probe it, so it keeps its state
+instead of being marked down by a probe of the wrong kind. A management
+write to that backend, to a stream that links it or to its links is
+still refused (`422`) until the check fits: give the backend a check of
+the kind its links take, or send `health_check_enabled: false` with the
+backend.
 
 More generally, a stored check of a kind or a template this binary does
 not know (written by a later release, then rolled back) reads by its

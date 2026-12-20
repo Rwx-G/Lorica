@@ -33,6 +33,7 @@
     UDP_CHECK_TEMPLATES,
     type CheckTemplate,
   } from '../lib/health-check-templates.generated';
+  import { drawnBytesLegend, shownAnswer, shownSend } from '../lib/template-bytes';
   import StatusBadge from '../components/StatusBadge.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import AutomationBadge from '../components/AutomationBadge.svelte';
@@ -461,7 +462,7 @@
   }
 
   function describeAnswers(template: CheckTemplate): string {
-    return template.expect.map((answer) => `${answer.match} ${answer.bytes.shown}`).join(', or ');
+    return template.expect.map((answer) => `${answer.match} ${shownAnswer(template, answer)}`).join(', or ');
   }
 
   function handleAddressBlur() {
@@ -961,12 +962,15 @@
       </div>
 
       {#if isTemplateKind(formHealthCheckKind) && selectedTemplate}
+        {@const sent = shownSend(selectedTemplate)}
+        {@const legend = drawnBytesLegend(selectedTemplate)}
         <div class="template-bytes" data-testid="template-bytes">
           <p class="hint">{selectedTemplate.summary}</p>
           <p class="hint">
-            Sends {#if selectedTemplate.send}<code>{selectedTemplate.send.shown}</code>{:else}nothing{/if};
+            Sends {#if sent !== null}<code>{sent}</code>{:else}nothing{/if};
             expects {describeAnswers(selectedTemplate)}.
           </p>
+          {#if legend}<p class="hint">{legend}</p>{/if}
         </div>
       {/if}
 

@@ -616,15 +616,19 @@ impl HealthCheck {
     }
 }
 
-/// The exchange of a catalogue template, its bytes borrowed.
+/// The exchange of a catalogue template: its bytes borrowed, or, for a
+/// template whose probe draws a nonce (the `dns` transaction ID), the
+/// bytes of this probe, under a nonce drawn for it alone.
 fn template_exchange(template: &'static CheckTemplate, timeout_ms: u32) -> Exchange {
+    use aws_lc_rs::rand::SecureRandom;
+    let probe = template.probe(|nonce| {
+        // A failed draw leaves the placeholder: the probe still runs,
+        // under a nonce an off-path sender could guess.
+        let _ = aws_lc_rs::rand::SystemRandom::new().fill(nonce);
+    });
     Exchange {
-        send: template.send.map(Cow::Borrowed),
-        expect: template
-            .expect
-            .iter()
-            .map(|expectation| (expectation.anchor, Cow::Borrowed(expectation.bytes)))
-            .collect(),
+        send: probe.send,
+        expect: probe.expect,
         timeout: bounded_probe_timeout(timeout_ms),
     }
 }
@@ -1086,29 +1090,68 @@ mod tests {
         }
     }
 
+    /// A probe of a UDP template could be written as a custom check:
+    /// the bytes one probe exchanges pass the custom check's limits and
+    /// probe the same.
     #[test]
     fn every_udp_template_is_a_valid_udp_send_expect_and_probes_the_same_bytes() {
         for catalogued in UDP_CHECK_TEMPLATES {
-            let send = catalogued.send.expect("a UDP template sends");
+            let probed = udp_template(catalogued.name)
+                .exchange()
+                .expect("a UDP template exchanges a datagram");
+            let send = probed.send.as_deref().expect("a UDP template sends");
             let custom = udp_send_expect(
                 Payload::Hex(hex_of(send)),
-                catalogued
+                probed
                     .expect
                     .iter()
-                    .map(|expectation| Expectation {
-                        anchor: expectation.anchor,
-                        bytes: Payload::Hex(hex_of(expectation.bytes)),
+                    .map(|(anchor, bytes)| Expectation {
+                        anchor: *anchor,
+                        bytes: Payload::Hex(hex_of(bytes)),
                     })
                     .collect(),
             );
             assert_eq!(custom.validate(), Ok(()), "{}", catalogued.name);
-            assert_eq!(
-                custom.exchange(),
-                udp_template(catalogued.name).exchange(),
-                "{}",
-                catalogued.name
-            );
+            assert_eq!(custom.exchange(), Some(probed), "{}", catalogued.name);
         }
+    }
+
+    /// Each probe of a template with a nonce draws its own, and writes
+    /// the one it drew into its query and into every answer it accepts:
+    /// the answer to an earlier probe, or a datagram forged without
+    /// seeing this one's query, carries another.
+    #[test]
+    fn a_template_with_a_nonce_draws_it_afresh_for_each_probe() {
+        const PROBES: usize = 8;
+        let with_nonce = TCP_CHECK_TEMPLATES
+            .iter()
+            .map(|catalogued| (catalogued, template(catalogued.name)))
+            .chain(
+                UDP_CHECK_TEMPLATES
+                    .iter()
+                    .map(|catalogued| (catalogued, udp_template(catalogued.name))),
+            )
+            .filter_map(|(catalogued, check)| catalogued.nonce.map(|nonce| (nonce, check)));
+        let mut checked = 0;
+        for (nonce, check) in with_nonce {
+            let drawn: std::collections::HashSet<Vec<u8>> = (0..PROBES)
+                .map(|_| {
+                    let exchange = check.exchange().expect("a template exchanges bytes");
+                    let send = exchange.send.as_deref().expect("a nonce travels in `send`");
+                    let drawn = send[nonce.range()].to_vec();
+                    for (_, expected) in &exchange.expect {
+                        assert_eq!(expected[nonce.range()], drawn[..], "{check:?}");
+                    }
+                    drawn
+                })
+                .collect();
+            assert!(
+                drawn.len() > 1,
+                "{PROBES} probes of {check:?} all sent the nonce {drawn:02x?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no template draws a nonce");
     }
 
     #[test]

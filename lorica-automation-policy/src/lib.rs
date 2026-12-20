@@ -56,8 +56,8 @@ pub mod settings;
 pub mod tier;
 
 pub use health_templates::{
-    tcp_check_template, udp_check_template, CheckTemplate, MatchAnchor, TemplateExpectation,
-    TCP_CHECK_TEMPLATES, UDP_CHECK_TEMPLATES,
+    tcp_check_template, udp_check_template, CheckTemplate, MatchAnchor, ProbeNonce,
+    TemplateExpectation, TemplateProbe, TCP_CHECK_TEMPLATES, UDP_CHECK_TEMPLATES,
 };
 pub use protections::{
     ProtectionRule, BACKEND_PROTECTION_RULES, ROUTE_PROTECTION_RULES, WITHHELD_ROUTE_FIELDS,

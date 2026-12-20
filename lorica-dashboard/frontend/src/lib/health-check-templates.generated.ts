@@ -35,6 +35,11 @@ export interface CheckTemplate<Name extends string = TcpCheckTemplateName | UdpC
   readonly expect: readonly TemplateExpectation[];
   /** The port the dashboard suggests the template for, `null` for none. */
   readonly wellKnownPort: number | null;
+  /**
+   * The bytes of `send` each probe draws afresh and every answer must carry
+   * back at the same place, which the template holds as zeros; `null` for none.
+   */
+  readonly nonce: { readonly offset: number; readonly length: number } | null;
 }
 
 /** Every `tcp_template` template, in `TCP_CHECK_TEMPLATES` order. */
@@ -48,6 +53,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '2d4e4f41555448', shown: '-NOAUTH' } },
     ],
     wellKnownPort: null,
+    nonce: null,
   },
   {
     name: 'smtp_banner',
@@ -57,6 +63,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '323230', shown: '220' } },
     ],
     wellKnownPort: null,
+    nonce: null,
   },
   {
     name: 'postgresql_ssl_request',
@@ -67,6 +74,7 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
       { match: 'prefix', bytes: { hex: '4e', shown: 'N' } },
     ],
     wellKnownPort: null,
+    nonce: null,
   },
 ];
 
@@ -74,19 +82,20 @@ export const TCP_CHECK_TEMPLATES: readonly CheckTemplate<TcpCheckTemplateName>[]
 export const UDP_CHECK_TEMPLATES: readonly CheckTemplate<UdpCheckTemplateName>[] = [
   {
     name: 'dns',
-    summary: 'DNS: a query for the root name servers, answered by any DNS response carrying its transaction ID, whatever its response code (the server answers, whether or not a name resolves)',
-    send: { hex: '4c6f000000010000000000000000020001', shown: 'Lo\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01' },
+    summary: 'DNS: a query for the root name servers under a transaction ID each probe draws afresh, answered by any DNS response carrying that ID back, whatever its response code (the server answers, whether or not a name resolves)',
+    send: { hex: '0000000000010000000000000000020001', shown: '\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x01' },
     expect: [
-      { match: 'prefix', bytes: { hex: '4c6f80', shown: 'Lo\\x80' } },
-      { match: 'prefix', bytes: { hex: '4c6f81', shown: 'Lo\\x81' } },
-      { match: 'prefix', bytes: { hex: '4c6f82', shown: 'Lo\\x82' } },
-      { match: 'prefix', bytes: { hex: '4c6f83', shown: 'Lo\\x83' } },
-      { match: 'prefix', bytes: { hex: '4c6f84', shown: 'Lo\\x84' } },
-      { match: 'prefix', bytes: { hex: '4c6f85', shown: 'Lo\\x85' } },
-      { match: 'prefix', bytes: { hex: '4c6f86', shown: 'Lo\\x86' } },
-      { match: 'prefix', bytes: { hex: '4c6f87', shown: 'Lo\\x87' } },
+      { match: 'prefix', bytes: { hex: '000080', shown: '\\x00\\x00\\x80' } },
+      { match: 'prefix', bytes: { hex: '000081', shown: '\\x00\\x00\\x81' } },
+      { match: 'prefix', bytes: { hex: '000082', shown: '\\x00\\x00\\x82' } },
+      { match: 'prefix', bytes: { hex: '000083', shown: '\\x00\\x00\\x83' } },
+      { match: 'prefix', bytes: { hex: '000084', shown: '\\x00\\x00\\x84' } },
+      { match: 'prefix', bytes: { hex: '000085', shown: '\\x00\\x00\\x85' } },
+      { match: 'prefix', bytes: { hex: '000086', shown: '\\x00\\x00\\x86' } },
+      { match: 'prefix', bytes: { hex: '000087', shown: '\\x00\\x00\\x87' } },
     ],
     wellKnownPort: 53,
+    nonce: { offset: 0, length: 2 },
   },
 ];
 

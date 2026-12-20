@@ -32,6 +32,9 @@
 //! the template's name, and a template corrected in a later release
 //! reaches every backend that names it.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 /// Where an expected answer must appear in the bytes a probe reads.
@@ -51,6 +54,35 @@ pub struct TemplateExpectation {
     pub anchor: MatchAnchor,
     /// The bytes, matched literally.
     pub bytes: &'static [u8],
+}
+
+/// The bytes of a template's `send` each probe draws afresh, and every
+/// answer must carry back at the same place, as a DNS transaction ID
+/// does: an answer to another probe, or a datagram forged by a sender
+/// who did not see the query, matches none of the alternatives. The
+/// catalogue holds zeros there, a placeholder no probe sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeNonce {
+    /// Where the nonce starts, in `send` and in every expected answer.
+    pub offset: usize,
+    /// How many bytes it takes.
+    pub len: usize,
+}
+
+impl ProbeNonce {
+    /// The bytes the nonce covers.
+    pub fn range(&self) -> Range<usize> {
+        self.offset..self.offset + self.len
+    }
+}
+
+/// What one probe of a template sends and accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateProbe {
+    /// What the probe sends once connected, if anything.
+    pub send: Option<Cow<'static, [u8]>>,
+    /// The answers that make the probe healthy, any one of them.
+    pub expect: Vec<(MatchAnchor, Cow<'static, [u8]>)>,
 }
 
 /// A named send/expect exchange shipped with the release.
@@ -73,6 +105,46 @@ pub struct CheckTemplate {
     /// (a test holds both). `None` on the TCP templates, which nothing
     /// suggests.
     pub well_known_port: Option<u16>,
+    /// The bytes each probe draws afresh, `None` when it sends the same
+    /// bytes every time.
+    pub nonce: Option<ProbeNonce>,
+}
+
+impl CheckTemplate {
+    /// The bytes one probe sends and accepts: the catalogue's, with a
+    /// nonce `fill` writes over the template's [`ProbeNonce`] in `send`
+    /// and in every expected answer. The catalogue's bytes, borrowed,
+    /// for a template without one, and `fill` is not called.
+    pub fn probe(&self, fill: impl FnOnce(&mut [u8])) -> TemplateProbe {
+        let borrowed = || TemplateProbe {
+            send: self.send.map(Cow::Borrowed),
+            expect: self
+                .expect
+                .iter()
+                .map(|expectation| (expectation.anchor, Cow::Borrowed(expectation.bytes)))
+                .collect(),
+        };
+        let Some(nonce) = self.nonce else {
+            return borrowed();
+        };
+        let mut drawn = vec![0_u8; nonce.len];
+        fill(&mut drawn);
+        let with_nonce = |bytes: &'static [u8]| -> Cow<'static, [u8]> {
+            let mut bytes = bytes.to_vec();
+            if let Some(slot) = bytes.get_mut(nonce.range()) {
+                slot.copy_from_slice(&drawn);
+            }
+            Cow::Owned(bytes)
+        };
+        TemplateProbe {
+            send: self.send.map(with_nonce),
+            expect: self
+                .expect
+                .iter()
+                .map(|expectation| (expectation.anchor, with_nonce(expectation.bytes)))
+                .collect(),
+        }
+    }
 }
 
 /// Every template a `tcp_template` check may name.
@@ -93,6 +165,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
             },
         ],
         well_known_port: None,
+        nonce: None,
     },
     CheckTemplate {
         name: "smtp_banner",
@@ -103,6 +176,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
             bytes: b"220",
         }],
         well_known_port: None,
+        nonce: None,
     },
     CheckTemplate {
         name: "postgresql_ssl_request",
@@ -119,6 +193,7 @@ pub const TCP_CHECK_TEMPLATES: &[CheckTemplate] = &[
             },
         ],
         well_known_port: None,
+        nonce: None,
     },
 ];
 
@@ -131,8 +206,11 @@ pub fn tcp_check_template(name: &str) -> Option<&'static CheckTemplate> {
 }
 
 /// The transaction ID of the `dns` template's query, which its answer
-/// must carry back.
-const DNS_QUERY_ID: [u8; 2] = [0x4c, 0x6f];
+/// must carry back: the template's [`ProbeNonce`], drawn by each probe.
+const DNS_QUERY_ID: ProbeNonce = ProbeNonce { offset: 0, len: 2 };
+
+/// What the catalogue holds where each probe writes its transaction ID.
+const DNS_ID_PLACEHOLDER: [u8; DNS_QUERY_ID.len] = [0; DNS_QUERY_ID.len];
 
 /// The `dns` template's query: a header with [`DNS_QUERY_ID`], no flag
 /// set (a standard query, recursion not desired, so a recursive
@@ -140,8 +218,8 @@ const DNS_QUERY_ID: [u8; 2] = [0x4c, 0x6f];
 /// name, type NS, class IN. A query every DNS server can answer
 /// without resolving anything.
 const DNS_ROOT_NS_QUERY: [u8; 17] = [
-    DNS_QUERY_ID[0],
-    DNS_QUERY_ID[1],
+    DNS_ID_PLACEHOLDER[0],
+    DNS_ID_PLACEHOLDER[1],
     0x00,
     0x00, // flags: QR clear, opcode 0, RD clear
     0x00,
@@ -159,7 +237,8 @@ const DNS_ROOT_NS_QUERY: [u8; 17] = [
     0x01, // QCLASS IN
 ];
 
-/// The answers the `dns` template accepts: its transaction ID, then a
+/// The answers the `dns` template accepts: the probe's transaction ID,
+/// written over the placeholder, then a
 /// first flags byte with QR set and opcode 0, whatever AA, TC and RD
 /// say (`0x80` to `0x87`). The second flags byte, which holds the
 /// RCODE, is not read: the check proves the service answers, not that
@@ -167,35 +246,35 @@ const DNS_ROOT_NS_QUERY: [u8; 17] = [
 const DNS_RESPONSE_PREFIXES: &[TemplateExpectation] = &[
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x80],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x80],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x81],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x81],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x82],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x82],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x83],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x83],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x84],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x84],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x85],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x85],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x86],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x86],
     },
     TemplateExpectation {
         anchor: MatchAnchor::Prefix,
-        bytes: &[DNS_QUERY_ID[0], DNS_QUERY_ID[1], 0x87],
+        bytes: &[DNS_ID_PLACEHOLDER[0], DNS_ID_PLACEHOLDER[1], 0x87],
     },
 ];
 
@@ -206,12 +285,13 @@ const DNS_RESPONSE_PREFIXES: &[TemplateExpectation] = &[
 /// syslog backend would take it out of the pool.
 pub const UDP_CHECK_TEMPLATES: &[CheckTemplate] = &[CheckTemplate {
     name: "dns",
-    summary: "DNS: a query for the root name servers, answered by any DNS response carrying \
-              its transaction ID, whatever its response code (the server answers, whether \
-              or not a name resolves)",
+    summary: "DNS: a query for the root name servers under a transaction ID each probe draws \
+              afresh, answered by any DNS response carrying that ID back, whatever its \
+              response code (the server answers, whether or not a name resolves)",
     send: Some(&DNS_ROOT_NS_QUERY),
     expect: DNS_RESPONSE_PREFIXES,
     well_known_port: Some(53),
+    nonce: Some(DNS_QUERY_ID),
 }];
 
 /// The template named `name` of `UDP_CHECK_TEMPLATES`, if the release
@@ -327,15 +407,35 @@ mod tests {
         }
     }
 
+    /// Whether `answer` is one `probe` accepts.
+    fn accepts(probe: &TemplateProbe, answer: &[u8]) -> bool {
+        probe.expect.iter().any(|(anchor, bytes)| match anchor {
+            MatchAnchor::Prefix => answer.starts_with(bytes),
+            MatchAnchor::Contains => answer.windows(bytes.len()).any(|w| w == &bytes[..]),
+        })
+    }
+
     /// The DNS query is the 17 bytes RFC 1035 lays out for one question
-    /// on the root name, and its answers are read from the same rule
-    /// rather than listed again: a first flags byte is accepted exactly
-    /// when QR is set and the opcode is 0.
+    /// on the root name, its transaction ID is the template's nonce, and
+    /// its answers are read from the same rule rather than listed again:
+    /// a first flags byte is accepted exactly when QR is set and the
+    /// opcode is 0, under the ID this probe drew and no other.
     #[test]
     fn the_dns_template_queries_the_root_and_accepts_every_standard_response() {
         let dns = udp_check_template("dns").expect("the release ships a DNS template");
-        let query = dns.send.expect("the DNS template sends a query");
+        assert_eq!(
+            dns.nonce.map(|nonce| nonce.range()),
+            Some(0..2),
+            "the transaction ID"
+        );
+        let drawn = [0xa5, 0x3c];
+        let probe = dns.probe(|id| id.copy_from_slice(&drawn));
+        let query = probe
+            .send
+            .as_deref()
+            .expect("the DNS template sends a query");
         assert_eq!(query.len(), 12 + 1 + 4, "header, root name, type and class");
+        assert_eq!(&query[..2], drawn, "the drawn transaction ID");
         assert_eq!(&query[2..4], [0x00, 0x00], "a standard query, RD clear");
         assert_eq!(&query[4..6], [0x00, 0x01], "one question");
         assert_eq!(&query[6..12], [0; 6], "no other record");
@@ -343,16 +443,116 @@ mod tests {
 
         for flags in 0..=u8::MAX {
             let response = [query[0], query[1], flags, 0x05];
-            let accepted = dns
-                .expect
-                .iter()
-                .any(|e| e.anchor == MatchAnchor::Prefix && response.starts_with(e.bytes));
-            assert_eq!(accepted, flags & 0xf8 == 0x80, "flags {flags:#04x}");
-            let other_id = [query[0], query[1] ^ 0xff, flags, 0x00];
-            assert!(
-                !dns.expect.iter().any(|e| other_id.starts_with(e.bytes)),
-                "another transaction's answer is not this probe's"
+            assert_eq!(
+                accepts(&probe, &response),
+                flags & 0xf8 == 0x80,
+                "flags {flags:#04x}"
             );
+            let catalogue_id = [0x00, 0x00, flags, 0x00];
+            let other_id = [query[0], query[1] ^ 0xff, flags, 0x00];
+            for refused in [catalogue_id, other_id] {
+                assert!(
+                    !accepts(&probe, &refused),
+                    "another transaction's answer is not this probe's: {refused:02x?}"
+                );
+            }
+        }
+    }
+
+    /// A template with a nonce keeps it inside its query and inside every
+    /// answer, at the head of a prefix, so a probe can write it there
+    /// and an answer that does not carry it back matches nothing; its
+    /// catalogue bytes hold the placeholder, never a nonce a probe sends.
+    #[test]
+    fn a_nonce_lies_inside_the_query_and_at_the_same_place_in_every_answer() {
+        let with_nonce: Vec<&CheckTemplate> = every_template()
+            .filter(|template| template.nonce.is_some())
+            .collect();
+        assert!(!with_nonce.is_empty(), "the dns template draws its ID");
+        for template in with_nonce {
+            let nonce = template.nonce.expect("filtered");
+            assert_ne!(nonce.len, 0, "{}", template.name);
+            let send = template.send.expect("a template with a nonce sends it");
+            assert!(
+                send.get(nonce.range())
+                    .is_some_and(|slot| slot.iter().all(|b| *b == 0)),
+                "{}",
+                template.name
+            );
+            for expectation in template.expect {
+                assert_eq!(expectation.anchor, MatchAnchor::Prefix, "{}", template.name);
+                assert!(
+                    expectation
+                        .bytes
+                        .get(nonce.range())
+                        .is_some_and(|slot| slot.iter().all(|b| *b == 0)),
+                    "{}",
+                    template.name
+                );
+            }
+        }
+    }
+
+    /// A probe writes the drawn nonce over the placeholder and leaves
+    /// every other byte as the catalogue has it; a template without a
+    /// nonce probes with its catalogue bytes, borrowed, and draws nothing.
+    #[test]
+    fn a_probe_writes_its_nonce_and_nothing_else() {
+        for template in every_template() {
+            let mut drawn_len = None;
+            let probe = template.probe(|nonce| {
+                drawn_len = Some(nonce.len());
+                nonce.fill(0xee);
+            });
+            assert_eq!(
+                drawn_len,
+                template.nonce.map(|nonce| nonce.len),
+                "{}",
+                template.name
+            );
+            let written = |catalogue: &[u8], probed: &[u8]| {
+                assert_eq!(catalogue.len(), probed.len(), "{}", template.name);
+                for (at, (was, is)) in catalogue.iter().zip(probed).enumerate() {
+                    let in_nonce = template
+                        .nonce
+                        .is_some_and(|nonce| nonce.range().contains(&at));
+                    assert_eq!(
+                        *is,
+                        if in_nonce { 0xee } else { *was },
+                        "{} byte {at}",
+                        template.name
+                    );
+                }
+            };
+            assert_eq!(
+                template.send.is_some(),
+                probe.send.is_some(),
+                "{}",
+                template.name
+            );
+            if let (Some(catalogue), Some(probed)) = (template.send, probe.send.as_deref()) {
+                written(catalogue, probed);
+            }
+            assert_eq!(
+                template.expect.len(),
+                probe.expect.len(),
+                "{}",
+                template.name
+            );
+            for (expectation, (anchor, probed)) in template.expect.iter().zip(&probe.expect) {
+                assert_eq!(expectation.anchor, *anchor, "{}", template.name);
+                written(expectation.bytes, probed);
+            }
+            if template.nonce.is_none() {
+                assert!(
+                    probe
+                        .expect
+                        .iter()
+                        .all(|(_, bytes)| matches!(bytes, Cow::Borrowed(_))),
+                    "{}",
+                    template.name
+                );
+            }
         }
     }
 

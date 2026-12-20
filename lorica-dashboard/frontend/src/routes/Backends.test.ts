@@ -14,6 +14,7 @@ import {
   UDP_CHECK_TEMPLATES,
 } from '../lib/health-check-templates.generated';
 import { BACKEND_WEIGHT_MAX, HEALTH_CHECK_PATH_MAX_BYTES } from '../lib/bench-limits.generated';
+import { DRAWN_BYTE, drawnBytesLegend, shownAnswer, shownSend } from '../lib/template-bytes';
 import { toasts } from '../lib/toast';
 import { get } from 'svelte/store';
 import { stream, udpSettings } from '../test-stream-fixtures';
@@ -272,9 +273,9 @@ describe('Backends page: templates and send/expect checks (Story 12.7)', () => {
       await fireEvent.change(select, { target: { value: template.name } });
       const shown = screen.getByTestId('template-bytes');
       expect(shown).toHaveTextContent(template.summary);
-      expect(shown).toHaveTextContent(template.send ? template.send.shown : 'Sends nothing');
+      expect(shown).toHaveTextContent(shownSend(template) ?? 'Sends nothing');
       for (const answer of template.expect) {
-        expect(shown).toHaveTextContent(`${answer.match} ${answer.bytes.shown}`);
+        expect(shown).toHaveTextContent(`${answer.match} ${shownAnswer(template, answer)}`);
       }
     }
     const last = TCP_CHECK_TEMPLATES[TCP_CHECK_TEMPLATES.length - 1];
@@ -563,8 +564,17 @@ describe('Backends page: UDP checks and the check port (Story 12.14)', () => {
       await fireEvent.change(select, { target: { value: template.name } });
       const shown = screen.getByTestId('template-bytes');
       expect(shown).toHaveTextContent(template.summary);
-      for (const answer of template.expect) expect(shown).toHaveTextContent(`${answer.match} ${answer.bytes.shown}`);
+      expect(shown).toHaveTextContent(shownSend(template) ?? 'Sends nothing');
+      for (const answer of template.expect) expect(shown).toHaveTextContent(`${answer.match} ${shownAnswer(template, answer)}`);
+      // Bytes each probe draws are marked, never shown as the zeros the catalogue holds.
+      const legend = drawnBytesLegend(template);
+      if (legend) {
+        expect(shown).toHaveTextContent(legend);
+        expect(shown.querySelector('code')?.textContent).toContain(DRAWN_BYTE);
+        expect(shown.querySelector('code')?.textContent).not.toBe(template.send?.shown);
+      }
     }
+    expect(UDP_CHECK_TEMPLATES.some((template) => drawnBytesLegend(template) !== null)).toBe(true);
     expect(screen.getByText(/Send and receive within this deadline/)).toBeInTheDocument();
     const last = UDP_CHECK_TEMPLATES[UDP_CHECK_TEMPLATES.length - 1];
     await fireEvent.click(screen.getByRole('button', { name: 'Create' }));

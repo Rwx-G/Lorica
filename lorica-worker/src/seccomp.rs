@@ -35,7 +35,12 @@
 //!   `AF_NETLINK` keeps `SOCK_RAW` because a netlink socket of that type
 //!   is the ordinary routing socket `getifaddrs(3)` opens, which the
 //!   stream engine's local check reads the host's addresses through, and
-//!   which needs no capability.
+//!   which needs no capability. It keeps it for the protocol
+//!   `NETLINK_ROUTE` only: a netlink socket of any other protocol fails
+//!   with `EPERM`, whatever its type. The netfilter family would hand a
+//!   process granted `CAP_NET_ADMIN` copies of other services' packets
+//!   and their verdicts (NFLOG, NFQUEUE), which is what this filter takes
+//!   away, and no Lorica process opens another family.
 //! - `setsockopt(2)` at the `SOL_SOCKET` level with `SO_MARK` (which
 //!   `CAP_NET_RAW` permits since Linux 5.17, and which selects a policy
 //!   route or a firewall verdict), `SO_BINDTODEVICE` or `SO_BINDTOIFINDEX`
@@ -70,8 +75,8 @@
 //! (32768) instructions, each counting its length plus four
 //! (`kernel/seccomp.c`). The shipped unit's own filters take a fixed
 //! share of that, measured at about 15300 instructions on Debian 12
-//! (systemd 252); what is left holds more than 600 hot upgrades without
-//! a restart (a test holds that bound). Past it, the next process that
+//! (systemd 252); what is left holds 600 hot upgrades without a restart
+//! on x86_64 (a test holds that bound). Past it, the next process that
 //! installs the filter refuses to start; a restart clears the lineage.
 //! The install reports the process's filter count (`Seccomp_filters` in
 //! `/proc/self/status`), which the server processes log, so the lineage
@@ -262,6 +267,28 @@ mod imp {
             },
         ]);
         ops.extend(setsockopt);
+        let socket_type = [
+            Op::Load(ARG1_OFFSET),
+            Op::And(SOCK_TYPE_MASK),
+            Op::JumpIfEqual {
+                value: libc::SOCK_RAW as u32,
+                then: Target::Deny,
+                otherwise: Target::Skip(0),
+            },
+            Op::JumpIfEqual {
+                value: SOCK_PACKET as u32,
+                then: Target::Deny,
+                otherwise: Target::Allow,
+            },
+        ];
+        let netlink_protocol = [
+            Op::Load(ARG2_OFFSET),
+            Op::JumpIfEqual {
+                value: libc::NETLINK_ROUTE as u32,
+                then: Target::Allow,
+                otherwise: Target::Deny,
+            },
+        ];
         ops.extend([
             Op::JumpIfEqual {
                 value: libc::SYS_socket as u32,
@@ -281,22 +308,14 @@ mod imp {
             },
             Op::JumpIfEqual {
                 value: libc::AF_NETLINK as u32,
-                then: Target::Allow,
+                then: Target::Skip(
+                    u8::try_from(socket_type.len()).expect("a seccomp jump fits in 8 bits"),
+                ),
                 otherwise: Target::Skip(0),
-            },
-            Op::Load(ARG1_OFFSET),
-            Op::And(SOCK_TYPE_MASK),
-            Op::JumpIfEqual {
-                value: libc::SOCK_RAW as u32,
-                then: Target::Deny,
-                otherwise: Target::Skip(0),
-            },
-            Op::JumpIfEqual {
-                value: SOCK_PACKET as u32,
-                then: Target::Deny,
-                otherwise: Target::Allow,
             },
         ]);
+        ops.extend(socket_type);
+        ops.extend(netlink_protocol);
         assemble(&ops)
     }
 
@@ -642,6 +661,27 @@ mod tests {
                 refused_with: None,
             },
             Case {
+                name: "socket(AF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE)",
+                call: || socket(libc::AF_NETLINK, libc::SOCK_DGRAM, libc::NETLINK_ROUTE),
+                refused_with: None,
+            },
+            Case {
+                name: "socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER)",
+                call: || {
+                    socket(
+                        libc::AF_NETLINK,
+                        libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+                        libc::NETLINK_NETFILTER,
+                    )
+                },
+                refused_with: EPERM,
+            },
+            Case {
+                name: "socket(AF_NETLINK, SOCK_DGRAM, NETLINK_GENERIC)",
+                call: || socket(libc::AF_NETLINK, libc::SOCK_DGRAM, libc::NETLINK_GENERIC),
+                refused_with: EPERM,
+            },
+            Case {
                 name: "the host's interface addresses (getifaddrs over netlink)",
                 call: || {
                     crate::stream_sockets::interface_addresses()
@@ -883,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn more_than_600_hot_upgrades_fit_what_the_shipped_unit_leaves() {
+    fn six_hundred_hot_upgrades_fit_what_the_shipped_unit_leaves() {
         // `MAX_INSNS_PER_PATH` and the four-instruction penalty per filter,
         // `kernel/seccomp.c`.
         let max_insns_per_path = (1 << 18) / std::mem::size_of::<libc::sock_filter>();
@@ -896,7 +936,7 @@ mod tests {
         // A worker of the N-th successor carries N + 2 of this filter: one
         // per supervisor generation, and its own.
         let hot_upgrades = (max_insns_per_path - unit_share) / per_filter - 2;
-        assert!(hot_upgrades > 600, "{hot_upgrades}");
+        assert!(hot_upgrades >= 600, "{hot_upgrades}");
     }
 
     #[test]

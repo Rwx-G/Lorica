@@ -256,7 +256,11 @@ fn rendered_module() -> String {
          readonly summary: string;\n  readonly send: TemplateBytes | null;\n  \
          readonly expect: readonly TemplateExpectation[];\n  \
          /** The port the dashboard suggests the template for, `null` for none. */\n  \
-         readonly wellKnownPort: number | null;\n}}\n\n",
+         readonly wellKnownPort: number | null;\n  \
+         /**\n   * The bytes of `send` each probe draws afresh and every answer must carry\n   \
+         * back at the same place, which the template holds as zeros; `null` for none.\n   \
+         */\n  \
+         readonly nonce: {{ readonly offset: number; readonly length: number }} | null;\n}}\n\n",
         catalogues
             .iter()
             .map(|catalogue| catalogue.name_type)
@@ -289,10 +293,14 @@ fn rendered_module() -> String {
                 ));
             }
             out.push_str(&format!(
-                "    ],\n    wellKnownPort: {},\n  }},\n",
+                "    ],\n    wellKnownPort: {},\n    nonce: {},\n  }},\n",
                 template
                     .well_known_port
-                    .map_or_else(|| "null".to_string(), |port| port.to_string())
+                    .map_or_else(|| "null".to_string(), |port| port.to_string()),
+                template.nonce.map_or_else(
+                    || "null".to_string(),
+                    |nonce| format!("{{ offset: {}, length: {} }}", nonce.offset, nonce.len)
+                )
             ));
         }
         out.push_str("];\n\n");
@@ -339,7 +347,13 @@ fn rendered_section() -> String {
             let sends = template.send.map_or_else(
                 || "nothing".to_string(),
                 |bytes| format!("`{}` (hex `{}`)", shown(bytes), hex(bytes)),
-            );
+            ) + &template.nonce.map_or_else(String::new, |nonce| {
+                format!(
+                    ", bytes {} to {} drawn afresh by each probe and expected back in the answer",
+                    nonce.offset,
+                    nonce.offset + nonce.len - 1
+                )
+            });
             let suggested = template
                 .well_known_port
                 .map_or_else(|| "none".to_string(), |port| port.to_string());
@@ -453,6 +467,13 @@ fn both_renderings_name_every_template_every_answer_and_every_limit() {
         if let Some(port) = template.well_known_port {
             assert!(module.contains(&format!("wellKnownPort: {port},")));
             assert!(section.contains(&format!("| {port} |")));
+        }
+        if let Some(nonce) = template.nonce {
+            assert!(module.contains(&format!(
+                "nonce: {{ offset: {}, length: {} }},",
+                nonce.offset, nonce.len
+            )));
+            assert!(section.contains(&format!("bytes {} to ", nonce.offset)));
         }
     }
     for (name, _, value) in limits() {
