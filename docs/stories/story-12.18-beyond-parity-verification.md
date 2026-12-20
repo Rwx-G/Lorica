@@ -49,6 +49,8 @@ context:
 
 ## Code Map
 
+Line numbers below are anchors at the baseline commit `18133b1a`, written before implementation; the files have moved since.
+
 - `tests-e2e-docker/l4/scenarios.tsv` -- registry; all Phase 2 IVs live (12.13 :91, 12.14 :97-98, 12.15 :101-104, 12.16 :81-86 in `hot-upgrade`, 12.17 :111); `12.8-iv3` :72 partial; `lot` column already widened (:12-14).
 - `tests-e2e-docker/test-runner/l4/report.py` -- parses `L4-PROFILE`/`L4-SCENARIO` (:37-38), `judge_row` :164, `main` :285; gains `E2E-RESULT` parsing, table generation and check.
 - `tests-e2e-docker/run.sh` -- phases; perf at :965 (`--only-perf`, `--skip-perf`, `--perf-advisory`); `12.8-iv3` PARTIAL emitted at :884-905 (comment still says 1.10.7 at :891).
@@ -64,9 +66,9 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Lot 1 `tests-e2e-docker/perf/**`, `docker-compose.perf.yml` -- baseline 1.11.2 everywhere, labels and prose; hot-upgrade-capable perf node (non-PID-1 lorica, shared binary, pubkey, signer); a `tcp-upgrade` measurement with checksummed streams across a signed upgrade; `analyse.py` judges it per the decided criterion; `test_analyse.py` covers it.
-- [ ] Lot 2 every smoke script, `run-tests.sh`, `l4/run-l4.sh`, `perf/run-perf.sh`, `helpers.sh` -- one final `E2E-RESULT <profile> <passed> <failed>` line from the script's own counters.
-- [ ] Lot 3 `report.py`, `run.sh`, `CONTRIBUTING.md` -- generate the table from the log (`--contributing-table`), check it in the strict release run; add `adcs`, `streams`, `streams-single`; the unchanged check with its committed reviewed-entries file, `12.8-iv3` to `full`; wording to 1.11.2 (`run.sh:891`, `docs/streams.md:2823-2825`); tests for `report.py`.
+- [x] Lot 1 `tests-e2e-docker/perf/**`, `docker-compose.perf.yml` -- baseline 1.11.2 everywhere, labels and prose; hot-upgrade-capable perf node (non-PID-1 lorica, shared binary, pubkey, signer); a `tcp-upgrade` measurement with checksummed streams across a signed upgrade; `analyse.py` judges it per the decided criterion; `test_analyse.py` covers it.
+- [x] Lot 2 every smoke script, `run-tests.sh`, `l4/run-l4.sh`, `perf/run-perf.sh`, `helpers.sh` -- one final `E2E-RESULT <profile> <passed> <failed>` line from the script's own counters.
+- [x] Lot 3 `report.py`, `run.sh`, `CONTRIBUTING.md` -- generate the table from the log (`--contributing-table`), check it in the strict release run; add `adcs`, `streams`, `streams-single`; the unchanged check with its committed reviewed-entries file, `12.8-iv3` to `full`; wording to 1.11.2 (`run.sh:891`, `docs/streams.md:2823-2825`); tests for `report.py`.
 - [ ] Lot 4 -- the local release run (IV1): `run.sh` with no skip on the larger cpuset; regenerate the table from its log; record the results line, perf figures and the report in Implementation Notes.
 
 **Acceptance Criteria:**
