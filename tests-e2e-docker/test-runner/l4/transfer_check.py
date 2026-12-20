@@ -474,8 +474,11 @@ def tcp_connection(args: argparse.Namespace, run: Run, conn: int, early_fin: boo
             sock.sendall(header)
             writer_out["sent"] = paced_send(sock, gen, fnv, args.rate, should_stop, None)
             writer_out["fnv"] = fnv.value
-            sock.shutdown(socket.SHUT_WR)
+            # Set before the shutdown, not after: the reader may see the
+            # backend's EOF while this thread waits to get the GIL back from
+            # shutdown(), and no EOF can answer a FIN not yet sent.
             fin_sent.set()
+            sock.shutdown(socket.SHUT_WR)
         except OSError as e:
             writer_out["error"] = e
 
