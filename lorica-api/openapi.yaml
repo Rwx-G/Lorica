@@ -522,8 +522,8 @@ paths:
         a `null` clears). The answer is the whole settings document after the
         write, secrets masked, as `GET` reads it; a write that changes no
         stored value stores nothing, records no audit row and answers the
-        document as it stands. A value out of its own bounds is `400` or
-        `422` depending on the field; a pair left inconsistent on the merged
+        document as it stands. A value out of its own bounds is `422`; a
+        pair left inconsistent on the merged
         settings (certificate thresholds, flood rates, PROXY protocol) is
         `400`. The `trusted_proxies` field accepts an array of CIDR ranges
         or IP addresses. X-Forwarded-For is only trusted when the direct TCP
@@ -7677,14 +7677,17 @@ components:
       description: >
         The acknowledgement of a node's problem alerts: every problem alert
         raised at or before `up_to` has been seen.
-      required: [up_to, acknowledged_by, acknowledged_at]
+      required: [up_to, acknowledged_at]
       properties:
         up_to:
           type: string
           format: date-time
         acknowledged_by:
           type: string
-          description: The username that last moved the mark.
+          description: >
+            The username that last moved the mark. Absent from the history
+            a Viewer reads; the acknowledge answer, Operator and above,
+            always carries it.
         acknowledged_at:
           type: string
           format: date-time

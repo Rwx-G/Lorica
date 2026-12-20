@@ -26,7 +26,7 @@
       <p class="settings-hint">Recent alert events dispatched by Lorica (last 100).</p>
       {#if acknowledgement}
         <p class="settings-hint">
-          Problem alerts acknowledged up to {formatDateTime(acknowledgement.up_to, '-')}, by {acknowledgement.acknowledged_by}
+          Problem alerts acknowledged up to {formatDateTime(acknowledgement.up_to, '-')}{#if acknowledgement.acknowledged_by}, by {acknowledgement.acknowledged_by}{/if}
           on {formatDateTime(acknowledgement.acknowledged_at, '-')}.
         </p>
       {/if}

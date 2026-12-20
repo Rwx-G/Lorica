@@ -28,6 +28,7 @@
 use axum::extract::Extension;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use lorica_config::models::Role;
 use serde::{Deserialize, Serialize};
 
 use crate::db::log_db_blocking;
@@ -73,6 +74,23 @@ pub fn history_entries(
             }
         })
         .collect()
+}
+
+/// The acknowledgement as a session of `role` reads it. Who moved it is
+/// an operator's login name, and no other answer names one below
+/// Operator (the users list and the audit log sit above Viewer), so a
+/// Viewer reads the mark and when it moved, not who moved it.
+pub fn acknowledgement_as(
+    acknowledgement: Option<&NotificationAcknowledgement>,
+    role: Role,
+) -> serde_json::Value {
+    let mut value = serde_json::json!(acknowledgement);
+    if role < Role::Operator {
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("acknowledged_by");
+        }
+    }
+    value
 }
 
 fn covers(ack: &NotificationAcknowledgement, event: &lorica_notify::AlertEvent) -> bool {
@@ -316,6 +334,55 @@ mod tests {
             .iter()
             .all(|event| event["acknowledged"] == true));
         assert_eq!(acknowledgement_audit_rows(&state).await.len(), 1);
+    }
+
+    /// A Viewer reads the mark and when it moved, not the login name of
+    /// the operator who moved it; an Operator reads all three.
+    #[tokio::test]
+    async fn a_viewer_reads_the_acknowledgement_without_who_moved_it() {
+        let problem = raised(AlertType::BackendDown, 10);
+        let (state, sessions, limiter, _dir) =
+            state_with_history(std::slice::from_ref(&problem)).await;
+        let _admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let operator =
+            create_user_and_login(&state, &sessions, &limiter, "op-named", Role::Operator).await;
+        let viewer =
+            create_user_and_login(&state, &sessions, &limiter, "viewer-reads", Role::Viewer).await;
+        let response = send(
+            &state,
+            &sessions,
+            &limiter,
+            "POST",
+            ACKNOWLEDGE,
+            &operator,
+            acknowledge_body(&problem.timestamp),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let as_operator =
+            body_json(send(&state, &sessions, &limiter, "GET", HISTORY, &operator, None).await)
+                .await;
+        let as_viewer =
+            body_json(send(&state, &sessions, &limiter, "GET", HISTORY, &viewer, None).await).await;
+        let operator_reads = &as_operator["data"]["acknowledgement"];
+        let viewer_reads = &as_viewer["data"]["acknowledgement"];
+        assert_eq!(operator_reads["acknowledged_by"], "op-named");
+        assert!(
+            viewer_reads.get("acknowledged_by").is_none(),
+            "a Viewer reads no login name: {viewer_reads}"
+        );
+        for field in ["up_to", "acknowledged_at"] {
+            assert_eq!(viewer_reads[field], operator_reads[field], "{field}");
+        }
+        assert_eq!(
+            as_viewer["data"]["events"][0]["acknowledged"], true,
+            "the mark still covers the alert for a Viewer"
+        );
+        assert!(
+            !as_viewer.to_string().contains("op-named"),
+            "the login name appears nowhere in a Viewer's answer: {as_viewer}"
+        );
     }
 
     #[tokio::test]

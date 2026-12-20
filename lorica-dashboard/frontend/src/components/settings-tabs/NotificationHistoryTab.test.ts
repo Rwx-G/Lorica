@@ -60,4 +60,20 @@ describe('NotificationHistoryTab', () => {
     expect(rows[1].textContent).toContain('acknowledged');
     expect(screen.getByText(/Problem alerts acknowledged up to .*, by user01/)).toBeInTheDocument();
   });
+
+  it('states the acknowledgement without a name when the answer carries none, as a Viewer reads it', () => {
+    render(NotificationHistoryTab, {
+      props: {
+        notifHistory: [event('backend_down', true)],
+        acknowledgement: { up_to: '2026-10-21T00:00:00Z', acknowledged_at: '2026-10-21T00:05:00Z' },
+        expanded: true,
+        toggleSection: vi.fn(),
+      },
+    });
+
+    const statement = screen.getByText(/Problem alerts acknowledged up to/);
+    expect(statement.textContent).not.toContain(', by');
+    expect(statement.textContent).not.toContain('undefined');
+    expect(statement.textContent).toMatch(/ on .*\.\s*$/);
+  });
 });

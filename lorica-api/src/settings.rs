@@ -1236,7 +1236,7 @@ fn apply_ranged_i64(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1244,7 +1244,7 @@ fn apply_ranged_i64(
 }
 
 /// Assign an `i32` field when present, rejecting values outside
-/// `range` with `400` and the caller-supplied `error_msg`. The full
+/// `range` with `422` and the caller-supplied `error_msg`. The full
 /// message is passed in (rather than built from a label) because the
 /// historical strings carry field-specific suffixes, e.g.
 /// `"(10 years)"`.
@@ -1256,7 +1256,7 @@ fn apply_ranged_i32(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1274,7 +1274,7 @@ fn apply_ranged_u32(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1282,14 +1282,11 @@ fn apply_ranged_u32(
 }
 
 /// Assign a numeric field when present, refusing a value outside
-/// `range` with `422 "<label> must be in <min>..=<max>"`.
-///
-/// It answers `422`, not the `400` [`apply_ranged_i32`] and
-/// [`apply_ranged_u32`] answer. The rule on [`ApiError::Unprocessable`]
-/// decides it: a cap over its documented limit is a request the server
-/// understood and refuses on its merits. Those two predate that rule
-/// and are in the set the doc comment explicitly leaves unswept, so
-/// they are not changed here; new fields use this one.
+/// `range` with `422 "<label> must be in <min>..=<max>"`, the status
+/// every ranged setter answers: the rule on [`ApiError::Unprocessable`]
+/// makes a value past its documented bound a request the server
+/// understood and refuses on its merits. [`apply_ranged_i32`] and its
+/// siblings differ only in taking the whole message.
 fn apply_ranged<T: PartialOrd + Copy + std::fmt::Display>(
     value: Option<T>,
     target: &mut T,
@@ -1519,12 +1516,12 @@ fn apply_syslog_extra_sd(
 }
 
 /// Assign a Unix permission mode field when present, rejecting values
-/// above `0o777` with `400 "<label> must fit in 9 permission bits
-/// (<= 0o777)"`.
+/// above `0o777` with `422 "<label> must fit in 9 permission bits
+/// (<= 0o777)"`, as every ranged setter does.
 fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(), ApiError> {
     if let Some(mode) = value {
         lorica_config::validation::settings::validate_mode(mode, label)
-            .map_err(ApiError::BadRequest)?;
+            .map_err(ApiError::Unprocessable)?;
         *target = mode;
     }
     Ok(())
@@ -2092,10 +2089,13 @@ pub async fn test_notification(
 /// `acknowledgement` is the mark of
 /// [`crate::notification_acknowledgement`], `null` before the first or
 /// without a log store, and each event says whether the mark covers it.
+/// Below Operator the mark is read without who moved it
+/// ([`crate::notification_acknowledgement::acknowledgement_as`]).
 pub async fn notification_history(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    use crate::notification_acknowledgement::history_entries;
+    use crate::notification_acknowledgement::{acknowledgement_as, history_entries};
 
     // Read from persistent log store (survives restarts).
     // Off the tokio worker (audit M-7 / backlog #23) - the calls
@@ -2112,7 +2112,7 @@ pub async fn notification_history(
         return Ok(json_data(serde_json::json!({
             "events": history_entries(events, acknowledgement.as_ref()),
             "total": total,
-            "acknowledgement": acknowledgement,
+            "acknowledgement": acknowledgement_as(acknowledgement.as_ref(), session.role),
         })));
     }
     // Fallback to in-memory history. The in-memory ring buffer
@@ -2503,43 +2503,50 @@ mod tests {
 
     use crate::tests::{parse_data, send, setup_admin_and_login, test_state};
 
-    /// The settings the dashboard's form writes since backlog #89 and
-    /// the Story 8.9 bounds its Network tab showed and never sent, plus
-    /// the downstream idle timeout (backlog #82), new in 1.9.0.
-    const FORM_WRITTEN_SINCE_1_9: [&str; 11] = [
-        "max_active_probes",
-        "loadtest_max_concurrency",
-        "loadtest_max_duration_s",
-        "loadtest_max_rps",
-        "audit_log_retention_days",
-        "connection_limits_per_ip",
-        "bot_stash_max_entries",
-        "bot_stash_per_prefix_max",
-        "mirror_max_concurrent_per_route",
-        "mirror_max_concurrent_global",
-        "downstream_idle_timeout_s",
+    /// Settings `GlobalSettings::validate_cross_fields` holds against
+    /// another one: written alone, or all at their maximum, the pair
+    /// breaks that rule (the certificate warning above the critical
+    /// threshold, strict flood mode below the plain one) before any
+    /// bound is reached, so the sweeps below leave them out.
+    const SWEPT_APART: [&str; 4] = [
+        "cert_warning_days",
+        "cert_critical_days",
+        "flood_threshold_rps",
+        "flood_strict_rps",
     ];
 
-    /// The Story 12.2 stream settings, new in 1.11.0.
-    const STREAM_SETTINGS_SINCE_1_11: [&str; 2] =
-        ["worker_drain_timeout_s", "stream_listen_socket_cap"];
-
-    /// The Story 12.16 live transfer bound, new in 1.12.0.
-    const STREAM_SETTINGS_SINCE_1_12: [&str; 1] = ["stream_transfer_timeout_ms"];
-
-    /// Every setting the bound and write-back tests below sweep.
-    fn ranged_settings() -> impl Iterator<Item = &'static str> {
-        FORM_WRITTEN_SINCE_1_9
-            .into_iter()
-            .chain(STREAM_SETTINGS_SINCE_1_11)
-            .chain(STREAM_SETTINGS_SINCE_1_12)
+    /// Every setting the schema publishes an integer `min` and `max` for,
+    /// [`SWEPT_APART`] aside: the set the bound and write-back tests
+    /// below sweep.
+    fn ranged_settings() -> Vec<String> {
+        let schema = super::settings_schema();
+        let entries = schema.as_object().expect("the schema is an object");
+        let ranged_in_schema = |entry: &serde_json::Value| {
+            entry.get("min").is_some_and(serde_json::Value::is_i64)
+                && entry.get("max").is_some_and(serde_json::Value::is_i64)
+        };
+        for apart in SWEPT_APART {
+            assert!(
+                entries.get(apart).is_some_and(ranged_in_schema),
+                "{apart} is left out of the sweep but is no ranged setting of the schema"
+            );
+        }
+        let ranged: Vec<String> = entries
+            .iter()
+            .filter(|(field, entry)| {
+                ranged_in_schema(entry) && !SWEPT_APART.contains(&field.as_str())
+            })
+            .map(|(field, _)| field.clone())
+            .collect();
+        assert!(!ranged.is_empty(), "the schema publishes no ranged setting");
+        ranged
     }
 
     #[tokio::test]
     async fn each_setting_is_written_inside_the_bounds_the_schema_publishes_and_refused_past_them()
     {
         let schema = super::settings_schema();
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             // A node per field: the settings writes of one session share
             // a rate budget the whole sweep would exhaust.
             let (state, sessions, limiter) = test_state().await;
@@ -2914,7 +2921,7 @@ mod tests {
             .as_i64()
             .expect("a published min");
         let refused = put(serde_json::json!({ "stream_access_log_retention": min - 1 })).await;
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let message = String::from_utf8(
             axum::body::to_bytes(refused.into_body(), usize::MAX)
                 .await
@@ -2984,7 +2991,7 @@ mod tests {
         .await;
         let mut document = parse_data(read).await;
         let schema = super::settings_schema();
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             document[field] = schema[field]["max"].clone();
         }
         let written = send(
@@ -2999,7 +3006,7 @@ mod tests {
         .await;
         assert_eq!(written.status(), StatusCode::OK);
         let stored = parse_data(written).await;
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             assert_eq!(stored[field], schema[field]["max"], "{field}");
         }
     }

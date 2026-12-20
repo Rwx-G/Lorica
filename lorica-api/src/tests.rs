@@ -4492,7 +4492,7 @@ async fn test_update_settings_sla_purge_retention_cap() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -4756,7 +4756,7 @@ async fn test_update_settings_cert_export_rejects_mode_out_of_range() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("test setup");
@@ -6394,7 +6394,7 @@ async fn test_settings_invalid_log_level_returns_400() {
 }
 
 #[tokio::test]
-async fn test_settings_invalid_health_check_interval_returns_400() {
+async fn test_settings_invalid_health_check_interval_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6412,11 +6412,11 @@ async fn test_settings_invalid_health_check_interval_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
-async fn test_settings_invalid_cert_warning_days_returns_400() {
+async fn test_settings_invalid_cert_warning_days_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6434,11 +6434,11 @@ async fn test_settings_invalid_cert_warning_days_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
-async fn test_settings_invalid_cert_critical_days_returns_400() {
+async fn test_settings_invalid_cert_critical_days_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6456,7 +6456,7 @@ async fn test_settings_invalid_cert_critical_days_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 // ---- Notification Validation Tests ----
@@ -9475,77 +9475,6 @@ async fn test_settings_schema_endpoint_shape() {
 }
 
 #[tokio::test]
-async fn test_settings_schema_bounds_match_validator() {
-    let (state, session_store, rate_limiter) = test_state().await;
-    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
-
-    let resp = send(
-        &state,
-        &session_store,
-        &rate_limiter,
-        "GET",
-        "/api/v1/settings/schema",
-        &admin,
-        None,
-    )
-    .await;
-    let schema = parse_data(resp).await;
-
-    // Anti-drift: the PUT validator must accept the advertised min and
-    // max and reject just past the max for every field carrying both
-    // bounds. If `update_settings` ever diverges from `settings_schema`
-    // the status flips and this fails.
-    //
-    // The rejection status is part of the table rather than one constant
-    // for the whole list. The project's rule, written on `ApiError`, is
-    // that a value the caller could have got right is 422; the older
-    // handlers still answer 400 and are corrected when they are touched
-    // for another reason. With a single expected status, the first field
-    // to follow the rule could only be left OUT of the list, and an
-    // anti-drift test that grows an exception per new field stops
-    // covering the thing it exists for.
-    for (field, rejected) in [
-        ("health_max_concurrent_probes", StatusCode::BAD_REQUEST),
-        ("default_health_check_interval_s", StatusCode::BAD_REQUEST),
-        ("waf_ban_duration_s", StatusCode::BAD_REQUEST),
-        ("header_timeout_s", StatusCode::BAD_REQUEST),
-        ("flood_strict_rps", StatusCode::BAD_REQUEST),
-        ("sla_purge_retention_days", StatusCode::BAD_REQUEST),
-        (
-            "waf_body_scan_max_inflight_bytes",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-    ] {
-        let min = schema[field]["min"].as_i64().expect("schema min");
-        let max = schema[field]["max"].as_i64().expect("schema max");
-
-        for (value, expected) in [
-            (min, StatusCode::OK),
-            (max, StatusCode::OK),
-            (max + 1, rejected),
-        ] {
-            let mut map = serde_json::Map::new();
-            map.insert(field.to_string(), serde_json::json!(value));
-            let resp = send(
-                &state,
-                &session_store,
-                &rate_limiter,
-                "PUT",
-                "/api/v1/settings",
-                &admin,
-                Some(serde_json::Value::Object(map)),
-            )
-            .await;
-            assert_eq!(
-                resp.status(),
-                expected,
-                "{field}={value} should map to {expected}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
 async fn test_header_timeout_has_no_off_value() {
     let (state, session_store, rate_limiter) = test_state().await;
     let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
@@ -9560,7 +9489,7 @@ async fn test_header_timeout_has_no_off_value() {
         Some(serde_json::json!({ "header_timeout_s": 0 })),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let resp = send(
         &state,

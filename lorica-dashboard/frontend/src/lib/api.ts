@@ -1921,7 +1921,8 @@ export interface NotificationDeliveries {
  */
 export interface NotificationAcknowledgement {
   up_to: string;
-  acknowledged_by: string;
+  /** The username that acknowledged; absent from a Viewer's history. */
+  acknowledged_by?: string;
   acknowledged_at: string;
 }
 

@@ -199,7 +199,7 @@ if [ -n "$SESSION" ]; then
     assert_status PUT "$API/api/v1/settings" 422 "downstream_idle_timeout_s above 3600 rejected" \
         -H "Content-Type: application/json" -d '{"downstream_idle_timeout_s":3601}'
     # The header timeout has no "off" value either.
-    assert_status PUT "$API/api/v1/settings" 400 "header_timeout_s=0 rejected" \
+    assert_status PUT "$API/api/v1/settings" 422 "header_timeout_s=0 rejected" \
         -H "Content-Type: application/json" -d '{"header_timeout_s":0}'
     IDLE=$(api_put "/api/v1/settings" '{"downstream_idle_timeout_s":30}')
     assert_json "$IDLE" ".data.downstream_idle_timeout_s" "30" "Downstream idle timeout updated to 30"
