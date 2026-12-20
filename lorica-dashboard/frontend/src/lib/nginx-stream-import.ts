@@ -56,8 +56,8 @@ import { parseNginxSize } from './nginx-parser';
 import { streamDirectiveEntry, type NginxStreamContext, type NginxStreamDirectiveEntry } from './nginx-stream-map';
 import { choicesOf, fieldsFor, type StreamField } from './stream-form';
 import { udpStreamNeedsSourceLimit } from './stream-exposure';
-import { IP_REFUSAL_REASONS, readIp, readIpOrRefusal, type IpNetwork } from './ip-parse';
-import { networksOverlap, readSourceCidr, trustedCidrRefusal } from './stream-cidrs';
+import { IP_REFUSAL_REASONS, parseIpNetwork, readIp, readIpOrRefusal, type IpNetwork } from './ip-parse';
+import { canonicalNetwork, networkCoveredBy, networksOverlap, readSourceCidr, trustedCidrRefusal } from './stream-cidrs';
 import {
   attachmentBackendOf,
   attachmentLinksOf,
@@ -189,8 +189,16 @@ export type StreamImportBlocker =
   | { kind: 'unresolved_include'; message: string; line: number }
   /** A stored stream, or one before it in this import, listens on the same socket: the server refuses the second. */
   | { kind: 'listener_taken'; message: string }
-  /** An `allow` or `deny` entry Lorica refuses, whose loss would admit clients nginx refuses: an allowlist or a restated deny list settles it. */
-  | { kind: 'access_refused'; message: string; entries: string[] }
+  /**
+   * An `allow` or `deny` entry Lorica refuses, whose loss would admit
+   * clients nginx refuses or refuse clients it admits. A non-empty source
+   * allowlist settles it; so does a deny list covering every network of
+   * `denyCover`, when that is not `null`: the networks the refused deny
+   * entries name and the imported deny entries, each as a client is
+   * judged in it. `null` where no deny list can stand for what is lost (a
+   * refused allow, or a deny entry naming no network Lorica reads).
+   */
+  | { kind: 'access_refused'; message: string; entries: string[]; denyCover: IpNetwork[] | null }
   /** Client certificates verified (`ssl_verify_client`): the CA the clients chain to settles it. */
   | { kind: 'client_ca'; message: string }
   /** Backends verified (`proxy_ssl_verify on`): the CA they chain to settles it. */
@@ -638,6 +646,26 @@ function given(text: string | undefined): string | undefined {
 }
 
 /**
+ * What a restated deny list must cover to stand for the refused entries
+ * `blocking`: each one's network as a client is judged in it, then the
+ * imported deny entries `carried`, which the restated list replaces.
+ * `null` when a refused `allow` is among them, or a refused `deny` names
+ * no network Lorica can stand for (one it cannot read, or an IPv4-mapped
+ * network wider than the mapped range): only an allowlist settles those.
+ */
+function denyCoverOf(blocking: readonly NginxDirective[], carried: readonly IpNetwork[]): IpNetwork[] | null {
+  const cover: IpNetwork[] = [];
+  for (const d of blocking) {
+    if (d.name !== 'deny') return null;
+    const network = parseIpNetwork(d.value);
+    const judged = network && canonicalNetwork(network);
+    if (!judged) return null;
+    cover.push(judged);
+  }
+  return [...cover, ...carried];
+}
+
+/**
  * `draft` with `answers` written over its create body and its blockers
  * recomputed: those the body decides (`streamBlockers`), an
  * `invalid_answer` for every answer the server would refuse (which is
@@ -696,8 +724,16 @@ export function answeredDraft(draft: StreamImportDraft, answers: StreamImportAns
   }
   const settled = (question: StreamImportBlocker): boolean => {
     switch (question.kind) {
-      case 'access_refused':
-        return (answers.source_allow_cidrs !== undefined && (request.source_allow_cidrs ?? []).length > 0) || answers.source_deny_cidrs !== undefined;
+      case 'access_refused': {
+        if (answers.source_allow_cidrs !== undefined && (request.source_allow_cidrs ?? []).length > 0) return true;
+        if (answers.source_deny_cidrs === undefined || question.denyCover === null) return false;
+        const denied = (request.source_deny_cidrs ?? []).flatMap((entry) => {
+          const read = readSourceCidr(entry);
+          return typeof read === 'string' ? [] : [read];
+        });
+        const cover = question.denyCover;
+        return cover.length > 0 && cover.every((network) => networkCoveredBy(network, denied));
+      }
       case 'client_ca':
         return request.tls_terminate?.client_auth != null;
       case 'upstream_ca':
@@ -1500,9 +1536,12 @@ class Importer {
    * matches; Lorica refuses a denied source whatever its allowlist says
    * and admits only the allowlist when one is set. Every case where the
    * two would decide differently is reported. An entry Lorica refuses is
-   * not carried; where losing it would admit clients nginx refuses (a
-   * deny entry, or an allow entry a `deny all` follows), the stream waits
-   * for the operator's allowlist or deny list (`access_refused`).
+   * not carried. Behind a `deny all` with no allow left, the stream is
+   * imported disabled. Where losing an entry would admit clients nginx
+   * refuses (a deny entry), or refuse clients it admits beside an allow
+   * that is carried, the stream waits for the operator's allowlist, or a
+   * deny list covering what the deny entries named (`access_refused`).
+   * A `unix:` entry names no client a Lorica stream can have.
    */
   private applyAccess(
     draft: StreamImportDraft,
@@ -1523,6 +1562,11 @@ class Importer {
     const entries: { d: NginxDirective; network: IpNetwork }[] = [];
     const refused: { d: NginxDirective; reason: string }[] = [];
     for (const d of reached) {
+      if (d.value.trim().startsWith('unix:')) {
+        this.markUnapplied(d);
+        this.report('info', d.line, d.name, `${d.name} ${d.value.trim()} names the clients of a Unix socket listener, which a Lorica stream never has: not imported.`);
+        continue;
+      }
       const read = readSourceCidr(d.value);
       if (typeof read === 'string') refused.push({ d, reason: read });
       else entries.push({ d, network: read });
@@ -1541,9 +1585,13 @@ class Importer {
         }
       }
     }
-    // A refused allow entry matters where a deny all follows it: dropped,
-    // it would leave its clients refused, or the stream disabled.
-    const blocking = refused.filter(({ d }) => d.name === 'deny' || terminal?.name === 'deny');
+    const allowList = terminal?.name === 'allow' ? [] : allows.map((e) => e.d.value.trim());
+    // Behind a deny all with no allow Lorica carries, the stream is
+    // imported disabled: closed, as nginx is to every client its refused
+    // allow entries do not name. Where another allow is carried, a refused
+    // one would leave its clients refused, so it waits for the operator.
+    const disabled = terminal?.name === 'deny' && allowList.length === 0;
+    const blocking = refused.filter(({ d }) => d.name === 'deny' || (terminal?.name === 'deny' && !disabled));
     for (const { d, reason } of refused) {
       this.markUnapplied(d);
       this.report(
@@ -1555,13 +1603,15 @@ class Importer {
     }
     if (blocking.length > 0) {
       const named = blocking.map(({ d, reason }) => `${d.name} ${d.value.trim()} (line ${d.line}: ${reason})`);
+      const denyCover = denyCoverOf(blocking.map(({ d }) => d), denies.map((e) => e.network));
+      const restate = denyCover === null ? '' : ', or a deny list covering every network its deny rules name,';
       draft.questions.push({
         kind: 'access_refused',
         entries: blocking.map(({ d }) => `${d.name} ${d.value.trim()}`),
-        message: `Lorica refuses ${named.join(', ')}, and without ${blocking.length === 1 ? 'it' : 'them'} ${where} would not admit and refuse the clients nginx does: give it a source allowlist, or restate its deny list (an empty one denies no one), before it is applied.`,
+        denyCover,
+        message: `Lorica refuses ${named.join(', ')}, and without ${blocking.length === 1 ? 'it' : 'them'} ${where} would not admit and refuse the clients nginx does: give it a source allowlist${restate} before it is applied.`,
       });
     }
-    const allowList = terminal?.name === 'allow' ? [] : allows.map((e) => e.d.value.trim());
     if (!terminal && allows.length > 0) {
       this.report(
         'warning',
@@ -1570,9 +1620,17 @@ class Importer {
         `No "deny all" follows the allow rules: nginx admits every client no rule names, Lorica admits only the allowlist on ${where}.`,
       );
     }
-    if (terminal?.name === 'deny' && allowList.length === 0 && !refused.some(({ d }) => d.name === 'allow')) {
+    if (disabled && terminal) {
       put('enabled', false, terminal);
-      this.report('warning', terminal.line, 'deny', `deny all with no allow before it refuses every client: ${where} is imported disabled.`);
+      const refusedAllows = refused.filter(({ d }) => d.name === 'allow');
+      this.report(
+        'warning',
+        terminal.line,
+        'deny',
+        refusedAllows.length === 0
+          ? `deny all with no allow before it refuses every client: ${where} is imported disabled.`
+          : `deny all with no allow before it that Lorica carries (${refusedAllows.map(({ d }) => `allow ${d.value.trim()}`).join(', ')} refused): ${where} is imported disabled; give it a source allowlist before enabling it.`,
+      );
     }
     if (allowList.length > 0) put('source_allow_cidrs', allowList, allows[0].d);
     if (denies.length > 0) put('source_deny_cidrs', denies.map((e) => e.d.value.trim()), denies[0].d);

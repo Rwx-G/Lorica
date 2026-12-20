@@ -57,6 +57,43 @@ function addressBits(network: IpNetwork): [bigint, number] {
   return [value, parts.length * width];
 }
 
+/**
+ * The network a client of `network` is judged in: the network itself,
+ * or for an IPv4-mapped one the IPv4 network it carries, since a client
+ * is judged on its canonical address. `null` for a mapped network wider
+ * than the mapped range, which no single IPv4 network stands for.
+ */
+export function canonicalNetwork(network: IpNetwork): IpNetwork | null {
+  if ('v4' in network.address || !isIpv4Mapped(network.address.v6)) return network;
+  if (network.prefix < 96) return null;
+  const [high, low] = network.address.v6.slice(6);
+  return { address: { v4: [high >> 8, high & 0xff, low >> 8, low & 0xff] }, prefix: network.prefix - 96 };
+}
+
+/** The first and last address of `network`, as numbers. */
+function bounds(network: IpNetwork): [bigint, bigint] {
+  const [value, bits] = addressBits(network);
+  const host = (1n << BigInt(bits - network.prefix)) - 1n;
+  return [value & ~host, (value & ~host) | host];
+}
+
+/** Whether every address of `target` is in one of `cover`, together if not alone. */
+export function networkCoveredBy(target: IpNetwork, cover: readonly IpNetwork[]): boolean {
+  const family = 'v4' in target.address;
+  const [start, end] = bounds(target);
+  const ranges = cover
+    .filter((network) => 'v4' in network.address === family)
+    .map(bounds)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  let next = start;
+  for (const [low, high] of ranges) {
+    if (low > next) break;
+    if (high >= next) next = high + 1n;
+    if (next > end) return true;
+  }
+  return false;
+}
+
 /** Whether two networks share an address. Networks of two families share none. */
 export function networksOverlap(a: IpNetwork, b: IpNetwork): boolean {
   if ('v4' in a.address !== 'v4' in b.address) return false;

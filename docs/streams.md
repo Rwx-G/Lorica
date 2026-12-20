@@ -198,7 +198,7 @@ directives it links.
 | [`proxy_ssl_certificate`][n-pssl-cert], [`proxy_ssl_certificate_key`][n-pssl-certificate-key] | [`crt`][h-srv-crt] on a `server` | `upstream_tls.client_certificate_id`, a stored certificate matched by the path |
 | [`proxy_ssl_alpn`][n-pssl-alpn] | [`alpn`](https://docs.haproxy.org/3.4/configuration.html#5.2-alpn) on a `server` | `upstream_tls.alpn`; not imported: set `upstream_tls.alpn` after import |
 | [`proxy_ssl_protocols`][n-pssl-protocols], [`proxy_ssl_ciphers`][n-pssl-ciphers], [`proxy_ssl_session_reuse`][n-pssl-session-reuse], [`proxy_ssl_conf_command`][n-pssl-conf-command], [`proxy_ssl_password_file`][n-pssl-password-file], [`proxy_ssl_verify_depth`][n-pssl-verify-depth], [`proxy_ssl_key_log`][n-pssl-key-log], [`proxy_ssl_certificate_cache`][n-pssl-certificate-cache] | the SSL options of a `server` ([`ssl-min-ver`](https://docs.haproxy.org/3.4/configuration.html#5.2-ssl-min-ver), [`ciphers`](https://docs.haproxy.org/3.4/configuration.html#5.2-ciphers), [`no-ssl-reuse`](https://docs.haproxy.org/3.4/configuration.html#5.2-no-ssl-reuse), ...) | not imported: TLS towards backends follows Lorica's one outbound TLS policy |
-| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs`; a deny entry always wins, and the import reports every rule nginx's first-match order decides differently. An entry Lorica refuses, whose loss would admit clients nginx refuses, holds the stream back until an allowlist or deny list is given |
+| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs`; a deny entry always wins, and the import reports every rule nginx's first-match order decides differently. An entry Lorica refuses, whose loss would admit clients nginx refuses, holds the stream back until an allowlist, or a deny list covering what the deny entries named, is given; behind a `deny all` with no allow left, the stream is imported disabled |
 | [`geoip_country`][n-geoip] | no GeoIP database in the community edition: a list of address ranges the operator supplies, read with the [`map_ip`](https://docs.haproxy.org/3.4/configuration.html#7.3.1-map) converter on `src` | `geoip`; not imported: set the stream `geoip` (mode and countries) after import; Lorica uses its own database |
 | [`geoip_city`][n-geoip-city], [`geoip_org`][n-geoip-org] | as for `geoip_country`, a list the operator supplies read with `map_ip` | not imported: a stream `geoip` reads the country only |
 | [`limit_conn`][n-limit-conn] + [`limit_conn_zone`][n-limit-conn-zone] on the client address | [`src_conn_cur`][h-src-conn-cur] tracked in a stick table | `source_max_connections`, `udp.source_session_cap`; a zone keyed on anything but `$remote_addr` or `$binary_remote_addr` is not imported |
@@ -345,13 +345,20 @@ What it makes:
   `deny all` and reports every case the two orders decide differently:
   `allow` rules with no `deny all` after them (imported as the
   allowlist), a `deny` an earlier `allow` overlaps, a rule after `all`.
-  `deny all` with no `allow` before it imports the stream disabled. An
-  entry the server would refuse is reported on its line and not
+  An entry the server would refuse is reported on its line and not
   imported: a `/0`, an IPv4-mapped IPv6 network, and a spelling nginx
   reads but Lorica does not, such as an IPv4 octet with a leading zero.
-  Where losing it would admit clients nginx refuses (any `deny` entry,
-  an `allow` entry a `deny all` follows), the stream waits in the
-  preview for a source allowlist or a restated deny list.
+  A `unix:` entry names the clients of a Unix socket listener, which a
+  stream never has, and is dropped with a note. `deny all` with no
+  `allow` before it that the import carries imports the stream
+  disabled, refused `allow` entries included: never open where nginx
+  is closed. Where losing an entry would admit clients nginx refuses (a
+  `deny` entry) or refuse clients it admits (an `allow` beside one that
+  is carried, before a `deny all`), the stream waits in the preview for
+  a source allowlist. A refused `deny` entry naming a network is also
+  settled by a deny list covering that network, as a client is judged
+  in it (an IPv4-mapped network is its IPv4 one), and every deny entry
+  imported beside it; an empty or partial deny list settles nothing.
   Which entries those are is replayed from vectors the server's own
   parsing and validation render (`STREAM_CIDR_VECTORS` in
   `stream-vocabulary.generated.ts`), never copied; the same goes for each

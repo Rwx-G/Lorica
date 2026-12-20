@@ -534,15 +534,29 @@ describe('nginx stream import: allow and deny', () => {
   it('deny all alone imports the stream disabled; a /0 entry is never imported', () => {
     const out = run(access('        deny all;'));
     expect(out.streams[0].request.enabled).toBe(false);
-    // A refused allow before deny all: not a stream disabled for a false
-    // reason, but one held back until the operator says who it admits.
+    // Every allow before deny all refused: no allowlist is left, so the
+    // stream is imported disabled, never open, and says which allow it lost.
     const zero = run(access('        allow 0.0.0.0/0;\n        deny all;'));
     expect(zero.streams[0].request.source_allow_cidrs).toBeUndefined();
-    expect(zero.streams[0].request.enabled).toBeUndefined();
-    expect(zero.diagnostics.map((d) => d.directive)).toEqual(['allow']);
-    const [refused] = zero.streams[0].blockers;
-    expect(refused).toMatchObject({ kind: 'access_refused', entries: ['allow 0.0.0.0/0'] });
-    expect(refused.message).toContain('/0');
+    expect(zero.streams[0].request.enabled).toBe(false);
+    expect(zero.streams[0].blockers).toEqual([]);
+    expect(zero.diagnostics.map((d) => d.directive)).toEqual(['allow', 'deny']);
+    expect(zero.diagnostics[0].message).toContain('/0');
+    expect(zero.diagnostics[1].message).toContain('allow 0.0.0.0/0');
+    expect(zero.diagnostics[1].message).toContain('imported disabled');
+  });
+
+  it('a unix: entry names no client a stream has: allow unix: then deny all is a stream closed to all, as in nginx', () => {
+    const config = access('        allow unix:;\n        deny all;');
+    const out = run(config);
+    expect(out.streams[0].request.enabled).toBe(false);
+    expect(out.streams[0].request.source_allow_cidrs).toBeUndefined();
+    expect(out.streams[0].blockers).toEqual([]);
+    const unix = out.diagnostics.find((d) => d.line === lineOf(config, 'unix:'));
+    expect(unix).toMatchObject({ level: 'info', directive: 'allow' });
+    const denyUnix = run(access('        deny unix:;'));
+    expect(denyUnix.streams[0].blockers).toEqual([]);
+    expect(denyUnix.streams[0].request.enabled).toBeUndefined();
   });
 
   it('an entry the server would refuse is reported on its line and not imported, the others are', () => {
@@ -1054,23 +1068,58 @@ describe('nginx stream import: never more open, never trusting more, than nginx'
     for (const entry of entries) expect(draft.blockers[0].message).toContain(entry);
   });
 
-  it('a refused deny entry is settled by an allowlist, or a deny list restated, and not by an answer the server refuses', () => {
+  it('a refused deny entry is settled by an allowlist, or a deny list covering what nginx denied, never by an empty one', () => {
     const [draft] = run(access('        deny 198.51.100.7;\n        deny 0.0.0.0/0;')).streams;
     expect(draft.request.source_deny_cidrs).toEqual(['198.51.100.7']);
+    expect(draft.blockers[0].message).not.toContain('empty');
     expect(answeredDraft(draft, { source_allow_cidrs: ['192.0.2.0/24'] }).blockers).toEqual([]);
-    expect(answeredDraft(draft, { source_deny_cidrs: ['198.51.100.7'] }).blockers).toEqual([]);
+    expect(answeredDraft(draft, { source_deny_cidrs: ['0.0.0.0/1', '128.0.0.0/1'] }).blockers).toEqual([]);
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: [] }))).toEqual(['access_refused']);
+    expect(kinds(answeredDraft(draft, { source_allow_cidrs: [] }))).toEqual(['access_refused']);
+    // The imported deny entry alone is what is left without the refused /0.
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: ['198.51.100.7'] }))).toEqual(['access_refused']);
     const refused = answeredDraft(draft, { source_allow_cidrs: ['0.0.0.0/0'] });
     expect(kinds(refused).sort()).toEqual(['access_refused', 'invalid_answer']);
   });
 
-  it('a refused allow before deny all names the entry and why, and is settled by the operator, not by disabling', () => {
+  it('a refused IPv4-mapped deny is settled by a deny list covering its IPv4 network, and the imported entries with it', () => {
+    const [draft] = run(access('        deny ::ffff:192.0.2.10/128;\n        deny 198.51.100.7;')).streams;
+    expect(draft.blockers).toEqual([expect.objectContaining({ kind: 'access_refused', entries: ['deny ::ffff:192.0.2.10/128'] })]);
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: [] }))).toEqual(['access_refused']);
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: ['192.0.2.10'] }))).toEqual(['access_refused']);
+    expect(answeredDraft(draft, { source_deny_cidrs: ['192.0.2.0/24', '198.51.100.7'] }).blockers).toEqual([]);
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: ['::ffff:192.0.2.10', '198.51.100.7'] })).sort()).toEqual([
+      'access_refused',
+      'invalid_answer',
+    ]);
+  });
+
+  it('a refused deny naming no network Lorica reads is settled by an allowlist only', () => {
+    const [draft] = run(access('        deny 010.0.0.1;')).streams;
+    expect(draft.blockers[0].message).not.toContain('deny list');
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: ['10.0.0.1'] }))).toEqual(['access_refused']);
+    expect(answeredDraft(draft, { source_allow_cidrs: ['192.0.2.0/24'] }).blockers).toEqual([]);
+  });
+
+  it('a refused allow before deny all with no allow left imports the stream disabled, naming the entry and why', () => {
     const config = access('        allow 010.0.0.1;\n        deny all;');
     const out = run(config);
     const [draft] = out.streams;
+    expect(draft.request.enabled).toBe(false);
+    expect(draft.blockers).toEqual([]);
+    const refused = out.diagnostics.find((d) => d.line === lineOf(config, '010.0.0.1'));
+    expect(refused?.message).toContain('leading zero');
+    const disabled = out.diagnostics.find((d) => d.line === lineOf(config, 'deny all'));
+    expect(disabled?.message).toContain('allow 010.0.0.1');
+  });
+
+  it('a refused allow beside one that is carried waits for an allowlist, which a deny list never settles', () => {
+    const [draft] = run(access('        allow 010.0.0.1;\n        allow 192.0.2.0/24;\n        deny all;')).streams;
+    expect(draft.request).toMatchObject({ source_allow_cidrs: ['192.0.2.0/24'] });
     expect(draft.request.enabled).toBeUndefined();
-    expect(draft.blockers[0].message).toContain('allow 010.0.0.1');
-    expect(draft.blockers[0].message).toContain('leading zero');
-    expect(answeredDraft(draft, { source_allow_cidrs: ['10.0.0.1/32'] }).blockers).toEqual([]);
+    expect(draft.blockers).toEqual([expect.objectContaining({ kind: 'access_refused', entries: ['allow 010.0.0.1'], denyCover: null })]);
+    expect(kinds(answeredDraft(draft, { source_deny_cidrs: ['10.0.0.0/8'] }))).toEqual(['access_refused']);
+    expect(answeredDraft(draft, { source_allow_cidrs: ['10.0.0.1', '192.0.2.0/24'] }).blockers).toEqual([]);
   });
 
   const terminating = (extra: string) =>

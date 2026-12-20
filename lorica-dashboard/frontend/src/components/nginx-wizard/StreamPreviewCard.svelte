@@ -180,9 +180,9 @@
         />
       </label>
     {/if}
-    {#if blocked.has('access_refused') || edit.source_deny_cidrs !== undefined}
+    {#if draft.blockers.some((b) => b.kind === 'access_refused' && b.denyCover !== null) || edit.source_deny_cidrs !== undefined}
       <label class="stream-import-field">
-        <span>Source deny list (CIDRs); confirming it empty denies no one</span>
+        <span>Source deny list (CIDRs), covering every network the deny rules name</span>
         <input
           class="stream-import-input"
           value={(request.source_deny_cidrs ?? []).join(', ')}
