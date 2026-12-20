@@ -5,11 +5,15 @@ Author: Romain G.
 Standard library only. The load runs over loopback against the hot-upgrade
 profile's checked backend (test-runner/l4/transfer_check.py, imported from
 its place in the tree); the upgrade runs against a stand-in of the
-management API that swaps its supervisor pid on the upload. From
-tests-e2e-docker/:
+management API that swaps its supervisor pid on the upload. Run from this
+directory:
 
-    docker run --rm -v "$PWD:/t:ro" -w /t python:3-slim sh -c \\
-        "pip install -q pytest && python3 -m pytest -p no:cacheprovider perf/test_upgrade_traffic.py"
+    python3 -m unittest test_upgrade_traffic
+
+or in a container, from tests-e2e-docker/ (the whole directory: the load
+imports test-runner/l4/transfer_check.py):
+
+    docker run --rm -v "$PWD:/t:ro" -w /t/perf python:3-slim python3 -m unittest -v test_upgrade_traffic
 """
 
 from __future__ import annotations
@@ -83,13 +87,16 @@ class FakeNode:
     """The endpoints `upgrade` reads. The upload answers `upload_status`;
     on a 200, `answers_new_after` s later the system answers the new pid,
     and `settles_after` s later the report and the preview say the old
-    generation finished."""
+    generation finished. The first `cut_short` system answers after the
+    upload end before their announced length, as a supervisor going away
+    mid-answer leaves them."""
 
     OLD, NEW = 100, 200
 
     def __init__(self, upload_status: int = 200, answers_new_after: float = 0.3, settles_after: float = 0.8,
-                 established: int = 4) -> None:
+                 established: int = 4, cut_short: int = 0) -> None:
         self.upload_status = upload_status
+        self.cut_short = cut_short
         self.answers_new_after = answers_new_after
         self.settles_after = settles_after
         self.established = established
@@ -101,13 +108,15 @@ class FakeNode:
             def log_message(self, *args: object) -> None:
                 pass
 
-            def answer(self, status: int, data: object) -> None:
+            def answer(self, status: int, data: object, missing: int = 0) -> None:
                 body = json.dumps({"data": data}).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(body) + missing))
                 self.end_headers()
                 self.wfile.write(body)
+                if missing:
+                    self.close_connection = True
 
             def do_GET(self) -> None:  # noqa: N802 - http.server's name
                 if self.headers.get("Cookie") != "__Host-lorica_session=s":
@@ -117,7 +126,10 @@ class FakeNode:
                 new = since is not None and since >= node.answers_new_after
                 settled = since is not None and since >= node.settles_after
                 if self.path == "/api/v1/system":
-                    self.answer(200, {"proxy": {"pid": node.NEW if new else node.OLD}})
+                    cut = node.uploaded_at is not None and node.cut_short > 0
+                    if cut:
+                        node.cut_short -= 1
+                    self.answer(200, {"proxy": {"pid": node.NEW if new else node.OLD}}, missing=100 if cut else 0)
                 elif self.path == "/api/v1/system/upgrade/preview":
                     self.answer(200, {"previous_generation": None if settled or not new else {"pid": node.OLD},
                                       "streams": [{"stream_id": "s-1", "established": node.established,
@@ -188,6 +200,13 @@ class Upgrade(unittest.TestCase):
         self.assertLess(out["settled_at"] - out["upload_answered_at"], 1.0 + 4 * upgrade_traffic.POLL_S)
         self.assertEqual(out["report"]["report"]["new_pid"], FakeNode.NEW)
         self.assertEqual(out["preview_before"]["transfer_eligible"], 4)
+
+    def test_an_answer_cut_short_in_the_handover_is_polled_again(self) -> None:
+        node = FakeNode(cut_short=2)
+        status, out = self.upgrade(node)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(node.cut_short, 0)
+        self.assertEqual(out["new_pid"], FakeNode.NEW)
 
     def test_a_refused_upload_is_written_down_not_waited_out(self) -> None:
         status, out = self.upgrade(FakeNode(upload_status=400))

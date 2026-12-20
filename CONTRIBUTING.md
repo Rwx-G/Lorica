@@ -73,7 +73,11 @@ runs them all in sequence; each `--skip-<profile>` flag drops one.
 The table is generated, not typed: every runner ends on an
 `E2E-RESULT <profile> <passed> <failed>` line, and the release run
 (`run.sh` with no `--skip-*` or `--only-*` flag) fails when the
-Profile and Assertions columns below differ from its own lines. It
+Profile and Assertions columns below differ from its own lines, when
+the rows are not in the order the profiles ran, when a result line
+counts a failure (an `advisory` one, from `--perf-advisory`, is shown
+and never fails) or names another profile than the one `run.sh`
+announced, and when a profile ran and printed no line. It
 writes `tests-e2e-docker/results/CONTRIBUTING.md` with the table
 regenerated from them, in the order the profiles ran: copy it over this
 file. Only the third column is edited by hand. A profile with several
@@ -83,8 +87,8 @@ runners reads `a + b`, one figure per runner.
 | Profile | Assertions | What it proves |
 |---|---|---|
 | default | 420 | one process: routing, TLS, WAF, rate limits, cache, SLA, load tests, ACME challenge path, `/metrics` gated by default |
-| workers | 101 | the same under `--workers 2`: two-phase reload, cross-worker breaker, shmem auto-ban, metrics pull-on-scrape, forward-auth cache, and the PROXY protocol settings carried by the reload RPC |
-| geoip | 16 | route GeoIP allow and deny lists against the MaxMind test database, then PROXY protocol on the HTTP listeners with a carried address the database knows |
+| workers | 101 | the same under `--workers 2`: two-phase reload, cross-worker breaker, shmem auto-ban, metrics pull-on-scrape, forward-auth cache; then the PROXY protocol settings carried by the reload RPC, whose scenario reports an `L4-SCENARIO` line to the scenario report and is not in this count (a failure adds one) |
+| geoip | 16 | route GeoIP allow and deny lists against the MaxMind test database; then PROXY protocol on the HTTP listeners with a carried address the database knows, whose two scenarios report `L4-SCENARIO` lines to the scenario report and are not in this count (a failure adds one) |
 | cert-export | 39 | PEM disk export, ACL, reapply, orphans |
 | ai-bot | 52 | AI crawler verdicts, robots.txt, verified-bot headers |
 | ai-bot-workers | 48 | the same under `--workers 2`, the custom-crawler hot reload crossing the supervisor to worker RPC; the per-worker Prometheus counters are not summed, so their check is skipped |
@@ -106,7 +110,7 @@ runners reads `a + b`, one figure per runner.
 | cluster-revocation | 13 | last, because it is terminal for a node: revocation ends the live session and names the certificates whose key the node held for re-issue, and a follower that leaves is standalone at once and accepts a local write |
 | streams | 57 | the L4 scenarios on a workers node, one per scenario of `l4/scenarios.tsv`: TCP and UDP proxying, TLS passthrough and termination, PROXY protocol, health checks, caps and rate limits, access log and metrics, weighted P2C, transparent proxying, protocol detection on a shared port, the nginx `stream {}` import |
 | streams-single | 9 | the L4 scenarios that also run on a single-process node: bind and release, a port in use, drain on stop, the validation refusals, transparent mode failed without its capability, the cold rollback to 1.11.2 |
-| perf | 12 | the performance phase: Lorica against nginx `stream` and HTTP against 1.11.2 (NFR1), as ratios against Story 12.12's thresholds, and checksummed TCP passthrough across a live-transfer upgrade |
+| perf | 11 | the performance phase: Lorica against nginx `stream` and HTTP against 1.11.2 (NFR1), as ratios against Story 12.12's thresholds, and checksummed TCP passthrough across a live-transfer upgrade |
 <!-- e2e-profile-table:end -->
 
 `run.sh` does not run `bot`, `bot-workers`, `rdns`, `otel` and

@@ -2,7 +2,7 @@
 title: 'Story 12.18: Beyond-parity verification'
 type: 'chore'
 created: '2026-12-19'
-status: 'in-progress'
+status: 'in-review'
 route: 'dispatch'
 baseline_commit: '18133b1a904f1fa19948c3fbcc98cf1f86535a2e'
 review_loop_iteration: 0
@@ -85,6 +85,25 @@ context:
 ## Spec Change Log
 
 ## Review Triage Log
+
+Step-04 review, 2026-12-20, of `git diff 18133b1a..7f690dfd` plus the audit commits up to `779390cb`, restricted to `tests-e2e-docker`, `CONTRIBUTING.md` and `.gitignore` (Lots 1 to 3; Lot 4 adds notes and the regenerated table only). Layers: blind (B*), edge cases (E*), verification gap (V*).
+
+- V1/B1/E1/E2, medium, patch: the `test-runner/run-tests.sh` entry of `reviewed.tsv` went stale when `f416f6e0` moved an assertion from 400 to 422, and its reason said no assertion changed; `unchanged.py` on HEAD prints 12.8-iv3 FAIL, so the release run would fail hours in. Refresh the entry with a true reason, and add a host-runnable test of the committed tables against the real tree.
+- B6, medium, patch: none of the host-runnable harness tests runs in CI, which is how V1 went unseen. A CI step runs them.
+- B2/E4/E5/E6, medium, patch: `--perf-advisory` on a run that is not `--only-perf` fails the report on a non-PASS perf verdict (also with `LAYOUT=none`), against run.sh's own contract. Verified in `report.py` `check_results` and `run-perf.sh` `report()`.
+- B4/E7, medium, patch: a measured upgrade whose output did not parse is left out of the gate's failures, so a clean later attempt can PASS. Fail closed.
+- E8, medium, patch: an `http.client.HTTPException` during the handover escapes the upgrade tool; with E7 fixed it would read as a FAIL of Lorica. Caught like OSError.
+- B3, low, patch: a loader that overran its wait is never stopped and can write the next rep's file. Killed, per-rep path.
+- B9, low, patch: the reported throughput figures include upgrades that lost connections and may come from another attempt than the gate's.
+- E9, low, patch: `"streams": null` in a drain report raises outside the caught set; a direct `or {}`.
+- B8/E11, low, patch: both proxies now run under a shell wrapper, so a crashed lorica leaves its container up; `exec` when no upgrade dir, and the wrapper ends with lorica.
+- B5, low, patch: `unchanged.py`'s docstring reason for not comparing new files is inaccurate for `transfer_check.py`, reached by the pre-existing hot-upgrade profile through a reviewed call site. Docstring corrected; the check itself holds, since new files carry new assertions only.
+- E3, medium, patch: the `perf` row of the CONTRIBUTING table says 12 where the phase counts 11 gated checks; the strict run would fail on it.
+- B10/B11, low, patch: the CONTRIBUTING text implies the PROXY protocol sub-runner's assertions are in the geoip and workers counts (it runs as a child whose counts never reach the parent), and understates what fails the release run.
+- B13, low, patch: the documented command for `test_upgrade_traffic.py` pip-installs pytest for a stdlib unittest file.
+- B7, false: the `fin_sent` reorder in `transfer_check.py` does not mask a failed `shutdown`: the writer records the `OSError` in `writer_out["error"]`, which the connection reports as `reset` regardless of `fin_sent`.
+- B12, low, rejected: `unchanged.py` raising on a missing table is met only when someone deletes a committed file, and the run already reports the scenario as not run; handling it adds a branch.
+- E10, low, rejected: `upgrade.json` not being an object needs a broken upgrade tool of our own; the guard would cover an unreachable state.
 
 ## Verification
 

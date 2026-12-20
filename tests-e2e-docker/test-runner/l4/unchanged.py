@@ -10,9 +10,11 @@ reviewed.tsv holds an entry for that path whose hash is the file's
 current one, with a reason. A stale entry (the file moved on since it
 was reviewed), an entry for an unchanged file or for a path the
 reference does not list, and an entry with no reason each fail. A file
-added since v1.11.2 is not compared: a new phase does not change an old
-one, and a new file reaches an old phase only through an old file that
-changed to use it.
+added since v1.11.2 is not compared: it can only add assertions, never
+change an old one, and an old phase that reaches a new file (the
+hot-upgrade smoke calling transfer_check.py, new in Story 12.16) does
+so from a call site in an old file, which is compared and reviewed
+here.
 
 Prints one `L4-SCENARIO <scenario> <PASS|FAIL> <context>; <detail>`
 line, which run.sh emits under the `suite` profile and report.py

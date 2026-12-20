@@ -30,6 +30,7 @@ Both run in one container, so their time.time() is one clock.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import secrets
 import ssl
@@ -152,11 +153,12 @@ class Api:
             return status, {"text": text[:500]}
 
     def get(self, path: str) -> dict | None:
-        """The `data` of a 200 answer; None on any other answer or a
-        connection that failed, which the handover window can produce."""
+        """The `data` of a 200 answer; None on any other answer, a
+        connection that failed or an answer cut short (IncompleteRead,
+        BadStatusLine), which the handover window can produce."""
         try:
             status, payload = self.call("GET", path)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             return None
         if status == 401:
             raise PermissionError(f"GET {path}: the session was refused (HTTP 401)")
@@ -234,7 +236,7 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     out: dict = {"stream_id": args.stream_id, "connections": args.connections}
     try:
         upgrade(args, out)
-    except (OSError, PermissionError, RuntimeError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, PermissionError, RuntimeError, ValueError) as exc:
         out["error"] = f"{type(exc).__name__}: {exc}"
     if "settled_at" not in out and "error" not in out:
         out["error"] = (f"upload answered HTTP {out.get('upload_status')}" if out.get("upload_status") != 200

@@ -33,6 +33,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # The e2e harness's own logic (the scenario report, the 12.8 IV3
+      # unchanged check against the committed tables, the perf statistics
+      # and upgrade traffic tool) runs nowhere else: the e2e jobs only use
+      # it. Standard library only, on the runner's python3.
+      - name: E2E harness unit tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          cd tests-e2e-docker/test-runner/l4
+          python3 -m unittest -v test_report test_unchanged
+          cd ../../perf
+          python3 -m unittest -v test_analyse test_upgrade_traffic
       # Read channel + components from rust-toolchain.toml so CI and
       # local dev always run identical rustc/clippy versions. The action
       # also runs Swatinem/rust-cache itself (`cache: true` by default):

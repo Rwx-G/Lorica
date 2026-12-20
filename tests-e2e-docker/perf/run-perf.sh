@@ -39,8 +39,9 @@
 # results/perf-<ts>.json and results/perf-summary.md (perf/analyse.py).
 # Exit 0 when every gated check passes, 1 otherwise, 2 on a harness error.
 # The last line is `E2E-RESULT perf <passed> <failed>`, the gated checks
-# of the report (analyse.py counts); a harness error writes no report and
-# no such line.
+# of the report (analyse.py counts), with ` advisory` after it under
+# --advisory, which report.py shows and never fails on; a harness error
+# writes no report and no such line.
 
 set -eEuo pipefail
 # A command that fails unhandled is a harness error, whatever status it
@@ -172,9 +173,11 @@ finish() {
         perf_compose down -v --remove-orphans >/dev/null 2>&1 || true
     fi
     echo "Performance phase: $(( $(date +%s) - PHASE_START )) s"
-    [ -z "$E2E_COUNTS" ] || echo "E2E-RESULT perf ${E2E_COUNTS}"
+    [ -z "$E2E_COUNTS" ] || echo "E2E-RESULT perf ${E2E_COUNTS}${E2E_ADVISORY}"
 }
 E2E_COUNTS=""
+E2E_ADVISORY=""
+[ "$ADVISORY" = false ] || E2E_ADVISORY=" advisory"
 trap finish EXIT
 
 report() {
@@ -604,13 +607,16 @@ run_oha() {
 # stream's log rows) is kept in UPGRADE_EVIDENCE.
 UPGRADE_EVIDENCE="results/perf-${TS}.upgrade"
 run_upgrade() {
-    local m="$1" attempt="$2" rep="$3" arm="$4" svc
+    local m="$1" attempt="$2" rep="$3" arm="$4" svc run
     svc=$(service_of "$arm")
-    in_client rm -f /tmp/upgrade-load.json /tmp/upgrade-load.stop /tmp/upgrade-load.ready /tmp/upgrade.json
-    perf_compose exec -d -T perf-client sh -c "python3 /perf-driver/upgrade_traffic.py load \
-        --target ${svc}:7004 --connections ${UPGRADE_CONNECTIONS} --stop-file /tmp/upgrade-load.stop \
-        --ready-file /tmp/upgrade-load.ready --out /tmp/upgrade-load.json > /tmp/upgrade-load.log 2>&1"
-    in_client sh -c 'for i in $(seq 1 200); do [ -e /tmp/upgrade-load.ready ] && exit 0; sleep 0.1; done; exit 1' \
+    # Every file of the run carries its attempt and rep: a loader of an
+    # earlier run that outlived its wait cannot write this run's result.
+    run="/tmp/upgrade-a${attempt}-r${rep}"
+    in_client sh -c 'rm -f "$1".*' sh "$run"
+    perf_compose exec -d -T perf-client sh -c "echo \$\$ > ${run}.load.pid; exec python3 /perf-driver/upgrade_traffic.py load \
+        --target ${svc}:7004 --connections ${UPGRADE_CONNECTIONS} --stop-file ${run}.load.stop \
+        --ready-file ${run}.load.ready --out ${run}.load.json > ${run}.load.log 2>&1"
+    in_client sh -c 'for i in $(seq 1 200); do [ -e "$1.load.ready" ] && exit 0; sleep 0.1; done; exit 1' sh "$run" \
         || echo "  the checked connections were not all up within 20 s"
     sleep "$UPGRADE_STEADY_S"
     # The upgrade tool borrows the API client's session: this call renews
@@ -618,18 +624,21 @@ run_upgrade() {
     api "$svc" GET /api/v1/system --field data.proxy.pid >/dev/null
     in_client python3 /perf-driver/upgrade_traffic.py upgrade --api "https://${svc}:9443" \
         --cookie-file "/tmp/perf-api-${svc}.cookie" --binary /upgrade/lorica-bin --signature "$UPGRADE_SIG" \
-        --stream-id "$UPGRADE_STREAM" --connections "$UPGRADE_CONNECTIONS" --out /tmp/upgrade.json || true
+        --stream-id "$UPGRADE_STREAM" --connections "$UPGRADE_CONNECTIONS" --out "${run}.upgrade.json" || true
     sleep "$UPGRADE_AFTER_S"
-    in_client touch /tmp/upgrade-load.stop
-    in_client sh -c 'for i in $(seq 1 1200); do [ -s /tmp/upgrade-load.json ] && exit 0; sleep 0.1; done; exit 1' \
+    in_client touch "${run}.load.stop"
+    in_client sh -c 'for i in $(seq 1 1200); do [ -s "$1.load.json" ] && exit 0; sleep 0.1; done; exit 1' sh "$run" \
         || echo "  the checked connections wrote no result within 120 s of the stop"
-    in_client sh -c 'grep "^TRANSFER_CHECK" /tmp/upgrade-load.log | tail -n 4' || true
-    in_client sh -c 'mkdir -p "$1" && for f in upgrade-load.json upgrade-load.log upgrade.json; do
-        cp "/tmp/$f" "$1/$2.$f" 2>/dev/null || true; done' sh "/${UPGRADE_EVIDENCE}" "a${attempt}.r${rep}"
+    # A loader still running now has overrun its wait: it is stopped here,
+    # before the next run's connections, and this run has no result.
+    in_client sh -c 'kill "$(cat "$1.load.pid")" 2>/dev/null && echo "  the load was still running: stopped"' sh "$run" || true
+    in_client sh -c 'grep "^TRANSFER_CHECK" "$1.load.log" | tail -n 4' sh "$run" || true
+    in_client sh -c 'mkdir -p "$1" && for f in load.json load.log upgrade.json; do
+        cp "$2.$f" "$1/$3.$f" 2>/dev/null || true; done' sh "/${UPGRADE_EVIDENCE}" "$run" "a${attempt}.r${rep}"
     api "$svc" GET "/api/v1/stream-logs?stream_id=${UPGRADE_STREAM}&limit=1000" \
         > "${UPGRADE_EVIDENCE}/a${attempt}.r${rep}.stream-logs.json" || true
     analyse record --runs "$RUNS" --measurement "$m" --attempt "$attempt" --rep "$rep" --arm "$arm" \
-        --kind upgrade --file /tmp/upgrade-load.json --upgrade-file /tmp/upgrade.json \
+        --kind upgrade --file "${run}.load.json" --upgrade-file "${run}.upgrade.json" \
         --connections "$UPGRADE_CONNECTIONS" --stream-id "$UPGRADE_STREAM"
 }
 

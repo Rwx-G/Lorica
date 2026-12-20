@@ -521,14 +521,47 @@ class UpgradePhase(unittest.TestCase):
         gate = self.checks(report)[UPGRADE_GATE["id"]]
         self.assertEqual((gate["verdict"], gate["decided_on"]), ("FAIL", 1))
 
-    def test_too_few_parsed_upgrades_are_inconclusive(self) -> None:
+    def test_too_few_measured_upgrades_are_inconclusive(self) -> None:
+        self.attempt(1, reps=analyse.MIN_REPS - 1)
+        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 1)
+        _, report, _ = self.report()
+        self.assertEqual(self.checks(report)[UPGRADE_GATE["id"]]["verdict"], "INCONCLUSIVE")
+
+    def test_an_upgrade_whose_output_did_not_parse_fails_closed(self) -> None:
         self.attempt(1, reps=analyse.MIN_REPS - 1)
         self.record(1, analyse.MIN_REPS, load_run(steady_ticks()), None)
         runs = analyse.load(self.runs)
         self.assertFalse(runs[-1]["ok"])
-        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 1)
+        # Decided: a later clean attempt does not undo it.
+        self.assertEqual(run_main("settled", "--runs", self.runs, "--measurement", UPGRADE_GATE["measurement"]), 0)
+        self.attempt(2)
+        _, report, summary = self.report()
+        gate = self.checks(report)[UPGRADE_GATE["id"]]
+        self.assertEqual((gate["verdict"], gate["decided_on"]), ("FAIL", 1))
+        self.assertIn("NO (unparsed)", summary)
+
+    def test_a_null_streams_map_in_the_report_is_a_loss_not_a_crash(self) -> None:
+        upgrade = upgrade_run()
+        upgrade["report"]["report"]["streams"] = None
+        self.record(1, 0, load_run(steady_ticks()), upgrade)
+        run = analyse.load(self.runs)[-1]
+        self.assertTrue(run["ok"])
+        self.assertEqual(run["metrics"]["transferred_all"], 0)
+
+    def test_the_figures_leave_out_lost_upgrades_and_follow_the_gates_attempt(self) -> None:
+        lowest = next(c for c in UPGRADE_FIGURES if c["metric"] == "lowest_second_ratio")
+        # Attempt 1 complete but for one rep that lost a connection: the
+        # gate fails on it, and the figure is that attempt's clean reps.
+        self.attempt(1, broken_rep=analyse.MIN_REPS)
+        self.attempt(2)
         _, report, _ = self.report()
-        self.assertEqual(self.checks(report)[UPGRADE_GATE["id"]]["verdict"], "INCONCLUSIVE")
+        checks = self.checks(report)
+        self.assertEqual((checks[UPGRADE_GATE["id"]]["verdict"], checks[UPGRADE_GATE["id"]]["decided_on"]), ("FAIL", 1))
+        figure = checks[lowest["id"]]
+        self.assertEqual(figure["decided_on"], 1)
+        shown = figure["attempts"][0]
+        self.assertEqual(shown["n"], analyse.MIN_REPS - 1)
+        self.assertAlmostEqual(figure["ratio"], 1 - statistics.median(range(1, analyse.MIN_REPS)) * TICK)
 
     def test_counts_are_the_gated_checks_that_passed_and_the_rest(self) -> None:
         self.attempt(1)
@@ -592,7 +625,9 @@ class Driver(unittest.TestCase):
         self.assertIsNotNone(finish)
         assert finish is not None
         last = [line for line in finish.group(1).splitlines() if line.strip()][-1]
-        self.assertIn('echo "E2E-RESULT perf ${E2E_COUNTS}"', last)
+        self.assertIn('echo "E2E-RESULT perf ${E2E_COUNTS}${E2E_ADVISORY}"', last)
+        # Only --advisory marks the line advisory, which report.py never fails on.
+        self.assertRegex(self.SCRIPT, r'(?m)^\[ "\$ADVISORY" = false \] \|\| E2E_ADVISORY=" advisory"$')
 
 
 class Compose(unittest.TestCase):

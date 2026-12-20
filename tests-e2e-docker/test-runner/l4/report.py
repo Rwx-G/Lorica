@@ -9,6 +9,9 @@ each at the start of a line:
     L4-PROFILE <profile>                       a profile (phase) starts
     L4-SCENARIO <name> <PASS|FAIL|PARTIAL> ... one scenario's verdict
     E2E-RESULT <profile> <passed> <failed>     a runner's last line
+    E2E-RESULT <profile> <p> <f> advisory      the same, from a runner
+                                               told not to gate (perf
+                                               with --perf-advisory)
 
 A verdict belongs to the profile of the last marker before it. For every
 registry row and every profile of that row that ran (every profile, with
@@ -20,7 +23,8 @@ does not know, and a P1 row of the PRD coverage matrix that no registry
 row proves.
 
 A result line must name the profile of the marker before it, and count
-no failure; every profile announced, except those the registry alone
+no failure unless it is advisory, whose counts are shown and never fail
+the run; every profile announced, except those the registry alone
 uses (REGISTRY_ONLY_PROFILES), must print at least one. With
 --contributing, the profile table of that file (between TABLE_BEGIN and
 TABLE_END) supplies each profile's description; --contributing-table
@@ -52,7 +56,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Results that fail the run; PASS, PARTIAL (on a partial row), PENDING,
 # NOT-RUN and NOT-E2E do not.
 FAILING = {"FAIL", "MISSING", "DUPLICATE", "DOWNGRADED", "UNMARKED"}
-RESULT_LINE = re.compile(r"^E2E-RESULT (\S+) (\d+) (\d+)$")
+RESULT_LINE = re.compile(r"^E2E-RESULT (\S+) (\d+) (\d+)( advisory)?$")
 # Announced by run.sh for the registry alone (12.8 IV3), with no runner.
 REGISTRY_ONLY_PROFILES = {"suite"}
 TABLE_BEGIN = "<!-- e2e-profile-table:begin"
@@ -102,6 +106,9 @@ class Result:
     profile: str
     passed: int
     failed: int
+    # The runner was told its verdicts are not gated: its failures are
+    # shown, never counted against the run.
+    advisory: bool = False
 
 
 @dataclass
@@ -199,14 +206,15 @@ def read_results(path: Path) -> list[Result]:
             continue
         result = RESULT_LINE.match(line)
         if result:
-            results.append(Result(current, result.group(1), int(result.group(2)), int(result.group(3))))
+            results.append(Result(current, result.group(1), int(result.group(2)), int(result.group(3)),
+                                  advisory=result.group(4) is not None))
     return results
 
 
 def check_results(results: list[Result], profiles_ran: list[str]) -> list[str]:
     """What the result lines say against the markers: a line under
-    another profile than the one it names, a line that counts a failure,
-    and a profile that ran and printed none."""
+    another profile than the one it names, a line that counts a failure
+    (an advisory one excepted), and a profile that ran and printed none."""
     errors: list[str] = []
     for result in results:
         if result.profile != result.marker:
@@ -214,7 +222,7 @@ def check_results(results: list[Result], profiles_ran: list[str]) -> list[str]:
                 f"E2E-RESULT {result.profile}: printed under profile {result.marker or '(none)'}; "
                 f"a runner names the profile run.sh announced (E2E_PROFILE)"
             )
-        if result.failed:
+        if result.failed and not result.advisory:
             errors.append(f"E2E-RESULT {result.profile}: {result.failed} failed")
     reported = {result.marker for result in results}
     for profile in profiles_ran:
@@ -434,8 +442,9 @@ def render_profiles(results: list[Result], errors: list[str], table_checked: boo
     text: list[str] = ["", "=== E2E profile results ==="]
     md: list[str] = ["", "## E2E profile results", "", "| Profile | Passed | Failed |", "|---|---|---|"]
     for result in results:
-        text.append(f"  {result.profile:<20} {result.passed:>5} passed {result.failed:>3} failed")
-        md.append(f"| {result.profile} | {result.passed} | {result.failed} |")
+        note = " (advisory, not gated)" if result.advisory else ""
+        text.append(f"  {result.profile:<20} {result.passed:>5} passed {result.failed:>3} failed{note}")
+        md.append(f"| {result.profile}{note} | {result.passed} | {result.failed} |")
     if errors:
         text += ["", "Failures:"] + [f"  - {error}" for error in errors]
         md += ["", "### Failures", ""] + [f"- {error}" for error in errors]

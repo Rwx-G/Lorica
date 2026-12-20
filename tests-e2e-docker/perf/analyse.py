@@ -356,7 +356,7 @@ def parse_upgrade(data: dict, args: argparse.Namespace) -> tuple[dict, dict, str
     for key in ("lowest_second_ratio", "upgrade_mean_ratio"):
         if figures.get(key) is not None:
             metrics[key] = figures[key]
-    counts = ((upgrade.get("report") or {}).get("report") or {}).get("streams", {}).get(args.stream_id) or {}
+    counts = (((upgrade.get("report") or {}).get("report") or {}).get("streams") or {}).get(args.stream_id) or {}
     raw = {
         "problems": problems,
         "connections": args.connections,
@@ -622,13 +622,14 @@ def hold_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
 
 
 def transfer_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
-    """One attempt of the upgrade gate. Every upgrade it parsed counts
-    against it, the warm-up included; conclusive with MIN_REPS measured
-    upgrades parsed."""
+    """One attempt of the upgrade gate. Every upgrade it made counts
+    against it, the warm-up included, and one whose output did not parse
+    counts as failed: nothing shows its connections crossed (fail closed).
+    Conclusive with MIN_REPS measured upgrades parsed."""
     m = check["measurement"]
     made = [r for r in runs if r["type"] == "run" and r["measurement"] == m and r["attempt"] == attempt]
     parsed = [r for r in made if r["ok"]]
-    failed = [r for r in parsed if r["metrics"].get("transferred_all") != 1]
+    failed = [r for r in made if not r["ok"] or r["metrics"].get("transferred_all") != 1]
     details = [
         {"rep": r["rep"], "arm": r["arm"], "ok": r["ok"], "error": r["error"],
          "transferred_all": r["metrics"].get("transferred_all"), "problems": r["raw"].get("problems", []),
@@ -648,8 +649,16 @@ def transfer_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
 
 def figure_attempt(check: dict, runs: list[dict], attempt: int) -> dict:
     """One attempt of a reported upgrade figure: its value per measured
-    upgrade; conclusive with MIN_REPS of them."""
-    values = series(runs, check["measurement"], attempt, "lorica", check["metric"])
+    upgrade that carried every connection across (a lost connection's
+    missing bytes are not the handover's throughput); conclusive with
+    MIN_REPS of them."""
+    values = [
+        r["metrics"][check["metric"]]
+        for r in runs
+        if r["type"] == "run" and r["measurement"] == check["measurement"] and r["attempt"] == attempt
+        and r["arm"] == "lorica" and not r["warmup"] and r["ok"]
+        and r["metrics"].get("transferred_all") == 1 and check["metric"] in r["metrics"]
+    ]
     return {"attempt": attempt, "values": values, "n": len(values), "conclusive": len(values) >= MIN_REPS,
             "median": statistics.median(values) if values else None, "lowest": min(values) if values else None}
 
@@ -688,13 +697,20 @@ def evaluate(check: dict, runs: list[dict], base: Path | None = None, seed: int 
         result["decided_on"] = decided["attempt"] if decided else None
         result["verdict"] = "FAIL" if failed else "PASS" if decided else "INCONCLUSIVE"
         return result
-    decided = next((a for a in per_attempt if a["conclusive"]), None)
-    shown = decided or per_attempt[-1]
-    result["decided_on"] = decided["attempt"] if decided else None
     if check.get("kind") == "figure":
+        # The figures are read on the attempt the gate decided on, so they
+        # describe the upgrades the verdict stands on; before the gate
+        # decides, on the last attempt, undecided.
+        gate = next(c for c in CHECKS if c.get("kind") == "transfer" and c["measurement"] == check["measurement"])
+        on = evaluate(gate, runs)["decided_on"]
+        shown = next((a for a in per_attempt if a["attempt"] == on), per_attempt[-1])
+        result["decided_on"] = on
         result["ratio"] = shown["median"]
         result["verdict"] = "REPORTED"
         return result
+    decided = next((a for a in per_attempt if a["conclusive"]), None)
+    shown = decided or per_attempt[-1]
+    result["decided_on"] = decided["attempt"] if decided else None
     if check.get("method") == "bootstrap":
         if base is not None:
             index = per_attempt.index(shown)
@@ -770,8 +786,9 @@ def summarise(check: dict, attempt: dict | None) -> str:
     if attempt is None:
         return "none"
     if check.get("kind") == "transfer":
-        return (f"{attempt['upgrades']} upgrade(s), {attempt['failed']} with a connection not carried across "
-                f"intact, {len(attempt['errors'])} unparsed")
+        unparsed = len(attempt["errors"])
+        return (f"{attempt['upgrades'] + unparsed} upgrade(s), {attempt['failed'] - unparsed} with a connection "
+                f"not carried across intact, {unparsed} unparsed (a failure too)")
     if check.get("kind") == "figure":
         return f"median {fmt(attempt['median'], 3)}, lowest {fmt(attempt['lowest'], 3)} over {attempt['n']} upgrade(s)"
     if check.get("kind") == "hold":
@@ -857,8 +874,9 @@ def cmd_report(args: argparse.Namespace) -> None:
               f"{P99_RUNS} runs per arm; PASS when the interval is within the threshold, FAIL when it is "
               "wholly past it, INCONCLUSIVE otherwise. The upgrade checks have one arm: the gate is "
               f"correctness on every upgrade, warm-up included, conclusive with {MIN_REPS} measured upgrades; "
-              "the throughput figures are the median over the measured upgrades of the decided attempt, "
-              "each a ratio of the steady state before the upload, and are not gated. Every attempt is "
+              "an upgrade whose output did not parse fails it; the throughput figures are the median over "
+              "the measured upgrades that carried every connection across, in the attempt the gate decided "
+              "on, each a ratio of the steady state before the upload, and are not gated. Every attempt is "
               "listed below.", ""]
     for r in results:
         if not r["attempts"]:
@@ -875,7 +893,7 @@ def cmd_report(args: argparse.Namespace) -> None:
                     moved = "/".join(str(counts.get(k, 0)) for k in ("transferred", "closed", "finished"))
                     problems = "; ".join(d["problems"]) or (d["error"] or "-")
                     rep = "warm-up" if d["rep"] == 0 else d["rep"]
-                    carried = "-" if not d["ok"] else "yes" if d["transferred_all"] == 1 else "NO"
+                    carried = "NO (unparsed)" if not d["ok"] else "yes" if d["transferred_all"] == 1 else "NO"
                     lines.append(f"| {a['attempt']} | {rep} | {carried} | {d['verified']}/{d['connections']} | "
                                  f"{moved} | {d['transfer'].get('applied', '-')} | {fmt(d['upgrade_window_s'], 3)} | "
                                  f"{fmt(d['lowest_second_ratio'], 3)} | {fmt(d['upgrade_mean_ratio'], 3)} | "

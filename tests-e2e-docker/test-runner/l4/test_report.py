@@ -446,6 +446,10 @@ class ReadResults(unittest.TestCase):
              ("capture-workers", "capture-workers", 160, 0), ("capture-workers", "capture-workers", 50, 1)],
         )
 
+    def test_an_advisory_line_is_read_as_one(self) -> None:
+        results = self.read("L4-PROFILE perf\nE2E-RESULT perf 0 11 advisory\n")
+        self.assertEqual([(r.profile, r.passed, r.failed, r.advisory) for r in results], [("perf", 0, 11, True)])
+
     def test_a_malformed_or_indented_line_is_not_a_result(self) -> None:
         results = self.read(
             "L4-PROFILE default\n"
@@ -472,6 +476,13 @@ class CheckResults(unittest.TestCase):
 
     def test_a_line_that_counts_a_failure_fails(self) -> None:
         self.assertEqual(report.check_results([result("rbac", 36, 1)], ["rbac"]), ["E2E-RESULT rbac: 1 failed"])
+
+    def test_an_advisory_line_counting_failures_does_not_fail(self) -> None:
+        advisory = report.Result(marker="perf", profile="perf", passed=0, failed=11, advisory=True)
+        self.assertEqual(report.check_results([advisory], ["perf"]), [])
+        text, md = report.render_profiles([advisory], [], table_checked=False)
+        self.assertIn("perf (advisory, not gated) | 0 | 11 |", md)
+        self.assertIn("11 failed (advisory, not gated)", text)
 
     def test_a_profile_that_ran_without_a_line_fails_naming_it(self) -> None:
         self.assertEqual(report.check_results([result("default")], ["default", "audit"]),

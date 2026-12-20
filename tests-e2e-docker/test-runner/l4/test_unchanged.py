@@ -4,9 +4,10 @@ Standard library only, like the check. Run from this directory:
 
     python3 -m unittest test_unchanged
 
-or in a container, from tests-e2e-docker/:
+or in a container, from tests-e2e-docker/ (the whole harness mounted:
+one test checks the committed tables against it):
 
-    docker run --rm -v "$PWD/test-runner/l4:/t:ro" -w /t python:3-slim python3 -m unittest -v test_unchanged
+    docker run --rm -v "$PWD:/h:ro" -w /h/test-runner/l4 python:3-slim python3 -m unittest -v test_unchanged
 """
 
 from __future__ import annotations
@@ -148,6 +149,23 @@ class Main(unittest.TestCase):
             errors: list[str] = []
             unchanged.read_table(path, unchanged.REFERENCE_COLUMNS, errors)
         self.assertEqual(errors, ["reference.tsv line 1: header is ['name', 'hash'], expected ['path', 'sha256']"])
+
+
+class CommittedTables(unittest.TestCase):
+    """The committed reference and reviewed entries against the harness
+    they sit in: an edit to a reviewed file without refreshing its entry
+    fails here, before a suite run reports it."""
+
+    HARNESS = Path(__file__).resolve().parents[2]
+
+    def test_the_committed_tables_hold_for_this_harness(self) -> None:
+        tables = self.HARNESS / "l4" / "unchanged"
+        errors: list[str] = []
+        reference = unchanged.read_table(tables / "reference.tsv", unchanged.REFERENCE_COLUMNS, errors)
+        reviewed = unchanged.read_table(tables / "reviewed.tsv", unchanged.REVIEWED_COLUMNS, errors)
+        self.assertTrue(reference, f"{tables / 'reference.tsv'} lists no file")
+        outcome = unchanged.check(self.HARNESS, reference, reviewed)
+        self.assertEqual(errors + outcome.errors, [])
 
 
 if __name__ == "__main__":
