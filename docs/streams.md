@@ -1213,8 +1213,9 @@ must not be empty and refuses `/0`:
   for a header, but if its first bytes are a PROXY signature the
   connection ends `proxy_header_invalid` before any of its bytes reach
   the backend, so a client cannot claim another address (on a stream
-  whose `tls_mode` is `none`, which reads nothing first, the backend
-  connection is already open by then);
+  whose `tls_mode` is `none`, which reads nothing first, and for a
+  client a `detect` stream's `silent_client` rule routed before it sent
+  a byte, the backend connection is already open by then);
 - there is no `optional` mode on streams in 1.11.0: a trusted peer that
   sends no header is refused;
 - the address the header carries is the client for every source control
@@ -1260,9 +1261,13 @@ so the backend sees the client as its TCP peer.
   the socket peer otherwise, an IPv4-mapped IPv6 address taken as the
   IPv4 address it maps. A PROXY `LOCAL` header, or one carrying no TCP
   addresses (a load balancer's health check), carries no client, and an
-  unspecified, loopback, multicast or IPv4 broadcast client is no
-  address a connection can leave from: such a connection leaves from the
-  node's own address instead of being refused, and is counted on
+  unspecified, loopback, multicast, IPv4 broadcast or IPv6 link-local
+  client is no address a connection can leave from (a link-local one
+  needs an interface the record does not carry). A connection to a
+  loopback backend cannot leave from the client either: the backend's
+  answer to that address would never come back through loopback. Such a
+  connection leaves from the node's own address instead of being
+  refused, and is counted on
   `lorica_stream_transparent_fallback_total{stream_id}`. Any other
   address a trusted peer carries is used as is: that peer chooses the
   source address of the connection, within unicast.
@@ -1926,7 +1931,11 @@ With `R` = `requests_per_session`, `K` = `responses_per_request` and the
 - otherwise it ends at `idle_timeout_s` with no datagram either way
   (`idle_timeout`), at `total_timeout_s` from its first datagram, or on
   an ICMP error from the backend (`connect_failed` before any response,
-  `backend_close` after).
+  `backend_close` after). A path MTU report (ICMP "fragmentation
+  needed", which Linux leaves on the socket as `EMSGSIZE`) ends nothing:
+  the datagram too large for the path is lost, counted on
+  `lorica_stream_datagrams_dropped_total{reason="send_failed"}`, and the
+  session goes on.
 
 **`unbounded_responses`** lifts both response bounds, for protocols
 whose backend speaks without being asked (games, VoIP signalling): the

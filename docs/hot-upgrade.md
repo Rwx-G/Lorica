@@ -130,9 +130,10 @@ not concerned: HTTP connections drain as before.
   anything new. A connection whose client's first bytes are still being
   checked against a PROXY signature (a direct client, outside
   `proxy_protocol_trusted_cidrs`, of a stream with
-  `proxy_protocol_accept` whose `tls_mode` is `none`; on a stream that
-  reads a ClientHello or detects, that check is part of the first
-  reads, which drain) crosses too: the new generation
+  `proxy_protocol_accept` whose `tls_mode` is `none`, or that a
+  `detect` stream's `silent_client` rule routed before it sent a byte;
+  on a stream that reads a ClientHello or detects, that check is
+  otherwise part of the first reads, which drain) crosses too: the new generation
   goes on checking them, and refuses or forwards them exactly as the
   old one would have. With it go its
   connection record (the client a trusted PROXY header carried, the
@@ -161,6 +162,13 @@ generations already hold them from the handoff.
 | A connection or session already draining (a configuration change reached it first) | It keeps the drain it is in, and its `config_removed`. |
 | An item the new generation refuses: its stream is gone or changed shape there, its backend is no longer linked, the new generation's caps or the link's `max_active` have no room for it, or it serves no listener or slot socket the item came through (`TransferRefusal` in `lorica-stream/src/transfer/adopt.rs` is the closed set, whose words the new worker's warning names) | Refused per item; the others still cross. |
 | A stream with `transfer_on_upgrade` off, a node with `stream_transfer_on_upgrade` off | The operator asked for a drain. |
+
+An item that crosses is not judged again by its stream's source
+controls (`source_allow_cidrs`, `source_deny_cidrs`, the node's): a
+filter change never ends a connection already open
+([streams.md](streams.md#configuration-changes-stops-and-upgrades)),
+and a transfer keeps exactly what a drain would keep serving. A deny
+added before an upgrade applies to new connections and sessions only.
 
 Whatever drains, drains exactly as in 1.11.x ([What the drain does](#what-the-drain-does)).
 A UDP session the old generation keeps is the one exception to "drains
@@ -984,6 +992,13 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   again under 1.12.0. 1.11.x refuses to switch checks on for a backend
   of a UDP stream or a portless one; a port-checked backend it switches
   on is probed there on its traffic port, and stays on back on 1.12.0.
+  Linking such a backend under 1.11.x rewrites nothing either, so one
+  relinked where its check does not fit (a UDP-checked backend moved to
+  a route or a TCP stream, a port-checked TCP one linked to a UDP
+  stream) comes back with that check on: 1.12.0 does not probe it and
+  its followers keep replicating, but a write to it or its links is
+  refused until it gets a check that fits or `health_check_enabled:
+  false` (`docs/health-checks.md`, "Rolling back").
 - **A UDP stream setting `close_on_backend_down` cannot be edited under
   1.11.x.** 1.12.0 accepts the setting on UDP; 1.11.x refuses it there
   on every write of the stream (its `Stream::validate` requires the
@@ -1032,7 +1047,10 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   and it reads back as the `detect` stream it was. A mode or a rule in
   those columns that this release does not know (written by a newer
   one) is read as the 1.11 columns say, with a warning, rather than
-  failing the stream list.
+  failing the stream list. They are read on a TCP stream only: a
+  `detect` stream switched to UDP under 1.11.x comes back the UDP
+  stream that edit made, which reads nothing before choosing, and its
+  next save under 1.12.0 clears them.
 - **The HTTPS hairpin stops under 1.11.x.** 1.11.x has no carve-out:
   its connect-time check refuses a local destination on a reserved port
   whatever the stream sends, so a hairpin backend is excluded from every
@@ -1117,7 +1135,9 @@ out and the upgrade order.
   reads above all, see [Live transfer](#udp-slot-reads-overflow-and-kept-sessions)),
   and `forward_queue_full`, datagrams for a session the old generation
   kept that could not be relayed to it: the bounded queue towards it was
-  full, or the relay stopped with them queued. Who counts
+  full, or the relay stopped with them queued; and, on the new
+  generation, those a session whose adoption was aborted had taken and
+  never sent. Who counts
   `slot_overflow` across an upgrade, and what the served counter then
   holds, is in [Live transfer](#udp-slot-reads-overflow-and-kept-sessions).
 - `lorica_hot_upgrade_stream_slot_overflow_total{stream_id}` (since
@@ -1167,7 +1187,7 @@ the unit grants (the transparent-stream capability of the hardening
 guide, a higher `LimitNOFILE`) takes effect at a restart, never at an
 upgrade. Each generation installs Lorica's seccomp filter again over the
 inherited one, so each hot upgrade stacks one more. With the shipped
-unit's own filters, about 645 hot upgrades (x86_64) fit between two restarts
+unit's own filters, 600 hot upgrades (x86_64) fit between two restarts
 (measured on Debian 12, systemd 252; the hardening guide has the
 arithmetic). Past it, the new generation cannot install its filter and
 exits with status 1 before it is ready. The running generation, which
