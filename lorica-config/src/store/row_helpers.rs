@@ -223,7 +223,7 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
         .map_err(|e| ConfigError::Corrupt(format!("invalid path_rules JSON: {e}")))?;
     let return_status: Option<u16> = row.get::<_, Option<i32>>(46)?.map(|v| v as u16);
     let id: String = row.get(0)?;
-    // Column index 77 (Story 12.13 migration V85), read with column 4.
+    // Column index 77 (Story 12.13 migration V86), read with column 4.
     let load_balancing = load_balancing_from_columns(
         &row.get::<_, String>(4)?,
         row.get::<_, Option<String>>(77)?.as_deref(),
@@ -526,7 +526,7 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
             }
         };
     let health_check = HealthCheck::reconcile(stored_check, health_check_path.as_deref());
-    // Columns 19 and 20 (Story 12.14 migration V87): NULL on every row
+    // Columns 19 and 20 (Story 12.14 migration V88): NULL on every row
     // written before them and on every row a 1.11.x binary inserted.
     // A port outside 1..=65535 is no row any writer stored: a damaged
     // database, refused as one.
