@@ -79,10 +79,13 @@ impl TokenBucket {
     }
 
     /// The bucket another generation left at `rate`, holding `tokens` at
-    /// `refilled_at`: what it spent past its tokens still has to refill.
+    /// `refilled_at`, bounded to what a bucket can hold: a read never
+    /// takes more than the whole tokens, so a count below zero comes from
+    /// a faulty frame, and one far below would overflow the wait
+    /// [`TokenBucket::ready_at`] computes from it.
     pub(crate) fn restored(rate: u64, tokens: f64, refilled_at: Instant) -> Self {
         let mut bucket = TokenBucket::new(rate);
-        bucket.tokens = tokens.min(bucket.capacity as f64);
+        bucket.tokens = tokens.clamp(0.0, bucket.capacity as f64);
         bucket.refilled_at = refilled_at;
         bucket
     }
@@ -142,6 +145,20 @@ mod tests {
         );
         assert_eq!(TokenBucket::new(64_000_000).capacity(), 128_000);
         assert_eq!(TokenBucket::new(10_000_000_000).capacity(), 20_000_000);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restored_bucket_holds_no_more_than_it_can_and_no_debt() {
+        let now = Instant::now();
+        let mut indebted = TokenBucket::restored(1_024, -1e300, now);
+        assert_eq!(indebted.state().1, 0.0);
+        assert_eq!(
+            indebted.ready_at(now),
+            Some(now + Duration::from_secs(1)),
+            "an empty bucket waits one quantum at the lowest rate"
+        );
+        let overfull = TokenBucket::restored(1_024, 1e300, now);
+        assert_eq!(overfull.state().1, overfull.capacity() as f64);
     }
 
     #[tokio::test(start_paused = true)]

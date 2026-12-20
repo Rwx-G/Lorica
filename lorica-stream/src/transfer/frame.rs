@@ -60,6 +60,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use lorica_config::models::{StreamEndReason, StreamProtocol, StreamTlsMode};
 
+use lorica_core::protocols::proxy_protocol::V2_SIGNATURE;
+
 use crate::handler::{ClientCertificateOutcome, ConnectionRecord, TlsRecord};
 use crate::listener::RECEIVE_BUFFER_SIZE;
 use crate::tcp::forward::Side;
@@ -84,6 +86,12 @@ pub const MAX_ALPN_PROTOCOLS: usize = 16;
 /// ClientHello buffer a replayed preamble was read into when that is
 /// larger.
 pub const MAX_HELD_BYTES: usize = larger(FORWARD_BUFFER_SIZE, CLIENTHELLO_BUFFER);
+
+/// The most client bytes a direction holds while it classifies them: an
+/// unfinished PROXY signature, the v2 one being the longer. The resumed
+/// direction reads past them into the rest of its buffer, so a larger
+/// count would leave it no room.
+pub const MAX_CLASSIFYING_BYTES: usize = V2_SIGNATURE.len();
 
 /// The most items (connections and sessions) one transfer carries, so
 /// a `READY` fits one frame. Connections past it drain.
@@ -884,6 +892,9 @@ fn encode_direction<'a>(
         DirectionPhase::Classifying(_) if !direction.classify => {
             return Err(FrameError::Invalid("classifying without classify"))
         }
+        DirectionPhase::Classifying(held) if held.len() > MAX_CLASSIFYING_BYTES => {
+            return Err(FrameError::Invalid("classifying bytes"))
+        }
         DirectionPhase::Writing(held) | DirectionPhase::Classifying(held) => held,
         _ => &[],
     };
@@ -1076,6 +1087,9 @@ fn decode_direction(r: &mut Reader<'_>) -> Result<(DirectionSnapshot, usize), Fr
         (1 | 4, 0) => return Err(FrameError::Invalid("an empty held buffer")),
         (1, _) => DirectionPhase::Writing(Vec::with_capacity(held)),
         (4, _) if !classify => return Err(FrameError::Invalid("classifying without classify")),
+        (4, _) if held > MAX_CLASSIFYING_BYTES => {
+            return Err(FrameError::Invalid("classifying bytes"))
+        }
         (4, _) => DirectionPhase::Classifying(Vec::with_capacity(held)),
         (_, 1..) => return Err(FrameError::Invalid("held bytes outside a write")),
         (0, _) => DirectionPhase::Reading,
@@ -1686,6 +1700,41 @@ pub(crate) mod tests {
         unflagged[2] = 0;
         let mut r = Reader { bytes: &unflagged };
         assert!(decode_direction(&mut r).is_err());
+    }
+
+    /// A direction never classifies more than an unfinished PROXY
+    /// signature: a larger count is neither encoded nor read, since the
+    /// resumed direction would have no room left to read into.
+    #[test]
+    fn classifying_bytes_past_a_proxy_signature_are_refused_both_ways() {
+        let mut s = state();
+        s.forward.upload.classify = true;
+        s.forward.upload.phase = DirectionPhase::Classifying(vec![b'\r'; MAX_CLASSIFYING_BYTES]);
+        let mut w = Writer::default();
+        encode_direction(&mut w, &s.forward.upload).unwrap();
+        let at_bound = w.0;
+        let mut r = Reader { bytes: &at_bound };
+        assert_eq!(decode_direction(&mut r).unwrap().1, MAX_CLASSIFYING_BYTES);
+
+        // The held count is the direction's last field.
+        for count in [MAX_CLASSIFYING_BYTES + 1, MAX_HELD_BYTES] {
+            let mut past = at_bound.clone();
+            let field = past.len() - 4;
+            past[field..].copy_from_slice(&(count as u32).to_be_bytes());
+            let mut r = Reader { bytes: &past };
+            assert_eq!(
+                decode_direction(&mut r).unwrap_err(),
+                FrameError::Invalid("classifying bytes"),
+                "{count}"
+            );
+        }
+
+        s.forward.upload.phase =
+            DirectionPhase::Classifying(vec![b'\r'; MAX_CLASSIFYING_BYTES + 1]);
+        assert_eq!(
+            Frame::TcpConnection(Box::new(s)).encode().unwrap_err(),
+            FrameError::Invalid("classifying bytes")
+        );
     }
 
     /// The largest connection frame: every text at its maximum, every

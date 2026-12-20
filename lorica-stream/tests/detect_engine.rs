@@ -35,7 +35,7 @@ use lorica_config::models::{
     Backend, Stream, StreamBackend, StreamEndReason, StreamMatchRule, StreamMatcher,
     StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
 };
-use lorica_core::protocols::proxy_protocol::{parse, Addresses, Parsed};
+use lorica_core::protocols::proxy_protocol::{parse, Addresses, Parsed, V2_SIGNATURE};
 use lorica_stream::counters::{ClientHelloOutcome, ProxyHeaderOutcome, StreamCountersSnapshot};
 use lorica_stream::{
     AcceptedConnection, BoundPorts, CapsRegistry, ConnectionRecord, ConnectionTracker,
@@ -622,6 +622,50 @@ async fn an_untrusted_peer_sending_a_proxy_header_in_pieces_is_refused_once_it_f
             .get(&ProxyHeaderOutcome::RefusedUntrustedPeer),
         Some(&1)
     );
+}
+
+/// A client routed by the silent rule has sent nothing yet, so its first
+/// bytes are still classified: an untrusted peer that waits out
+/// `after_ms`, then opens with a PROXY signature, ends
+/// `proxy_header_invalid` with none of its bytes reaching the backend,
+/// whichever version it claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untrusted_peer_silent_then_sending_a_proxy_signature_is_refused_as_such() {
+    let mut h = Harness::new(None).await;
+    let (addr, mut received) = sink().await;
+    let mut s = detect_stream(
+        vec![
+            rule("http1", StreamMatcher::Http1 {}),
+            rule("smtp", StreamMatcher::SilentClient { after_ms: 200 }),
+        ],
+        2_000,
+    );
+    s.proxy_protocol_accept = true;
+    s.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+    h.set(s, vec![(backend("b-smtp", addr), Some("smtp"))]);
+    let v1 = b"PROXY TCP4 192.0.2.10 198.51.100.1 51000 443\r\n".to_vec();
+    let v2 = [V2_SIGNATURE.as_slice(), &[0x21, 0x11, 0x00, 0x0c]].concat();
+    for (round, header) in [v1, v2].into_iter().enumerate() {
+        let nth = round as u64 + 1;
+        let mut client = h.connect().await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = client.write_all(&header).await;
+        let got = common::next(&mut received, "the backend's EOF").await;
+        assert!(got.is_empty(), "nothing reached the backend: {got:?}");
+        assert_eq!(h.stats().silent_client_matched, nth);
+        assert_eq!(
+            h.stats()
+                .proxy_header
+                .get(&ProxyHeaderOutcome::RefusedUntrustedPeer),
+            Some(&nth)
+        );
+        // Only the first such end of a log window hands a record.
+        if nth == 1 {
+            let record = h.record().await;
+            assert_eq!(record.detected_protocol.as_deref(), Some("silent_client"));
+            assert_eq!(record.end_reason, StreamEndReason::ProxyHeaderInvalid);
+        }
+    }
 }
 
 /// A detect stream that trusts loopback's PROXY headers.

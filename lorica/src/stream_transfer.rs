@@ -50,10 +50,11 @@
 //!   send reports the incoming side gone, its copies with it. The
 //!   incoming side then reads `ABORT`, or reaches its own decision bound
 //!   and lets go.
-//! - no `COMMITTED` within the timeout: the outgoing side shuts the
-//!   channel down, so a `COMMITTED` sent from then on fails and its
-//!   sender aborts, then reads what was queued before: a `COMMITTED`
-//!   there commits, nothing aborts. Which side keeps the connections is
+//! - no `COMMITTED` within the timeout, or anything but `COMMITTED` and
+//!   the channel's end (a frame out of turn, a read that failed): the
+//!   outgoing side shuts the channel down, so a `COMMITTED` sent from
+//!   then on fails and its sender aborts, then reads what was queued
+//!   before: a `COMMITTED` there commits, nothing aborts. Which side keeps the connections is
 //!   decided by the kernel's ordering of that one send against the
 //!   shutdown, never by two clocks.
 //! - the channel closing after `READY` with nothing queued is a commit on
@@ -491,26 +492,48 @@ pub fn run_outgoing<B: OutgoingBatch>(
     if send(channel, &Frame::Commit, commit_deadline).is_err() {
         return abort_after_end(batch, OutgoingAbort::NotCommitted);
     }
-    let committed = match receive(channel, Instant::now() + timeout) {
-        Ok(Received::Control(Frame::Committed)) => true,
-        Err(TransferChannelError::Timeout) => {
-            // A COMMITTED sent from now on fails, and its sender aborts;
-            // one queued before the shutdown is still read.
-            channel.shut_down();
-            matches!(
-                receive(channel, Instant::now()),
-                Ok(Received::Control(Frame::Committed))
-            )
-        }
-        Ok(_) | Err(_) => false,
-    };
-    if !committed {
+    if !read_committed(channel, timeout) {
         channel.shut_down();
         batch.abort();
         return OutgoingOutcome::Aborted(OutgoingAbort::NotCommitted);
     }
     OutgoingOutcome::Committed {
         transferred: batch.commit(),
+    }
+}
+
+/// Whether the incoming side committed, read on `channel` once `COMMIT`
+/// is sent: `COMMITTED` within `timeout`. On any other answer but the
+/// channel's end the channel is shut down and what was queued read: the
+/// incoming side may have queued `COMMITTED` behind a frame out of turn
+/// or a read that failed, and then forwards. A `COMMITTED` sent after
+/// the shutdown fails, and its sender aborts.
+fn read_committed(channel: &TransferChannel, timeout: Duration) -> bool {
+    match receive(channel, Instant::now() + timeout) {
+        Ok(Received::Control(Frame::Committed)) => true,
+        // The end comes after everything the peer queued: no COMMITTED.
+        Err(TransferChannelError::Closed) => false,
+        Ok(_) | Err(_) => {
+            channel.shut_down();
+            committed_before_shutdown(channel)
+        }
+    }
+}
+
+/// Whether the incoming side queued `COMMITTED` on `channel` before this
+/// side shut it down: every frame still queued is read, none waited for.
+/// A read that fails for any other reason than a frame refused whole ends
+/// the look.
+fn committed_before_shutdown(channel: &TransferChannel) -> bool {
+    loop {
+        match receive(channel, Instant::now()) {
+            Ok(Received::Control(Frame::Committed)) => return true,
+            Ok(_)
+            | Err(
+                TransferChannelError::Oversized { .. } | TransferChannelError::TooManyFds { .. },
+            ) => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -1635,6 +1658,31 @@ mod tests {
             OutgoingOutcome::Aborted(OutgoingAbort::NotCommitted)
         );
         assert!(log.lock().unwrap().aborted);
+    }
+
+    /// After `COMMIT`, a frame out of turn ahead of `COMMITTED` does not
+    /// make the outgoing side resume what the incoming side committed:
+    /// it shuts the channel down, so nothing more can be queued, and
+    /// reads what was, `COMMITTED` among it. Both frames are queued
+    /// before the read, as they would be by a peer faster than this side.
+    #[test]
+    fn a_frame_out_of_turn_before_committed_still_reads_the_commit() {
+        let (ours, theirs) = TransferChannel::pair().unwrap();
+        send_raw(&theirs, hello(3));
+        send_raw(&theirs, Frame::Committed);
+        assert!(read_committed(&ours, SHORT));
+        let late = send(&theirs, &Frame::Committed, Instant::now() + BOUNDS.step);
+        assert!(
+            matches!(late, Err(TransferChannelError::Closed)),
+            "{late:?}"
+        );
+
+        let (ours, theirs) = TransferChannel::pair().unwrap();
+        send_raw(&theirs, hello(3));
+        assert!(
+            !read_committed(&ours, SHORT),
+            "nothing but the frame out of turn was queued"
+        );
     }
 
     /// The outgoing side of a scripted peer: `HELLO` read, then `items`

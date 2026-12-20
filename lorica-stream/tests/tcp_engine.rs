@@ -1074,12 +1074,16 @@ fn a_socket_between(client: Ipv4Addr, backend: SocketAddr) -> bool {
 }
 
 /// A transparent stream behind a trusted PROXY peer (`127.0.0.1`) and
-/// direct clients alike. A header without a client, a carried loopback
-/// client and a direct loopback client all leave from the node's address,
-/// counted. A carried TEST-NET client, an address the node does not own,
-/// is bound only with `IP_TRANSPARENT`: whether it is depends on the test
-/// process holding `CAP_NET_RAW` (a root container does, a CI runner user
-/// does not), and both outcomes are asserted.
+/// direct clients alike. To a loopback backend, a header without a
+/// client, a carried loopback client, a direct loopback client and a
+/// carried client the node does not own all leave from the node's
+/// address, counted: the backend's answer to an address that is not the
+/// node's would never come back through loopback, so the connection
+/// could not complete. To a backend off the node, a carried TEST-NET
+/// client, an address the node does not own, is bound only with
+/// `IP_TRANSPARENT`: whether it is depends on the test process holding
+/// `CAP_NET_RAW` (a root container does, a CI runner user does not), and
+/// both outcomes are asserted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() {
     let capable = lorica_worker::stream_sockets::probe_transparent_capability().is_ok();
@@ -1087,11 +1091,10 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
     let (addr, mut seen) = peers().await;
     let mut s = accepting(&["127.0.0.1"], StreamProxyProtocol::Off);
     s.transparent = true;
-    h.set(s, vec![(backend("b1", addr), false)]);
+    h.set(s.clone(), vec![(backend("b1", addr), false)]);
     let node = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-    // No client, a carried loopback client, a direct loopback client:
-    // the node's own address each time, counted, never refused.
+    // The node's own address each time, counted, never refused.
     send_and_close(h.connect().await, b"PROXY UNKNOWN\r\nping").await;
     send_and_close(
         h.connect().await,
@@ -1099,11 +1102,17 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
     )
     .await;
     send_and_close(h.connect_from(3).await, b"ping").await;
-    for _ in 0..3 {
+    send_and_close(
+        h.connect().await,
+        b"PROXY TCP4 192.0.2.10 127.0.0.1 51000 5432\r\nping",
+    )
+    .await;
+    for _ in 0..4 {
         let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
         assert_eq!(peer.map(|p| p.ip()), Some(node));
     }
-    assert_eq!(h.stats().transparent_fallback, 3);
+    assert_eq!(h.stats().transparent_fallback, 4);
+    assert_eq!(h.stats().source_bind_failed, 0);
     assert_eq!(
         h.stats()
             .proxy_header
@@ -1111,7 +1120,11 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
         Some(&1)
     );
 
-    // A carried client the node does not own.
+    // A carried client the node does not own, to a backend off the node
+    // (TEST-NET-2: the attempt never completes, its socket shows where it
+    // left from).
+    let far: SocketAddr = "198.51.100.1:5432".parse().unwrap();
+    h.set(s, vec![(backend("b-far", far), false)]);
     let foreign = Ipv4Addr::new(192, 0, 2, 10);
     let mut client = h.connect().await;
     client
@@ -1120,7 +1133,7 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
         .unwrap();
     if capable {
         wait_until("an attempt from the carried client", || {
-            a_socket_between(foreign, addr)
+            a_socket_between(foreign, far)
         })
         .await;
         assert_eq!(h.stats().source_bind_failed, 0);
@@ -1134,9 +1147,9 @@ async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() 
             1,
             "IP_TRANSPARENT refused is a failed source bind"
         );
-        assert!(seen.try_recv().is_err(), "the backend saw nothing");
     }
-    assert_eq!(h.stats().transparent_fallback, 3);
+    assert!(seen.try_recv().is_err(), "the loopback backend saw nothing");
+    assert_eq!(h.stats().transparent_fallback, 4);
     drop(client);
 }
 

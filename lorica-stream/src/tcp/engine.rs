@@ -461,15 +461,18 @@ fn close_std(socket: &std::net::TcpStream) {
 
 /// `client` as the source of a transparent connection, an IPv4-mapped
 /// IPv6 address unmapped, or `None` when no connection can leave from it:
-/// unspecified, loopback, multicast or the IPv4 broadcast address. A
-/// trusted PROXY peer chooses the address, so it is checked here rather
-/// than left to the kernel's refusal, which would end the connection.
+/// unspecified, loopback, multicast, the IPv4 broadcast address, or an
+/// IPv6 link-local address, which needs a scope id the record does not
+/// carry. A trusted PROXY peer chooses the address, so it is checked here
+/// rather than left to the kernel's refusal, which would end the
+/// connection.
 fn connect_source(client: IpAddr) -> Option<IpAddr> {
     let client = client.to_canonical();
     let unusable = client.is_unspecified()
         || client.is_loopback()
         || client.is_multicast()
-        || matches!(client, IpAddr::V4(v4) if v4.is_broadcast());
+        || matches!(client, IpAddr::V4(v4) if v4.is_broadcast())
+        || matches!(client, IpAddr::V6(v6) if v6.is_unicast_link_local());
     (!unusable).then_some(client)
 }
 
@@ -936,11 +939,15 @@ impl Inner {
                 Ok(detected) => detected,
                 Err(reason) => return Phase::Ended(reason),
             };
+            // A silent client was routed before sending a byte, so its
+            // first bytes are classified by the forwarder, as on a stream
+            // that reads nothing before choosing.
+            let classify = classify && detected.buf.is_empty();
             let route = Route {
                 rule: Some(&detected.rule),
                 destination,
                 preamble: detected.buf,
-                classify: false,
+                classify,
                 client_sni: detected.server_name.as_deref(),
                 // A detect stream originates no TLS (refused by the
                 // model's validation).
@@ -1787,6 +1794,8 @@ mod tests {
             ("IPv4-mapped loopback", "::ffff:127.0.0.1"),
             ("IPv4-mapped multicast", "::ffff:239.1.2.3"),
             ("IPv4-mapped broadcast", "::ffff:255.255.255.255"),
+            ("IPv6 link-local", "fe80::1"),
+            ("IPv6 link-local, upper end of fe80::/10", "febf::1"),
         ] {
             assert_eq!(connect_source(ip(client)), None, "{class}: {client}");
         }

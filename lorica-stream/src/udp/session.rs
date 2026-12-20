@@ -128,6 +128,30 @@ pub(crate) fn icmp_kind(error: &io::Error) -> Option<ConnectFailureKind> {
     }
 }
 
+/// What an error read on a session's connected upstream socket means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpstreamError {
+    /// An ICMP error from the backend (D-i): the session ends.
+    Icmp(ConnectFailureKind),
+    /// `EMSGSIZE`, which a path MTU report leaves pending on the socket:
+    /// a datagram already sent did not fit the path to the backend. Only
+    /// that datagram is lost, counted as a failed send; the backend still
+    /// answers and the kernel now knows the path's MTU, so the session
+    /// goes on.
+    PathMtu,
+    /// Anything else, which the session cannot go on from: it ends as
+    /// the backend's close.
+    Fatal,
+}
+
+/// What `error`, read on a session's upstream socket, means.
+pub(crate) fn upstream_error(error: &io::Error) -> UpstreamError {
+    if error.raw_os_error() == Some(libc::EMSGSIZE) {
+        return UpstreamError::PathMtu;
+    }
+    icmp_kind(error).map_or(UpstreamError::Fatal, UpstreamError::Icmp)
+}
+
 /// How a session ends when something other than its own task decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
@@ -525,6 +549,12 @@ impl Session {
         response
     }
 
+    /// Count a datagram the path to the backend refused as too large
+    /// ([`UpstreamError::PathMtu`]).
+    pub(crate) fn lost_on_path(&self) {
+        self.stats.dropped(DatagramDropReason::SendFailed);
+    }
+
     /// The ending a client datagram's path decided, if any.
     pub(crate) fn take_pending_end(&self) -> Option<Ending> {
         self.lock().pending_end.take()
@@ -544,6 +574,16 @@ impl Session {
     /// Drops the session's own handle on the upstream socket.
     pub(crate) fn end(&self) {
         self.lock().phase = Phase::Ended;
+    }
+
+    /// [`Session::end`] a session that never sent what it holds (an
+    /// adoption the transfer aborted): returns how many client datagrams
+    /// it was holding, which nothing will send now.
+    pub(crate) fn abandon(&self) -> usize {
+        match std::mem::replace(&mut self.lock().phase, Phase::Ended) {
+            Phase::Opening(held) | Phase::Parked(held) => held.len(),
+            Phase::Open(_) | Phase::Ended => 0,
+        }
     }
 
     /// What crosses a transfer, taken while the session is open with no
@@ -844,6 +884,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_abandoned_session_reports_what_it_held_and_takes_no_more() {
+        let udp = UdpSettings {
+            requests_per_session: None,
+            ..UdpSettings::default()
+        };
+        let s = session(&udp, b"q0");
+        assert_eq!(s.offer(b"q1"), Offer::Taken { retired: false });
+        assert_eq!(s.abandon(), 2);
+        assert_eq!(s.offer(b"q2"), Offer::Gone);
+        assert_eq!(s.abandon(), 0, "nothing held twice");
+        assert_eq!(s.forwarded().datagrams_upload, 0);
+    }
+
     #[test]
     fn the_largest_payload_with_a_header_is_the_udp_maximum() {
         let header = encode_v2_dgram(
@@ -900,5 +954,37 @@ mod tests {
         ] {
             assert_eq!(icmp_kind(&io::Error::from(kind)), expected, "{kind:?}");
         }
+    }
+
+    /// A path MTU report keeps the session; an ICMP error from the
+    /// backend ends it as a failure, anything else as the backend's close.
+    #[tokio::test]
+    async fn a_path_mtu_report_is_a_lost_datagram_not_an_end() {
+        for (error, expected) in [
+            (
+                io::Error::from_raw_os_error(libc::EMSGSIZE),
+                UpstreamError::PathMtu,
+            ),
+            (
+                io::Error::from_raw_os_error(libc::ECONNREFUSED),
+                UpstreamError::Icmp(ConnectFailureKind::Refused),
+            ),
+            (
+                io::Error::from_raw_os_error(libc::EHOSTUNREACH),
+                UpstreamError::Icmp(ConnectFailureKind::Unreachable),
+            ),
+            (
+                io::Error::from_raw_os_error(libc::EBADF),
+                UpstreamError::Fatal,
+            ),
+        ] {
+            assert_eq!(upstream_error(&error), expected, "{error}");
+        }
+        let s = session(&UdpSettings::default(), b"q");
+        s.lost_on_path();
+        assert_eq!(
+            s.stats.snapshot().dropped[&DatagramDropReason::SendFailed],
+            1
+        );
     }
 }

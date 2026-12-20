@@ -52,8 +52,9 @@
 //!
 //! A transparent stream (Story 12.13) counts `transparent_fallback`: its
 //! connections that left from the node's own address because their PROXY
-//! header carried no client. A failed transparent bind is a
-//! `source_bind_failed`, as any other source bind.
+//! header carried no client, their client is no address a connection can
+//! leave from, or their backend is on loopback. A failed transparent bind
+//! is a `source_bind_failed`, as any other source bind.
 //!
 //! A detect stream (Story 12.15) counts each rule it routes by in the
 //! per-rule `matched`; of the ClientHello counters, a complete ClientHello
@@ -488,7 +489,9 @@ impl StreamStats {
 
     /// Count a connection of a transparent stream that connects from the
     /// node's own address: its trusted peer's PROXY header (`LOCAL`, or
-    /// no TCP addresses) carried no client to connect from.
+    /// no TCP addresses) carried no client to connect from, its client is
+    /// no address a connection can leave from, or its backend is on
+    /// loopback.
     pub fn transparent_fallback(&self) {
         bump(&self.transparent_fallback);
     }

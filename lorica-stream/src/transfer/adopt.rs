@@ -36,6 +36,7 @@ use crate::handler::{Datagram, DatagramHandler, Engines, StreamHandler};
 use crate::local::BoundPorts;
 use crate::table::{SharedTable, StreamTable};
 use crate::tracker::{ConnectionTracker, TrackedConnection};
+use crate::udp::SessionKey;
 
 /// Why the new generation refused one item in `READY`. A refused
 /// connection or session stays with the old generation, which resumes
@@ -263,11 +264,6 @@ impl Adoption {
         self.items
     }
 
-    /// The indices refused so far.
-    pub fn refused(&self) -> &[u32] {
-        &self.refused
-    }
-
     /// The `READY` frame: every item received, the refused ones listed.
     pub fn ready_frame(&self) -> Frame {
         Frame::Ready {
@@ -464,13 +460,16 @@ impl Returning {
     }
 }
 
+/// A datagram handed back, and the route its session kept until then.
+type HandedBack = (ForwardedDatagram, Option<(KeptRegistry, SessionKey)>);
+
 /// The datagrams the old generation handed back, served in the order
 /// they came by one task on the stream runtime, started at the first.
 /// At most [`FORWARD_QUEUE_DATAGRAMS`] wait; past it one is dropped and
 /// counted `forward_queue_full`.
 pub(crate) struct Returns {
     returning: Returning,
-    queue: Option<mpsc::Sender<ForwardedDatagram>>,
+    queue: Option<mpsc::Sender<HandedBack>>,
 }
 
 impl std::fmt::Debug for Returns {
@@ -489,29 +488,45 @@ impl Returns {
         }
     }
 
-    /// Serve `returned` after every datagram given before it.
-    pub(crate) fn give(&mut self, returned: ForwardedDatagram) {
+    /// Serve `returned` after every datagram given before it, then remove
+    /// `route`, the route of the session it was for. Until then the
+    /// client's next datagrams still go to the old generation, which
+    /// hands them back after this one, so none overtakes it here. A
+    /// datagram not queued takes its route with it at once.
+    pub(crate) fn give(
+        &mut self,
+        returned: ForwardedDatagram,
+        route: Option<(KeptRegistry, SessionKey)>,
+    ) {
         let returning = &self.returning;
         let queue = self.queue.get_or_insert_with(|| {
-            let (queue, mut given) = mpsc::channel::<ForwardedDatagram>(FORWARD_QUEUE_DATAGRAMS);
+            let (queue, mut given) = mpsc::channel::<HandedBack>(FORWARD_QUEUE_DATAGRAMS);
             let serving = returning.clone();
             returning.runtime.spawn(async move {
-                while let Some(returned) = given.recv().await {
+                while let Some((returned, route)) = given.recv().await {
                     serving.serve(&returned);
+                    if let Some((routes, key)) = route {
+                        routes.remove([&key]);
+                    }
                 }
             });
             queue
         });
-        match queue.try_send(returned) {
-            Ok(()) => {}
-            Err(TrySendError::Full(returned)) => self
-                .returning
-                .engines
-                .counters
-                .stream(&returned.key.stream_id)
-                .dropped(DatagramDropReason::ForwardQueueFull),
+        let unqueued = match queue.try_send((returned, route)) {
+            Ok(()) => None,
+            Err(TrySendError::Full((returned, route))) => {
+                self.returning
+                    .engines
+                    .counters
+                    .stream(&returned.key.stream_id)
+                    .dropped(DatagramDropReason::ForwardQueueFull);
+                route
+            }
             // The runtime is gone, and the stream with it.
-            Err(TrySendError::Closed(_)) => {}
+            Err(TrySendError::Closed((_, route))) => route,
+        };
+        if let Some((routes, key)) = unqueued {
+            routes.remove([&key]);
         }
     }
 }

@@ -148,7 +148,10 @@ impl Rotation {
     /// `transparent_client` is the client address a transparent stream
     /// connects from (Story 12.13), the stream's one source address then:
     /// a destination of the other family is passed over as any other
-    /// source would make it be. `None` on every other stream, and on a
+    /// source would make it be. A loopback destination takes no source
+    /// at all, so the connection leaves from the node: the backend's
+    /// answer to the client's address would be routed away from loopback
+    /// and never reach the socket. `None` on every other stream, and on a
     /// transparent one whose client is unknown, which connects from the
     /// node's own address.
     pub(crate) fn sources(
@@ -158,10 +161,14 @@ impl Rotation {
         destinations: &[SocketAddr],
     ) -> Option<(SocketAddr, Vec<IpAddr>)> {
         if let Some(client) = transparent_client {
-            return destinations
-                .iter()
-                .find(|destination| destination.is_ipv4() == client.is_ipv4())
-                .map(|destination| (*destination, vec![client]));
+            return destinations.iter().find_map(|destination| {
+                if destination.ip().to_canonical().is_loopback() {
+                    Some((*destination, Vec::new()))
+                } else {
+                    (destination.is_ipv4() == client.is_ipv4())
+                        .then(|| (*destination, vec![client]))
+                }
+            });
         }
         if stream.source_addresses.is_empty() {
             return destinations.first().map(|d| (*d, Vec::new()));
@@ -369,6 +376,28 @@ mod tests {
             rotation.sources(&s, None, &mixed),
             Some((mixed[0], Vec::new())),
             "a client unknown to a transparent stream connects from the node"
+        );
+    }
+
+    #[test]
+    fn a_transparent_stream_leaves_from_the_node_toward_a_loopback_destination() {
+        let rotation = Rotation::default();
+        let mut s = stream(&[]);
+        s.transparent = true;
+        let v4_client: IpAddr = "192.0.2.10".parse().unwrap();
+        for loopback in ["127.0.0.1:5432", "[::1]:5432", "[::ffff:127.0.0.1]:5432"] {
+            let destination = at(loopback);
+            assert_eq!(
+                rotation.sources(&s, Some(v4_client), &[destination]),
+                Some((destination, Vec::new())),
+                "{loopback}: whatever the client's family"
+            );
+        }
+        let off_node = at("198.51.100.1:5432");
+        assert_eq!(
+            rotation.sources(&s, Some(v4_client), &[off_node, at("127.0.0.1:5432")]),
+            Some((off_node, vec![v4_client])),
+            "the first usable destination keeps the client"
         );
     }
 }

@@ -641,7 +641,7 @@ impl KeptRegistry {
         self.0.count.store(routes.len(), Ordering::Release);
     }
 
-    fn remove<'a>(&self, keys: impl IntoIterator<Item = &'a SessionKey>) {
+    pub(crate) fn remove<'a>(&self, keys: impl IntoIterator<Item = &'a SessionKey>) {
         let mut routes = self
             .0
             .by_key
@@ -749,19 +749,19 @@ impl KeptSessions {
     /// `returned`, the datagram it could not take
     /// ([`super::Frame::SessionEnded`]): its client is served here from
     /// now on, `returned` first, as if read from its slot socket, after
-    /// any datagram handed back before it. Returns whether the session
-    /// was still kept: a second datagram handed back for one session is
-    /// served all the same.
+    /// any datagram handed back before it. The session's route stands
+    /// until `returned` is served: a datagram of its client read
+    /// meanwhile still goes to the old generation, and comes back after
+    /// it. Returns whether the session was still kept: a second datagram
+    /// handed back for one session is served all the same.
     pub fn ended(&mut self, returned: ForwardedDatagram) -> bool {
-        let kept = match self.keys.remove(&returned.key) {
-            Some(session) => {
-                self.registry.remove([&session]);
-                true
+        let session = self.keys.remove(&returned.key);
+        let kept = session.is_some();
+        match self.returns.as_mut() {
+            Some(returns) => {
+                returns.give(returned, session.map(|s| (self.registry.clone(), s)));
             }
-            None => false,
-        };
-        if let Some(returns) = self.returns.as_mut() {
-            returns.give(returned);
+            None => self.registry.remove(session.as_ref()),
         }
         kept
     }
@@ -942,6 +942,65 @@ mod tests {
         assert!(kept.is_empty());
         assert_eq!(registry.route(&key, b"q2"), Routed::NotKept);
         assert_eq!(kept.recv().await, None, "no route left, nothing queued");
+    }
+
+    /// A kept session's route stands until the datagram handed back for
+    /// it is served: a datagram its client sends meanwhile still goes to
+    /// the old generation, which hands it back after, so the one handed
+    /// back first is served first. The stream runtime here is not driven
+    /// until the check, so the hand-back waits as it would behind a
+    /// receive loop.
+    #[test]
+    fn a_kept_session_s_route_stands_until_its_hand_back_is_served() {
+        use super::super::adopt::Returning;
+        use crate::caps::CapsRegistry;
+        use crate::handler::Engines;
+        use crate::local::BoundPorts;
+        use crate::table::SharedTable;
+        use crate::tracker::ConnectionTracker;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let returning = Returning {
+            runtime: runtime.handle().clone(),
+            engines: Engines::default(),
+            table: SharedTable::default(),
+            tracker: ConnectionTracker::new(),
+            bound_ports: BoundPorts::new(),
+            caps: CapsRegistry::new(),
+            slots: SlotRegistry::default(),
+        };
+        let registry = KeptRegistry::default();
+        let client = named("192.0.2.10:5353");
+        let key = here(&client, 9);
+        let mut kept = KeptSessions::new(
+            registry.clone(),
+            vec![(client.clone(), key)],
+            Some(Returns::new(returning)),
+            Arc::new(StreamCounters::new()),
+        );
+        assert!(kept.ended(ForwardedDatagram {
+            key: client,
+            payload: b"returned".to_vec(),
+        }));
+        assert!(kept.is_empty());
+        assert_eq!(
+            registry.route(&key, b"next"),
+            Routed::Queued,
+            "the hand-back is not served yet"
+        );
+        runtime.block_on(async {
+            for _ in 0..100 {
+                if registry.0.count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        assert_eq!(registry.route(&key, b"later"), Routed::NotKept);
+        let relayed = kept.try_recv().expect("the datagram routed meanwhile");
+        assert_eq!(relayed.payload, b"next");
     }
 
     /// A full queue refuses the next datagram; a dropped set releases

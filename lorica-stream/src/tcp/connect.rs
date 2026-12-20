@@ -30,7 +30,10 @@
 //! the one source of the connection: a backend of the other family is
 //! passed over as `source_family_mismatch`, and a socket the kernel will
 //! not let set `IP_TRANSPARENT` is a failed source bind, so a worker
-//! without the capability ends such connections `connect_failed`.
+//! without the capability ends such connections `connect_failed`. A
+//! loopback backend is the exception: its answer could never reach a
+//! socket bound to the client's address, so the attempt leaves from the
+//! node, counted `transparent_fallback`.
 //!
 //! On a TLS stream (Story 12.4) the candidates are the matched rule's
 //! links. With upstream TLS an attempt is TCP connect, the PROXY header
@@ -315,6 +318,7 @@ impl Shared {
         let max_attempts = u32::from(stream.max_connect_attempts);
         let mut excluded: HashSet<String> = HashSet::new();
         let mut capped = false;
+        let mut fallback_counted = false;
         let end = |attempts: u32, capped: bool| {
             if attempts > 0 {
                 StreamEndReason::ConnectFailed
@@ -426,7 +430,15 @@ impl Shared {
             let source = match (source, request.transparent_from) {
                 (Some(client), Some(_)) => Source::Transparent(client),
                 (Some(address), None) => Source::Bound(address),
-                (None, _) => Source::Node,
+                (None, transparent_from) => {
+                    // A transparent client toward a loopback backend
+                    // ([`Rotation::sources`]): once per connection.
+                    if transparent_from.is_some() && !fallback_counted {
+                        fallback_counted = true;
+                        request.stats.transparent_fallback();
+                    }
+                    Source::Node
+                }
             };
             match open(stream, address, source, connect_timeout).await {
                 Ok(socket) => {

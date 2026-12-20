@@ -1051,3 +1051,61 @@ async fn the_overflow_count_is_handed_over_with_no_gap() {
     old.handle.stop();
     new.handle.stop();
 }
+
+/// An aborted adoption lets go of its session: a client datagram the new
+/// generation handed it before the abort reached it is counted, never
+/// lost silently, and the session's region count is given back. The old
+/// generation serves the client on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_adoption_counts_what_its_session_held() {
+    let backend = Echo::spawn().await;
+    let streams = vec![stream("u", None)];
+    let mut old = Generation::start(streams.clone(), "b", backend.addr).await;
+    let mut new = Generation::start(streams, "b", backend.addr).await;
+    let slot = Slot::bind();
+    old.attach("u", slot.addr, slot.duplicate()).await;
+    let hold = new.handle.hold_slot_reads();
+    new.attach("u", slot.addr, slot.duplicate()).await;
+
+    let client = reserved_socket().await;
+    client.send_to(b"q1", slot.addr).await.unwrap();
+    assert_eq!(reply(&client).await, b"q1");
+
+    let transfer = Transfer::start(&old, &new).await;
+    assert_eq!(transfer.adopted, vec![Ok(())]);
+    assert_eq!(new.admitted("u"), 1);
+    // What a receive loop does with a datagram of the adopted session's
+    // client: the session takes it and holds it until the decision.
+    let held = ForwardedDatagram {
+        key: UdpSessionKey {
+            stream_id: "u".into(),
+            bind_gen: new.bind_gen,
+            local: slot.addr,
+            client: client.local_addr().unwrap(),
+        },
+        payload: b"q2".to_vec(),
+    };
+    assert_eq!(new.handle.inject_datagram(&held), Injection::Delivered);
+
+    let Transfer {
+        batch, adoption, ..
+    } = transfer;
+    adoption.abort();
+    batch.abort();
+    until("the adopted session let go", || new.admitted("u") == 0).await;
+    until("what it held counted", || {
+        new.dropped("u", DatagramDropReason::ForwardQueueFull) == 1
+    })
+    .await;
+    assert!(
+        new.observed.records.try_recv().is_err(),
+        "an aborted adoption writes no row"
+    );
+    assert_eq!(backend.received(), vec![b"q1".to_vec()]);
+    hold.release();
+
+    client.send_to(b"q3", slot.addr).await.unwrap();
+    assert_eq!(reply(&client).await, b"q3");
+    old.handle.stop();
+    new.handle.stop();
+}

@@ -81,8 +81,8 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::session::{
-    fits, icmp_kind, rate_limits, send_to_client, Bounds, Carried, Ending, Forwarded, Offer,
-    Session, SessionKey,
+    fits, icmp_kind, rate_limits, send_to_client, upstream_error, Bounds, Carried, Ending,
+    Forwarded, Offer, Session, SessionKey, UpstreamError,
 };
 use super::UPSTREAM_RECEIVE_BUFFER;
 use crate::admission::{
@@ -872,8 +872,18 @@ impl Inner {
             .await
             .is_ok_and(|release| *release == Release::Commit);
         if !committed {
-            session.end();
+            // A receive loop may have handed the session a datagram of
+            // its client between the abort and here: nothing sends it now,
+            // and the old generation, which keeps the session, never sees
+            // it.
+            let unsent = session.abandon();
             self.forget(&session);
+            for _ in 0..unsent {
+                stats.dropped(DatagramDropReason::ForwardQueueFull);
+            }
+            let region = Arc::clone(session.region());
+            drop(permit);
+            stats.sessions_held(region.total(), max_sessions);
             return;
         }
         let snapshot = Arc::clone(tracked.snapshot());
@@ -1196,11 +1206,16 @@ impl Inner {
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                        Err(e) => match icmp_kind(&e) {
-                            Some(kind) => {
+                        Err(e) => match upstream_error(&e) {
+                            UpstreamError::Icmp(kind) => {
                                 return Some(self.icmp_end(s, linked, kind, reported).await);
                             }
-                            None => {
+                            UpstreamError::PathMtu => {
+                                s.session.lost_on_path();
+                                debug!(stream_id = %s.stream_id,
+                                       "UDP session datagram larger than the path to its backend");
+                            }
+                            UpstreamError::Fatal => {
                                 debug!(stream_id = %s.stream_id, error = %e,
                                        "UDP session receive failed");
                                 return Some(StreamEndReason::BackendClose);
