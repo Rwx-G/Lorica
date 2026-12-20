@@ -38,10 +38,9 @@ pub use messages::{
     ConfigReloadCommit, ConfigReloadPrepare, Envelope, EwmaReportEntry, ForwardAuthHeader,
     GenericCounterEntry, MetricsReport, RateLimitDelta, RateLimitDeltaResult, RateLimitEntry,
     RateLimitQuery, RateLimitResult, RateLimitSnapshot, RequestCountEntry, RequestLatencyEntry,
-    Response,
-    ResponseStatus, StreamBackendCountersEntry, StreamCountersEntry, StreamCountersReport,
-    StreamLinkCountersEntry, StreamRuleCountersEntry, TelemetryClear, Verdict, VerdictLookup,
-    VerdictPush, VerdictResult, WafCountEntry,
+    RequestLatencyReport, Response, ResponseStatus, StreamBackendCountersEntry,
+    StreamCountersEntry, StreamCountersReport, StreamLinkCountersEntry, StreamRuleCountersEntry,
+    TelemetryClear, Verdict, VerdictLookup, VerdictPush, VerdictResult, WafCountEntry,
 };
 pub use rpc::{
     Frame, FrameKind, IncomingCommand, IncomingCommands, IncomingRequest, IncomingRequests,

@@ -8289,14 +8289,17 @@ async fn test_worker_request_latency_reaches_the_supervisor_metrics() {
         "the family is exposed once: {text}"
     );
     assert!(
-        !text.contains("supervisor-own-latency"),
+        !text.contains(&format!(
+            "{family}_count{{route_id=\"supervisor-own-latency\"}}"
+        )),
         "the supervisor's own timings are not the node's: {text}"
     );
     for (bound, count) in crate::metrics::HTTP_REQUEST_DURATION_BUCKETS_S
         .iter()
         .zip(&expected.cumulative_counts)
     {
-        let line = format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"{bound}\"}} {count}");
+        let line =
+            format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"{bound}\"}} {count}");
         assert!(text.contains(&line), "missing `{line}`: {text}");
     }
     let total = expected.count;

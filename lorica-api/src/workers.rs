@@ -396,13 +396,13 @@ impl AggregatedMetrics {
         let mut merged: std::collections::BTreeMap<String, crate::metrics::RouteLatency> =
             std::collections::BTreeMap::new();
         for latency in map.values().flat_map(|w| &w.request_latency) {
-            let route = merged
-                .entry(latency.route_id.clone())
-                .or_insert_with(|| crate::metrics::RouteLatency {
+            let route = merged.entry(latency.route_id.clone()).or_insert_with(|| {
+                crate::metrics::RouteLatency {
                     route_id: latency.route_id.clone(),
                     cumulative_counts: vec![0; latency.cumulative_counts.len()],
                     ..crate::metrics::RouteLatency::default()
-                });
+                }
+            });
             for (total, count) in route
                 .cumulative_counts
                 .iter_mut()

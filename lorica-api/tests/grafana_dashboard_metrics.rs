@@ -113,7 +113,9 @@ fn registration_helpers() -> Vec<(String, bool)> {
 fn registered_families() -> Families {
     let helpers = registration_helpers();
     assert!(
-        helpers.iter().any(|(name, _)| name == "register_int_counter_vec"),
+        helpers
+            .iter()
+            .any(|(name, _)| name == "register_int_counter_vec"),
         "the helper scan of lorica-metrics found nothing it should: {helpers:?}"
     );
     // The helpers' own definitions and their calls to one another pass
@@ -314,7 +316,11 @@ fn the_derived_family_set_spells_what_the_registry_gathers() {
 fn every_metric_a_shipped_dashboard_queries_is_one_the_exporter_emits() {
     let families = registered_families();
     let mut dashboards = Vec::new();
-    files_with_extension(&workspace_root().join("dist/grafana"), "json", &mut dashboards);
+    files_with_extension(
+        &workspace_root().join("dist/grafana"),
+        "json",
+        &mut dashboards,
+    );
     assert!(!dashboards.is_empty(), "no dashboard under dist/grafana");
 
     let mut missing: Vec<String> = Vec::new();
@@ -327,7 +333,11 @@ fn every_metric_a_shipped_dashboard_queries_is_one_the_exporter_emits() {
         assert!(!found.is_empty(), "{}: no query found", path.display());
         for query in &found {
             let names = metric_names(query);
-            assert!(!names.is_empty(), "{}: `{query}` selects nothing", path.display());
+            assert!(
+                !names.is_empty(),
+                "{}: `{query}` selects nothing",
+                path.display()
+            );
             for name in names {
                 if !is_emitted(&name, &families) {
                     missing.push(format!("{}: `{name}` in `{query}`", path.display()));

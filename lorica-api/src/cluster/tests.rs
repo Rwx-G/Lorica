@@ -381,7 +381,7 @@ async fn open_window(state: &crate::server::AppState) -> bool {
         http::HeaderMap::new(),
         Extension(state.clone()),
         Extension(super_admin()),
-        axum::Json(super::BreakGlassRequest { duration_s: 600 }),
+        crate::extract::JsonBody(super::BreakGlassRequest { duration_s: 600 }),
     )
     .await
     .is_ok()

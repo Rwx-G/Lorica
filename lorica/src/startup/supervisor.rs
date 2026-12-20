@@ -84,8 +84,9 @@ fn request_latency_from(
     report: &lorica_command::MetricsReport,
 ) -> Vec<lorica_api::metrics::RouteLatency> {
     report
-        .request_latency_entries
+        .request_latency
         .iter()
+        .flat_map(|latency| &latency.routes)
         .map(|entry| lorica_api::metrics::RouteLatency {
             route_id: entry.route_id.clone(),
             cumulative_counts: entry.cumulative_counts.clone(),
@@ -4872,8 +4873,7 @@ mod supervisor_tests {
         lorica_api::metrics::record_request(route, 200, 0.02);
         lorica_api::metrics::record_request(route, 502, 2.0);
 
-        let (supervisor_side, worker_side) =
-            tokio::net::UnixStream::pair().expect("socketpair");
+        let (supervisor_side, worker_side) = tokio::net::UnixStream::pair().expect("socketpair");
         let (supervisor_endpoint, _supervisor_incoming) = RpcEndpoint::new(supervisor_side);
         let (worker_endpoint, mut worker_incoming) = RpcEndpoint::new(worker_side);
         let ctx = WorkerMetricsCtx::new(

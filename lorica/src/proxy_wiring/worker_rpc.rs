@@ -202,7 +202,7 @@ impl WorkerMetricsCtx {
     pub fn build_report(&self, worker_id: u32) -> lorica_command::MetricsReport {
         use lorica_command::{
             BackendConnEntry, BanReportEntry, EwmaReportEntry, MetricsReport, RequestCountEntry,
-            RequestLatencyEntry, WafCountEntry,
+            RequestLatencyEntry, RequestLatencyReport, WafCountEntry,
         };
 
         let ban_entries: Vec<BanReportEntry> = self
@@ -283,7 +283,7 @@ impl WorkerMetricsCtx {
         // The latency histogram is this process's registry, as the
         // proxy's request path records it; the supervisor times no
         // request of its own.
-        report.request_latency_entries = lorica_api::metrics::snapshot_request_latency()
+        let routes: Vec<RequestLatencyEntry> = lorica_api::metrics::snapshot_request_latency()
             .into_iter()
             .map(|latency| RequestLatencyEntry {
                 route_id: latency.route_id,
@@ -292,6 +292,7 @@ impl WorkerMetricsCtx {
                 count: latency.count,
             })
             .collect();
+        report.request_latency = Some(Box::new(RequestLatencyReport { routes }));
         // Traffic-capture gauges (Story 10.1 AC #9 follow-up). Both are
         // published from worker-side code - the config compile for the
         // rule count, the request path's budget for the in-flight bytes

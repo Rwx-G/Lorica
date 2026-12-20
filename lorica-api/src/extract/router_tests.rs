@@ -113,7 +113,10 @@ async fn assert_refused(
             String::from_utf8_lossy(&bytes)
         )
     });
-    assert_eq!(json["error"]["code"], refused.code, "{method} {uri}, {what}");
+    assert_eq!(
+        json["error"]["code"], refused.code,
+        "{method} {uri}, {what}"
+    );
     let message = json["error"]["message"].as_str().unwrap_or_default();
     assert!(!message.is_empty(), "{method} {uri}, {what}: no message");
     if let Some(fragment) = refused.names {

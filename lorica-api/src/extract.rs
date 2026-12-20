@@ -319,7 +319,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(json["error"]["code"], "unprocessable_entity");
-        assert!(message(&json).contains("unknown field `intruder`"), "{json}");
+        assert!(
+            message(&json).contains("unknown field `intruder`"),
+            "{json}"
+        );
     }
 
     #[tokio::test]
@@ -348,7 +351,11 @@ mod tests {
         for content_type in [None, Some("text/plain")] {
             let (status, json) =
                 answer("/required", content_type, r#"{"name":"a","weight":1}"#).await;
-            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type:?}");
+            assert_eq!(
+                status,
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{content_type:?}"
+            );
             assert_eq!(json["error"]["code"], UNSUPPORTED_MEDIA_TYPE);
         }
     }
@@ -443,8 +450,7 @@ mod tests {
         let (status, _) = answer("/upload", Some(&content_type), &part("x")).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
 
-        let (status, json) =
-            answer("/upload", Some(&content_type), &part(&"x".repeat(512))).await;
+        let (status, json) = answer("/upload", Some(&content_type), &part(&"x".repeat(512))).await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(json["error"]["code"], PAYLOAD_TOO_LARGE);
     }

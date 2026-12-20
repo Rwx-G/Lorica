@@ -3408,10 +3408,7 @@ pub async fn get_metrics(Extension(state): Extension<AppState>) -> impl IntoResp
     // In supervisor mode the requests are timed in the workers, so the
     // latency histogram is theirs, summed.
     if let Some(agg) = state.aggregated_metrics() {
-        replace_request_latency_family(
-            &mut metric_families,
-            &agg.merged_request_latency().await,
-        );
+        replace_request_latency_family(&mut metric_families, &agg.merged_request_latency().await);
     }
     let mut buffer = Vec::new();
     if let Err(e) = encoder.encode(&metric_families, &mut buffer) {
