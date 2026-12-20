@@ -554,8 +554,6 @@ pub unsafe fn close_fd(fd: RawFd) {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
-    #[allow(unused_imports)]
-    use std::os::fd::IntoRawFd;
 
     #[test]
     fn test_create_socketpair() {

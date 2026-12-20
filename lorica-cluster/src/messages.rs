@@ -1024,7 +1024,8 @@ pub struct TelemetryStreamRow {
     /// verify client certificates.
     #[prost(string, optional, tag = "22")]
     pub client_cert: ::core::option::Option<::prost::alloc::string::String>,
-    /// The protocol Phase 2 detection found; absent until Story 12.15.
+    /// The kind word of the matcher that chose the rule on a `detect`
+    /// stream; absent otherwise.
     #[prost(string, optional, tag = "23")]
     pub detected_protocol: ::core::option::Option<::prost::alloc::string::String>,
     /// The end reason word.
