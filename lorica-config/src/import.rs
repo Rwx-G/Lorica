@@ -355,6 +355,11 @@ fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
 /// Not the range-stream rule of `close_on_backend_down`
 /// (`check_range_close_backends`): a 1.11.x export may hold a stream that
 /// breaks it, and the management writes hold it to the rule afterwards.
+/// Nor the rule of which check kind fits a backend's links
+/// (`check_backend_attachments_tolerating_check_fit`): an export of a
+/// node a 1.11.x binary relinked may hold a backend that breaks it,
+/// which the health loop does not probe, and the management writes hold
+/// it to the rule afterwards.
 ///
 /// Checked here, before any write, because [`import_to_store`] writes
 /// through the store's unchecked writers: a consistent file written row
@@ -398,7 +403,7 @@ fn validate_streams(data: &ImportData) -> Result<()> {
             )));
         }
     }
-    check_backend_attachments(&AttachmentSnapshot {
+    check_backend_attachments_tolerating_check_fit(&AttachmentSnapshot {
         backends: &data.backends,
         streams: &data.streams,
         stream_backends: &data.stream_backends,

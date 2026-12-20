@@ -141,7 +141,8 @@ pub(crate) use stream::tests::{
 };
 pub use stream::{
     binds_here, binds_here_when_enabled, canonical_server_name, check_backend_attachments,
-    check_range_close_backends, is_canonical_stream_id, is_unexposed_udp_listen_address,
+    check_backend_attachments_tolerating_check_fit, check_range_close_backends,
+    health_check_misfits, is_canonical_stream_id, is_unexposed_udp_listen_address,
     udp_exposure_check, AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason,
     NodeRole, OnUdp, Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule,
     StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamRefusal,

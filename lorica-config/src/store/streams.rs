@@ -220,21 +220,30 @@ struct ReadMode {
 /// The mode, rules, acknowledgements and read deadline a row stores,
 /// read back from the columns [`tls_to_columns`] writes.
 ///
-/// The migration-89 columns are honoured only while `tls_mode` still
-/// holds `none`, the value the writer pairs them with, and only when
-/// they name a mode stored there whose rules this binary decodes. A
-/// 1.11.x binary rolled back onto this database edits the 1.11 columns
-/// and never names the new ones, so a stream it switched to `passthrough`
-/// or `terminate` carries stale detection columns beside a different
-/// mode: that edit is what the row now means, and it survives the
-/// roll-forward. One edit cannot be told apart, because it leaves the row
+/// The migration-89 columns are honoured only on a TCP row whose
+/// `tls_mode` still holds `none`, the value the writer pairs them with,
+/// and only when they name a mode stored there whose rules this binary
+/// decodes. A 1.11.x binary rolled back onto this database edits the
+/// 1.11 columns and never names the new ones, so a stream it switched to
+/// `passthrough` or `terminate`, or to UDP, carries stale detection
+/// columns beside a different mode or protocol: that edit is what the
+/// row now means, and it survives the roll-forward. Read literally, the
+/// UDP one would be a UDP stream that reads a ClientHello, which
+/// `Stream::validate` refuses: every API edit of it would answer 422 and
+/// a replica would refuse the snapshot, as for `transparent_from_column`.
+/// One edit cannot be told apart, because it leaves the row
 /// as it found it: a 1.11.x switch to another mode and back to `none`
 /// reads back as the detect stream it was. A mode or a rule a newer
 /// release wrote there reads as the stream the 1.11 columns describe,
 /// as a 1.11.x binary reads this release's detect stream, rather than
 /// failing the whole list.
-fn tls_from_columns(legacy: ReadMode, detect: DetectColumns, id: &str) -> ReadMode {
-    if legacy.tls_mode != StreamTlsMode::None {
+fn tls_from_columns(
+    protocol: StreamProtocol,
+    legacy: ReadMode,
+    detect: DetectColumns,
+    id: &str,
+) -> ReadMode {
+    if protocol != StreamProtocol::Tcp || legacy.tls_mode != StreamTlsMode::None {
         return legacy;
     }
     let Some(raw_mode) = detect.tls_mode_ext.as_deref() else {
@@ -383,6 +392,7 @@ fn row_to_stream(row: &rusqlite::Row<'_>) -> Result<Stream> {
     )?;
     let tls_mode: String = row.get(36)?;
     let read_mode = tls_from_columns(
+        protocol,
         ReadMode {
             tls_mode: StreamTlsMode::from_str(&tls_mode).map_err(|e| {
                 ConfigError::Corrupt(format!("stored stream tls_mode is invalid: {e}"))
@@ -1456,6 +1466,53 @@ mod tests {
         assert!(!read.silent_client_acknowledged && !read.no_sni_acknowledged);
         read.validate().expect("a valid passthrough stream");
         // The next write here clears them.
+        store.update_stream(&read).expect("a 1.12.0 write");
+        assert_eq!(
+            stored_read_columns(&store, &sid("s-1")).1,
+            (None, None, None, None, None)
+        );
+    }
+
+    /// A 1.11.x binary can switch a detect stream to UDP: the row then
+    /// holds the 1.11 columns of a UDP stream beside the stale detection
+    /// columns, which are not read on a UDP row.
+    #[test]
+    fn a_detect_stream_switched_to_udp_while_rolled_back_reads_as_udp() {
+        let store = store_with_backends(&[]);
+        let detect = crate::models::sample_detect_stream("s-1", "shared", 443, true);
+        store.create_stream(&detect).expect("create");
+        let detection = stored_read_columns(&store, &sid("s-1")).1;
+        let switched = sample_stream("s-1", "shared", StreamProtocol::Udp, 443);
+        store
+            .update_stream(&switched)
+            .expect("test setup: the 1.11 columns of the switch");
+        // 1.11.x never names the migration-89 columns: they stay as the
+        // detect stream left them.
+        store
+            .conn
+            .execute(
+                "UPDATE streams SET tls_mode_ext = ?2, match_rules_ext = ?3, \
+                 no_sni_acknowledged_ext = ?4, clienthello_timeout_ms_ext = ?5, \
+                 silent_client_acknowledged_ext = ?6 WHERE id = ?1",
+                params![
+                    sid("s-1"),
+                    detection.0,
+                    detection.1,
+                    detection.2,
+                    detection.3,
+                    detection.4
+                ],
+            )
+            .expect("test setup: the stale detection columns");
+        assert_eq!(stored_read_columns(&store, &sid("s-1")).1, detection);
+
+        let read = store.get_stream(&sid("s-1")).expect("reads").expect("kept");
+        assert_eq!(read.protocol, StreamProtocol::Udp);
+        assert_eq!(read.tls_mode, StreamTlsMode::None);
+        assert!(read.match_rules.is_empty());
+        assert!(!read.silent_client_acknowledged && !read.no_sni_acknowledged);
+        assert_eq!(read.clienthello_timeout_ms, None);
+        read.validate().expect("a valid UDP stream");
         store.update_stream(&read).expect("a 1.12.0 write");
         assert_eq!(
             stored_read_columns(&store, &sid("s-1")).1,

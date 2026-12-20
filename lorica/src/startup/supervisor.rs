@@ -47,7 +47,7 @@ type GenericCounterRow = (String, Vec<(String, String)>, u64);
 /// or a future reason emitted by a newer worker) falls back to
 /// [`lorica_api::ban::BanReason::WafCriticalRule`] rather than dropping
 /// the row or mislabeling it, matching the worker-side decode in
-/// `startup::worker`. Single source of truth for the three metrics-report
+/// `startup::worker`. Single source of truth for the metrics-report
 /// ingestion sites that previously inlined this map closure verbatim.
 fn decode_ban_report_entry(
     b: &lorica_command::BanReportEntry,
@@ -1864,8 +1864,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
                             // 3b. Live transfer (Story 12.16), before the
                             // quiesce, so the drain finds only what
-                            // stayed. Unused channels close here, which
-                            // each new worker reads as no transfer.
+                            // stayed.
                             let channels = match run.transfer {
                                 Some(brokering) => brokering.finish().await,
                                 None => None,
@@ -1877,8 +1876,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                 channels.is_some(),
                                 transfer_timeout_ms,
                             );
-                            match channels {
-                                Some(channels) if transfer.applied => {
+                            match hot_upgrade::ends_to_transfer(channels, &transfer) {
+                                Some(channels) => {
                                     let pairs = stream_plane
                                         .transfer_for_upgrade(
                                             channels
@@ -1898,7 +1897,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                                         "hot upgrade: live transfer done; draining what stayed"
                                     );
                                 }
-                                _ => info!(
+                                None => info!(
                                     skipped = transfer.skipped.map_or("", |s| s.as_str()),
                                     "hot upgrade: no live transfer; every stream connection drains"
                                 ),

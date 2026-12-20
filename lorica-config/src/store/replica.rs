@@ -29,7 +29,8 @@
 //!
 //! # One check on the snapshot, unchecked writes (Story 12.1, D-6)
 //!
-//! The stream attachment rule (`check_backend_attachments`) runs once,
+//! The stream attachment rule, less the fit of a check to its backend's
+//! links (`check_backend_attachments_tolerating_check_fit`), runs once,
 //! on the whole decoded blob, in [`ConfigStore::prepare_replica`], as a
 //! semantic refusal. The apply then writes backends, route links,
 //! streams and stream links through the store's unchecked writers: a
@@ -94,8 +95,8 @@ use crate::canonical::{
 };
 use crate::error::{ConfigError, Result};
 use crate::models::{
-    check_backend_attachments, check_range_close_backends, AttachmentSnapshot, Certificate, Route,
-    Stream,
+    check_backend_attachments_tolerating_check_fit, check_range_close_backends,
+    health_check_misfits, AttachmentSnapshot, Certificate, Route, Stream,
 };
 use crate::route_selection::{self, RouteNames};
 
@@ -103,8 +104,10 @@ use crate::route_selection::{self, RouteNames};
 /// would refuse but the apply keeps, one line per row naming it: a
 /// backend whose `http` path breaks the path rule, a backend without an
 /// enabled check that a port-range stream setting
-/// `close_on_backend_down` links ([`check_range_close_backends`]), and a
-/// custom security preset whose name breaks the name rules. A line names
+/// `close_on_backend_down` links ([`check_range_close_backends`]), a
+/// backend whose enabled check does not fit its links
+/// ([`health_check_misfits`]), and a custom security preset whose name
+/// breaks the name rules. A line names
 /// the rule and the row, never a secret; the preset name is escaped,
 /// since it is what broke the charset.
 fn kept_outside_write_rules(config: &CanonicalConfig) -> Vec<String> {
@@ -128,6 +131,16 @@ fn kept_outside_write_rules(config: &CanonicalConfig) -> Vec<String> {
         .err()
         .map(|conflict| format!("backend {}: {conflict}", backend.id))
     }));
+    kept.extend(
+        health_check_misfits(&AttachmentSnapshot {
+            backends: &config.backends,
+            streams: &config.streams,
+            stream_backends: &config.stream_backends,
+            route_backends: &config.route_backends,
+        })
+        .into_iter()
+        .map(|conflict| format!("backend {}: {conflict}", conflict.backend_id)),
+    );
     kept.extend(
         crate::validation::settings::security_preset_name_refusals(
             &config.global.custom_security_presets,
@@ -274,14 +287,16 @@ impl ConfigStore {
     /// health check breaks
     /// [`crate::models::Backend::validate_health_check`], and on a
     /// snapshot whose backends break the stream attachment rule
-    /// ([`check_backend_attachments`]). A stream refusal names the
+    /// ([`crate::models::check_backend_attachments`]). A stream refusal names the
     /// stream's id, a health-check refusal the backend's.
     ///
     /// Not refused: a value a write on this node would refuse but an
     /// older control plane may have stored before the rule existed, a
     /// backend's `http` path, the custom security preset names, and a
     /// port-range stream setting `close_on_backend_down` over a backend
-    /// without an enabled check ([`check_range_close_backends`]). A
+    /// without an enabled check ([`check_range_close_backends`]), and a
+    /// backend whose enabled check does not fit its links, which a 1.11.x
+    /// node can leave by relinking it ([`health_check_misfits`]). A
     /// follower that stopped replicating over one would serve a stale
     /// configuration fleet-wide for a field it can serve as it is; each
     /// such row is logged once per round instead
@@ -327,7 +342,7 @@ impl ConfigStore {
         // Once, on the whole snapshot (D-6): the apply below writes row
         // by row through the unchecked writers, which is only sound
         // because the set it converges to was checked here.
-        check_backend_attachments(&AttachmentSnapshot {
+        check_backend_attachments_tolerating_check_fit(&AttachmentSnapshot {
             backends: &config.backends,
             streams: &config.streams,
             stream_backends: &config.stream_backends,
@@ -1424,6 +1439,77 @@ mod tests {
             .update_stream(&stored)
             .expect_err("a management write is held to the rule");
         assert!(err.to_string().contains("close_on_backend_down"), "{err}");
+    }
+
+    /// A UDP-checked backend is stored as checked off for 1.11.x (Story
+    /// 12.14). A node rolled back to 1.11.x can move it from its UDP
+    /// stream to a route without rewriting its row, and the roll-forward
+    /// reads its check back on: the snapshot still replicates and names
+    /// the backend once for the log, and a management write over it is
+    /// held to the rule with the way out named.
+    #[test]
+    fn a_udp_checked_backend_relinked_to_a_route_while_rolled_back_replicates() {
+        let source = ConfigStore::open_in_memory().expect("source opens");
+        let target = ConfigStore::open_in_memory().expect("target opens");
+        let mut dns = sample_stream_backend("b-dns", "192.0.2.53:53");
+        dns.health_check_enabled = true;
+        dns.set_health_check(crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        source.create_backend(&dns).expect("test setup: backend");
+        source
+            .create_stream(&sample_stream("s-dns", "dns", StreamProtocol::Udp, 53))
+            .expect("test setup: stream");
+        source
+            .set_stream_backends(&sid("s-dns"), &["b-dns".to_string()])
+            .expect("test setup: link");
+        let mut web = make_route("r-web", "app.example.com", &[]);
+        web.certificate_id = None;
+        source.create_route(&web).expect("test setup: route");
+        // What the 1.11.x binary does: its links know no check rule.
+        source
+            .set_stream_backends(&sid("s-dns"), &[])
+            .expect("test setup: unlinked");
+        source
+            .link_route_backend_unchecked("r-web", "b-dns")
+            .expect("test setup: a 1.11.x link");
+
+        let read = source.get_backend("b-dns").expect("reads").expect("kept");
+        assert!(read.health_check_enabled, "the check reads back on");
+
+        let blob = canonical_bytes(&source).expect("encode");
+        let hash = sha256_hex(&blob);
+        let config = ConfigStore::prepare_replica(&blob, &hash).expect("accepted");
+        let kept = kept_outside_write_rules(&config);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("backend b-dns: "), "{kept:?}");
+        assert!(kept[0].contains("r-web"), "{kept:?}");
+        target
+            .apply_replica(&config, "edge-1", 1, &hash)
+            .expect("applied");
+        assert!(
+            target
+                .get_backend("b-dns")
+                .expect("reads")
+                .expect("stored")
+                .health_check_enabled
+        );
+
+        let mut reweighted = read.clone();
+        reweighted.weight = 7;
+        let err = source
+            .update_backend(&reweighted)
+            .expect_err("a management write is held to the rule");
+        assert!(
+            err.to_string().contains("`health_check_enabled: false`"),
+            "{err}"
+        );
+        reweighted.health_check_enabled = false;
+        source
+            .update_backend(&reweighted)
+            .expect("the way out the refusal names");
     }
 
     /// A channel's secrets ride the blob as digests and are never

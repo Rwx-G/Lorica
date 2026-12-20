@@ -469,6 +469,18 @@ pub fn decide_transfer(node_on: bool, pulled: bool, timeout_ms: u32) -> Generati
     }
 }
 
+/// The channel ends a handoff transfers on: `channels` when `transfer`
+/// applies, none otherwise. Ends not transferred on are closed here, not
+/// at the process exit after the drain: until its end closes, each new
+/// worker holds its UDP slot reads for the whole first-frame wait of
+/// [`incoming_transfer_bounds`].
+pub fn ends_to_transfer(
+    channels: Option<Vec<TransferChannel>>,
+    transfer: &GenerationTransfer,
+) -> Option<Vec<TransferChannel>> {
+    channels.filter(|_| transfer.applied)
+}
+
 /// Quarantine name for a staged binary whose handoff failed:
 /// `<data_dir>/upgrade/lorica.failed.<unix_ts>`.
 pub fn failed_binary_path(data_dir: &Path, unix_ts: u64) -> PathBuf {
@@ -1369,6 +1381,83 @@ mod tests {
             .expect("the pull");
         assert!(none.is_empty());
         assert!(refused.finish().await.is_none());
+    }
+
+    /// Never built: the incoming side builds its adoption at the first
+    /// item, and a closed channel carries none.
+    enum NeverAdopted {}
+
+    impl lorica::stream_transfer::IncomingAdoption for NeverAdopted {
+        type Committed = ();
+        fn offer(&mut self, _: &[u8], _: Vec<OwnedFd>) {
+            match *self {}
+        }
+        fn offer_failing(&mut self, _: &[u8], _: Vec<OwnedFd>) {
+            match *self {}
+        }
+        fn refuse_item(&mut self) {
+            match *self {}
+        }
+        fn items(&self) -> u32 {
+            match *self {}
+        }
+        fn ready_frame(&self) -> lorica_stream::transfer::Frame {
+            match *self {}
+        }
+        fn refusals(&self) -> BTreeMap<&'static str, u32> {
+            match *self {}
+        }
+        fn commit(self, _: Vec<lorica_stream::transfer::UdpSessionKey>) {
+            match self {}
+        }
+        fn abort(self) {
+            match self {}
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handoff_that_does_not_transfer_closes_the_new_workers_ends_at_once() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let brokering = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        brokering.expect_peer(lorica_worker::Pid::this());
+        let path = data_dir.path().to_path_buf();
+        let theirs = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 2))
+            .await
+            .expect("the pull");
+        let ours = brokering.finish().await;
+        assert!(ours.is_some());
+        // The node switch is off although the new generation pulled.
+        let transfer = decide_transfer(false, true, 7);
+        assert!(ends_to_transfer(ours, &transfer).is_none());
+
+        let bounds = incoming_transfer_bounds();
+        let started = Instant::now();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            theirs
+                .into_iter()
+                .zip(0u32..)
+                .map(|(end, slot)| {
+                    let channel = TransferChannel::from(end);
+                    lorica::stream_transfer::run_incoming(
+                        &channel,
+                        slot,
+                        bounds,
+                        None,
+                        || -> NeverAdopted { unreachable!("a closed channel offers no item") },
+                        |_| {},
+                    )
+                    .0
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("the incoming sides");
+        assert_eq!(
+            outcomes,
+            vec![lorica::stream_transfer::IncomingOutcome::NoTransfer; 2]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

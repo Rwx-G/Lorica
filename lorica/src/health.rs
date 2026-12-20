@@ -260,9 +260,16 @@ struct HealthLoopState {
     /// does not flip the stored status. See `confirm_status_flip` and
     /// `HEALTH_FLIP_THRESHOLD`.
     pending_health: HashMap<String, (HealthStatus, u32)>,
+    /// The check each backend was last probed with and the address it
+    /// targeted, so a streak counts failures of the check in force only.
+    probed_with: HashMap<String, (HealthCheck, String)>,
     /// When the last probe of each backend started, which decides when
     /// it is due the next one (`take_due`).
     last_probe: HashMap<String, Instant>,
+    /// The backends not probed because their check does not fit their
+    /// links, with why, so each is logged once per state rather than
+    /// every cycle.
+    misfit_checks: HashMap<String, String>,
 }
 
 impl HealthLoopState {
@@ -274,7 +281,45 @@ impl HealthLoopState {
             .retain(|id, _| listed.contains(id.as_str()));
         self.pending_health
             .retain(|id, _| listed.contains(id.as_str()));
+        self.probed_with
+            .retain(|id, _| listed.contains(id.as_str()));
         self.last_probe.retain(|id, _| listed.contains(id.as_str()));
+        self.misfit_checks
+            .retain(|id, _| listed.contains(id.as_str()));
+    }
+
+    /// Forget the flip tracking of a backend that is not probed.
+    fn forget_flip(&mut self, backend_id: &str) {
+        self.pending_health.remove(backend_id);
+        self.probed_with.remove(backend_id);
+    }
+
+    /// Record the check `backend` was probed with, and start its flip
+    /// streak over when that check or the address it probes changed
+    /// since its previous probe (an operator edit between two cycles).
+    fn note_probed_check(&mut self, backend: &Backend) {
+        let probed = (backend.health_check.clone(), probe_address(backend));
+        if let Some(previous) = self.probed_with.insert(backend.id.clone(), probed.clone()) {
+            if previous != probed {
+                self.pending_health.remove(&backend.id);
+            }
+        }
+    }
+
+    /// Set aside `backend_id`, whose check does not fit its links for
+    /// `reason`. True when it was not set aside for that reason the
+    /// cycle before, which is when it is logged.
+    fn set_aside(&mut self, backend_id: &str, reason: String) -> bool {
+        self.forget_flip(backend_id);
+        self.misfit_checks
+            .insert(backend_id.to_string(), reason.clone())
+            .as_ref()
+            != Some(&reason)
+    }
+
+    /// Whether `backend_id` was set aside, which it no longer is.
+    fn take_back(&mut self, backend_id: &str) -> bool {
+        self.misfit_checks.remove(backend_id).is_some()
     }
 }
 
@@ -338,6 +383,7 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
         .cloned()
         .collect();
     let due = take_due(&mut state.last_probe, eligible, now);
+    let due = set_aside_misfit_checks(health, state, due).await;
     // One slow or timing-out backend must not delay every other backend's
     // probe. Bound concurrency with the operator-tunable
     // `health_max_concurrent_probes` (default 32).
@@ -370,6 +416,7 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
     // probed this cycle ([`ProbeTarget::Unprobed`]) decides nothing.
     let mut commits: Vec<HealthFlip> = Vec::new();
     for (backend, outcome) in probe_results.into_iter().flatten() {
+        state.note_probed_check(&backend);
         if confirm_status_flip(
             &mut state.pending_health,
             &backend.id,
@@ -396,6 +443,81 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
         }
     }
     changed
+}
+
+/// The backends of `due` to probe: those whose check fits their links.
+///
+/// The management writes refuse a check that does not fit, but a node
+/// rolled back to 1.11.x can relink a backend whose check it reads as
+/// off, and a replica or an import keeps such a row
+/// (`check_backend_attachments_tolerating_check_fit`). A probe of the
+/// wrong kind would mark a healthy backend down (a UDP datagram to an
+/// HTTP backend, for one), so the backend keeps its status, as with
+/// passive detection alone. Logged when it is first set aside, and when
+/// it is probed again. A store whose links do not read sets nothing
+/// aside: every due backend is probed, as before the rule existed.
+async fn set_aside_misfit_checks(
+    health: &HealthLoop,
+    state: &mut HealthLoopState,
+    due: Vec<Backend>,
+) -> Vec<Backend> {
+    if due.is_empty() {
+        return due;
+    }
+    let misfits = {
+        let store = health.store.lock().await;
+        match (
+            store.list_streams(),
+            store.list_stream_backends(),
+            store.list_route_backends(),
+        ) {
+            (Ok(streams), Ok(stream_backends), Ok(route_backends)) => {
+                lorica_config::models::health_check_misfits(
+                    &lorica_config::models::AttachmentSnapshot {
+                        backends: &due,
+                        streams: &streams,
+                        stream_backends: &stream_backends,
+                        route_backends: &route_backends,
+                    },
+                )
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                warn!(error = %e, "health check: links unreadable; every due backend is probed");
+                Vec::new()
+            }
+        }
+    };
+    let mut reasons: HashMap<String, String> = misfits
+        .into_iter()
+        .map(|conflict| (conflict.backend_id.clone(), conflict.to_string()))
+        .collect();
+    let mut probed = Vec::with_capacity(due.len());
+    for backend in due {
+        match reasons.remove(&backend.id) {
+            Some(reason) => {
+                if state.set_aside(&backend.id, reason.clone()) {
+                    warn!(
+                        backend_id = %backend.id,
+                        address = %backend.address,
+                        kind = backend.health_check.kind(),
+                        %reason,
+                        "health check does not fit the backend's links; the backend is not probed and keeps its status"
+                    );
+                }
+            }
+            None => {
+                if state.take_back(&backend.id) {
+                    info!(
+                        backend_id = %backend.id,
+                        address = %backend.address,
+                        "health check fits the backend's links again; probing it"
+                    );
+                }
+                probed.push(backend);
+            }
+        }
+    }
+    probed
 }
 
 /// Phase 0, drain monitoring (sequential): move each `Closing` backend
@@ -462,7 +584,8 @@ async fn close_drained_backends(
         state.drain_start.remove(&backend.id);
         // A backend that is not health-checked keeps no flip streak.
         if !backend.health_check_enabled {
-            state.pending_health.remove(&backend.id);
+            state.forget_flip(&backend.id);
+            state.misfit_checks.remove(&backend.id);
         }
     }
     changed
@@ -476,8 +599,8 @@ struct HealthFlip {
 }
 
 /// Phase C: persist confirmed flips under a single lock, and send
-/// `BackendDown` for each flip to `Down`. Returns whether a flip was
-/// persisted.
+/// `BackendDown` for each flip to `Down` that was persisted. Returns
+/// whether a flip was persisted.
 ///
 /// Writes the health status alone, so an edit committed since the
 /// probed rows were listed survives.
@@ -496,11 +619,22 @@ async fn persist_health_flips(health: &HealthLoop, commits: &[HealthFlip]) -> bo
             "backend health status changed"
         );
 
+        if let Err(e) = store.set_backend_health_status(&backend.id, &new_status) {
+            warn!(
+                backend = %backend.address,
+                error = %e,
+                "failed to update backend health status"
+            );
+            continue;
+        }
+        changed = true;
         // Dispatch backend_down notification on a confirmed transition
         // to Down (not on a transient blip - the hysteresis already
-        // filtered those out). The check that failed and why; never
-        // a payload, never a byte the backend sent.
+        // filtered those out), once it is stored: a backend deleted
+        // while its probe ran raises nothing. The check that failed and
+        // why; never a payload, never a byte the backend sent.
         if let ProbeResult::Down(reason) = outcome.result {
+            log_confirmed_down(backend, reason, &outcome.read);
             if let Some(ref sender) = health.alert_sender {
                 let alert = backend_down_alert(backend)
                     .with_detail("check", check_label(&backend.health_check))
@@ -512,19 +646,6 @@ async fn persist_health_flips(health: &HealthLoop, commits: &[HealthFlip]) -> bo
                     None => alert,
                 };
                 sender.send(alert);
-            }
-        }
-
-        if let Err(e) = store.set_backend_health_status(&backend.id, &new_status) {
-            warn!(
-                backend = %backend.address,
-                error = %e,
-                "failed to update backend health status"
-            );
-        } else {
-            changed = true;
-            if let ProbeResult::Down(reason) = outcome.result {
-                log_confirmed_down(backend, reason, &outcome.read);
             }
         }
     }
@@ -1690,7 +1811,14 @@ mod tests {
             state
                 .pending_health
                 .insert(id.to_string(), (HealthStatus::Down, 1));
+            state.probed_with.insert(
+                id.to_string(),
+                (HealthCheck::TcpConnect, "192.0.2.10:8080".to_string()),
+            );
             state.last_probe.insert(id.to_string(), now);
+            state
+                .misfit_checks
+                .insert(id.to_string(), "a reason".to_string());
         }
 
         state.forget_unlisted(std::slice::from_ref(&kept));
@@ -1698,7 +1826,9 @@ mod tests {
         for map_keys in [
             state.drain_start.keys().collect::<Vec<_>>(),
             state.pending_health.keys().collect::<Vec<_>>(),
+            state.probed_with.keys().collect::<Vec<_>>(),
             state.last_probe.keys().collect::<Vec<_>>(),
+            state.misfit_checks.keys().collect::<Vec<_>>(),
         ] {
             assert_eq!(map_keys, vec!["kept"]);
         }
@@ -1881,8 +2011,15 @@ mod tests {
             .delete_backend(&backend.id)
             .expect("test setup: backend deleted");
 
-        let health = health_loop_over(&store);
+        let alerts = lorica_notify::AlertSender::new(16);
+        let mut alerts_received = alerts.subscribe();
+        let mut health = health_loop_over(&store);
+        health.alert_sender = Some(alerts);
         assert!(!persist_health_flips(&health, &[flip_down(listed)]).await);
+        assert!(
+            alerts_received.try_recv().is_err(),
+            "no BackendDown for a flip that was not stored"
+        );
     }
 
     /// An HTTP backend answering every request `503`, which commits
@@ -3030,6 +3167,160 @@ mod tests {
         assert!(run_health_cycle(&health, &mut state, probe_due(back)).await);
         assert_eq!(status().await, HealthStatus::Healthy);
         assert!(alerts_received.try_recv().is_err());
+    }
+
+    /// Story 12.14's promise: a backend is marked down by consecutive
+    /// failures of the check in force. Failures counted under a check
+    /// the operator has since replaced do not carry over.
+    #[tokio::test]
+    async fn an_edited_check_starts_its_flip_streak_over() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("test setup: a port nothing listens on");
+        let mut backend = backend_checked_by(None, false);
+        backend.address = closed.to_string();
+        let store = store_holding(&backend).await;
+        let health = health_loop_over(&store);
+        let mut state = HealthLoopState::default();
+        let start = Instant::now();
+        let probe_due = |cycle: u32| start + probe_interval(&backend) * cycle;
+
+        for cycle in 1..HEALTH_FLIP_THRESHOLD {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        let mut edited = stored(&store, &backend.id).await;
+        edited.set_health_check(HealthCheck::Http {
+            path: "/healthz".to_string(),
+        });
+        store
+            .lock()
+            .await
+            .update_backend(&edited)
+            .expect("test setup: the operator replaces the failing check");
+
+        let flips_at = 2 * HEALTH_FLIP_THRESHOLD - 1;
+        for cycle in HEALTH_FLIP_THRESHOLD..flips_at {
+            assert!(
+                !run_health_cycle(&health, &mut state, probe_due(cycle)).await,
+                "cycle {cycle} counts the edited check's failures only"
+            );
+            assert_eq!(
+                stored(&store, &backend.id).await.health_status,
+                HealthStatus::Healthy
+            );
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(flips_at)).await);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Down
+        );
+    }
+
+    /// A store holding `backend` linked to a TCP stream `stream_id`
+    /// although its check is a UDP one: what a node rolled back to
+    /// 1.11.x leaves when it relinks a UDP-checked backend, which a
+    /// replica applies (the management writes refuse it).
+    async fn store_with_a_misfit_link(
+        backend: &Backend,
+        stream_id: &str,
+    ) -> Arc<Mutex<ConfigStore>> {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store");
+        store
+            .create_backend(backend)
+            .expect("test setup: backend stored");
+        let mut tcp = lorica_config::models::Stream::new(
+            stream_id.into(),
+            "dns-tcp".into(),
+            lorica_config::models::StreamProtocol::Tcp,
+            "127.0.0.1".parse().expect("an address"),
+            5353,
+            5353,
+            chrono::Utc::now(),
+        );
+        tcp.allow_local_backend = true;
+        store.create_stream(&tcp).expect("test setup: stream");
+        let blob = lorica_config::canonical::canonical_bytes(&store).expect("test setup: encode");
+        let hash = lorica_config::canonical::sha256_hex(&blob);
+        let mut config =
+            ConfigStore::prepare_replica(&blob, &hash).expect("test setup: a valid snapshot");
+        config
+            .stream_backends
+            .push(lorica_config::models::StreamBackend::primary(
+                stream_id,
+                &backend.id,
+            ));
+        store
+            .apply_replica(&config, "node01", 1, &hash)
+            .expect("test setup: the relinked snapshot applies");
+        Arc::new(Mutex::new(store))
+    }
+
+    /// A backend whose check does not fit its links is not probed, so a
+    /// probe of the wrong kind cannot mark it down; relinked where its
+    /// check fits, it is probed again.
+    #[tokio::test]
+    async fn a_check_that_does_not_fit_the_backend_links_is_not_probed() {
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&received);
+        let (address, _) = udp_backend(Arc::new(move |_: &[u8]| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::<Vec<u8>>::new()
+        }))
+        .await;
+        let mut backend = backend_checked_by(None, false);
+        backend.address = address;
+        backend.set_health_check(udp_template("dns", 300));
+        const TCP: &str = "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c04";
+        let store = store_with_a_misfit_link(&backend, TCP).await;
+        let health = health_loop_over(&store);
+        let mut state = HealthLoopState::default();
+        let start = Instant::now();
+        let probe_due = |cycle: u32| start + probe_interval(&backend) * cycle;
+
+        for cycle in 0..=HEALTH_FLIP_THRESHOLD {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Healthy
+        );
+        assert_eq!(
+            state.misfit_checks.keys().collect::<Vec<_>>(),
+            vec![&backend.id]
+        );
+
+        store
+            .lock()
+            .await
+            .set_stream_backends(TCP, &[])
+            .expect("test setup: the operator unlinks it");
+        let flips_at = 2 * HEALTH_FLIP_THRESHOLD;
+        for cycle in HEALTH_FLIP_THRESHOLD + 1..flips_at {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(flips_at)).await);
+        assert!(received.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Down
+        );
+        assert!(state.misfit_checks.is_empty());
+    }
+
+    #[test]
+    fn a_backend_set_aside_is_logged_once_per_state() {
+        let mut state = HealthLoopState::default();
+        state
+            .pending_health
+            .insert("b".to_string(), (HealthStatus::Down, 2));
+        assert!(state.set_aside("b", "on route r-1".to_string()));
+        assert!(state.pending_health.is_empty(), "its streak goes with it");
+        assert!(!state.set_aside("b", "on route r-1".to_string()));
+        assert!(state.set_aside("b", "on stream `dns-tcp`".to_string()));
+        assert!(state.take_back("b"));
+        assert!(!state.take_back("b"));
+        assert!(state.set_aside("b", "on route r-1".to_string()));
     }
 
     // ---- Flip hysteresis ----

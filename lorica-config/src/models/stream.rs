@@ -2942,19 +2942,19 @@ impl std::fmt::Display for AttachmentConflict {
                 f,
                 "backend {backend} serves UDP {on_stream} and its enabled `{kind}` health check \
                  does not probe over UDP; give it a `udp_template` or `udp_send_expect` check, \
-                 or disable its health check"
+                 or set `health_check_enabled: false`"
             ),
             AttachmentRule::UdpCheckOnRoute { route_id } => write!(
                 f,
                 "backend {backend} serves route {route_id} and its enabled UDP health check \
-                 cannot probe an HTTP backend; give it a check of another kind, or disable its \
-                 health check ({on_stream} involved)"
+                 cannot probe an HTTP backend; give it a check of another kind, or set \
+                 `health_check_enabled: false` ({on_stream} involved)"
             ),
             AttachmentRule::UdpCheckOnTcpStream => write!(
                 f,
                 "backend {backend} serves TCP {on_stream} and its enabled UDP health check \
-                 cannot probe a TCP backend; give it a check of another kind, or disable its \
-                 health check"
+                 cannot probe a TCP backend; give it a check of another kind, or set \
+                 `health_check_enabled: false`"
             ),
             AttachmentRule::PortedOnRangeStream => write!(
                 f,
@@ -3059,12 +3059,145 @@ impl std::error::Error for AttachmentConflict {}
 ///
 /// The range-stream rule of `close_on_backend_down` is not among these:
 /// it runs on the management writes alone ([`check_range_close_backends`]).
+/// The replica apply and the import run
+/// [`check_backend_attachments_tolerating_check_fit`] instead.
 ///
 /// # Errors
 ///
 /// The first [`AttachmentConflict`] found.
 pub fn check_backend_attachments(
     snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    backend_attachments(snapshot, CheckFit::Refused)
+}
+
+/// [`check_backend_attachments`] without the rules of which check kind
+/// fits a backend's links ([`health_check_misfits`]), for the replica
+/// apply and the import.
+///
+/// A backend stored with a UDP check, or with a check port, is stored
+/// as checked off for 1.11.x (Story 12.14), and a 1.11.x binary rolled
+/// back onto the database can relink it where its check does not fit (a
+/// UDP-checked backend moved from its UDP stream to a route, for one)
+/// without rewriting the backend row. The roll-forward then reads the
+/// check back on. Refusing that snapshot would stop replication on every
+/// follower over a row nobody edited since; the health loop does not
+/// probe such a backend instead, and a management write touching it is
+/// still held to the rules.
+///
+/// # Errors
+///
+/// The first [`AttachmentConflict`] found.
+pub fn check_backend_attachments_tolerating_check_fit(
+    snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    backend_attachments(snapshot, CheckFit::Tolerated)
+}
+
+/// Whether [`backend_attachments`] refuses a check that does not fit
+/// its backend's links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckFit {
+    Refused,
+    Tolerated,
+}
+
+/// The rule of which check kind fits a backend's links (Story 12.14),
+/// for one backend: with its check enabled, a check that is not a UDP
+/// one on a backend of a UDP stream, or a UDP one on a backend of a
+/// route or a TCP stream. `streams` are the backend's streams sorted by
+/// name, `first_route` the first route linking it. Returns the stream to
+/// name, where one is involved, and the rule broken.
+fn health_check_misfit<'s>(
+    backend: &Backend,
+    streams: &[&'s Stream],
+    first_route: Option<&str>,
+) -> Option<(Option<&'s Stream>, AttachmentRule)> {
+    if !backend.health_check_enabled {
+        return None;
+    }
+    let over_udp = backend.health_check.probes_over_udp();
+    if let Some(udp) = streams.iter().find(|s| s.protocol == StreamProtocol::Udp) {
+        return (!over_udp).then(|| {
+            (
+                Some(*udp),
+                AttachmentRule::NonUdpCheckOnUdpStream {
+                    kind: backend.health_check.kind(),
+                },
+            )
+        });
+    }
+    if !over_udp {
+        return None;
+    }
+    if let Some(route_id) = first_route {
+        return Some((
+            streams.first().copied(),
+            AttachmentRule::UdpCheckOnRoute {
+                route_id: route_id.to_string(),
+            },
+        ));
+    }
+    streams
+        .iter()
+        .find(|s| s.protocol == StreamProtocol::Tcp)
+        .map(|tcp| (Some(*tcp), AttachmentRule::UdpCheckOnTcpStream))
+}
+
+/// Every backend of the snapshot whose enabled check does not fit its
+/// links ([`check_backend_attachments`] refuses it on a management
+/// write), one conflict per backend, in snapshot order. The replica
+/// apply names each one for the log, and the health loop does not probe
+/// them: a probe of the wrong kind would mark a healthy backend down.
+pub fn health_check_misfits(snapshot: &AttachmentSnapshot<'_>) -> Vec<AttachmentConflict> {
+    let streams_by_id: BTreeMap<&str, &Stream> = snapshot
+        .streams
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let mut streams_of: BTreeMap<&str, Vec<&Stream>> = BTreeMap::new();
+    for link in snapshot.stream_backends {
+        if let Some(stream) = streams_by_id.get(link.stream_id.as_str()) {
+            streams_of
+                .entry(link.backend_id.as_str())
+                .or_default()
+                .push(stream);
+        }
+    }
+    let mut routes_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for link in snapshot.route_backends {
+        routes_of
+            .entry(link.backend_id.as_str())
+            .or_default()
+            .insert(link.route_id.as_str());
+    }
+    snapshot
+        .backends
+        .iter()
+        .filter_map(|backend| {
+            let mut streams = streams_of
+                .get(backend.id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            streams.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            let first_route = routes_of
+                .get(backend.id.as_str())
+                .and_then(|routes| routes.iter().next().copied());
+            health_check_misfit(backend, &streams, first_route).map(|(stream, rule)| {
+                AttachmentConflict {
+                    backend_id: backend.id.clone(),
+                    backend_address: backend.address.clone(),
+                    stream: stream.map(|s| s.name.clone()),
+                    rule,
+                }
+            })
+        })
+        .collect()
+}
+
+fn backend_attachments(
+    snapshot: &AttachmentSnapshot<'_>,
+    check_fit: CheckFit,
 ) -> Result<(), AttachmentConflict> {
     let streams_by_id: BTreeMap<&str, &Stream> = snapshot
         .streams
@@ -3143,25 +3276,10 @@ pub fn check_backend_attachments(
                     },
                 ));
             }
-            if backend.health_check_enabled && !backend.health_check.probes_over_udp() {
-                return Err(conflict(
-                    Some(udp),
-                    AttachmentRule::NonUdpCheckOnUdpStream {
-                        kind: backend.health_check.kind(),
-                    },
-                ));
-            }
-        } else if backend.health_check_enabled && backend.health_check.probes_over_udp() {
-            if let Some(route_id) = first_route {
-                return Err(conflict(
-                    streams.first().copied(),
-                    AttachmentRule::UdpCheckOnRoute {
-                        route_id: route_id.to_string(),
-                    },
-                ));
-            }
-            if let Some(tcp) = streams.iter().find(|s| s.protocol == StreamProtocol::Tcp) {
-                return Err(conflict(Some(tcp), AttachmentRule::UdpCheckOnTcpStream));
+        }
+        if check_fit == CheckFit::Refused {
+            if let Some((stream, rule)) = health_check_misfit(backend, &streams, first_route) {
+                return Err(conflict(stream, rule));
             }
         }
 
@@ -4220,6 +4338,41 @@ pub(crate) mod tests {
         let mut disabled = udp_checked("192.0.2.10:53");
         disabled.health_check_enabled = false;
         assert!(fixture(disabled, vec![tcp()], &["r-1"]).check().is_ok());
+    }
+
+    /// The replica apply and the import tolerate a check that does not
+    /// fit its links, which `health_check_misfits` names with the
+    /// conflict the management writes refuse; every other rule still
+    /// refuses there.
+    #[test]
+    fn a_misfit_check_is_named_and_tolerated_where_a_snapshot_is_applied() {
+        let udp = || stream("u", "dns", StreamProtocol::Udp, 53);
+        let tcp = || stream("t", "dns-tcp", StreamProtocol::Tcp, 53);
+        let mut tcp_checked = backend("b", "192.0.2.10:53");
+        tcp_checked.health_check_enabled = true;
+        let misfits = [
+            fixture(udp_checked("192.0.2.10:53"), Vec::new(), &["r-1"]),
+            fixture(udp_checked("192.0.2.10:53"), vec![tcp()], &[]),
+            fixture(tcp_checked, vec![udp()], &[]),
+        ];
+        for f in &misfits {
+            let refused_on_write = refused(f);
+            assert_eq!(health_check_misfits(&f.snapshot()), vec![refused_on_write]);
+            assert!(check_backend_attachments_tolerating_check_fit(&f.snapshot()).is_ok());
+            assert!(refused(f)
+                .to_string()
+                .contains("`health_check_enabled: false`"));
+        }
+
+        let fits = fixture(udp_checked("192.0.2.10:53"), vec![udp()], &[]);
+        assert!(health_check_misfits(&fits.snapshot()).is_empty());
+
+        let shared = fixture(udp_checked("192.0.2.10:53"), vec![udp(), tcp()], &[]);
+        assert_eq!(
+            check_backend_attachments_tolerating_check_fit(&shared.snapshot()),
+            shared.check()
+        );
+        assert!(shared.check().is_err());
     }
 
     /// Story 12.14: a range stream may close sessions on a backend going
