@@ -3162,7 +3162,10 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // Record Prometheus metrics (bounded labels: route_id, not hostname)
-        let route_label = ctx.route_id.as_deref().unwrap_or("_unknown");
+        let route_label = ctx
+            .route_id
+            .as_deref()
+            .unwrap_or(lorica_api::metrics::UNMATCHED_ROUTE_LABEL);
         lorica_api::metrics::record_request(route_label, status, elapsed.as_secs_f64());
 
         // Track request count for worker -> supervisor aggregation

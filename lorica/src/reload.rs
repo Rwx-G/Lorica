@@ -100,12 +100,22 @@ pub fn commit_prepared_reload(
     }
     // Evict per-route mirror semaphores for routes that no longer exist,
     // so the map does not grow unbounded across a long-running process's
-    // config churn. Collected before the config is moved into the ArcSwap.
+    // config churn. Collected before the config is moved into the ArcSwap,
+    // wildcard routes included: a route served under `*.` names only was
+    // left out, so its semaphore was dropped on every reload and rebuilt
+    // with every permit free while its mirrors still held the old ones.
     let live_route_ids: std::collections::HashSet<String> = prepared
         .config
-        .routes_by_host
-        .values()
-        .flat_map(|entries| entries.iter().map(|e| e.route.id.clone()))
+        .route_ids()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let routes_left: std::collections::HashSet<String> = proxy_config
+        .load()
+        .route_ids()
+        .into_iter()
+        .filter(|route_id| !live_route_ids.contains(*route_id))
+        .map(str::to_string)
         .collect();
     // `lorica_capture_rules_active` is published HERE, at the one place
     // that arms a snapshot, rather than inside
@@ -116,6 +126,7 @@ pub fn commit_prepared_reload(
     lorica_api::metrics::set_capture_rules_active(prepared.config.capture_rules.rule_count() as i64);
     proxy_config.store(Arc::new(prepared.config));
     crate::proxy_wiring::mirror_rewrite::retain_mirror_route_semaphores(&live_route_ids);
+    forget_request_series_of_routes_left(&ROUTES_LEFT_AT_LAST_COMMIT, routes_left, &live_route_ids);
     if let Some(filter) = connection_filter {
         let policy = ConnectionFilterPolicy::from_cidrs(
             &prepared.connection_allow_cidrs,
@@ -147,6 +158,38 @@ pub fn commit_prepared_reload(
             ),
         }
     }
+}
+
+/// The routes the last committed reload removed.
+static ROUTES_LEFT_AT_LAST_COMMIT: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Forget the request counter and latency series of the routes this
+/// commit removed, in this process's registry, so they do not outlive
+/// their route: a worker ships its histogram in a metrics report of
+/// capped size, and every process keeps the series in memory. The
+/// routes the previous commit removed are forgotten once more, unless
+/// they came back: a request still in flight when its route left
+/// records under it again as it ends.
+///
+/// Only the routes a commit saw leave, never every series the new config
+/// does not name: the registry is the whole process's, and a commit
+/// answers only for the routes its own configurations held.
+///
+/// `left_at_last_commit` holds the routes the previous commit removed,
+/// and this one's when it returns.
+fn forget_request_series_of_routes_left(
+    left_at_last_commit: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    routes_left: std::collections::HashSet<String>,
+    live_route_ids: &std::collections::HashSet<String>,
+) {
+    let mut left_before = left_at_last_commit.lock();
+    lorica_api::metrics::retain_route_series(|route_id| {
+        !routes_left.contains(route_id)
+            && !(left_before.contains(route_id) && !live_route_ids.contains(route_id))
+    });
+    *left_before = routes_left;
 }
 
 /// Variant of [`reload_proxy_config`] that also compares the current
@@ -2837,6 +2880,9 @@ mod proxy_protocol_reload_tests {
 
     #[tokio::test]
     async fn a_settings_change_reaches_the_gate_on_the_next_reload() {
+        let _commits = crate::proxy_wiring::ai_bot_merged::TEST_HANDLE_WRITERS
+            .lock()
+            .await;
         let store = ConfigStore::open_in_memory().expect("test setup: store opens");
         let store = Arc::new(Mutex::new(store));
         let proxy_config = Arc::new(ArcSwap::from_pointee(ProxyConfig::default()));
@@ -2869,6 +2915,9 @@ mod proxy_protocol_reload_tests {
 
     #[tokio::test]
     async fn unreadable_settings_leave_the_gate_as_it_was() {
+        let _commits = crate::proxy_wiring::ai_bot_merged::TEST_HANDLE_WRITERS
+            .lock()
+            .await;
         let store = ConfigStore::open_in_memory().expect("test setup: store opens");
         {
             let mut settings = store.get_global_settings().expect("settings");
@@ -2903,5 +2952,72 @@ mod proxy_protocol_reload_tests {
         assert!(filter
             .proxy_protocol()
             .trusts(HttpListener::Http, &balancer()));
+    }
+}
+
+#[cfg(test)]
+mod request_series_tests {
+    use std::collections::HashSet;
+
+    use super::forget_request_series_of_routes_left;
+
+    fn timed() -> HashSet<String> {
+        lorica_api::metrics::snapshot_request_latency()
+            .into_iter()
+            .map(|latency| latency.route_id)
+            .collect()
+    }
+
+    fn set(route_ids: &[&str]) -> HashSet<String> {
+        route_ids
+            .iter()
+            .map(|route_id| route_id.to_string())
+            .collect()
+    }
+
+    /// A removed route's series go at the commit that removes it, and
+    /// once more at the next one, which is when a request in flight at
+    /// the removal has recorded under it again; a route that came back
+    /// in between keeps its series, and so does every route no commit
+    /// removed. The route ids are this test's own, so the tests beside
+    /// it keep theirs.
+    #[test]
+    fn a_removed_route_leaves_the_registry_and_a_late_request_does_not_bring_it_back() {
+        let left_at_last_commit = parking_lot::Mutex::new(HashSet::new());
+        let removed = "series-test-removed-route";
+        let returning = "series-test-returning-route";
+        let untouched = "series-test-untouched-route";
+        for route_id in [removed, returning, untouched] {
+            lorica_api::metrics::record_request(route_id, 200, 0.01);
+        }
+
+        forget_request_series_of_routes_left(
+            &left_at_last_commit,
+            set(&[removed, returning]),
+            &set(&[untouched]),
+        );
+        let after_removal = timed();
+        assert!(!after_removal.contains(removed) && !after_removal.contains(returning));
+        assert!(after_removal.contains(untouched));
+
+        // The in-flight request ends; `returning` is created again.
+        lorica_api::metrics::record_request(removed, 200, 0.01);
+        lorica_api::metrics::record_request(returning, 200, 0.01);
+        forget_request_series_of_routes_left(
+            &left_at_last_commit,
+            HashSet::new(),
+            &set(&[untouched, returning]),
+        );
+        let next_commit = timed();
+        assert!(
+            !next_commit.contains(removed),
+            "the late series is forgotten"
+        );
+        assert!(
+            next_commit.contains(returning),
+            "a route that came back keeps its series"
+        );
+        assert!(next_commit.contains(untouched));
+        assert!(left_at_last_commit.lock().is_empty());
     }
 }

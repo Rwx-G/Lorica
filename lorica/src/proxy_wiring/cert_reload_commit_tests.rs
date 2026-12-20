@@ -237,6 +237,7 @@ async fn handle_config_reload_commit_reloads_cert_resolver() {
         0, // worker_id
         &store,
         &cert_resolver,
+        &super::worker_rpc::WorkerMetricsCtx::empty(),
     )
     .await;
 
@@ -367,6 +368,7 @@ async fn handle_config_reload_commit_unreferenced_cert_stays_unloaded() {
         0,
         &store,
         &cert_resolver,
+        &super::worker_rpc::WorkerMetricsCtx::empty(),
     )
     .await;
 
@@ -472,6 +474,7 @@ async fn handle_config_reload_commit_stale_generation_replies_error_and_skips_re
         0,
         &store,
         &cert_resolver,
+        &super::worker_rpc::WorkerMetricsCtx::empty(),
     )
     .await;
 

@@ -126,7 +126,7 @@ pub(crate) fn retain_mirror_route_semaphores(live_route_ids: &std::collections::
 }
 
 /// Fetch (or lazily build / resize) the per-route mirror semaphore.
-fn route_mirror_semaphore(route_id: &str, size: u32) -> Arc<tokio::sync::Semaphore> {
+pub(super) fn route_mirror_semaphore(route_id: &str, size: u32) -> Arc<tokio::sync::Semaphore> {
     let size = size.max(1);
     if let Some(entry) = MIRROR_ROUTE_SEMAPHORES.get(route_id) {
         if entry.0 == size {

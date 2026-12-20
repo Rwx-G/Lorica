@@ -1222,6 +1222,46 @@ pub fn snapshot_request_latency() -> Vec<RouteLatency> {
         .collect()
 }
 
+/// The `route_id` label of a request no route matched. It is no route's
+/// id, so no configuration serves it, and [`retain_route_series`] keeps
+/// it whatever it is told.
+pub const UNMATCHED_ROUTE_LABEL: &str = "_unknown";
+
+/// Forget the request counter and latency series of every route
+/// `serves` answers false for, [`UNMATCHED_ROUTE_LABEL`] apart.
+///
+/// A label set outlives its route otherwise. A worker ships its latency
+/// histogram in each metrics report, a frame of capped size, so a long
+/// run of routes created and deleted would grow the report until the
+/// worker could no longer send it.
+pub fn retain_route_series(serves: impl Fn(&str) -> bool) {
+    let keeps = |route: &str| route == UNMATCHED_ROUTE_LABEL || serves(route);
+    forget_route_series(&*HTTP_REQUESTS_TOTAL, &keeps);
+    forget_route_series(&*HTTP_REQUEST_DURATION_SECONDS, &keeps);
+}
+
+fn forget_route_series<T: lorica_metrics::prometheus::core::MetricVecBuilder>(
+    family: &lorica_metrics::prometheus::core::MetricVec<T>,
+    keeps: &dyn Fn(&str) -> bool,
+) {
+    use lorica_metrics::prometheus::core::Collector;
+    for collected in family.collect() {
+        for metric in collected.get_metric() {
+            let labels = metric.get_label();
+            let departed = labels
+                .iter()
+                .any(|pair| pair.name() == ROUTE_ID_LABEL && !keeps(pair.value()));
+            if departed {
+                let label_set: std::collections::HashMap<&str, &str> = labels
+                    .iter()
+                    .map(|pair| (pair.name(), pair.value()))
+                    .collect();
+                let _ = family.remove(&label_set);
+            }
+        }
+    }
+}
+
 /// Put the workers' merged request latency in `families` in place of
 /// this process's own family, named and described as the registered
 /// histogram is. It replaces rather than joins: one family may not be
@@ -3505,6 +3545,51 @@ mod tests {
         assert_eq!(latency.count, observations.len() as u64);
         let sum: f64 = observations.iter().sum();
         assert!((latency.sum_seconds - sum).abs() < 1e-9, "{latency:?}");
+    }
+
+    fn routes_counted() -> std::collections::HashSet<String> {
+        use lorica_metrics::prometheus::core::Collector;
+        HTTP_REQUESTS_TOTAL
+            .collect()
+            .iter()
+            .flat_map(|family| family.get_metric())
+            .flat_map(|metric| metric.get_label())
+            .filter(|pair| pair.name() == ROUTE_ID_LABEL)
+            .map(|pair| pair.value().to_string())
+            .collect()
+    }
+
+    fn routes_timed() -> std::collections::HashSet<String> {
+        snapshot_request_latency()
+            .into_iter()
+            .map(|latency| latency.route_id)
+            .collect()
+    }
+
+    /// A route the configuration no longer serves leaves both request
+    /// families, every status it was answered with included; a served
+    /// route and the unmatched label stay. The predicate refuses only
+    /// this test's own labels, so the tests running beside it keep
+    /// theirs.
+    #[test]
+    fn a_route_no_longer_served_leaves_the_request_series() {
+        let departed = "retain-series-departed-route";
+        let served = "retain-series-served-route";
+        for route in [departed, served, UNMATCHED_ROUTE_LABEL] {
+            record_request(route, 200, 0.01);
+            record_request(route, 503, 0.2);
+        }
+
+        retain_route_series(|route| route != departed && route != UNMATCHED_ROUTE_LABEL);
+
+        for (family, routes) in [("counted", routes_counted()), ("timed", routes_timed())] {
+            assert!(!routes.contains(departed), "{family}: {routes:?}");
+            assert!(routes.contains(served), "{family}: {routes:?}");
+            assert!(
+                routes.contains(UNMATCHED_ROUTE_LABEL),
+                "{family}: the unmatched label is no route's and stays: {routes:?}"
+            );
+        }
     }
 
     // ---- Traffic-capture gauges under --workers ----

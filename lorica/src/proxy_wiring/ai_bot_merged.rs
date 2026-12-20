@@ -145,6 +145,11 @@ pub fn handle() -> &'static MergedCrawlersHandle {
 /// (`handle_config_reload_commit` calls
 /// `reload::apply_per_process_reload_state`, which rebuilds it) between
 /// its rebuild and its read.
+///
+/// Every test that commits a reload holds it too, whatever it reads
+/// back: a commit also prunes the process-wide mirror semaphores and
+/// request series by its own configuration, so it would drop those of a
+/// test asserting that a route keeps them.
 #[cfg(test)]
 pub(crate) static TEST_HANDLE_WRITERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

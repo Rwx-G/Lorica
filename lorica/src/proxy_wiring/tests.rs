@@ -151,6 +151,81 @@ fn test_from_store_empty() {
     assert!(config.routes_by_host.is_empty());
 }
 
+/// The routes a snapshot serves are every enabled route, the ones served
+/// under `*.` names only included: the reload keeps their mirror
+/// semaphores and request series by this set, and a wildcard route
+/// left out of it lost its semaphore on every reload.
+#[test]
+fn route_ids_names_every_served_route_wildcards_included() {
+    let mut aliased = make_route("aliased", "a.example.com", "/", true);
+    aliased.hostname_aliases = vec!["*.b.example.com".to_string()];
+    let config = ProxyConfig::from_store(
+        vec![
+            make_route("exact", "example.com", "/", true),
+            make_route("wildcard", "*.example.com", "/", true),
+            aliased,
+            make_route("disabled", "c.example.com", "/", false),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        ProxyConfigGlobals::default(),
+    );
+    assert!(
+        !config.wildcard_routes.is_empty(),
+        "the wildcard route is indexed apart from the exact names"
+    );
+    assert_eq!(
+        config.route_ids(),
+        std::collections::HashSet::from(["exact", "wildcard", "aliased"])
+    );
+}
+
+/// A reload that keeps a route served under `*.` names only keeps its
+/// mirror semaphore, and with it the permits its mirrors in flight hold.
+/// Rebuilt free, the semaphore would admit a full new set of mirrors
+/// beside those.
+#[test]
+fn a_reload_keeps_the_mirror_semaphore_of_a_wildcard_only_route() {
+    let _commits = super::ai_bot_merged::TEST_HANDLE_WRITERS.blocking_lock();
+    let route_id = lorica_config::store::new_id();
+    let serving = || {
+        ProxyConfig::from_store(
+            vec![make_route(&route_id, "*.mirrored.example.com", "/", true)],
+            vec![],
+            vec![],
+            vec![],
+            ProxyConfigGlobals::default(),
+        )
+    };
+    let proxy_config = Arc::new(arc_swap::ArcSwap::from_pointee(serving()));
+    let semaphore = super::mirror_rewrite::route_mirror_semaphore(&route_id, 2);
+    let in_flight = Arc::clone(&semaphore)
+        .try_acquire_owned()
+        .expect("a permit is free");
+
+    crate::reload::commit_prepared_reload(
+        &proxy_config,
+        None,
+        crate::reload::PreparedReload {
+            config: serving(),
+            connection_allow_cidrs: vec![],
+            connection_deny_cidrs: vec![],
+            connection_limits_per_ip: None,
+            proxy_protocol: None,
+            mtls_fingerprint_drift: None,
+        },
+    );
+
+    let after = super::mirror_rewrite::route_mirror_semaphore(&route_id, 2);
+    assert!(
+        Arc::ptr_eq(&semaphore, &after),
+        "the reload rebuilt the semaphore of a route it kept"
+    );
+    assert_eq!(after.available_permits(), 1);
+    drop(in_flight);
+}
+
 #[test]
 fn test_from_store_single_route_with_backend() {
     let route = make_route("r1", "example.com", "/", true);
