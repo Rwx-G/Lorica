@@ -1032,13 +1032,12 @@ impl LogStore {
             "SELECT id, timestamp, method, path, host, status, latency_ms, backend, error, client_ip, is_xff, xff_proxy_ip, source, request_id \
              FROM access_logs {where_clause} ORDER BY id DESC LIMIT ?",
         );
-        let mut query_bind: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        for v in &bind_values {
-            query_bind.push(copy_to_sql(v.as_ref()));
-        }
-        query_bind.push(Box::new(limit as i64));
-        let query_refs: Vec<&dyn rusqlite::types::ToSql> =
-            query_bind.iter().map(|b| b.as_ref()).collect();
+        let limit_bind = limit as i64;
+        let query_refs: Vec<&dyn rusqlite::types::ToSql> = bind_values
+            .iter()
+            .map(|b| b.as_ref())
+            .chain(std::iter::once(&limit_bind as &dyn rusqlite::types::ToSql))
+            .collect();
 
         let mut stmt = conn
             .prepare(&query_sql)
@@ -3497,21 +3496,6 @@ pub(crate) fn like_operand(text: &str) -> String {
     text.replace('\\', r"\\")
         .replace('%', r"\%")
         .replace('_', r"\_")
-}
-
-/// Helper to re-box a ToSql value for a second bind pass.
-/// We only store String and i64 values, so this covers all cases.
-fn copy_to_sql(val: &dyn rusqlite::types::ToSql) -> Box<dyn rusqlite::types::ToSql> {
-    use rusqlite::types::{ToSqlOutput, Value};
-    match val.to_sql().unwrap_or(ToSqlOutput::Owned(Value::Null)) {
-        ToSqlOutput::Owned(Value::Text(s)) => Box::new(s),
-        ToSqlOutput::Owned(Value::Integer(i)) => Box::new(i),
-        ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Text(b)) => {
-            Box::new(String::from_utf8_lossy(b).to_string())
-        }
-        ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Integer(i)) => Box::new(i),
-        _ => Box::new(String::new()),
-    }
 }
 
 #[cfg(test)]
