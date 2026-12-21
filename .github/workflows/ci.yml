@@ -49,7 +49,7 @@ jobs:
       # local dev always run identical rustc/clippy versions. The action
       # also runs Swatinem/rust-cache itself (`cache: true` by default):
       # no separate rust-cache step, or every job restores and saves twice.
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       # lorica-adcs links the system GSS-API library: libgssapi-sys runs
       # bindgen (libclang) against the MIT krb5 headers at build time.
       - name: Install the GSS-API build requirements
@@ -234,7 +234,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       # lorica-adcs links the system GSS-API library: libgssapi-sys runs
       # bindgen (libclang) against the MIT krb5 headers at build time.
       - name: Install the GSS-API build requirements
@@ -298,7 +298,7 @@ jobs:
     # baseline is agreed (do not silently drop the report if you do).
     steps:
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: llvm-tools-preview
       # lorica-adcs links the system GSS-API library: libgssapi-sys runs
@@ -317,7 +317,7 @@ jobs:
           pnpm run build
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
         with:
           tool: cargo-llvm-cov
 
@@ -554,7 +554,7 @@ jobs:
       - name: Install the build requirements
         run: dnf install -y --setopt=install_weak_deps=False clang-devel cmake file gcc gcc-c++ git gzip krb5-devel make pkgconf-pkg-config python3 tar xz
       - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
       - uses: actions/setup-node@v7
         with:
           node-version: 22
