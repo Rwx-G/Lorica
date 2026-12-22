@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
@@ -6,20 +7,28 @@ import {
   type BlocklistStatus,
   type CertificateResponse,
   type ChannelDeliveries,
+  type RouteResponse,
   type SecuritySummary,
   type SecurityWindowCounts,
   type SlaSummary,
   type StatusResponse,
   type StreamLiveCounters,
   type StreamStatus,
+  type TrafficHistory,
+  type TrafficHistoryQuery,
   type WafStatsResponse,
 } from '../lib/api';
 import { ALERT_TYPES } from '../lib/adcs.generated';
 import { auth, type Role } from '../lib/auth';
 import { certificateHref } from '../lib/cert-links';
-import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { ALL_FOLLOWERS, clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { hostFilterOf, logsFiltersOf, routeSlaHref } from '../lib/route-links';
+import { currentQuery, hash, splitHash } from '../lib/router';
 import { settingsSectionHref } from '../lib/settings-sections';
-import Overview, { NODE_SCOPE, REFRESH_MS } from './Overview.svelte';
+import { toasts } from '../lib/toast';
+import { apiEdges, clockText, rangePeriod } from '../lib/traffic-periods';
+import { blocked, counts, latency, trafficHistory, trafficNode, trafficRoute } from '../test-traffic-fixtures';
+import Overview, { MISSES_SHOWN, NODE_SCOPE, REFRESH_MS, SLOW_REFRESH_MS } from './Overview.svelte';
 
 const DAY_MS = 86_400_000;
 
@@ -147,21 +156,31 @@ function signIn(role: Role) {
   auth.set({ status: 'authenticated', username: 'user01', role });
 }
 
-/** The card titled `title`. */
-function card(title: string): Element | null {
-  return screen.getByText(title, { selector: '.card-title' }).closest('.card');
+/** The figure labelled `label` in one of the two strips. */
+function figure(label: string): HTMLElement | null {
+  return screen.queryByText(label)?.closest<HTMLElement>('a, [class*=cell], li, div') ?? null;
 }
 
-/** The value a `Card` titled `title` shows. */
-function cardValue(title: string): string | null | undefined {
-  return card(title)?.querySelector('.card-value')?.textContent;
+/** What the figure labelled `label` says after its label. */
+function figureText(label: string): string | undefined {
+  return figure(label)?.textContent?.replace(label, '').replace(/\s+/g, ' ').trim();
 }
 
-/** The detail lines of the `Card` titled `title`, joined by ` | `; `undefined` without one. */
-function cardDetail(title: string): string | undefined {
-  const lines = [...(card(title)?.querySelectorAll('.card-detail') ?? [])].map((line) => line.textContent);
-  return lines.length === 0 ? undefined : lines.join(' | ');
+/** The row of "Health now" titled `title`. */
+function healthRow(title: string): HTMLElement | null {
+  const panel = screen.getByRole('heading', { name: /^Health now/ }).closest('section, article, div');
+  return [...(panel?.parentElement?.querySelectorAll('li') ?? [])].find((li) => li.querySelector('.title')?.textContent?.startsWith(title)) ?? null;
 }
+
+function healthText(title: string): string | undefined {
+  return healthRow(title)?.textContent?.replace(/\s+/g, ' ').trim();
+}
+
+const card = (title: string) => screen.getByRole('article', { name: title });
+const text = (element: Element) => element.textContent?.replace(/\s+/g, ' ').trim() ?? '';
+
+/** An attention line, by its text. */
+const attention = (words: string | RegExp) => screen.findByText(words, { selector: '.attention *' });
 
 function windowCounts(overrides: Partial<SecurityWindowCounts> = {}): SecurityWindowCounts {
   return {
@@ -188,140 +207,6 @@ function securitySummary(overrides: Partial<SecuritySummary> = {}): SecuritySumm
   };
 }
 
-beforeEach(() => {
-  vi.restoreAllMocks();
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  localStorage.setItem('lorica_helper_dismissed', 'true');
-  signIn('viewer');
-  vi.spyOn(api, 'getStatus').mockResolvedValue({ data: status() });
-  vi.spyOn(api, 'getSystem').mockResolvedValue({});
-  vi.spyOn(api, 'getWafStats').mockResolvedValue({ data: wafStats() });
-  vi.spyOn(api, 'getSlaOverview').mockResolvedValue({ data: [] });
-  vi.spyOn(api, 'getStreamSlaOverview').mockResolvedValue({ data: [] });
-  vi.spyOn(api, 'getCacheStats').mockResolvedValue({ data: { hits: 0, misses: 0, total: 0, hit_rate: 0 } });
-  vi.spyOn(api, 'listBans').mockResolvedValue({ data: { bans: [], total: 0 } });
-  vi.spyOn(api, 'getWorkers').mockResolvedValue({ data: { workers: [], total: 0 } });
-  vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
-  vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
-  vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
-  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0, acknowledgement: null } });
-  vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
-  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
-  vi.spyOn(api, 'getStreamBudget').mockResolvedValue({ data: { nodes: [] } });
-  vi.spyOn(api, 'listCaptureRules').mockResolvedValue({ data: { rules: [] } });
-  vi.spyOn(api, 'getClusterDrift').mockResolvedValue({
-    data: { current_generation: 1, current_hash: 'abc', drifted: [], in_sync: 0, quarantined: [] },
-  });
-  vi.spyOn(api, 'getClusterReplication').mockResolvedValue({
-    data: { current_generation: 1, current_hash: 'abc', in_flight: null, last: null, policy_state_reset_by_restart: true },
-  });
-  vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({ data: { tokens: [] } });
-  vi.spyOn(api, 'listRoutes').mockResolvedValue({ data: { routes: [] } });
-  vi.spyOn(api, 'listPendingAcmeDnsManual').mockResolvedValue({ data: { pending: [] } });
-  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue(deliveriesOf([channel()]));
-  vi.spyOn(api, 'getSecuritySummary').mockResolvedValue({ data: securitySummary() });
-});
-
-afterEach(() => {
-  vi.useRealTimers();
-  localStorage.clear();
-  clusterStatus.set(null);
-  auth.set({ status: 'unauthenticated' });
-});
-
-describe('Overview WAF card', () => {
-  it('leads with the last hour, not the retained total, and names its top category', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('WAF Events (1h)')).toBeInTheDocument());
-    expect(cardValue('WAF Events (1h)')).toBe('640');
-    expect(cardDetail('WAF Events (1h)')).toBe('top: xss (600)');
-    expect(screen.queryByText('100000')).toBeNull();
-  });
-
-  it('names no top category when the last hour is quiet', async () => {
-    vi.mocked(api.getWafStats).mockResolvedValue({ data: wafStats({ total_1h: 0, by_category_1h: [] }) });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('WAF Events (1h)')).toBe('0'));
-    expect(cardDetail('WAF Events (1h)')).toBeUndefined();
-  });
-
-  it('re-reads the counters so the window rolls', async () => {
-    const stats = vi
-      .mocked(api.getWafStats)
-      .mockResolvedValueOnce({ data: wafStats() })
-      .mockResolvedValue({ data: wafStats({ total_1h: 12 }) });
-    render(Overview);
-    await waitFor(() => expect(cardValue('WAF Events (1h)')).toBe('640'));
-
-    await vi.advanceTimersByTimeAsync(REFRESH_MS);
-    await waitFor(() => expect(cardValue('WAF Events (1h)')).toBe('12'));
-    expect(stats).toHaveBeenCalledTimes(2);
-  });
-});
-
-describe('Overview cards', () => {
-  it('lead to the page each figure is managed on', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Backends Healthy')).toBeInTheDocument());
-    expect(card('Backends Healthy')?.getAttribute('href')).toBe('#/backends');
-    expect(card('Routes')?.getAttribute('href')).toBe('#/routes');
-    expect(card('Active Bans')?.getAttribute('href')).toBe('#/security');
-  });
-
-  it('no longer show the WAF rule count nor the probe total', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('WAF Events (1h)')).toBeInTheDocument());
-    expect(screen.queryByText('WAF Rules')).toBeNull();
-    expect(screen.queryByText('Total Probes')).toBeNull();
-  });
-
-  it('read the backends without a verdict and the draining ones from the status, split by use', async () => {
-    vi.mocked(api.getStatus).mockResolvedValue({
-      data: status({
-        backends_count: 5,
-        backends_healthy: 2,
-        backends_degraded: 1,
-        backends_down: 0,
-        backends_unknown: 2,
-        backends_draining: 1,
-        backends_by_use: {
-          routes: { total: 3, healthy: 2, degraded: 1, down: 0, unknown: 0, draining: 1 },
-          streams: { total: 2, healthy: 0, degraded: 0, down: 0, unknown: 2, draining: 0 },
-          both: { total: 0, healthy: 0, degraded: 0, down: 0, unknown: 0, draining: 0 },
-          unused: { total: 0, healthy: 0, degraded: 0, down: 0, unknown: 0, draining: 0 },
-        },
-      }),
-    });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('Backends Healthy')).toBe('2/5'));
-    expect(cardDetail('Backends Healthy')).toBe('1 degraded, 2 unknown, 1 draining | routes 2/3, streams 0/2 healthy');
-  });
-});
-
-describe('Overview when a read fails', () => {
-  it('shows "-" on the cards it feeds, never an all-clear zero', async () => {
-    const failure = { error: { code: 'internal', message: 'store busy' } };
-    vi.mocked(api.getWafStats).mockResolvedValue(failure);
-    vi.mocked(api.getSlaOverview).mockResolvedValue(failure);
-    vi.mocked(api.getWorkers).mockResolvedValue(failure);
-    vi.mocked(api.listBans).mockResolvedValue(failure);
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('WAF Events (1h)')).toBeInTheDocument());
-    expect(cardValue('WAF Events (1h)')).toBe('-');
-    expect(cardValue('Route SLA (1h)')).toBe('-');
-    expect(cardValue('Workers Healthy')).toBe('-');
-    expect(cardValue('Active Bans')).toBe('-');
-    expect(screen.getByText(/Some figures could not be read/)).toBeInTheDocument();
-    expect(screen.getByText('Nothing to report in the figures that could be read')).toBeInTheDocument();
-  });
-});
-
 function hour(routeId: string, total: number, successful: number, avgLatency: number, meetsTarget = true): SlaSummary {
   return {
     route_id: routeId,
@@ -338,39 +223,463 @@ function hour(routeId: string, total: number, successful: number, avgLatency: nu
   };
 }
 
-describe('Overview SLA cards', () => {
-  it('weighs every request the same across routes', async () => {
-    vi.mocked(api.getSlaOverview).mockResolvedValue({
-      data: [hour('busy', 1000, 1000, 10), hour('quiet', 10, 0, 1010)],
-    });
-    render(Overview);
+/** The bars of the default range. */
+const RANGE_BARS = rangePeriod('24h', Date.now()).edges.length - 1;
 
-    await waitFor(() => expect(screen.getByText('Route SLA (1h)')).toBeInTheDocument());
-    // 1000 of 1010 requests succeeded, not the 50 % a mean of the two routes' figures gives.
-    expect(cardValue('Route SLA (1h)')).toBe(`${((1000 / 1010) * 100).toFixed(2)}%`);
-    expect(cardValue('Avg Latency (1h)')).toBe('20 ms');
+const FAILURE = { error: { code: 'internal', message: 'store busy' } };
+
+/** What `getTrafficHistory` answers for a query: a full recording, `over` laid on top. */
+function answer(query: TrafficHistoryQuery, over: Partial<TrafficHistory> = {}): { data: TrafficHistory } {
+  const until = Math.min(Math.floor(Date.now() / 60_000) * 60, query.edges[query.edges.length - 1]);
+  return { data: trafficHistory(query.edges, until, { routes: [trafficRoute('r1', counts(1000))], ...over }) };
+}
+
+const history = () => vi.mocked(api.getTrafficHistory);
+/** The queries sent, the current period's and the earlier one's of each reading. */
+const asked = () => history().mock.calls.map(([query]) => query);
+
+const ROUTE = { id: 'r1', hostname: 'shop.example.com', path_prefix: '/', waf_enabled: true, rate_limit_rps: 50 } as RouteResponse;
+
+const fleetNode = (id: string, name: string, connected = true) => ({
+  node_id: id,
+  name,
+  status: 'active' as const,
+  connected,
+  last_seen_at: null,
+  version: '1.12.2',
+  applied_config_generation: 1,
+});
+
+const fleet = (over: Partial<ClusterStatus> = {}) =>
+  controlPlane({ build_version: '1.12.2', fleet: [fleetNode('n1', 'web-01'), fleetNode('n2', 'web-02')], ...over });
+
+beforeEach(() => {
+  vi.restoreAllMocks();
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  localStorage.setItem('lorica_helper_dismissed', 'true');
+  hash.set('/');
+  signIn('viewer');
+  vi.spyOn(api, 'getTrafficHistory').mockImplementation(async (query) => answer(query));
+  vi.spyOn(api, 'getStatus').mockResolvedValue({ data: status() });
+  vi.spyOn(api, 'getSystem').mockResolvedValue({});
+  vi.spyOn(api, 'getWafStats').mockResolvedValue({ data: wafStats() });
+  vi.spyOn(api, 'getSlaOverview').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'getStreamSlaOverview').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'listBans').mockResolvedValue({ data: { bans: [], total: 0 } });
+  vi.spyOn(api, 'getWorkers').mockResolvedValue({ data: { workers: [], total: 0 } });
+  vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'listBackends').mockResolvedValue({ data: { backends: [] } });
+  vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
+  vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0, acknowledgement: null } });
+  vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
+  vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
+  vi.spyOn(api, 'getStreamBudget').mockResolvedValue({ data: { nodes: [] } });
+  vi.spyOn(api, 'listCaptureRules').mockResolvedValue({ data: { rules: [] } });
+  vi.spyOn(api, 'getClusterDrift').mockResolvedValue({
+    data: { current_generation: 1, current_hash: 'abc', drifted: [], in_sync: 0, quarantined: [] },
+  });
+  vi.spyOn(api, 'getClusterReplication').mockResolvedValue({
+    data: { current_generation: 1, current_hash: 'abc', in_flight: null, last: null, policy_state_reset_by_restart: true },
+  });
+  vi.spyOn(api, 'listClusterNodes').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'listAutomationTokens').mockResolvedValue({ data: { tokens: [] } });
+  vi.spyOn(api, 'listRoutes').mockResolvedValue({ data: { routes: [ROUTE] } });
+  vi.spyOn(api, 'listPendingAcmeDnsManual').mockResolvedValue({ data: { pending: [] } });
+  vi.spyOn(api, 'notificationDeliveries').mockResolvedValue(deliveriesOf([channel()]));
+  vi.spyOn(api, 'getSecuritySummary').mockResolvedValue({ data: securitySummary() });
+  vi.spyOn(api, 'getLogs').mockResolvedValue({ data: { entries: [{}], total: 1 } } as never);
+  vi.spyOn(api, 'getFleetLogs').mockResolvedValue({ data: { rows: [{}], next_cursor: null } } as never);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+  hash.set('/');
+  toasts.set([]);
+  clusterStatus.set(null);
+  auth.set({ status: 'unauthenticated' });
+});
+
+/** The page once its figures and its charts are drawn. */
+async function drawn() {
+  const page = render(Overview);
+  await screen.findByRole('article', { name: 'Requests' });
+  await screen.findByRole('heading', { name: /^Health now/ });
+  return page;
+}
+
+describe('Overview traffic history', () => {
+  it('reads the last 24 hours and the 24 before, the latter up to the same elapsed part', async () => {
+    await drawn();
+    const [current, earlier] = asked();
+    const period = rangePeriod('24h', Date.now());
+    expect(current).toEqual({ edges: apiEdges(period.edges) });
+    expect(earlier.edges).toEqual(apiEdges(period.earlierEdges));
+    const into = Date.now() / 1000 - current.edges[0];
+    expect(Math.abs((earlier.until ?? 0) - earlier.edges[0] - into)).toBeLessThanOrEqual(60);
   });
 
-  it('colours by the breaches, not by a fixed percentage', async () => {
-    vi.mocked(api.getSlaOverview).mockResolvedValue({ data: [hour('lenient', 100, 95, 10)] });
-    render(Overview);
+  it('draws the four charts with their headline', async () => {
+    history().mockImplementation(async (query) =>
+      answer(query, { total: counts(518_000, { status_5xx: 1222, blocked: blocked({ waf: 1619 }), latency: latency(160) }) }),
+    );
+    await drawn();
+    expect(text(card('Requests'))).toContain('518K');
+    expect(text(card('5xx errors'))).toContain('0.24% of requests');
+    expect(text(card('Response time'))).toContain('160 ms');
+    expect(text(card('Blocked by security'))).toContain('WAF 1,619');
+  });
 
-    await waitFor(() => expect(cardValue('Route SLA (1h)')).toBe('95.00%'));
-    expect(card('Route SLA (1h)')?.classList.contains('green')).toBe(true);
-    expect(cardDetail('Route SLA (1h)')).toBe('breaches 0/1, 100 requests');
+  it('reads again for a range, a route and the comparison, and keeps them in the URL', async () => {
+    await drawn();
+    await fireEvent.click(screen.getByRole('button', { name: '7d' }));
+    await waitFor(() => expect(asked()).toHaveLength(4));
+    expect(asked()[2].edges).toEqual(apiEdges(rangePeriod('7d', Date.now()).edges));
+    expect(get(currentQuery).get('range')).toBe('7d');
+
+    await fireEvent.click(screen.getByRole('checkbox'));
+    await waitFor(() => expect(asked()).toHaveLength(5));
+    expect(get(currentQuery).get('compare')).toBe('off');
+
+    await fireEvent.click(within(screen.getByRole('table')).getByRole('button', { name: /shop\.example\.com/ }));
+    await waitFor(() => expect(asked()).toHaveLength(6));
+    expect(asked()[5].route).toBe('r1');
+    expect(get(currentQuery).get('route')).toBe('r1');
+  });
+
+  it('opens on what its URL asks for', async () => {
+    hash.set('/?range=1h&route=r1&compare=off');
+    await drawn();
+    expect(asked()).toEqual([{ edges: apiEdges(rangePeriod('1h', Date.now()).edges), route: 'r1' }]);
+    expect(screen.getByRole('button', { name: '1h' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('shows the answer to the last choice, not the one that arrives last', async () => {
+    await drawn();
+    let late: (value: { data: TrafficHistory }) => void = () => {};
+    history().mockImplementationOnce(() => new Promise((resolve) => (late = resolve)));
+    await fireEvent.click(screen.getByRole('button', { name: '1h' }));
+    history().mockImplementation(async (query) => answer(query, { total: counts(777) }));
+    await fireEvent.click(screen.getByRole('button', { name: '6h' }));
+    await waitFor(() => expect(text(card('Requests'))).toContain('777'));
+    late(answer({ edges: apiEdges(rangePeriod('1h', Date.now()).edges) }, { total: counts(111) }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(text(card('Requests'))).toContain('777');
+  });
+
+  it('refreshes the short ranges every time and the long ones every fourth', async () => {
+    hash.set('/?range=28d');
+    await drawn();
+    expect(asked()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(REFRESH_MS * 2);
+    expect(asked()).toHaveLength(2);
+    expect(vi.mocked(api.getStatus).mock.calls.length).toBeGreaterThanOrEqual(3);
+    await vi.advanceTimersByTimeAsync(SLOW_REFRESH_MS - REFRESH_MS * 2);
+    await waitFor(() => expect(asked()).toHaveLength(4));
+
+    await fireEvent.click(screen.getByRole('button', { name: '1h' }));
+    await waitFor(() => expect(asked()).toHaveLength(6));
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await waitFor(() => expect(asked()).toHaveLength(8));
+  });
+
+  it('says when it is loading, was never recorded, or cannot be served', async () => {
+    let first: (value: { data: TrafficHistory }) => void = () => {};
+    history().mockImplementationOnce(() => new Promise((resolve) => (first = resolve)));
+    const { unmount } = render(Overview);
+    expect(await screen.findByText('Loading the traffic history...')).toBeInTheDocument();
+    first(answer({ edges: [0, 60] }, { recording_since: null }));
+    expect(await screen.findByText(/^No traffic history yet/)).toBeInTheDocument();
+    unmount();
+
+    history().mockImplementation(async (query) => answer(query, { available: false, intervals: [], routes: [], nodes: [] }));
+    render(Overview);
+    expect(await screen.findByText(/^The traffic history is not available/)).toBeInTheDocument();
+    // The rest of the page does not depend on it.
+    expect(await screen.findByRole('heading', { name: /^Health now/ })).toBeInTheDocument();
+  });
+
+  it('offers to try again when the first read fails', async () => {
+    history().mockResolvedValue(FAILURE);
+    render(Overview);
+    expect(await screen.findByText('The traffic history could not be read: store busy')).toBeInTheDocument();
+    history().mockImplementation(async (query) => answer(query));
+    await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('article', { name: 'Requests' })).toBeInTheDocument();
+  });
+});
+
+describe('Overview last five minutes', () => {
+  const recentOf = (query: TrafficHistoryQuery, over: Partial<TrafficHistory>) => answer(query, over);
+
+  it('warns when requests are well below the same minutes yesterday', async () => {
+    history().mockImplementation(async (query) => recentOf(query, { pace: { requests: 100, requests_yesterday: 900 } }));
+    await drawn();
+    expect(text(card('Requests'))).toContain('well below yesterday');
+  });
+
+  it("reads the 5xx of a chosen route against that route's own target", async () => {
+    const lenient: SlaSummary = { ...hour('r1', 1000, 1000, 10), target_pct: 95 };
+    vi.mocked(api.getSlaOverview).mockResolvedValue({ data: [lenient] });
+    history().mockImplementation(async (query) => {
+      const base = answer(query);
+      return { data: { ...base.data, recent: { ...base.data.recent!, ...counts(1000, { status_5xx: 20 }) } } };
+    });
+    await drawn();
+    await waitFor(() => expect(text(card('5xx errors'))).toContain('2.0%, high'));
+    await fireEvent.click(within(screen.getByRole('table')).getByRole('button', { name: /shop\.example\.com/ }));
+    await waitFor(() => expect(text(card('5xx errors'))).not.toContain('high'));
+  });
+});
+
+describe('Overview charts', () => {
+  const svg = (title: string) => card(title).querySelector('svg')!;
+  /** Open the interval `back` bars before the newest one, from the keyboard. */
+  async function openInterval(title: string, back: number) {
+    svg(title).focus();
+    await fireEvent.keyDown(svg(title), { key: 'End' });
+    for (let i = 0; i < back; i++) await fireEvent.keyDown(svg(title), { key: 'ArrowLeft' });
+    await fireEvent.keyDown(svg(title), { key: 'Enter' });
+    return screen.findByRole('dialog', { name: 'Interval' });
+  }
+
+  it('are read with the arrow keys, aloud', async () => {
+    await drawn();
+    await fireEvent.keyDown(svg('Requests'), { key: 'End' });
+    await fireEvent.keyDown(svg('Requests'), { key: 'ArrowLeft' });
+    const live = document.querySelector('[aria-live=polite]');
+    await waitFor(() => expect(live?.textContent).toMatch(/^\d\d:\d\d to \d\d:\d\d.*: 100 requests/));
+  });
+
+  it('turn into a table with every interval, newest first', async () => {
+    await drawn();
+    await fireEvent.click(within(card('Requests')).getByRole('button', { name: 'Show table' }));
+    const rows = within(card('Requests')).getAllByRole('row');
+    expect(rows).toHaveLength(RANGE_BARS + 1);
+    expect(rows[1].textContent).toContain('100');
+  });
+
+  it('lead from an interval to its logs: the time, the route and the 5xx', async () => {
+    hash.set('/?route=r1');
+    await drawn();
+    const dialog = await openInterval('5xx errors', 4);
+    const link = await within(dialog).findByRole('link', { name: 'Open logs' });
+    const { query } = splitHash(link.getAttribute('href')!.slice(1));
+    const { edges } = asked()[0];
+    expect(hostFilterOf(query)).toBe('shop.example.com');
+    expect(logsFiltersOf(query)).toMatchObject({
+      status: '5xx',
+      node: '',
+      window: { from: edges[edges.length - 6] * 1000, to: edges[edges.length - 5] * 1000 },
+    });
+  });
+
+  it('say so when the logs no longer go back that far', async () => {
+    vi.mocked(api.getLogs).mockResolvedValue({ data: { entries: [], total: 0 } } as never);
+    await drawn();
+    const dialog = await openInterval('Requests', 40);
+    expect(await within(dialog).findByText('Logs are no longer kept for this time')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('link', { name: 'Open logs' })).toBeNull();
+  });
+
+  it('still offer the logs when nobody can say how far back they go', async () => {
+    vi.mocked(api.getLogs).mockResolvedValue(FAILURE);
+    await drawn();
+    const dialog = await openInterval('Requests', 40);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
+    expect(within(dialog).getByRole('link', { name: 'Open logs' })).toBeInTheDocument();
+  });
+
+  it('zoom into an interval and back out', async () => {
+    await drawn();
+    const dialog = await openInterval('Requests', 8);
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Zoom in here' }));
+    await waitFor(() => expect(asked()).toHaveLength(4));
+    const zoomed = asked()[2].edges;
+    expect(zoomed[1] - zoomed[0]).toBe(60);
+    expect(asked()[3].until).toBeUndefined();
+
+    await fireEvent.click(screen.getByRole('button', { name: '24h' }));
+    await waitFor(() => expect(asked()).toHaveLength(6));
+    expect(asked()[4].edges).toHaveLength(RANGE_BARS + 1);
+  });
+});
+
+describe('Overview figures under the charts', () => {
+  it('give the SLA of the period with every request weighing the same', async () => {
+    history().mockImplementation(async (query) =>
+      answer(query, {
+        total: counts(1010, { sla_judged: 1010, sla_met: 1000 }),
+        routes: [trafficRoute('r1', counts(1000)), trafficRoute('r2', counts(10, { sla_met: 0 }))],
+      }),
+    );
+    await drawn();
+    // 1000 of 1010 requests, not the 50% a mean of the two routes' figures gives.
+    expect(figureText('Route SLA')).toBe(`${((1000 / 1010) * 100).toFixed(2)}% 1 of 2 routes below target`);
+  });
+
+  it("judge a route by its own target, not by a fixed percentage", async () => {
+    vi.mocked(api.getSlaOverview).mockResolvedValue({ data: [{ ...hour('r1', 100, 95, 10), target_pct: 90 }] });
+    history().mockImplementation(async (query) =>
+      answer(query, { total: counts(100, { sla_met: 95 }), routes: [trafficRoute('r1', counts(100, { sla_met: 95 }))] }),
+    );
+    hash.set('/?route=r1');
+    await drawn();
+    expect(figureText('Route SLA')).toBe('95.00% on its 90% target');
+    expect(figure('Route SLA')?.getAttribute('href')).toBe(routeSlaHref('r1'));
+  });
+
+  it('show the cache hit rate only where a route looks in it', async () => {
+    const { unmount } = await drawn();
+    expect(screen.queryByText('Cache hit rate')).toBeNull();
+    unmount();
+    history().mockImplementation(async (query) => answer(query, { total: counts(100, { cache_lookups: 4, cache_hits: 3 }) }));
+    await drawn();
+    expect(figureText('Cache hit rate')).toBe('75.0% of 4 lookups');
+  });
+
+  it('compare the traffic sent with the earlier period', async () => {
+    await drawn();
+    expect(figureText('Traffic sent')).toMatch(/the 24 hours before$/);
+  });
+});
+
+describe('Overview routes table', () => {
+  it('names the routes, the requests that matched none, and a route deleted since', async () => {
+    history().mockImplementation(async (query) =>
+      answer(query, {
+        routes: [trafficRoute('r1', counts(100)), trafficRoute('_unknown', counts(50)), trafficRoute('deadbeef-1', counts(10))],
+      }),
+    );
+    await drawn();
+    const table = screen.getByRole('table');
+    await waitFor(() => expect(within(table).getByText(/shop\.example\.com/)).toBeInTheDocument());
+    expect(within(table).getByText(/No route matched/)).toBeInTheDocument();
+    expect(within(table).getByText(/deleted route deadbeef/)).toBeInTheDocument();
+
+    // Looked for once more, then left alone.
+    const reads = vi.mocked(api.listRoutes).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    expect(vi.mocked(api.listRoutes).mock.calls.length).toBe(reads);
+  });
+});
+
+describe('Overview security and access', () => {
+  it('leads with the last hour of the WAF, not the retained total, and names its top category', async () => {
+    await drawn();
+    expect(figureText('WAF events, last hour')).toBe('640 top: xss (600)');
+    expect(screen.queryByText(/100,?000/)).toBeNull();
+  });
+
+  it('names no top category when the last hour is quiet', async () => {
+    vi.mocked(api.getWafStats).mockResolvedValue({ data: wafStats({ total_1h: 0, by_category_1h: [] }) });
+    await drawn();
+    expect(figureText('WAF events, last hour')).toBe('0');
+  });
+
+  it('re-reads the counters so the window rolls', async () => {
+    vi.mocked(api.getWafStats)
+      .mockResolvedValueOnce({ data: wafStats() })
+      .mockResolvedValue({ data: wafStats({ total_1h: 12 }) });
+    await drawn();
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await waitFor(() => expect(figureText('WAF events, last hour')).toMatch(/^12 /));
+  });
+
+  it('counts the bans by what raised them, and leads to where they are managed', async () => {
+    const ban = (reason: string) => ({ ip: '192.0.2.10', banned_seconds_ago: 5, remaining_seconds: 50, reason });
+    vi.mocked(api.listBans).mockResolvedValue({ data: { bans: [ban('waf_flood'), ban('rate_limit'), ban('waf_flood')], total: 3 } } as never);
+    await drawn();
+    expect(figureText('Active bans')).toBe('3 waf flood 2, rate limit 1');
+    expect(figure('Active bans')?.getAttribute('href')).toBe('#/security');
+  });
+
+  it('shows the bot challenges of the last hour, since start on a young process', async () => {
+    const young = { covered_seconds: 600, bot_challenges_shown: 12, bot_challenges_solved: 9 };
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({ last_hour: windowCounts(young), last_24h: windowCounts(young) }),
+    });
+    await drawn();
+    expect(figureText('Bot challenges, since start')).toBe('12 9 solved');
+  });
+
+  it('says when the blocklist was last refreshed', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ enabled: true, ip_count: 1234, last_refreshed_at: new Date(Date.now() - 3 * 3_600_000).toISOString() }),
+    });
+    await drawn();
+    expect(figureText('Blocklist IPs')).toBe('1,234 refreshed 3 hours ago');
+    expect(screen.queryByText(/^IP blocklist not refreshed for/)).toBeNull();
+  });
+
+  it('shows nothing for a feature that is off', async () => {
+    await drawn();
+    for (const label of ['Blocklist IPs', 'Automation tokens', 'Cache hit rate', 'Stream connections, now']) {
+      expect(screen.queryByText(label)).toBeNull();
+    }
+    expect(screen.queryByText(/^Bot challenges/)).toBeNull();
+    for (const title of ['Workers', 'Probes', 'Streams', 'Certificates', 'Control plane']) expect(healthRow(title)).toBeNull();
+  });
+});
+
+describe('Overview when a read fails', () => {
+  it('shows "-" where it feeds, never an all-clear zero', async () => {
+    vi.mocked(api.getWafStats).mockResolvedValue(FAILURE);
+    vi.mocked(api.getWorkers).mockResolvedValue(FAILURE);
+    vi.mocked(api.listBans).mockResolvedValue(FAILURE);
+    vi.mocked(api.getStreamStatus).mockResolvedValue(FAILURE);
+    await drawn();
+    expect(figureText('WAF events, last hour')).toBe('-');
+    expect(figureText('Active bans')).toBe('-');
+    expect(figureText('Stream connections, now')).toMatch(/^-/);
+    expect(healthText('Workers')).toMatch(/could not be read -$/);
+    expect(screen.getByText(/Some figures could not be read/)).toBeInTheDocument();
+    expect(screen.getByText('Nothing to report in the figures that could be read')).toBeInTheDocument();
+  });
+
+  it('replaces the page only when nothing was ever read', async () => {
+    vi.mocked(api.getStatus).mockResolvedValue(FAILURE);
+    render(Overview);
+    expect(await screen.findByRole('alert')).toHaveTextContent('store busy');
+    expect(screen.queryByText('Loading the overview...')).toBeNull();
+  });
+
+  it('keeps the last figures and says how old they are from the second miss on', async () => {
+    await drawn();
+    await waitFor(() => expect(screen.getByText(/^Updated at/)).toBeInTheDocument());
+    const read = clockText(Date.now());
+    history().mockResolvedValue(FAILURE);
+    vi.mocked(api.getStatus).mockResolvedValue(FAILURE);
+
+    await vi.advanceTimersByTimeAsync(REFRESH_MS * (MISSES_SHOWN - 1));
+    expect(screen.getByText(/^Updated at/)).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    expect(await screen.findByText(`Not updated since ${read}`)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('store busy');
+    // The figures stay, without passing for the last minutes.
+    expect(text(card('Requests'))).toContain('Peak');
+    expect(text(card('Requests'))).not.toContain('Last 5 min');
+
+    vi.mocked(api.getStatus).mockResolvedValue({ data: status() });
+    history().mockImplementation(async (query) => answer(query));
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    expect(await screen.findByText(/^Updated at/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('says at once that a refresh asked for by hand failed', async () => {
+    await drawn();
+    await waitFor(() => expect(screen.getByText(/^Updated at/)).toBeInTheDocument());
+    vi.mocked(api.getStatus).mockResolvedValue(FAILURE);
+    await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(get(toasts).map((toast) => toast.message)).toEqual(['Refresh failed: store busy']));
   });
 });
 
 describe('Overview streams', () => {
-  it('takes no space when there is no stream', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Streams')).toBeNull();
-    expect(screen.queryByText('Stream Connections')).toBeNull();
-    expect(screen.queryByText('Stream SLA (1h)')).toBeNull();
-  });
-
   it('counts the bound streams and their open connections', async () => {
     vi.mocked(api.getStreamStatus).mockResolvedValue({
       data: {
@@ -380,46 +689,24 @@ describe('Overview streams', () => {
         ],
       },
     });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('Streams')).toBe('2'));
-    expect(cardDetail('Streams')).toBe('bound 1/2');
-    expect(cardValue('Stream Connections')).toBe('5');
-    expect(cardDetail('Stream Connections')).toBe('rates after the next refresh');
+    await drawn();
+    expect(healthText('Streams')).toMatch(/1\/2$/);
+    expect(figureText('Stream connections, now')).toMatch(/^5/);
   });
 
   it('shows the counters as a rate between two reads, never a lifetime total', async () => {
     vi.mocked(api.getStreamStatus)
       .mockResolvedValueOnce({ data: { streams: [stream('a', { counters: counters(1, 1000) })] } })
       .mockResolvedValue({ data: { streams: [stream('a', { counters: counters(1, 1000 + REFRESH_MS / 1000) })] } });
-    render(Overview);
-    await waitFor(() => expect(cardDetail('Stream Connections')).toBe('rates after the next refresh'));
-
+    await drawn();
+    expect(healthText('Streams')).not.toContain('new connections');
     await vi.advanceTimersByTimeAsync(REFRESH_MS);
-    await waitFor(() => expect(cardDetail('Stream Connections')).toMatch(/^1\.0 new\/s/));
-    expect(screen.queryByText(/1030/)).toBeNull();
-  });
-
-  it('ticks the route step of the guide for a stream alone', async () => {
-    localStorage.removeItem('lorica_helper_dismissed');
-    signIn('operator');
-    vi.mocked(api.getStatus).mockResolvedValue({ data: status({ routes_count: 0 }) });
-    vi.mocked(api.getStreamStatus).mockResolvedValue({ data: { streams: [stream('a')] } });
-    render(Overview);
-
-    const step = await screen.findByText('Create a route or a stream');
-    expect(step.closest('li')?.classList.contains('done')).toBe(true);
+    await waitFor(() => expect(healthText('Streams')).toContain('1.0 new connections/s'));
+    expect(screen.queryByText(/1,?030/)).toBeNull();
   });
 });
 
 describe('Overview certificates', () => {
-  it('takes no space without a certificate', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Expiring')).toBeNull();
-  });
-
   it('shows the tiers the status counts and the certificates by source', async () => {
     vi.mocked(api.getStatus).mockResolvedValue({
       data: status({ certificates_count: 4, certificates_expired: 1, certificates_critical: 1, certificates_warning: 1 }),
@@ -427,59 +714,64 @@ describe('Overview certificates', () => {
     vi.mocked(api.listCertificates).mockResolvedValue({
       data: { certificates: [certificate(-1), certificate(3, 'adcs'), certificate(20, 'manual'), certificate(90)] },
     });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('Expiring')).toBe('3'));
-    expect(cardValue('Certificates')).toBe('4');
-    expect(cardDetail('Expiring')).toBe('1 expired, 1 critical, 1 warning');
-    expect(card('Expiring')?.classList.contains('red')).toBe(true);
-    expect(cardDetail('Certificates')).toBe('ACME 2, AD CS 1, Manual 1');
+    await drawn();
+    expect(healthText('Certificates')).toBe('Certificates 1 expired, 2 expiring within 30 days; ACME 2, AD CS 1, Manual 1 1/4');
   });
 
   it('names the thresholds the status counted on', async () => {
     vi.mocked(api.getStatus).mockResolvedValue({
       data: status({ certificates_count: 1, certificates_warning: 1, cert_warning_days: 60, cert_critical_days: 14 }),
     });
-    render(Overview);
-
-    await waitFor(() => expect(cardDetail('Expiring')).toBe('1 warning'));
+    await drawn();
     expect(screen.getByText('1 certificate expiring within 60 days')).toBeInTheDocument();
   });
 
-  it('keeps the tiers when the certificate list cannot be read', async () => {
-    vi.mocked(api.getStatus).mockResolvedValue({ data: status({ certificates_count: 2, certificates_critical: 1 }) });
-    vi.mocked(api.listCertificates).mockResolvedValue({ error: { code: 'internal', message: 'store busy' } });
+  it('links a failed renewal to its certificate', async () => {
+    vi.mocked(api.listCertificates).mockResolvedValue({
+      data: {
+        certificates: [
+          {
+            ...certificate(60),
+            id: 'cert-1',
+            last_renewal: { attempted_at: new Date().toISOString(), outcome: 'failed', error_class: 'rate_limited' },
+          },
+        ],
+      },
+    });
     render(Overview);
-
-    await waitFor(() => expect(cardValue('Expiring')).toBe('1'));
-    expect(cardValue('Certificates')).toBe('2');
-    expect(cardDetail('Certificates')).toBeUndefined();
+    const line = await screen.findByText('Renewal of example.com failed (rate_limited)');
+    expect(line.closest('a')?.getAttribute('href')).toBe(certificateHref('cert-1'));
+    expect(line.closest('.red')).not.toBeNull();
   });
 });
 
 describe('Overview needs attention', () => {
   it('says there is nothing to report when nothing calls for action', async () => {
     render(Overview);
-
     expect(await screen.findByText('Nothing to report')).toBeInTheDocument();
   });
 
-  it('lists each problem as a link to where it is fixed, red first', async () => {
+  it('lists each problem as a link to where it is fixed, red first, and names the backend', async () => {
     vi.mocked(api.getStatus).mockResolvedValue({
       data: status({ backends_count: 3, backends_healthy: 1, backends_degraded: 1, backends_down: 1 }),
     });
+    vi.mocked(api.listBackends).mockResolvedValue({
+      data: { backends: [{ id: 'b', name: 'api-2', address: '10.0.0.12:8080', health_status: 'down' }] },
+    } as never);
     vi.mocked(api.notificationDeliveries).mockResolvedValue(deliveriesOf([]));
     render(Overview);
 
-    const down = await screen.findByText('1 backend down');
-    expect(down.getAttribute('href')).toBe('#/backends');
-    const lines = [...document.querySelectorAll('.attention-line')];
-    expect(lines.map((line) => line.textContent)).toEqual([
-      '1 backend down',
-      '1 backend degraded',
-      'No alert channel enabled: alerts reach no one',
-    ]);
-    expect(lines.map((line) => line.classList.contains('red'))).toEqual([true, false, false]);
+    const down = await attention('Backend api-2 down');
+    expect(down.closest('a')?.getAttribute('href')).toBe('#/backends');
+    const lines = ['Backend api-2 down', '1 backend degraded', 'No alert channel enabled: alerts reach no one'].map((words) => screen.getByText(words, { selector: '.attention *' }));
+    expect(lines.map((line) => line.closest('.red') !== null)).toEqual([true, false, false]);
+    expect(lines[0].compareDocumentPosition(lines[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(lines[1].compareDocumentPosition(lines[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('reads the backends only while one is in trouble', async () => {
+    await drawn();
+    expect(api.listBackends).not.toHaveBeenCalled();
   });
 
   it('judges the blocklist stale against the interval the server reports', async () => {
@@ -492,22 +784,75 @@ describe('Overview needs attention', () => {
     expect(await screen.findByText(/^IP blocklist not refreshed for/)).toBeInTheDocument();
   });
 
-  it('leaves a blocklist refreshed within two of its intervals off the list', async () => {
-    const threeHoursAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
-    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
-      data: blocklistStatus({ enabled: true, ip_count: 10, last_refreshed_at: threeHoursAgo, refresh_interval_s: 21_600 }),
+  it('names the failing probe, in Health now too', async () => {
+    const at = new Date().toISOString();
+    vi.mocked(api.listProbes).mockResolvedValue({
+      data: [
+        {
+          id: 'p',
+          route_id: 'r1',
+          method: 'GET',
+          path: '/health',
+          expected_status: 200,
+          interval_s: 30,
+          timeout_ms: 1000,
+          enabled: true,
+          running: true,
+          last_result: { executed_at: at, success: false, status_code: 503, latency_ms: 4, error: null },
+          created_at: at,
+          updated_at: at,
+        },
+      ],
+    });
+    await drawn();
+    expect(await attention('Probe GET shop.example.com/health failing')).toBeInTheDocument();
+    expect(healthText('Probes')).toMatch(/failing 0\/1$/);
+  });
+
+  it('warns when an alert channel failed to deliver, red when none delivers', async () => {
+    vi.mocked(api.notificationDeliveries).mockResolvedValue(
+      deliveriesOf([channel({ channel: 'webhook', failures_in_window: 2, last_failure_at: new Date().toISOString(), last_failure_class: 'timeout' })]),
+    );
+    await drawn();
+    const line = await attention('Every alert channel is failing to deliver: alerts reach no one');
+    expect(line.closest('.red')).not.toBeNull();
+    expect(healthText('Alert channels')).toMatch(/1 failing to deliver 0\/1$/);
+  });
+
+  it('still warns when no alert channel is enabled', async () => {
+    vi.mocked(api.notificationDeliveries).mockResolvedValue(deliveriesOf([channel({ enabled: false })]));
+    await drawn();
+    expect(await attention('No alert channel enabled: alerts reach no one')).toBeInTheDocument();
+    expect(healthRow('Alert channels')?.querySelector('a')?.getAttribute('href')).toBe(settingsSectionHref('notifications'));
+  });
+
+  it('links the problem alerts to the notification history', async () => {
+    const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
+    vi.mocked(api.notificationHistory).mockResolvedValue({
+      data: {
+        events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {}, acknowledged: false }],
+        total: 1,
+        acknowledgement: null,
+      },
     });
     render(Overview);
-    await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
-    expect(screen.queryByText(/^IP blocklist not refreshed for/)).toBeNull();
+    const line = await screen.findByText('1 problem alert in the last 24 hours');
+    expect(line.closest('a')?.getAttribute('href')).toBe(settingsSectionHref('history'));
+  });
+
+  it('raises a red line while the flood defence is engaged', async () => {
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({ flood_defence: { threshold_rps: 500, proxy_rps: 812.4, active: true } }),
+    });
+    render(Overview);
+    const line = await screen.findByText(/^Flood defence engaged: 812 requests\/s/);
+    expect(line.closest('.red')).not.toBeNull();
   });
 });
 
 describe('Overview reads', () => {
   it('asks the SLA overviews for the hour alone, the only window it shows', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(api.getStreamSlaOverview).toHaveBeenCalled());
+    await drawn();
     expect(api.getSlaOverview).toHaveBeenCalledWith(undefined, '1h');
     expect(api.getStreamSlaOverview).toHaveBeenCalledWith(undefined, '1h');
   });
@@ -516,31 +861,35 @@ describe('Overview reads', () => {
     const settings = vi.spyOn(api, 'getSettings');
     const channels = vi.spyOn(api, 'listNotifications');
     signIn('super_admin');
-    render(Overview);
-
-    await waitFor(() => expect(api.notificationDeliveries).toHaveBeenCalled());
+    await drawn();
     expect(settings).not.toHaveBeenCalled();
     expect(channels).not.toHaveBeenCalled();
   });
 });
 
 describe('Overview by role', () => {
-  it('sends a Viewer none of the reads it may not make', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Nothing to report')).toBeInTheDocument());
-    expect(api.listPendingAcmeDnsManual).not.toHaveBeenCalled();
-    expect(api.getStreamBudget).not.toHaveBeenCalled();
-    expect(api.listCaptureRules).not.toHaveBeenCalled();
-    expect(api.listAutomationTokens).not.toHaveBeenCalled();
-    expect(api.getClusterDrift).not.toHaveBeenCalled();
-    expect(api.getClusterReplication).not.toHaveBeenCalled();
+  it('sends a Viewer none of the reads it may not make, and still the history of the cluster', async () => {
+    clusterStatus.set(fleet());
+    await drawn();
+    for (const read of [
+      api.listPendingAcmeDnsManual,
+      api.getStreamBudget,
+      api.listCaptureRules,
+      api.listAutomationTokens,
+      api.getClusterDrift,
+      api.getClusterReplication,
+      api.listClusterNodes,
+    ]) {
+      expect(read).not.toHaveBeenCalled();
+    }
+    expect(asked()[0].node).toBeUndefined();
+    expect(screen.getByRole('heading', { name: /^Nodes/ })).toBeInTheDocument();
   });
 
   it('reads the stream budget and the captures for an Operator, the tokens for a SuperAdmin only', async () => {
     signIn('operator');
-    render(Overview);
-    await waitFor(() => expect(api.listCaptureRules).toHaveBeenCalled());
+    await drawn();
+    expect(api.listCaptureRules).toHaveBeenCalled();
     expect(api.getStreamBudget).toHaveBeenCalled();
     expect(api.listPendingAcmeDnsManual).toHaveBeenCalled();
     expect(api.listAutomationTokens).not.toHaveBeenCalled();
@@ -564,39 +913,33 @@ describe('Overview by role', () => {
       },
     });
     render(Overview);
-
     const line = await screen.findByText('1 manual DNS-01 order waiting for its TXT record');
-    expect(line.classList.contains('orange')).toBe(true);
+    expect(line.closest('.red')).toBeNull();
   });
 
   it('lists the tokens about to expire to a SuperAdmin', async () => {
     signIn('super_admin');
+    const expires_at = new Date(Date.now() + 3 * DAY_MS + 60_000).toISOString();
     vi.mocked(api.listAutomationTokens).mockResolvedValue({
-      data: {
-        tokens: [
-          { public_id: 't', name: 'ci', expires_at: new Date(Date.now() + DAY_MS).toISOString(), revoked_at: null } as never,
-        ],
-      },
+      data: { tokens: [{ public_id: 't', name: 'ci', expires_at, revoked_at: null } as never] },
     });
-    render(Overview);
-
-    const line = await screen.findByText('1 automation token expiring within 7 days');
-    expect(line.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
-    expect(card('Automation Tokens')?.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
+    await drawn();
+    const line = await attention('Automation token ci expires in 3 days');
+    expect(line.closest('a')?.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
+    expect(figure('Automation tokens')?.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
+    expect(figureText('Automation tokens')).toBe('1 1 expiring within 7 days');
   });
 
   it('hides the guide from a Viewer and on a follower', async () => {
     localStorage.removeItem('lorica_helper_dismissed');
-    const { unmount } = render(Overview);
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Welcome to Lorica')).toBeNull();
+    const { unmount } = await drawn();
+    expect(screen.queryByText(/Welcome to Lorica/)).toBeNull();
     unmount();
 
     signIn('super_admin');
     clusterStatus.set(controlPlane({ role: 'follower', connection_state: 'connected', control_plane: 'cp.example.com:8444' }));
-    render(Overview);
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Welcome to Lorica')).toBeNull();
+    await drawn();
+    expect(screen.queryByText(/Welcome to Lorica/)).toBeNull();
   });
 });
 
@@ -606,214 +949,160 @@ describe('Overview getting-started guide', () => {
     signIn('operator');
   });
 
-  function stepDone(label: string): boolean {
-    return screen.getByText(label).closest('li')?.classList.contains('done') ?? false;
-  }
+  /** A step left to do leads to where it is done; one that is done does not. */
+  const stepDone = (label: string) => screen.getByText(new RegExp(label), { selector: '.guide *' }).closest('button') === null;
 
   it('checks the WAF, rate-limit and blocklist steps from what is set, not from routes existing', async () => {
-    vi.mocked(api.listRoutes).mockResolvedValue({
-      data: { routes: [{ id: 'r1', waf_enabled: false, rate_limit_rps: null }] },
-    } as never);
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Enable WAF protection')).toBeInTheDocument());
-    expect(stepDone('Enable WAF protection')).toBe(false);
-    expect(stepDone('Configure rate limiting')).toBe(false);
-    expect(stepDone('Enable IP blocklist')).toBe(false);
+    vi.mocked(api.listRoutes).mockResolvedValue({ data: { routes: [{ ...ROUTE, waf_enabled: false, rate_limit_rps: null }] } });
+    await drawn();
+    for (const step of ['Enable WAF protection', 'Configure rate limiting', 'Enable IP blocklist']) expect(stepDone(step)).toBe(false);
   });
 
   it('checks them once a route enables them and the blocklist is on, and counts the rules the WAF has', async () => {
-    vi.mocked(api.listRoutes).mockResolvedValue({
-      data: { routes: [{ id: 'r1', waf_enabled: true, rate_limit_rps: 50 }] },
-    } as never);
     vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: blocklistStatus({ enabled: true, ip_count: 1234 }) });
-    render(Overview);
-
-    await waitFor(() => expect(stepDone('Enable WAF protection')).toBe(true));
-    expect(stepDone('Configure rate limiting')).toBe(true);
-    expect(stepDone('Enable IP blocklist')).toBe(true);
+    await drawn();
+    for (const step of ['Enable WAF protection', 'Configure rate limiting', 'Enable IP blocklist']) expect(stepDone(step)).toBe(true);
+    await fireEvent.click(screen.getByRole('button', { name: 'Show details' }));
     expect(screen.getByText(/includes 40 built-in rules/)).toBeInTheDocument();
+  });
+
+  it('ticks the route step for a stream alone', async () => {
+    vi.mocked(api.getStatus).mockResolvedValue({ data: status({ routes_count: 0 }) });
+    vi.mocked(api.getStreamStatus).mockResolvedValue({ data: { streams: [stream('a')] } });
+    await drawn();
+    expect(stepDone('Create a route or a stream')).toBe(true);
+  });
+
+  it('stays away once dismissed', async () => {
+    const { unmount } = await drawn();
+    await fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
+    expect(screen.queryByText(/Welcome to Lorica/)).toBeNull();
+    unmount();
+    await drawn();
+    expect(screen.queryByText(/Welcome to Lorica/)).toBeNull();
   });
 });
 
-describe('Overview in a fleet', () => {
-  it('has no fleet section on a standalone node', async () => {
-    render(Overview);
+describe('Overview in a cluster', () => {
+  const nodes = (until: number) => [trafficNode('local', until), trafficNode('n1', until, { name: 'web-01' }), trafficNode('n2', until, { name: 'web-02' })];
 
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Nodes Connected')).toBeNull();
-    expect(screen.queryByText('Control Plane')).toBeNull();
+  beforeEach(() => {
+    history().mockImplementation(async (query) => {
+      const base = answer(query);
+      return { data: { ...base.data, nodes: nodes(base.data.nodes[0].recorded_until ?? 0) } };
+    });
+  });
+
+  it('has no nodes, no node filter and no scope note on a standalone node', async () => {
+    await drawn();
+    expect(screen.queryByRole('heading', { name: /^Nodes/ })).toBeNull();
+    expect(screen.queryByRole('option', { name: /All nodes/ })).toBeNull();
+    expect(screen.queryByText(NODE_SCOPE)).toBeNull();
   });
 
   it("says which figures are this node's on a control plane", async () => {
-    clusterStatus.set(controlPlane());
-    render(Overview);
-
-    expect(await screen.findByText(`This node (edge-01): ${NODE_SCOPE}`)).toBeInTheDocument();
+    clusterStatus.set(fleet());
+    await drawn();
+    expect(screen.getByText(NODE_SCOPE)).toBeInTheDocument();
+    expect(screen.getByText(/seen from edge-01/)).toBeInTheDocument();
   });
 
-  it('counts the connected nodes and reads drift for an Operator on a control plane', async () => {
+  it('counts the nodes and the versions, names the one away and reads drift for an Operator', async () => {
     signIn('operator');
-    clusterStatus.set(
-      controlPlane({
-        fleet: [
-          { node_id: 'n1', name: 'edge-02', status: 'active', connected: true, last_seen_at: null, version: '1.11.0', applied_config_generation: 1 },
-          { node_id: 'n2', name: 'edge-03', status: 'active', connected: false, last_seen_at: null, version: '1.10.9', applied_config_generation: 1 },
-        ],
-      }),
-    );
-    render(Overview);
+    clusterStatus.set(fleet({ fleet: [fleetNode('n1', 'web-01'), { ...fleetNode('n2', 'web-02', false), version: '1.11.3' }] }));
+    await drawn();
+    expect(screen.getByText(/^Cluster: 2 of 3 nodes reporting, 1 node on another version than Lorica 1\.12\.2/)).toBeInTheDocument();
+    expect(await attention('web-02 not connected')).toBeInTheDocument();
+    expect(api.getClusterDrift).toHaveBeenCalled();
+  });
 
-    await waitFor(() => expect(cardValue('Nodes Connected')).toBe('1/2'));
-    expect(cardDetail('Nodes Connected')).toBe('1 node on another version');
-    expect(screen.getByText('1 node not connected')).toBeInTheDocument();
-    await waitFor(() => expect(api.getClusterDrift).toHaveBeenCalled());
+  it("reads the followers' state once, as soon as the cluster is known", async () => {
+    signIn('operator');
+    await drawn();
+    expect(api.listClusterNodes).not.toHaveBeenCalled();
+    clusterStatus.set(fleet());
+    expect((await screen.findAllByText('Connected, in sync')).length).toBe(2);
+    clusterStatus.set(fleet());
+    await vi.advanceTimersByTimeAsync(0);
+    for (const read of [api.getClusterDrift, api.getClusterReplication, api.listClusterNodes]) expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  it('narrows to a node with the route filter kept, and puts both in the URL', async () => {
+    clusterStatus.set(fleet());
+    hash.set('/?route=r1');
+    await drawn();
+    await fireEvent.change(screen.getByRole('combobox', { name: /node/i }), { target: { value: 'n1' } });
+    await waitFor(() => expect(asked().at(-1)).toMatchObject({ node: 'n1', route: 'r1' }));
+    expect(get(currentQuery).toString()).toBe('node=n1&route=r1');
+  });
+
+  it('goes back to every node when the one in the URL is not in the cluster', async () => {
+    clusterStatus.set(fleet());
+    hash.set('/?node=gone');
+    await drawn();
+    await waitFor(() => expect(asked().at(-1)?.node).toBeUndefined());
+    expect(get(currentQuery).get('node')).toBeNull();
+  });
+
+  it('lists a node that left the cluster last, as removed and not as a problem', async () => {
+    clusterStatus.set(fleet());
+    history().mockImplementation(async (query) => {
+      const base = answer(query);
+      const until = base.data.nodes[0].recorded_until ?? 0;
+      const gone = trafficNode('3f9a1c22-aaaa', until - 36_000, { name: null, removed: true });
+      return { data: { ...base.data, nodes: [...nodes(until), gone] } };
+    });
+    await drawn();
+    const table = within(screen.getByRole('heading', { name: /^Nodes/ }).closest<HTMLElement>('.panel')!).getByRole('table');
+    const last = within(table).getAllByRole('row').at(-1)!;
+    expect(text(last)).toMatch(/^3f9a1c22\s*Removed/);
+    expect(within(last).queryByRole('button')).toBeNull();
+    expect(screen.queryByText(/stops? reporting/)).toBeNull();
+    expect(screen.getByText('Nothing to report')).toBeInTheDocument();
+  });
+
+  it('leads to the logs of the chosen node for an Operator, and offers a Viewer none', async () => {
+    const openLast = async () => {
+      const chart = card('Requests').querySelector('svg')!;
+      await fireEvent.keyDown(chart, { key: 'End' });
+      await fireEvent.keyDown(chart, { key: 'Enter' });
+      return screen.findByRole('dialog', { name: 'Interval' });
+    };
+    clusterStatus.set(fleet());
+    hash.set('/?node=n1');
+    const { unmount } = await drawn();
+    const viewer = await openLast();
+    expect(within(viewer).queryByRole('link')).toBeNull();
+    expect(within(viewer).queryByText(/no longer kept/)).toBeNull();
+    unmount();
+
+    signIn('operator');
+    await drawn();
+    const link = within(await openLast()).getByRole('link', { name: 'Open logs' });
+    expect(logsFiltersOf(splitHash(link.getAttribute('href')!.slice(1)).query).node).toBe('n1');
+  });
+
+  it("offers the followers' logs and this node's when every node is shown", async () => {
+    signIn('operator');
+    clusterStatus.set(fleet());
+    await drawn();
+    const chart = card('Requests').querySelector('svg')!;
+    await fireEvent.keyDown(chart, { key: 'End' });
+    await fireEvent.keyDown(chart, { key: 'Enter' });
+    const dialog = await screen.findByRole('dialog', { name: 'Interval' });
+    const nodeOf = (name: string) => {
+      const href = within(dialog).getByRole('link', { name }).getAttribute('href')!;
+      return logsFiltersOf(splitHash(href.slice(1)).query).node;
+    };
+    expect(nodeOf("Open followers' logs")).toBe(ALL_FOLLOWERS);
+    expect(nodeOf("Open this node's logs")).toBe('');
   });
 
   it('tells a follower it lost its control plane', async () => {
     clusterStatus.set(controlPlane({ role: 'follower', connection_state: 'reconnecting', control_plane: 'cp.example.com:8444' }));
-    render(Overview);
-
-    expect(
-      await screen.findByText('Not connected to the control plane cp.example.com:8444: no change reaches this node'),
-    ).toBeInTheDocument();
-    expect(cardValue('Control Plane')).toBe('reconnecting');
-  });
-});
-
-describe('Overview with the API state of 1.11.2', () => {
-  it('links a failed renewal to its certificate', async () => {
-    vi.mocked(api.listCertificates).mockResolvedValue({
-      data: {
-        certificates: [
-          {
-            ...certificate(60),
-            id: 'cert-1',
-            last_renewal: { attempted_at: new Date().toISOString(), outcome: 'failed', error_class: 'rate_limited' },
-          },
-        ],
-      },
-    });
-    render(Overview);
-
-    const line = await screen.findByText('Renewal of example.com failed (rate_limited)');
-    expect(line.getAttribute('href')).toBe(certificateHref('cert-1'));
-    expect(line.classList.contains('red')).toBe(true);
-  });
-
-  it('counts the failing probes on the Operations card', async () => {
-    vi.mocked(api.listProbes).mockResolvedValue({
-      data: [
-        {
-          id: 'p',
-          route_id: 'r1',
-          method: 'GET',
-          path: '/health',
-          expected_status: 200,
-          interval_s: 30,
-          timeout_ms: 1000,
-          enabled: true,
-          running: true,
-          last_result: { executed_at: new Date().toISOString(), success: false, status_code: 503, latency_ms: 4, error: null },
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        },
-      ],
-    });
-    render(Overview);
-
-    expect(await screen.findByText('1 probe failing')).toBeInTheDocument();
-    expect(cardDetail('Probes Running')).toBe('1 failing');
-    expect(card('Probes Running')?.classList.contains('red')).toBe(true);
-  });
-
-  it('warns when an alert channel failed to deliver, red when none delivers', async () => {
-    const failing = {
-      id: 'n',
-      channel: 'webhook',
-      enabled: true,
-      last_success_at: null,
-      last_failure_at: new Date().toISOString(),
-      last_failure_class: 'timeout',
-      failures_in_window: 2,
-    };
-    vi.mocked(api.notificationDeliveries).mockResolvedValue({
-      data: { since: new Date().toISOString(), window_seconds: 86_400, channels: [failing] },
-    });
-    render(Overview);
-
-    const line = await screen.findByText('Every alert channel is failing to deliver: alerts reach no one');
-    expect(line.classList.contains('red')).toBe(true);
-    expect(cardDetail('Alert Channels')).toBe('enabled, of 1; 1 failing');
-  });
-
-  it('shows the bot challenges and the GeoIP blocks of the last hour, since start on a young process', async () => {
-    vi.mocked(api.getSecuritySummary).mockResolvedValue({
-      data: securitySummary({
-        last_hour: windowCounts({ covered_seconds: 600, bot_challenges_shown: 12, bot_challenges_solved: 9, geoip_blocked_requests: 4 }),
-        last_24h: windowCounts({ covered_seconds: 600, bot_challenges_shown: 12, bot_challenges_solved: 9, geoip_blocked_requests: 4 }),
-        geoip_database: {
-          loaded_at: new Date().toISOString(),
-          built_at: new Date(Date.now() - 10 * DAY_MS).toISOString(),
-          node_count: 100,
-        },
-      }),
-    });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('Bot Challenges (since start)')).toBe('12'));
-    expect(cardDetail('Bot Challenges (since start)')).toBe('9 solved');
-    expect(cardValue('GeoIP Blocks (since start)')).toBe('4');
-    expect(cardDetail('GeoIP Blocks (since start)')).toBe('database 10 days old');
-    expect(screen.queryByText(/AI Crawlers/)).toBeNull();
-  });
-
-  it('links the problem alerts to the notification history', async () => {
-    const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
-    vi.mocked(api.notificationHistory).mockResolvedValue({
-      data: {
-        events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {}, acknowledged: false }],
-        total: 1,
-        acknowledgement: null,
-      },
-    });
-    render(Overview);
-
-    const line = await screen.findByText('1 problem alert in the last 24 hours');
-    expect(line.getAttribute('href')).toBe(settingsSectionHref('history'));
-  });
-
-  it('counts the AI crawlers denied and links them to their section', async () => {
-    vi.mocked(api.getSecuritySummary).mockResolvedValue({
-      data: securitySummary({
-        last_hour: windowCounts({ ai_crawlers_denied: 3 }),
-        last_24h: windowCounts({ covered_seconds: 86_400, ai_crawlers_denied: 7 }),
-      }),
-    });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('AI Crawlers (1h)')).toBe('3'));
-    expect(cardDetail('AI Crawlers (1h)')).toBe('denied');
-    expect(card('AI Crawlers (1h)')?.getAttribute('href')).toBe(settingsSectionHref('ai_crawlers'));
-  });
-
-  it('raises a red line while the flood defence is engaged', async () => {
-    vi.mocked(api.getSecuritySummary).mockResolvedValue({
-      data: securitySummary({ flood_defence: { threshold_rps: 500, proxy_rps: 812.4, active: true } }),
-    });
-    render(Overview);
-
-    const line = await screen.findByText(/^Flood defence engaged: 812 requests\/s/);
-    expect(line.classList.contains('red')).toBe(true);
-  });
-
-  it('says when the blocklist was last refreshed', async () => {
-    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
-      data: blocklistStatus({ enabled: true, ip_count: 1234, last_refreshed_at: new Date(Date.now() - 3 * 3_600_000).toISOString() }),
-    });
-    render(Overview);
-
-    await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
+    await drawn();
+    expect(await attention('Not connected to the control plane cp.example.com:8444: no change reaches this node')).toBeInTheDocument();
+    expect(healthText('Control plane')).toContain('reconnecting');
   });
 });
 
@@ -868,37 +1157,5 @@ describe('Overview acknowledgement of the problem alerts', () => {
     await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(acknowledge).not.toHaveBeenCalled();
-  });
-});
-
-describe('Overview features that are off', () => {
-  it('shows no blocklist, cache or worker card while they are off', async () => {
-    render(Overview);
-
-    await waitFor(() => expect(screen.getByText('Routes')).toBeInTheDocument());
-    expect(screen.queryByText('Blocklist IPs')).toBeNull();
-    expect(screen.queryByText('Cache Hit Rate')).toBeNull();
-    expect(screen.queryByText('Workers Healthy')).toBeNull();
-    expect(screen.queryByText('Probes Running')).toBeNull();
-    expect(screen.queryByText(/Bot Challenges/)).toBeNull();
-    expect(screen.queryByText(/GeoIP Blocks/)).toBeNull();
-  });
-
-  it('labels the cache rate as since start once there is a lookup', async () => {
-    vi.mocked(api.getCacheStats).mockResolvedValue({ data: { hits: 3, misses: 1, total: 4, hit_rate: 75 } });
-    render(Overview);
-
-    await waitFor(() => expect(cardValue('Cache Hit Rate')).toBe('75.0%'));
-    expect(cardDetail('Cache Hit Rate')).toBe('since start, 4 lookups');
-  });
-
-  it('still warns when no alert channel is enabled', async () => {
-    vi.mocked(api.notificationDeliveries).mockResolvedValue(deliveriesOf([channel({ enabled: false })]));
-    render(Overview);
-
-    expect(await screen.findByText('No alert channel enabled: alerts reach no one')).toBeInTheDocument();
-    expect(cardValue('Alert Channels')).toBe('0');
-    expect(cardDetail('Alert Channels')).toBe('enabled, of 1');
-    expect(card('Alert Channels')?.getAttribute('href')).toBe(settingsSectionHref('notifications'));
   });
 });

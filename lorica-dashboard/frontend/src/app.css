@@ -115,6 +115,20 @@
   --color-orange-fill-hover: #92400e;
   --color-text-on-fill: #ffffff;
 
+  /* The Overview's charts. A series keeps its hue across the themes and
+     changes its lightness; the comparison line is the one warm hue, so it
+     reads over the bars as over the card. */
+  --chart-requests: #2563eb;
+  --chart-errors: #dc2626;
+  --chart-blocked: #7c4fe0;
+  --chart-p50: #5b86ee;
+  --chart-p95: #2557d6;
+  --chart-p99: #16296b;
+  --chart-previous: #f59e0b;
+  --chart-gap: rgba(15, 23, 42, 0.07);
+  --chart-grid: #e8edf3;
+  --chart-axis: #c3ccd8;
+
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
   --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.12);
@@ -158,6 +172,17 @@
   --color-orange-fill: #b45309;
   --color-orange-fill-hover: #92400e;
   --color-text-on-fill: #ffffff;
+
+  --chart-requests: #3b82f6;
+  --chart-errors: #ef5a5a;
+  --chart-blocked: #9a7bf0;
+  --chart-p50: #5a7fd8;
+  --chart-p95: #86a9f8;
+  --chart-p99: #c3d5ff;
+  --chart-previous: #fbbf24;
+  --chart-gap: rgba(255, 255, 255, 0.07);
+  --chart-grid: #223047;
+  --chart-axis: #3b4a61;
 
   color-scheme: dark;
   color: var(--color-text);

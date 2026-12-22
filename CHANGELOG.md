@@ -11,6 +11,8 @@ Author: Rwx-G
 
 ### Added
 
+- **The Overview charts the traffic.** Requests, 5xx errors, response time (p50, p95, p99) and what security blocked, over the last hour, 6 hours, 24 hours, 7 days or 28 days, each against the period before it, for the whole cluster, one node or one route. A click on an interval zooms into it or opens its logs. Under the charts, the nodes and the routes, those below their SLA target first. "Needs attention" stays on top and names what is wrong; what the domain cards showed is under the charts, in "Health now" and two rows of figures.
+- **The fleet's logs filter on the status**, with the filter the Logs page has for this node's own; `GET /api/v1/cluster/logs` takes `status_class`.
 - **The traffic history: 60 days of figures, kept by Lorica itself.** Every node records its requests by status class, response times, what security refused and by which feature, bytes sent, cache hits and SLA verdicts, per route and per minute, in `traffic-history.db` beside its other databases. Kept by the minute for 3 days, then by the quarter of an hour and the hour. No client address or URL is recorded.
 - **A control plane holds the whole cluster's figures.** Followers send theirs with their logs, and go on sending them until they arrive. Upgrade the control plane as well: until it runs this release, its followers keep their figures to themselves. Viewers can read every node's figures; the logs of the other nodes stay reserved to Operators.
 - **`GET /api/v1/traffic/history`** answers the counts over any intervals of those 60 days, with the totals by route and by node.

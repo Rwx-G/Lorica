@@ -12,7 +12,7 @@ import {
   type FleetAccessRow,
 } from '../lib/cluster';
 import { toDatetimeLocal } from '../lib/log-view';
-import { routeHostFilter, routeLogsHref } from '../lib/route-links';
+import { logsHref, routeHostFilter, routeLogsHref } from '../lib/route-links';
 import { hash } from '../lib/router';
 import { streamLogsHref } from '../lib/stream-links';
 import { toasts } from '../lib/toast';
@@ -197,6 +197,36 @@ describe('Logs page, HTTP / Streams switch (Story 12.9)', () => {
     await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
     expect(vi.mocked(api.getLogs).mock.calls[0][0]).toMatchObject({ route: routeHostFilter('*.shop.example.com') });
   });
+
+  it('opens on the stretch of time and the 5xx an Overview chart links to, until the time is removed', async () => {
+    const window = { from: Date.parse('2026-12-22T20:00:00Z'), to: Date.parse('2026-12-22T20:15:00Z') };
+    hash.set(logsHref({ hostname: 'shop.example.com', status: '5xx', window }).slice(1));
+    render(Logs);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
+    expect(vi.mocked(api.getLogs).mock.calls[0][0]).toMatchObject({
+      route: 'shop.example.com',
+      status_min: 500,
+      time_from: '2026-12-22T20:00:00.000Z',
+      time_to: '2026-12-22T20:15:00.000Z',
+    });
+
+    await fireEvent.click(screen.getByRole('button', { name: 'Show any time' }));
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.getLogs).mock.calls[1][0]).not.toHaveProperty('time_to');
+    expect(screen.queryByRole('button', { name: 'Show any time' })).toBeNull();
+  });
+
+  it('drops the linked stretch of time once a range is picked', async () => {
+    const window = { from: Date.parse('2026-12-22T20:00:00Z'), to: Date.parse('2026-12-22T20:15:00Z') };
+    hash.set(logsHref({ window }).slice(1));
+    render(Logs);
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalled());
+
+    const range = screen.getByLabelText<HTMLSelectElement>('Filter by time');
+    await fireEvent.change(range, { target: { value: range.options[1].value } });
+    await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.getLogs).mock.calls[1][0]).not.toHaveProperty('time_to');
+  });
 });
 
 describe('Logs page live tail', () => {
@@ -272,6 +302,38 @@ describe('Logs page live tail', () => {
   });
 });
 
+describe('Logs page opened on a node by a link', () => {
+  const window = { from: Date.parse('2026-11-20T09:55:00Z'), to: Date.parse('2026-11-20T10:05:00Z') };
+
+  beforeEach(() => {
+    localStorage.setItem('lorica-logs-autorefresh', 'false');
+    auth.set({ status: 'authenticated', username: 'user01', role: 'operator' });
+    hash.set(logsHref({ node: 'node-b', status: '5xx', window }).slice(1));
+  });
+
+  it("reads that node's 5xx over the stretch of time", async () => {
+    clusterStatus.set(controlPlane());
+    render(Logs);
+    await waitFor(() => expect(getFleetLogs).toHaveBeenCalled());
+    expect(getFleetLogs.mock.calls[0][0]).toMatchObject({
+      node: 'node-b',
+      status_class: 5,
+      from: '2026-11-20T09:55:00.000Z',
+      to: '2026-11-20T10:05:00.000Z',
+    });
+  });
+
+  it('reads them as soon as the page knows it is on a control plane', async () => {
+    render(Logs);
+    await waitFor(() => expect(getLogs).toHaveBeenCalled());
+    expect(getFleetLogs).not.toHaveBeenCalled();
+
+    clusterStatus.set(controlPlane());
+    await waitFor(() => expect(getFleetLogs).toHaveBeenCalled());
+    expect(getFleetLogs.mock.calls[0][0]).toMatchObject({ node: 'node-b' });
+  });
+});
+
 describe('Logs page on a control plane', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -324,11 +386,12 @@ describe('Logs page on a control plane', () => {
     // Export and Clear act on this node's own log, not on the rows shown.
     expect(screen.queryByText('Export')).toBeNull();
     expect(screen.queryByText('Clear')).toBeNull();
-    // The fan-in read filters on host and time only.
+    // The fan-in read filters on host, status and time only.
     expect(screen.queryByPlaceholderText('Search logs...')).toBeNull();
     expect(screen.queryByPlaceholderText('Filter by Client IP...')).toBeNull();
-    expect(screen.queryByText('All statuses')).toBeNull();
     expect(screen.getByPlaceholderText('Filter by host...')).toBeInTheDocument();
+    await fireEvent.change(screen.getByLabelText('Filter by status'), { target: { value: '4xx' } });
+    expect(getFleetLogs).toHaveBeenLastCalledWith(expect.objectContaining({ status_class: 4 }));
   });
 
   it('labels each fanned-in row with the name of the node that produced it', async () => {

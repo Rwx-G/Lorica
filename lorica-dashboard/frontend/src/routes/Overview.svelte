@@ -1,13 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { navigate } from '../lib/router';
+  import { get } from 'svelte/store';
   import {
     api,
+    TRAFFIC_LOCAL_NODE,
+    TRAFFIC_NO_ROUTE,
     type ApiResponse,
     type AutomationTokenResponse,
+    type BackendResponse,
     type BanListResponse,
     type BlocklistStatus,
-    type CacheStatsResponse,
     type CaptureRuleResponse,
     type CertificateResponse,
     type LoadTestProgress,
@@ -22,28 +24,28 @@
     type StreamSlaSummary,
     type StreamStatus,
     type SystemResponse,
+    type TrafficInterval,
+    type TrafficNode,
     type WafStatsResponse,
     type WorkerStatus,
   } from '../lib/api';
   import { canReadFleet, canWriteRole, isSuperAdminRole } from '../lib/auth';
-  import { clusterStatus, versionSkew, type DriftReport, type ReplicationStatus } from '../lib/cluster';
+  import {
+    ALL_FOLLOWERS,
+    clusterStatus,
+    gaugePercent,
+    isControlPlane,
+    versionSkew,
+    type ClusterNodeResponse,
+    type DriftReport,
+    type ReplicationStatus,
+  } from '../lib/cluster';
   import { formatBytes, formatDateTime } from '../lib/format';
   import {
-    armedCaptures,
-    backendHealth,
-    backendHealthDetail,
-    backendUseDetail,
-    certificateSources,
-    certificateTiers,
-    countsDetail,
-    databaseAgeMs,
     durationText,
-    failingChannels,
-    failingProbes,
     liveTokens,
     needsAttention,
     plural,
-    routeSlaHour,
     securityWindowLabel,
     streamSamples,
     streamSlaHour,
@@ -53,28 +55,59 @@
     type AlertHistoryEntry,
     type StreamRateTotals,
   } from '../lib/overview';
-  import { showToast } from '../lib/toast';
-  import ConfirmDialog from '../components/ConfirmDialog.svelte';
-  import { bindSummary, type CounterSample } from '../lib/streams';
-  import { usageTone } from '../lib/usage-tiers';
+  import { healthRows } from '../lib/overview-health';
+  import { selectionOf, selectionQuery, type OverviewSelection } from '../lib/overview-selection';
+  import { historyNodeName, historyRouteName, NO_ROUTE_NAME, nodeRows, routeNames, routeRows, type NodeRow } from '../lib/overview-tables';
+  import { logsHref, routeSlaHref } from '../lib/route-links';
+  import { hash, replaceQuery, splitHash } from '../lib/router';
   import { settingsSectionHref } from '../lib/settings-sections';
-  import Card from '../components/Card.svelte';
-  import ThisNodeNote from '../components/ThisNodeNote.svelte';
+  import type { CounterSample } from '../lib/streams';
+  import { showToast } from '../lib/toast';
+  import {
+    belowTarget,
+    DEFAULT_SLA_TARGET_PCT,
+    isRecorded,
+    middleText,
+    percentText,
+    shortText,
+    trafficBytesText,
+    wholeText,
+    type MetricId,
+    type TrafficView,
+  } from '../lib/traffic-figures';
+  import {
+    apiEdges,
+    clockText,
+    earlierUntil,
+    HOUR,
+    periodText,
+    rangePeriod,
+    sinceText,
+    zoomPeriod,
+    type Period,
+  } from '../lib/traffic-periods';
+  import { usageTone } from '../lib/usage-tiers';
   import { visibleInterval } from '../lib/visible-interval';
-  import RefreshControl from '../components/RefreshControl.svelte';
-  import Icon from '../components/Icon.svelte';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
+  import AttentionBar from '../components/overview/AttentionBar.svelte';
+  import FigureStrip, { type Figure } from '../components/overview/FigureStrip.svelte';
+  import FilterBar from '../components/overview/FilterBar.svelte';
+  import GettingStarted, { type SetupStep } from '../components/overview/GettingStarted.svelte';
+  import HealthPanel from '../components/overview/HealthPanel.svelte';
+  import NodesTable from '../components/overview/NodesTable.svelte';
+  import RoutesTable from '../components/overview/RoutesTable.svelte';
+  import TrafficCharts, { type LogLink } from '../components/overview/TrafficCharts.svelte';
 
   let status = $state<StatusResponse | null>(null);
   let system = $state<SystemResponse | null>(null);
   let wafStats = $state<WafStatsResponse | null>(null);
   let routeSla = $state<SlaSummary[] | null>(null);
   let streamSla = $state<StreamSlaSummary[] | null>(null);
-  let cacheStats = $state<CacheStatsResponse | null>(null);
   let bans = $state<BanListResponse | null>(null);
   let workers = $state<WorkerStatus[] | null>(null);
   let probes = $state<ProbeConfigResponse[] | null>(null);
   let streams = $state<StreamStatus[] | null>(null);
-  /** For the renewal lines and the sources; the expiry tiers are the status's. */
+  /** For the renewal lines, the sources and the names; the expiry tiers are the status's. */
   let certificates = $state<CertificateResponse[] | null>(null);
   let alerts = $state<AlertHistoryEntry[] | null>(null);
   let loadTest = $state<LoadTestProgress | null>(null);
@@ -91,15 +124,14 @@
   let drift = $state<DriftReport | null>(null);
   /** Operator and above, control plane only. */
   let replication = $state<ReplicationStatus | null>(null);
+  /** Operator and above, control plane only: what each node uses of its host. */
+  let roster = $state<ClusterNodeResponse[] | null>(null);
   /** SuperAdmin. */
   let tokens = $state<AutomationTokenResponse[] | null>(null);
-  /** Read only while the getting-started guide is on screen, which is all that uses them. */
-  let routes: RouteResponse[] = $state([]);
-  let streamRates: StreamRateTotals = $state({ acceptedPerS: null, bytesPerS: null });
-  let error = $state('');
-  let loading = $state(true);
-  let lastRefresh = $state<Date | null>(null);
-  let now = $state(Date.now());
+  /** Read only while a backend is in trouble, to name it. */
+  let backends = $state<BackendResponse[] | null>(null);
+  let routes = $state<RouteResponse[]>([]);
+  let streamRates = $state<StreamRateTotals>({ acceptedPerS: null, bytesPerS: null });
 
   // The previous reading of the stream counters, which are totals since
   // the process started: the rates shown are the difference between it
@@ -107,38 +139,330 @@
   let previousSamples = new Map<string, CounterSample>();
 
   /**
-   * The reads that failed on the last refresh, by what they feed. A card
-   * fed by one shows "-" rather than a zero, which on these cards reads
-   * as "all clear" (no WAF event, no breach, a single process).
+   * The reads that failed on the last refresh, by what they feed. A
+   * figure fed by one shows "-" rather than a zero, which on this page
+   * reads as "all clear" (no ban, no breach, a single process).
    */
-  let failedReads: Record<string, string> = $state({});
-  const failedList = $derived(Object.entries(failedReads));
+  let failedReads = $state<Record<string, string>>({});
+  /** The same for the reads of a control plane alone. */
+  let failedFleetReads = $state<Record<string, string>>({});
+  const failedList = $derived(Object.entries({ ...failedReads, ...failedFleetReads }));
 
-  // Helper / getting started guide
+  let now = $state(Date.now());
+
+  // ---- What is shown ----
+
+  let selection = $state<OverviewSelection>(selectionOf(splitHash(get(hash)).query));
+  /** The stretch of time zoomed into, in place of the range. Not in the URL: it only moves away. */
+  let zoom = $state<Period | null>(null);
+  const period = $derived(zoom ?? rangePeriod(selection.range, now));
+
+  function select(change: Partial<OverviewSelection>) {
+    replaceQuery(selectionQuery({ ...selection, ...change }));
+  }
+
+  function selectRange(range: OverviewSelection['range']) {
+    const zoomed = zoom !== null;
+    zoom = null;
+    if (range !== selection.range) select({ range });
+    else if (zoomed) void readHistory();
+  }
+
+  function zoomInto(interval: TrafficInterval) {
+    if (!view) return;
+    zoom = zoomPeriod(view.period, interval.start * 1000, interval.end * 1000, view.now) ?? zoom;
+    void readHistory();
+  }
+
+  function unzoom() {
+    zoom = null;
+    void readHistory();
+  }
+
+  const controlPlane = $derived(isControlPlane($clusterStatus));
+  const followers = $derived(controlPlane ? ($clusterStatus?.fleet ?? []).filter((node) => node.status === 'active') : []);
+  /** A control plane is not told its own name. */
+  const localName = $derived($clusterStatus?.node_name ?? 'This node');
+  const nodeOptions = $derived(
+    followers.length === 0
+      ? []
+      : [{ id: TRAFFIC_LOCAL_NODE, name: localName }, ...followers.map((node) => ({ id: node.node_id, name: node.name }))],
+  );
+
+  // A link may name a node that has left, or be opened on another node.
+  $effect(() => {
+    if ($clusterStatus && selection.node !== '' && !nodeOptions.some((node) => node.id === selection.node)) select({ node: '' });
+  });
+
+  const nodeName = (node: TrafficNode) => historyNodeName(node, localName);
+
+  const names = $derived(routeNames(routes));
+  const routeName = (id: string) => historyRouteName(id, names);
+  const routeOptions = $derived([
+    ...routes.map((route) => ({ id: route.id, name: names.get(route.id) ?? '' })).sort((a, b) => a.name.localeCompare(b.name)),
+    { id: TRAFFIC_NO_ROUTE, name: NO_ROUTE_NAME },
+  ]);
+  const chosenRoute = $derived(routes.find((route) => route.id === selection.route));
+  const routeLinks = $derived(
+    chosenRoute
+      ? [
+          { label: 'Open route', href: '#/routes' },
+          { label: 'SLA', href: routeSlaHref(chosenRoute.id) },
+          { label: 'Logs', href: logsHref({ hostname: chosenRoute.hostname }) },
+        ]
+      : [],
+  );
+
+  const targets = $derived(new Map((routeSla ?? []).map((sla) => [sla.route_id, sla.target_pct])));
+  const targetPct = $derived(targets.get(selection.route) ?? DEFAULT_SLA_TARGET_PCT);
+
+  // ---- The traffic history ----
+
+  let view = $state<TrafficView | null>(null);
+  let historyLoading = $state(true);
+  /** Why the figures asked for could not be read, when others are on screen or none. */
+  let historyError = $state('');
+  let viewKey = '';
+  let ticket = 0;
+
+  /** A read only this role may make, or none. */
+  const NOT_READ: Promise<null> = Promise.resolve(null);
+
+  /** The failure, `''` when the figures on screen are the ones asked for. */
+  async function readHistory(): Promise<string> {
+    const asked = ++ticket;
+    const at = Date.now();
+    const { node, route, compare } = selection;
+    const wanted = zoom ?? rangePeriod(selection.range, at);
+    const key = JSON.stringify([selection, zoom?.edges[0] ?? null, zoom?.step ?? null]);
+    const until = earlierUntil(wanted, at);
+    const filter = { ...(route ? { route } : {}), ...(node ? { node } : {}) };
+    historyLoading = key !== viewKey;
+    const [current, earlier] = await Promise.all([
+      api.getTrafficHistory({ edges: apiEdges(wanted.edges), ...filter }),
+      compare
+        ? api.getTrafficHistory({ edges: apiEdges(wanted.earlierEdges), ...(until === undefined ? {} : { until: until / 1000 }), ...filter })
+        : NOT_READ,
+    ]);
+    // A later choice is on its way: its answer is the one to show.
+    if (asked !== ticket) return '';
+    historyLoading = false;
+    const failure = current.error ?? earlier?.error;
+    if (failure || !current.data) {
+      const message = failure?.message ?? 'the answer was empty';
+      if (key !== viewKey) historyError = message;
+      return message;
+    }
+    historyError = '';
+    viewKey = key;
+    view = {
+      period: wanted,
+      now: at,
+      node,
+      route,
+      history: current.data,
+      earlier: earlier?.data ?? null,
+      earlierUntilS: (until ?? wanted.earlierEdges[wanted.earlierEdges.length - 1]) / 1000,
+    };
+    await nameRoutes();
+    return '';
+  }
+
+  let routesReadAt = 0;
+  /** The route ids already looked for, so a deleted route is not looked for at every refresh. */
+  let soughtRoutes: string[] = [];
+
+  async function readRoutes() {
+    const res = await api.listRoutes();
+    if (res.error) return;
+    routes = res.data?.routes ?? [];
+    routesReadAt = Date.now();
+  }
+
+  async function nameRoutes() {
+    const unknown = (view?.history.routes ?? [])
+      .map((route) => route.route_id)
+      .filter((id) => id !== TRAFFIC_NO_ROUTE && !names.has(id) && !soughtRoutes.includes(id));
+    if (unknown.length === 0) return;
+    soughtRoutes = [...soughtRoutes, ...unknown];
+    await readRoutes();
+  }
+
+  // ---- The other reads ----
+
+  async function settle<T extends Record<string, Promise<unknown>>>(reads: T): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
+    const entries = await Promise.all(Object.entries(reads).map(async ([key, read]) => [key, await read] as const));
+    return Object.fromEntries(entries) as { [K in keyof T]: Awaited<T[K]> };
+  }
+
+  /** Takes the data of the answers and keeps the failures, by what each feeds. */
+  function taker() {
+    const failures: Record<string, string> = {};
+    const take = <T,>(what: string, res: ApiResponse<T> | null): T | null => {
+      if (res?.error) failures[what] = res.error.message;
+      return res?.data ?? null;
+    };
+    return { failures, take };
+  }
+
+  let fleetAsked = false;
+
+  /** What an Operator of a control plane reads of its followers. */
+  async function readFleet() {
+    const allowed = $canReadFleet;
+    fleetAsked = allowed;
+    const r = await settle({
+      drift: allowed ? api.getClusterDrift() : NOT_READ,
+      replication: allowed ? api.getClusterReplication() : NOT_READ,
+      roster: allowed ? api.listClusterNodes() : NOT_READ,
+    });
+    const { failures, take } = taker();
+    drift = take('fleet drift', r.drift);
+    replication = take('replication', r.replication);
+    roster = take('node resources', r.roster);
+    failedFleetReads = failures;
+  }
+
+  /**
+   * Every other read of a refresh, one per answer the page shows: a
+   * figure another answer already carries is taken from it (the expiry
+   * tiers and their thresholds from the status, the alert channels from
+   * their deliveries), and the SLA overviews are asked for the hour
+   * alone, the only window shown, since the server computes each row on
+   * request. Returns the failure of the status, without which nothing
+   * else is worth showing.
+   */
+  async function readState(): Promise<string> {
+    const operator = $canWriteRole;
+    const r = await settle({
+      status: api.getStatus(),
+      system: api.getSystem(),
+      waf: api.getWafStats(),
+      routeSla: api.getSlaOverview(undefined, '1h'),
+      streamSla: api.getStreamSlaOverview(undefined, '1h'),
+      bans: api.listBans(),
+      workers: api.getWorkers(),
+      probes: api.listProbes(),
+      streams: api.getStreamStatus(),
+      certificates: api.listCertificates(),
+      alerts: api.notificationHistory(),
+      loadTest: api.getLoadTestStatus(),
+      blocklist: api.getBlocklistStatus(),
+      budget: operator ? api.getStreamBudget() : NOT_READ,
+      captures: operator ? api.listCaptureRules() : NOT_READ,
+      pendingDns: operator ? api.listPendingAcmeDnsManual() : NOT_READ,
+      deliveries: api.notificationDeliveries(),
+      security: api.getSecuritySummary(),
+      tokens: $isSuperAdminRole ? api.listAutomationTokens() : NOT_READ,
+      routes: guideVisible || Date.now() - routesReadAt >= SLOW_REFRESH_MS ? readRoutes() : NOT_READ,
+    });
+
+    if (r.status.error || !r.status.data) return r.status.error?.message ?? 'the answer was empty';
+    const troubled = r.status.data.backends_down + r.status.data.backends_degraded > 0;
+    const listed = troubled ? await api.listBackends() : null;
+
+    const { failures, take } = taker();
+
+    const at = Date.now();
+    status = r.status.data;
+    backends = listed?.data?.backends ?? null;
+    system = take('system', r.system);
+    wafStats = take('WAF statistics', r.waf);
+    routeSla = take('SLA overview', r.routeSla);
+    streamSla = take('stream SLA overview', r.streamSla);
+    bans = take('bans', r.bans);
+    workers = take('workers', r.workers)?.workers ?? null;
+    probes = take('probes', r.probes);
+    streams = take('streams', r.streams)?.streams ?? null;
+    certificates = take('certificates', r.certificates)?.certificates ?? null;
+    alerts = take('alert history', r.alerts)?.events ?? null;
+    loadTest = take('load test', r.loadTest);
+    blocklist = take('blocklist', r.blocklist);
+    streamBudget = take('stream budget', r.budget);
+    captures = take('capture rules', r.captures)?.rules ?? null;
+    pendingDns = take('manual DNS-01 orders', r.pendingDns)?.pending ?? null;
+    deliveries = take('alert deliveries', r.deliveries);
+    security = take('security summary', r.security);
+    tokens = take('automation tokens', r.tokens)?.tokens ?? null;
+    failedReads = failures;
+
+    const samples = streamSamples(streams ?? [], at);
+    streamRates = summedStreamRates(previousSamples, samples);
+    previousSamples = samples;
+    now = at;
+    return '';
+  }
+
+  // ---- Refreshing ----
+
+  let lastRefresh = $state<number | null>(null);
+  let misses = $state(0);
+  let lastFailure = $state('');
+  let refreshing = false;
+  const stale = $derived(misses >= MISSES_SHOWN);
+
+  /** The long ranges move by the hour and cost the most to add up, so they are read less often. */
+  function historyDue(): boolean {
+    return !view || view.period.step < HOUR || Date.now() - view.now >= SLOW_REFRESH_MS - REFRESH_MS / 2;
+  }
+
+  async function refresh(asked: boolean) {
+    if (refreshing && !asked) return;
+    refreshing = true;
+    const [stateFailure, historyFailure] = await Promise.all([readState(), asked || historyDue() ? readHistory() : '', readFleet()]);
+    refreshing = false;
+    const failure = stateFailure || historyFailure;
+    if (!failure) {
+      misses = 0;
+      lastFailure = '';
+      lastRefresh = Date.now();
+      return;
+    }
+    misses += 1;
+    lastFailure = failure;
+    if (asked && lastRefresh !== null) showToast(`Refresh failed: ${failure}`, 'error');
+  }
+
+  onMount(() => {
+    void refresh(true);
+    const stopRefresh = visibleInterval(() => void refresh(false), REFRESH_MS);
+    // The URL is what says which figures are shown, so a link to this
+    // page or a step back in the browser's history changes them too.
+    const stopSelection = hash.subscribe((value) => {
+      const { path, query } = splitHash(value);
+      const next = selectionOf(query);
+      if (path !== '/' || JSON.stringify(next) === JSON.stringify(selection)) return;
+      if (next.range !== selection.range) zoom = null;
+      selection = next;
+      void readHistory();
+    });
+    return () => {
+      stopRefresh();
+      stopSelection();
+    };
+  });
+
+  // On a page opened first, the cluster's status arrives after the first refresh.
+  $effect(() => {
+    if ($canReadFleet && !fleetAsked) void readFleet();
+  });
+
+  // ---- The guide ----
+
   const HELPER_KEY = 'lorica_helper_dismissed';
   let helperDismissed = $state(localStorage.getItem(HELPER_KEY) === 'true');
-  let helperClosing = $state(false);
-  let expandedHelpers: Record<string, boolean> = $state({});
 
   // The guide walks through creating configuration, which a Viewer
   // cannot do and a follower receives from its control plane.
   const guideVisible = $derived(!helperDismissed && $canWriteRole && $clusterStatus?.role !== 'follower');
 
   function dismissHelper() {
-    helperClosing = true;
-    setTimeout(() => {
-      helperDismissed = true;
-      helperClosing = false;
-      localStorage.setItem(HELPER_KEY, 'true');
-    }, 300);
+    helperDismissed = true;
+    localStorage.setItem(HELPER_KEY, 'true');
   }
 
-  function toggleHelperDetail(key: string) {
-    expandedHelpers[key] = !expandedHelpers[key];
-  }
-
-  // Auto-check setup steps based on live data
-  let setupSteps = $derived.by(() => {
+  /** Checked from what is configured; the pages to know about have nothing to check. */
+  const setupSteps = $derived.by((): SetupStep[] => {
     if (!status) return [];
     return [
       {
@@ -191,7 +515,7 @@
       },
       {
         key: 'logs',
-        done: true,
+        done: null,
         label: 'Monitor access logs',
         summary: 'Watch real-time traffic flowing through Lorica.',
         detail: 'The Logs page shows live access logs streamed via WebSocket. Each entry shows the client IP, method, path, status code, latency, and which route/backend handled the request. Use filters to find specific requests. Its stream table lists each stream connection or UDP session as it ends: client, backend, bytes each way and why it ended. In worker mode, logs are forwarded from all workers to the supervisor in real-time.',
@@ -199,7 +523,7 @@
       },
       {
         key: 'sla',
-        done: true,
+        done: null,
         label: 'Track SLA and performance',
         summary: 'Monitor uptime, latency, and error rates per route and stream.',
         detail: 'SLA monitoring collects metrics from real traffic: success rate, average/p50/p95/p99 latency, and total requests per route, judged connections per stream. Data is aggregated in 1-minute buckets with rolling windows (1h, 24h, 7d, 30d). Set a target SLA per route or stream and get alerted when it drops below. Export data as CSV or JSON.',
@@ -215,7 +539,7 @@
       },
       {
         key: 'system',
-        done: true,
+        done: null,
         label: 'Review system settings',
         summary: 'Workers, notifications, global limits, and more.',
         detail: 'The Settings page lets you configure the notification channels that receive alerts such as a backend down, a certificate expiring or a stream failing to bind. Global settings include max connections and flood defense threshold. The System page shows worker health, CPU/memory, and process metrics.',
@@ -224,58 +548,85 @@
     ];
   });
 
-  interface HelperTip {
-    key: string;
-    title: string;
-    description: string;
+  // ---- The head ----
+
+  /** The worse of the two disks, the one the header line shows. */
+  const disk = $derived.by(() => {
+    const disks = [system?.host.disk_root, system?.host.disk_data].filter((d) => d != null);
+    return disks.length === 0 ? null : disks.reduce((worst, d) => (d.usage_percent > worst.usage_percent ? d : worst));
+  });
+
+  const localLoad = $derived<NodeRow['load']>(
+    system
+      ? {
+          cpu: Math.round(system.host.cpu_usage_percent),
+          memory: Math.round(system.host.memory_usage_percent),
+          disk: disk ? Math.round(disk.usage_percent) : null,
+        }
+      : null,
+  );
+
+  interface HeadLine {
+    text: string;
+    load: NodeRow['load'];
+    after: string;
+    href: string;
   }
 
-  const sectionHelpers: Record<string, HelperTip> = {
-    traffic: {
-      key: 'traffic',
-      title: 'Traffic',
-      description: 'What this node serves right now and over the last hour. HTTP requests in flight are the ones being forwarded to a backend at this moment. Stream rates are measured between two refreshes of this page. The SLA counts real traffic: the share of requests (routes) and judged connections (streams) that succeeded, against each one\'s target.',
-    },
-    inventory: {
-      key: 'inventory',
-      title: 'Routes, streams and backends',
-      description: 'Routes map hostnames to backends; streams map TCP and UDP ports to backends. A backend is healthy, degraded (slow), down (unreachable) or unknown: not checked yet, or never checked actively (a backend only UDP streams use). Lorica takes unhealthy backends out of rotation.',
-    },
-    certificates: {
-      key: 'certificates',
-      title: 'Certificates',
-      description: 'TLS certificates, by where they come from. The expiry tiers follow the warning and critical thresholds of the settings, the ones the expiry alert uses. ACME and AD CS certificates renew themselves; an uploaded one is renewed by hand.',
-    },
-    security: {
-      key: 'security',
-      title: 'Security',
-      description: 'What this node refused. WAF events show detected or blocked attacks. Active bans are IPs temporarily blocked by the auto-ban system (triggered when an IP exceeds the rate limit threshold repeatedly). The IPv4 blocklist holds known malicious IPs. Bot challenges, AI crawler denials and GeoIP blocks appear once a route uses them; hover a card for the last 24 hours.',
-    },
-    fleet: {
-      key: 'fleet',
-      title: 'Fleet',
-      description: 'The cluster this node belongs to. A control plane replicates its configuration to every follower; a follower serves what it last applied and receives changes while it is connected.',
-    },
-    operations: {
-      key: 'operations',
-      title: 'Operations',
-      description: 'The machinery around the traffic: worker processes, active probes, the channels alerts are sent to, and, for the roles that hold them, traffic captures and automation tokens.',
-    },
-  };
+  const headLine = $derived.by((): HeadLine | null => {
+    const cluster = $clusterStatus;
+    if (cluster && followers.length > 0) {
+      const href = '#/cluster';
+      const follower = followers.find((node) => node.node_id === selection.node);
+      if (follower && !follower.connected) {
+        const since = follower.last_seen_at ? ` since ${sinceText(Date.parse(follower.last_seen_at), now)}` : '';
+        return { text: `${follower.name}: not connected${since}. It may still be serving traffic.`, load: null, after: '', href };
+      }
+      if (follower) {
+        const resources = roster?.find((node) => node.node_id === follower.node_id)?.resources;
+        const load = resources
+          ? {
+              cpu: Math.round(resources.cpu_percent),
+              memory: gaugePercent(resources.memory_used_bytes, resources.memory_total_bytes),
+              disk: gaugePercent(resources.disk_used_bytes, resources.disk_total_bytes),
+            }
+          : null;
+        return { text: `${follower.name}: Lorica ${follower.version}`, load, after: '', href };
+      }
+      if (selection.node === '') {
+        const connected = followers.filter((node) => node.connected).length + 1;
+        const skewed = followers.filter((node) => versionSkew(node.version, cluster.build_version)).length;
+        const versions = skewed > 0
+          ? `${plural(skewed, 'node')} on another version than Lorica ${cluster.build_version}`
+          : `all on Lorica ${cluster.build_version}`;
+        return {
+          text: `Cluster: ${connected} of ${followers.length + 1} nodes reporting, ${versions}, generation ${cluster.applied_config_generation}`,
+          load: null,
+          after: '',
+          href,
+        };
+      }
+    }
+    if (!system) return null;
+    return {
+      text: `Lorica ${system.proxy.version}, up ${durationText(system.proxy.uptime_seconds * 1000)}`,
+      load: localLoad,
+      after: cluster?.role === 'follower' ? '. This node only: the control plane shows the cluster.' : '',
+      href: '#/system',
+    };
+  });
 
-  function formatUptime(seconds: number): string {
-    const d = Math.floor(seconds / 86400);
-    const h = Math.floor((seconds % 86400) / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    if (d > 0) return `${d}d ${h}h ${m}m`;
-    if (h > 0) return `${h}h ${m}m`;
-    return `${m}m`;
-  }
+  const loadFigures = (load: NonNullable<NodeRow['load']>) =>
+    ([['CPU', load.cpu], ['memory', load.memory], ['disk', load.disk]] as const).flatMap(([name, value]) => (value === null ? [] : [{ name, value }]));
+
+  // ---- Needs attention and health ----
 
   const attention = $derived(
     needsAttention({
       now,
       status,
+      backends,
+      routeNames: names,
       system,
       workers,
       routeSla,
@@ -298,167 +649,23 @@
     }),
   );
 
-  const routeHour = $derived(routeSla ? routeSlaHour(routeSla) : null);
-  const streamHour = $derived(streamSla ? streamSlaHour(streamSla) : null);
-  const health = $derived(status ? backendHealth(status) : null);
-  const hasStreams = $derived((streams?.length ?? 0) > 0);
-  const streamsBound = $derived((streams ?? []).filter((s) => bindSummary(s)?.state === 'bound').length);
-  const streamsFailed = $derived((streams ?? []).some((s) => bindSummary(s)?.state === 'failed'));
-  const streamActive = $derived((streams ?? []).reduce((sum, s) => sum + (s.counters?.active ?? 0), 0));
-  const certTiers = $derived(status ? certificateTiers(status) : null);
-  const workersUnhealthy = $derived((workers ?? []).filter((w) => !w.healthy).length);
-  const probesEnabled = $derived((probes ?? []).filter((p) => p.enabled).length);
-  const probesRunning = $derived((probes ?? []).filter((p) => p.running).length);
-  const probesFailing = $derived(failingProbes(probes ?? []).length);
-  const channelsEnabled = $derived((deliveries?.channels ?? []).filter((n) => n.enabled).length);
-  const channelsFailing = $derived(deliveries ? failingChannels(deliveries).length : 0);
-  const capturesArmed = $derived(captures ? armedCaptures(captures, now).length : 0);
-  const tokensLive = $derived(tokens ? liveTokens(tokens, now) : []);
-  const tokensExpiring = $derived(
-    tokensLive.filter((t) => Date.parse(t.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * 86_400_000).length,
+  const health = $derived(
+    healthRows({
+      now,
+      status,
+      backends,
+      alerts,
+      streams,
+      streamHour: streamSla ? streamSlaHour(streamSla) : null,
+      streamRates,
+      certificates,
+      probes,
+      workers,
+      deliveries,
+      cluster: $clusterStatus,
+      routeNames: names,
+    }),
   );
-  const fleetNodes = $derived(($clusterStatus?.fleet ?? []).filter((n) => n.status === 'active'));
-  const fleetSkewed = $derived(fleetNodes.filter((n) => versionSkew(n.version, $clusterStatus?.build_version)).length);
-
-  const wafTopCategory = $derived.by(() => {
-    if (!wafStats || wafStats.by_category_1h.length === 0) return null;
-    return [...wafStats.by_category_1h].sort((a, b) => b.count - a.count)[0];
-  });
-
-  const hourLabel = $derived(security ? securityWindowLabel(security.last_hour, '1h', 3600) : '1h');
-  const dayLabel = $derived(security ? securityWindowLabel(security.last_24h, 'over the last 24 hours', 86_400) : '');
-  const geoBlocked = (counts: SecuritySummary['last_hour']) =>
-    counts.geoip_blocked_requests + counts.geoip_refused_stream_connections;
-
-  /** `GeoIP database built 12 days ago`, or why the age is unknown. */
-  function databaseAge(name: string, database: SecuritySummary['geoip_database']): string | null {
-    if (!database) return null;
-    const age = databaseAgeMs(database, now);
-    return age === null ? `${name} database: build date unknown` : `${name} database built ${durationText(age)} ago`;
-  }
-
-  /** `database 12 days old`: the short form, under a card whose title already names the database. */
-  function databaseAgeShort(database: NonNullable<SecuritySummary['geoip_database']>): string {
-    const age = databaseAgeMs(database, now);
-    return age === null ? 'database age unknown' : `database ${durationText(age)} old`;
-  }
-
-  const bansByReason = $derived.by(() => {
-    const counts: Record<string, number> = {};
-    for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
-    return Object.entries(counts).map(([reason, count]) => `${reason}: ${count}`).join(', ');
-  });
-
-  /** The worse of the two disks, the one the header line shows. */
-  const disk = $derived.by(() => {
-    const disks = [system?.host.disk_root, system?.host.disk_data].filter((d) => d != null);
-    return disks.length === 0 ? null : disks.reduce((worst, d) => (d.usage_percent > worst.usage_percent ? d : worst));
-  });
-
-  function percent(value: number | null): string {
-    return value === null ? 'no traffic' : `${value.toFixed(2)}%`;
-  }
-
-  /** Whether the read feeding `what` failed on the last refresh. */
-  function failed(what: string): boolean {
-    return what in failedReads;
-  }
-
-  /** A read only this role may make, or none. */
-  const NOT_READ: Promise<null> = Promise.resolve(null);
-
-  async function settle<T extends Record<string, Promise<unknown>>>(reads: T): Promise<{ [K in keyof T]: Awaited<T[K]> }> {
-    const entries = await Promise.all(Object.entries(reads).map(async ([key, read]) => [key, await read] as const));
-    return Object.fromEntries(entries) as { [K in keyof T]: Awaited<T[K]> };
-  }
-
-  /**
-   * Every read of a refresh, one per answer the page shows: a figure
-   * another answer already carries is taken from it (the expiry tiers and
-   * their thresholds from the status, the alert channels from their
-   * deliveries), and the SLA overviews are asked for the hour alone,
-   * the only window shown, since the server computes each row on request.
-   */
-  async function fetchAll() {
-    try {
-      const operator = $canWriteRole;
-      const r = await settle({
-        status: api.getStatus(),
-        system: api.getSystem(),
-        waf: api.getWafStats(),
-        routeSla: api.getSlaOverview(undefined, '1h'),
-        streamSla: api.getStreamSlaOverview(undefined, '1h'),
-        cache: api.getCacheStats(),
-        bans: api.listBans(),
-        workers: api.getWorkers(),
-        probes: api.listProbes(),
-        streams: api.getStreamStatus(),
-        certificates: api.listCertificates(),
-        alerts: api.notificationHistory(),
-        loadTest: api.getLoadTestStatus(),
-        blocklist: api.getBlocklistStatus(),
-        budget: operator ? api.getStreamBudget() : NOT_READ,
-        captures: operator ? api.listCaptureRules() : NOT_READ,
-        pendingDns: operator ? api.listPendingAcmeDnsManual() : NOT_READ,
-        deliveries: api.notificationDeliveries(),
-        security: api.getSecuritySummary(),
-        drift: $canReadFleet ? api.getClusterDrift() : NOT_READ,
-        replication: $canReadFleet ? api.getClusterReplication() : NOT_READ,
-        tokens: $isSuperAdminRole ? api.listAutomationTokens() : NOT_READ,
-        routes: guideVisible ? api.listRoutes() : NOT_READ,
-      });
-
-      if (r.status.error) {
-        error = r.status.error.message;
-        return;
-      }
-
-      const failures: Record<string, string> = {};
-      const take = <T,>(what: string, res: ApiResponse<T> | null): T | null => {
-        if (res?.error) failures[what] = res.error.message;
-        return res?.data ?? null;
-      };
-
-      const at = Date.now();
-      status = r.status.data ?? null;
-      system = take('system', r.system);
-      wafStats = take('WAF statistics', r.waf);
-      routeSla = take('SLA overview', r.routeSla);
-      streamSla = take('stream SLA overview', r.streamSla);
-      cacheStats = take('cache statistics', r.cache);
-      bans = take('bans', r.bans);
-      workers = take('workers', r.workers)?.workers ?? null;
-      probes = take('probes', r.probes);
-      streams = take('streams', r.streams)?.streams ?? null;
-      certificates = take('certificates', r.certificates)?.certificates ?? null;
-      alerts = take('alert history', r.alerts)?.events ?? null;
-      loadTest = take('load test', r.loadTest);
-      blocklist = take('blocklist', r.blocklist);
-      streamBudget = take('stream budget', r.budget);
-      captures = take('capture rules', r.captures)?.rules ?? null;
-      pendingDns = take('manual DNS-01 orders', r.pendingDns)?.pending ?? null;
-      deliveries = take('alert deliveries', r.deliveries);
-      security = take('security summary', r.security);
-      drift = take('fleet drift', r.drift);
-      replication = take('replication', r.replication);
-      tokens = take('automation tokens', r.tokens)?.tokens ?? null;
-      const guideRoutes = take('routes', r.routes);
-      if (guideRoutes) routes = guideRoutes.routes;
-      failedReads = failures;
-
-      const samples = streamSamples(streams ?? [], at);
-      streamRates = summedStreamRates(previousSamples, samples);
-      previousSamples = samples;
-
-      now = at;
-      error = '';
-      lastRefresh = new Date(at);
-    } catch (e) {
-      error = e instanceof Error ? e.message : 'Failed to load dashboard data';
-    } finally {
-      loading = false;
-    }
-  }
 
   /** The problem alerts the confirmation on screen would acknowledge, or none. */
   let acknowledging = $state<AlertAcknowledgement | null>(null);
@@ -478,745 +685,522 @@
       return;
     }
     showToast(`${plural(covered.count, 'problem alert')} acknowledged`, 'success');
-    await fetchAll();
+    await readState();
   }
 
-  onMount(() => {
-    void fetchAll();
-    return visibleInterval(() => void fetchAll(), REFRESH_MS);
+  // ---- Under the charts ----
+
+  /** The history, once there is one to show. */
+  const recorded = $derived(view?.history.available && view.history.recording_since !== null ? view : null);
+  const rows = $derived(recorded ? routeRows(recorded.history, names, targets) : []);
+  const scoped = (what: string, over: TrafficView) => (what === '' ? over.period.last : `${what}, ${over.period.last}`);
+  const viewNode = $derived(view ? view.history.nodes.find((node) => node.node_id === view?.node) : undefined);
+
+  const notes = $derived.by(() => {
+    const said: Record<string, string> = {};
+    const top = wafStats && wafStats.by_category_1h.length > 0
+      ? wafStats.by_category_1h.reduce((most, category) => (category.count > most.count ? category : most))
+      : null;
+    if (top) said.WAF = `Most frequent over the last hour on this node: ${top.category} (${top.count})`;
+    const refused = security?.last_24h.geoip_refused_stream_connections ?? 0;
+    if (refused > 0) said.Country = `Stream connections are not counted here: this node refused ${refused} by country ${securityWindowLabel(security!.last_24h, 'over the last 24 hours', 86_400)}`;
+    return said;
   });
 
-  const refreshedEvery = `every ${REFRESH_MS / 1000}s`;
+  const figures = $derived.by((): Figure[] => {
+    const total = recorded?.history.total;
+    const earlier = recorded?.earlier?.intervals.some(isRecorded) ? recorded.earlier.total : null;
+    const judged = rows.filter((row) => row.id !== TRAFFIC_NO_ROUTE);
+    const below = judged.filter((row) => row.below).length;
+    const slaDetail = !total || total.sla_judged === 0
+      ? 'no request judged'
+      : recorded?.route
+        ? `${belowTarget(total, targetPct) ? 'below' : 'on'} its ${targetPct}% target`
+        : below > 0
+          ? `${below} of ${plural(judged.length, 'route')} below target`
+          : `${judged.length === 1 ? 'the one route' : `all ${judged.length} routes`} on target`;
+    const onThisNode = nodeOptions.length > 0 ? `on ${localName === 'This node' ? 'this node' : localName}` : '';
+    const list: Figure[] = [
+      {
+        label: 'Route SLA',
+        value: total && total.sla_judged > 0 ? percentText(total.sla_met / total.sla_judged) : '-',
+        detail: slaDetail,
+        href: selection.route && selection.route !== TRAFFIC_NO_ROUTE ? routeSlaHref(selection.route) : '#/sla',
+        title: SLA_SCOPE,
+      },
+      {
+        label: 'Traffic sent',
+        value: total ? trafficBytesText(total.bytes_sent) : '-',
+        detail: earlier && recorded ? `${trafficBytesText(earlier.bytes_sent)} ${recorded.period.versus}` : 'to clients',
+        href: '#/routes',
+        title: 'Bytes of HTTP responses sent to clients',
+      },
+    ];
+    if (recorded && total && [total, ...recorded.history.routes].some((counts) => counts.cache_lookups > 0)) {
+      list.push({
+        label: 'Cache hit rate',
+        value: total.cache_lookups > 0 ? percentText(total.cache_hits / total.cache_lookups, 1) : '-',
+        detail: total.cache_lookups > 0 ? `of ${shortText(total.cache_lookups)} lookups` : 'no lookup',
+        href: '#/routes',
+        title: 'Responses served from the HTTP cache, of the requests that looked in it',
+      });
+    }
+    list.push({
+      label: 'Requests in flight, now',
+      value: system ? wholeText(system.proxy.active_connections) : '-',
+      detail: onThisNode || 'HTTP requests',
+      href: '#/logs',
+      title: 'HTTP requests this node is forwarding to a backend right now, every route together',
+      apart: true,
+    });
+    if (streams === null || streams.length > 0) {
+      const open = (streams ?? []).reduce((sum, stream) => sum + (stream.counters?.active ?? 0), 0);
+      const pace = streamRates.bytesPerS === null ? '' : `${formatBytes(streamRates.bytesPerS, { units: 'decimal' })}/s`;
+      list.push({
+        label: 'Stream connections, now',
+        value: streams ? wholeText(open) : '-',
+        detail: [onThisNode || 'open', pace].filter((part) => part !== '').join(', '),
+        href: '#/streams',
+        title: `Open stream connections and UDP sessions on this node; the rate is measured between the last two refreshes (every ${REFRESH_MS / 1000} s)`,
+      });
+    }
+    return list;
+  });
+
+  const bansByReason = $derived.by(() => {
+    const counts: Record<string, number> = {};
+    for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
+    return Object.entries(counts).map(([reason, count]) => `${reason.replaceAll('_', ' ')} ${count}`).join(', ');
+  });
+
+  const accessFigures = $derived.by((): Figure[] => {
+    const wafTop = wafStats?.by_category_1h.length
+      ? wafStats.by_category_1h.reduce((most, category) => (category.count > most.count ? category : most))
+      : null;
+    const list: Figure[] = [
+      {
+        label: 'Active bans',
+        value: bans ? wholeText(bans.total) : '-',
+        detail: bansByReason,
+        href: '#/security',
+        title: 'IPs blocked for a while by the auto-ban or by hand',
+      },
+      {
+        label: 'WAF events, last hour',
+        value: wafStats ? wholeText(wafStats.total_1h) : '-',
+        detail: wafTop ? `top: ${wafTop.category} (${wafTop.count})` : '',
+        href: '#/security',
+        title: 'Requests the WAF flagged, the ones a detection-only route let through included',
+      },
+    ];
+    if (blocklist?.enabled) {
+      list.push({
+        label: 'Blocklist IPs',
+        value: wholeText(blocklist.ip_count),
+        detail: blocklist.last_refreshed_at ? `refreshed ${durationText(now - Date.parse(blocklist.last_refreshed_at))} ago` : 'not loaded yet',
+        href: '#/security',
+        title: 'Known malicious IPs, refused at once',
+      });
+    }
+    if (security && security.last_24h.bot_challenges_shown > 0) {
+      const { last_hour: hour, last_24h: day } = security;
+      list.push({
+        label: `Bot challenges, ${securityWindowLabel(hour, 'last hour', 3600)}`,
+        value: wholeText(hour.bot_challenges_shown),
+        detail: `${hour.bot_challenges_solved} solved`,
+        href: '#/routes',
+        title: `${securityWindowLabel(day, 'Over the last 24 hours', 86_400)}: ${day.bot_challenges_shown} served, ${day.bot_challenges_solved} solved, ${day.bot_challenges_failed} failed`,
+      });
+    }
+    const usable = tokens ? liveTokens(tokens, now) : [];
+    if (usable.length > 0) {
+      const expiring = usable.filter((token) => Date.parse(token.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * 86_400_000).length;
+      list.push({
+        label: 'Automation tokens',
+        value: String(usable.length),
+        detail: `${expiring > 0 ? expiring : 'none'} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}`,
+        href: settingsSectionHref('automation_tokens'),
+      });
+    }
+    return list;
+  });
+
+  // ---- From an interval to its logs ----
+
+  function logLinks(metric: MetricId, interval: TrafficInterval): LogLink[] {
+    const link = {
+      hostname: chosenRoute?.hostname,
+      window: { from: interval.start * 1000, to: interval.end * 1000 },
+      status: metric === 'errors' ? '5xx' : undefined,
+    };
+    const here = (label: string): LogLink => ({ label, href: logsHref(link) });
+    if (nodeOptions.length === 0 || selection.node === TRAFFIC_LOCAL_NODE) return [here('Open logs')];
+    // Another node's requests are read from Operator up.
+    if (selection.node !== '') return $canReadFleet ? [{ label: 'Open logs', href: logsHref({ ...link, node: selection.node }) }] : [];
+    return $canReadFleet
+      ? [{ label: "Open followers' logs", href: logsHref({ ...link, node: ALL_FOLLOWERS }) }, here("Open this node's logs")]
+      : [here("Open this node's logs")];
+  }
+
+  /**
+   * Whether the logs still go back to `interval`: the oldest rows are
+   * dropped first, so one row from before its end says they do. An
+   * answer that fails is not a reason to hide the link.
+   */
+  async function logsKept(interval: TrafficInterval): Promise<boolean> {
+    const to = new Date(interval.end * 1000).toISOString();
+    const reads: Promise<boolean>[] = [];
+    if (nodeOptions.length === 0 || selection.node === '' || selection.node === TRAFFIC_LOCAL_NODE) {
+      reads.push(api.getLogs({ time_to: to, limit: 1 }).then((res) => !res.data || res.data.entries.length > 0));
+    }
+    if ($canReadFleet && nodeOptions.length > 0 && selection.node !== TRAFFIC_LOCAL_NODE) {
+      reads.push(
+        api
+          .getFleetLogs({ ...(selection.node ? { node: selection.node } : {}), to, limit: 1 })
+          .then((res) => !res.data || res.data.rows.length > 0),
+      );
+    }
+    return (await Promise.all(reads)).some((kept) => kept);
+  }
 </script>
 
 <script lang="ts" module>
-  /** How often the page re-reads everything it shows. */
-  export const REFRESH_MS = 30000;
+  /** How often the page re-reads what it shows. */
+  export const REFRESH_MS = 30_000;
+
+  /** The same for what changes slowly: the charts of 7 and 28 days, the names of the routes. */
+  export const SLOW_REFRESH_MS = 120_000;
+
+  /** One refresh lost is a blip; from this many on, the page says its figures are old. */
+  export const MISSES_SHOWN = 2;
 
   /** What the passive SLA counts, said wherever its figures are. */
   export const SLA_SCOPE =
     'Requests the passive SLA counts: a backend that refused, timed out or broke off counts as a failure; requests the proxy refused itself (WAF, ban, rate limit, configured status), WebSocket upgrades and client aborts are left out.';
 
   /** What the note on a control plane says is this node's. */
-  export const NODE_SCOPE =
-    "route, stream, backend and certificate counts and the fleet section are the fleet's; every traffic, health and usage figure is this node's.";
+  export const NODE_SCOPE = 'These figures and "Health now" are this node\'s alone, whichever node is chosen above.';
 </script>
 
 <div class="overview">
-  <div class="page-header">
-    <h1>Overview</h1>
-    <div class="header-actions">
-      <RefreshControl {lastRefresh} everyMs={REFRESH_MS} onrefresh={() => void fetchAll()} />
-    </div>
-  </div>
-
-  {#if system}
-    <p class="node-line">
-      <a href="#/system">
-        Lorica {system.proxy.version}, up {formatUptime(system.proxy.uptime_seconds)},
-        CPU <span class="tone-{usageTone(system.host.cpu_usage_percent)}">{system.host.cpu_usage_percent.toFixed(0)}%</span>,
-        memory <span class="tone-{usageTone(system.host.memory_usage_percent)}">{system.host.memory_usage_percent.toFixed(0)}%</span>{#if disk},
-          disk <span class="tone-{usageTone(disk.usage_percent)}">{disk.usage_percent.toFixed(0)}%</span>{/if}
-      </a>
-    </p>
-  {/if}
-
-  <ThisNodeNote scope={NODE_SCOPE} />
-
-  {#if error}
-    <div class="error-banner">{error}</div>
-  {:else if loading}
-    <p class="loading">Loading the overview...</p>
-  {:else}
-    {#if failedList.length > 0}
-      <div class="error-banner">
-        Some figures could not be read and show "-":
-        {failedList.map(([what, message]) => `${what} (${message})`).join(', ')}.
+  <div class="page">
+    <header>
+      <div>
+        <h1>Overview</h1>
+        {#if headLine}
+          <p class="node-line">
+            <a href={headLine.href}>{headLine.text}{#if headLine.load}{#each loadFigures(headLine.load) as { name, value } (name)}, {name} <span class="tone-{usageTone(value)}">{value}%</span>{/each}{/if}{headLine.after}</a>
+          </p>
+        {/if}
       </div>
-    {/if}
+      <p class={{ fresh: true, stale }}>
+        {#if lastRefresh !== null}
+          <span class="dot" aria-hidden="true"></span>
+          <span title="Refreshed every {REFRESH_MS / 1000} s while this tab is visible">{stale ? 'Not updated since' : 'Updated at'} {clockText(lastRefresh)}</span>
+        {/if}
+        <button type="button" onclick={() => void refresh(true)}>Refresh</button>
+      </p>
+    </header>
 
-    <!-- NEEDS ATTENTION -->
-    <section class="attention" aria-label="Needs attention">
-      <h2>Needs attention</h2>
-      {#if attention.length === 0}
-        <p class="all-clear">
-          {failedList.length > 0 ? 'Nothing to report in the figures that could be read' : 'Nothing to report'}
-        </p>
+    {#if status === null}
+      {#if lastFailure}
+        <div class="error-banner" role="alert">{lastFailure}</div>
       {:else}
-        <ul>
-          {#each attention as line (line.kind)}
-            <li>
-              <a class="attention-line {line.level}" href={line.href} title={line.detail ?? ''}>{line.text}</a>
-              <!-- `canWriteRole`, not `canWrite`: the alerts are this node's,
-                   and authorize.rs admits the acknowledgement on a follower. -->
-              {#if line.acknowledge && $canWriteRole}
-                {@const covered = line.acknowledge}
-                <button class="btn btn-secondary btn-sm" onclick={() => (acknowledging = covered)}>Acknowledge</button>
-              {/if}
-            </li>
-          {/each}
-        </ul>
+        <p class="loading">Loading the overview...</p>
       {/if}
-    </section>
+    {:else}
+      {#if stale}
+        <div class="error-banner" role="alert">The figures could not be refreshed: {lastFailure}</div>
+      {/if}
+      {#if failedList.length > 0}
+        <div class="error-banner" role="alert">
+          Some figures could not be read and show "-":
+          {failedList.map(([what, message]) => `${what} (${message})`).join(', ')}.
+        </div>
+      {/if}
 
-    {#if acknowledging}
-      {@const covered = acknowledging}
-      <ConfirmDialog
-        title="Acknowledge Problem Alerts"
-        message={`Acknowledge ${plural(covered.count, 'problem alert')} of this node, the newest raised ${formatDateTime(covered.upTo)}, for every operator? The line clears until a new problem alert is raised; the notification history keeps them, marked acknowledged.`}
-        confirmLabel="Acknowledge"
-        confirmStyle="primary"
-        onconfirm={() => void acknowledgeProblemAlerts(covered)}
-        oncancel={() => (acknowledging = null)}
+      <!-- `canWriteRole`, not `canWrite`: the alerts are this node's, and
+           authorize.rs admits the acknowledgement on a follower. -->
+      <AttentionBar
+        lines={attention}
+        partial={failedList.length > 0}
+        canAcknowledge={$canWriteRole}
+        onacknowledge={(covered) => (acknowledging = covered)}
       />
-    {/if}
 
-    <!-- GETTING STARTED GUIDE -->
-    {#if guideVisible}
-      <div class="helper-banner" class:closing={helperClosing}>
-        <div class="helper-banner-header">
-          <div>
-            <h2>Welcome to Lorica</h2>
-            <p class="helper-subtitle">A reverse proxy sits between your users and your application servers. It handles TLS, load balancing, caching, rate limiting, and security - so your apps don't have to. Follow these steps to get started:</p>
+      {#if guideVisible}
+        <GettingStarted steps={setupSteps} ondismiss={dismissHelper} />
+      {/if}
+
+      <FilterBar
+        nodes={nodeOptions}
+        node={selection.node}
+        range={selection.range}
+        routes={routeOptions}
+        route={selection.route}
+        routeName={selection.route === '' ? '' : routeName(selection.route)}
+        {routeLinks}
+        zoom={zoom ? periodText(zoom, now) : null}
+        compare={selection.compare}
+        versus={period.versus}
+        span={periodText(period, now)}
+        onnode={(node) => select({ node })}
+        onrange={selectRange}
+        onroute={(route) => select({ route })}
+        onunzoom={unzoom}
+        oncompare={(compare) => select({ compare })}
+      />
+
+      <div class="traffic">
+        {#if historyError}
+          <div class="message">
+            <p>The traffic history could not be read: {historyError}</p>
+            <button type="button" class="btn btn-secondary btn-sm" onclick={() => void readHistory()}>Try again</button>
           </div>
-          <button class="btn-icon" onclick={dismissHelper} title="Dismiss" aria-label="Dismiss guide"><Icon name="x" size={18} /></button>
-        </div>
-        <ol class="setup-steps">
-          {#each setupSteps as step (step.key)}
-            <li class="setup-step" class:done={step.done}>
-              <div class="step-row">
-                <span class="step-check">{step.done ? '✓' : '○'}</span>
-                <div class="step-content">
-                  <button class="step-toggle" onclick={() => toggleHelperDetail(step.key)}>
-                    <strong>{step.label}</strong>
-                    <span class="step-summary">{step.summary}</span>
-                    <span class="chevron" class:expanded={expandedHelpers[step.key]}></span>
-                  </button>
-                  <div class="detail-anim" class:open={expandedHelpers[step.key]}>
-                    <p class="step-detail">{step.detail}</p>
-                  </div>
-                </div>
-                <button class="btn btn-primary btn-sm" onclick={() => navigate(step.route)}>Go</button>
-              </div>
-            </li>
-          {/each}
-        </ol>
-        <label class="dismiss-label">
-          <input type="checkbox" onchange={dismissHelper} />
-          Don't show this again
-        </label>
-      </div>
-    {/if}
-
-    {#snippet sectionHeader(key: string)}
-      <div class="section-header-row">
-        <h2 class="section-header">{sectionHelpers[key].title}</h2>
-        <button class="helper-toggle" class:active={expandedHelpers[`section-${key}`]} onclick={() => toggleHelperDetail(`section-${key}`)} title="What is this?">?</button>
-      </div>
-      <div class="detail-anim" class:open={expandedHelpers[`section-${key}`]}>
-        <div class="detail-anim-inner">
-          <p class="section-helper-text">{sectionHelpers[key].description}</p>
-        </div>
-      </div>
-    {/snippet}
-
-    <!-- TRAFFIC -->
-    <div class="section-group">
-      {@render sectionHeader('traffic')}
-      <div class="card-grid">
-        <Card
-          title="Requests In Flight"
-          value={system ? system.proxy.active_connections : '-'}
-          href="#/logs"
-          tooltip="HTTP requests being forwarded to a backend right now, on this node"
-        />
-        {#if hasStreams}
-          <Card
-            title="Stream Connections"
-            value={streamActive}
-            href="#/streams"
-            detail={streamRates.acceptedPerS === null
-              ? 'rates after the next refresh'
-              : `${streamRates.acceptedPerS.toFixed(1)} new/s, ${formatBytes(streamRates.bytesPerS ?? 0)}/s`}
-            tooltip="Open stream connections and UDP sessions on this node; the rates are measured between the last two refreshes ({refreshedEvery})"
-          />
-        {/if}
-        <Card
-          title="Route SLA (1h)"
-          value={routeHour ? percent(routeHour.successPct) : '-'}
-          color={routeHour && routeHour.breaches.length > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
-          detail={routeHour ? `breaches ${routeHour.breaches.length}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
-          href="#/sla"
-          tooltip="Successful requests over SLA requests, every route together; a breach is a route below its own target. {SLA_SCOPE}"
-        />
-        {#if hasStreams}
-          <Card
-            title="Stream SLA (1h)"
-            value={streamHour ? percent(streamHour.successPct) : '-'}
-            color={streamHour && streamHour.breaches.length > 0 ? 'red' : streamHour?.successPct != null ? 'green' : 'default'}
-            detail={streamHour ? `breaches ${streamHour.breaches.length}/${streamHour.streams}, ${plural(streamHour.judged, 'connection')}` : undefined}
-            href="#/sla"
-            tooltip="Successful connections over judged connections, every stream together; a breach is a stream below its own target"
-          />
-        {/if}
-        <Card
-          title="Avg Latency (1h)"
-          value={routeHour?.avgLatencyMs != null ? `${routeHour.avgLatencyMs.toFixed(0)} ms` : '-'}
-          href="#/sla"
-          tooltip="Mean latency of the SLA requests, every route together. {SLA_SCOPE}"
-        />
-        {#if cacheStats && cacheStats.total > 0}
-          <Card
-            title="Cache Hit Rate"
-            value="{cacheStats.hit_rate.toFixed(1)}%"
-            detail="since start, {plural(cacheStats.total, 'lookup')}"
-            href="#/routes"
-            tooltip="Responses served from the HTTP cache since this process started"
-          />
-        {/if}
-      </div>
-    </div>
-
-    <!-- ROUTES, STREAMS AND BACKENDS -->
-    <div class="section-group">
-      {@render sectionHeader('inventory')}
-      <div class="card-grid">
-        <Card title="Routes" value={status?.routes_count ?? '-'} href="#/routes" />
-        {#if hasStreams && streams}
-          <Card
-            title="Streams"
-            value={streams.length}
-            detail="bound {streamsBound}/{streams.length}"
-            color={streamsFailed ? 'red' : 'default'}
-            href="#/streams"
-          />
-        {/if}
-        {#if health && status}
-          <Card
-            title="Backends Healthy"
-            value="{health.healthy}/{health.total}"
-            detail={[backendHealthDetail(health), backendUseDetail(status.backends_by_use)]}
-            color={health.down > 0 ? 'red' : health.degraded > 0 ? 'orange' : health.total > 0 && health.healthy === health.total ? 'green' : 'default'}
-            href="#/backends"
-            tooltip="Unknown: not checked yet, or never checked actively (a backend only UDP streams use). Draining: being removed, counted in its health too."
-          />
-        {/if}
-      </div>
-    </div>
-
-    <!-- CERTIFICATES -->
-    {#if status && certTiers && status.certificates_count > 0}
-      <div class="section-group">
-        {@render sectionHeader('certificates')}
-        <div class="card-grid">
-          <Card
-            title="Certificates"
-            value={status.certificates_count}
-            detail={certificates ? certificateSources(certificates) : undefined}
-            href="#/certificates"
-          />
-          <Card
-            title="Expiring"
-            value={certTiers.expired + certTiers.critical + certTiers.warning}
-            detail={countsDetail([[certTiers.expired, 'expired'], [certTiers.critical, 'critical'], [certTiers.warning, 'warning']]) ||
-              `none within ${plural(certTiers.thresholds.warningDays, 'day')}`}
-            color={certTiers.expired + certTiers.critical > 0 ? 'red' : certTiers.warning > 0 ? 'orange' : 'green'}
-            href="#/certificates"
-            tooltip="Critical within {plural(certTiers.thresholds.criticalDays, 'day')}, warning within {plural(certTiers.thresholds.warningDays, 'day')}, the thresholds of the settings"
-          />
-        </div>
-      </div>
-    {/if}
-
-    <!-- SECURITY -->
-    <div class="section-group">
-      {@render sectionHeader('security')}
-      <div class="card-grid">
-        {#if wafStats}
-          <Card
-            title="WAF Events (1h)"
-            value={wafStats.total_1h}
-            detail={wafTopCategory ? `top: ${wafTopCategory.category} (${wafTopCategory.count})` : undefined}
-            href="#/security"
-            tooltip="WAF events in the last hour on this node, refreshed {refreshedEvery}"
-          />
+        {:else if view === null}
+          <div class="message"><p class="loading">Loading the traffic history...</p></div>
+        {:else if !view.history.available}
+          <div class="message"><p>The traffic history is not available: this node could not open its database. Its log says why. Traffic is served as usual.</p></div>
+        {:else if !recorded}
+          <div class="message"><p>No traffic history yet. Figures appear here within two minutes of the first start.</p></div>
         {:else}
-          <Card title="WAF Events (1h)" value="-" href="#/security" tooltip="The WAF statistics could not be read" />
-        {/if}
-        <Card
-          title="Active Bans"
-          value={bans ? bans.total : '-'}
-          href="#/security"
-          tooltip={bansByReason ? `By reason: ${bansByReason}` : 'Clients banned on this node right now'}
-        />
-        {#if blocklist?.enabled}
-          <Card
-            title="Blocklist IPs"
-            value={blocklist.ip_count.toLocaleString()}
-            detail={blocklist.last_refreshed_at
-              ? `refreshed ${durationText(now - Date.parse(blocklist.last_refreshed_at))} ago`
-              : 'not loaded yet'}
-            href="#/security"
+          <TrafficCharts
+            view={recorded}
+            {targetPct}
+            {stale}
+            loading={historyLoading}
+            {routeName}
+            {nodeName}
+            {notes}
+            onroute={(route) => select({ route })}
+            onzoom={zoomInto}
+            {logLinks}
+            {logsKept}
           />
         {/if}
-        {#if security && security.last_24h.bot_challenges_shown > 0}
-          <Card
-            title="Bot Challenges ({hourLabel})"
-            value={security.last_hour.bot_challenges_shown}
-            detail="{security.last_hour.bot_challenges_solved} solved"
-            href="#/routes"
-            tooltip="Challenges served on this node; {dayLabel}: {security.last_24h.bot_challenges_shown} served, {security.last_24h.bot_challenges_solved} solved, {security.last_24h.bot_challenges_failed} failed"
-          />
-        {/if}
-        {#if security && security.last_24h.ai_crawlers_denied > 0}
-          <Card
-            title="AI Crawlers ({hourLabel})"
-            value={security.last_hour.ai_crawlers_denied}
-            detail="denied"
-            href={settingsSectionHref('ai_crawlers')}
-            tooltip="AI crawler requests this node refused; {dayLabel}: {security.last_24h.ai_crawlers_denied}"
-          />
-        {/if}
-        {#if security?.geoip_database}
-          <Card
-            title="GeoIP Blocks ({hourLabel})"
-            value={geoBlocked(security.last_hour)}
-            detail={databaseAgeShort(security.geoip_database)}
-            href="#/routes"
-            tooltip={[
-              `Requests and stream connections this node refused by country; ${dayLabel}: ${geoBlocked(security.last_24h)}`,
-              databaseAge('ASN', security.asn_database),
-            ]
-              .filter((part) => part !== null)
-              .join('. ')}
-          />
-        {/if}
+        <FigureStrip label="Other figures" {figures} />
       </div>
-    </div>
 
-    <!-- FLEET -->
-    {#if $clusterStatus?.role === 'control_plane'}
-      <div class="section-group">
-        {@render sectionHeader('fleet')}
-        <div class="card-grid">
-          <Card
-            title="Nodes Connected"
-            value="{fleetNodes.filter((n) => n.connected).length}/{fleetNodes.length}"
-            color={fleetNodes.some((n) => !n.connected) ? 'red' : 'green'}
-            detail={fleetSkewed > 0 ? `${plural(fleetSkewed, 'node')} on another version` : undefined}
-            href="#/cluster"
+      {#if recorded && $clusterStatus && nodeOptions.length > 0}
+        <div class="nodes">
+          <NodesTable
+            rows={nodeRows({
+              now,
+              history: recorded.history,
+              cluster: $clusterStatus,
+              roster,
+              drift,
+              localName,
+              localLoad,
+              targetPct,
+            })}
+            scope={scoped(recorded.route ? middleText(routeName(recorded.route)) : '', recorded)}
+            {now}
+            node={selection.node}
+            onnode={(node) => select({ node })}
           />
-          {#if drift}
-            <Card
-              title="Nodes In Sync"
-              value="{drift.in_sync}/{drift.in_sync + drift.drifted.length}"
-              color={drift.drifted.length > 0 ? 'orange' : 'green'}
-              detail={replication?.last
-                ? `generation ${drift.current_generation}, last round ${replication.last.aborted ? 'aborted' : 'committed'}`
-                : `generation ${drift.current_generation}`}
-              href="#/cluster"
+        </div>
+      {/if}
+
+      <div class="low">
+        {#if recorded}
+          <div class="routes">
+            <RoutesTable
+              {rows}
+              scope={scoped(viewNode ? nodeName(viewNode) : '', recorded)}
+              route={selection.route}
+              onroute={(route) => select({ route })}
             />
-          {/if}
+          </div>
+        {/if}
+        <div class="health">
+          <HealthPanel rows={health} scope={nodeOptions.length > 0 ? `seen from ${localName === 'This node' ? 'this node' : localName}` : undefined} />
         </div>
       </div>
-    {:else if $clusterStatus?.role === 'follower'}
-      <div class="section-group">
-        {@render sectionHeader('fleet')}
-        <div class="card-grid">
-          <Card
-            title="Control Plane"
-            value={$clusterStatus.connection_state ?? 'unknown'}
-            color={$clusterStatus.connection_state === 'connected' ? 'green' : 'red'}
-            detail={$clusterStatus.control_plane ?? undefined}
-            href="#/cluster"
-          />
-          <Card title="Applied Generation" value={$clusterStatus.applied_config_generation} href="#/cluster" />
-        </div>
+
+      <div class="access">
+        <FigureStrip label="Security and access" figures={accessFigures} caption={nodeOptions.length > 0 ? NODE_SCOPE : undefined} />
       </div>
     {/if}
-
-    <!-- OPERATIONS -->
-    <div class="section-group">
-      {@render sectionHeader('operations')}
-      <div class="card-grid">
-        {#if failed('workers')}
-          <Card title="Workers Healthy" value="-" href="#/system" tooltip="The worker list could not be read" />
-        {:else if workers && workers.length > 0}
-          <Card
-            title="Workers Healthy"
-            value="{workers.length - workersUnhealthy}/{workers.length}"
-            color={workersUnhealthy > 0 ? 'red' : 'green'}
-            href="#/system"
-          />
-        {/if}
-        {#if failed('probes')}
-          <Card title="Probes Running" value="-" href="#/probes" tooltip="The probes could not be read" />
-        {:else if probesEnabled > 0}
-          <Card
-            title="Probes Running"
-            value="{probesRunning}/{probesEnabled}"
-            detail={probesFailing > 0 ? `${probesFailing} failing` : undefined}
-            color={probesFailing > 0 ? 'red' : probesRunning < probesEnabled ? 'orange' : 'green'}
-            href="#/probes"
-            tooltip="Enabled probes this node's scheduler runs, within the active probe limit; failing: the newest run did not get the expected status"
-          />
-        {/if}
-        <Card
-          title="Alert Channels"
-          value={deliveries ? channelsEnabled : '-'}
-          detail={deliveries
-            ? `enabled, of ${deliveries.channels.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
-            : undefined}
-          color={deliveries && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
-          href={settingsSectionHref('notifications')}
-        />
-        {#if capturesArmed > 0}
-          <Card title="Captures Recording" value={capturesArmed} color="orange" href="#/capture" />
-        {/if}
-        {#if tokensLive.length > 0}
-          <Card
-            title="Automation Tokens"
-            value={tokensLive.length}
-            detail={tokensExpiring > 0 ? `${tokensExpiring} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}` : undefined}
-            color={tokensExpiring > 0 ? 'orange' : 'default'}
-            href={settingsSectionHref('automation_tokens')}
-          />
-        {/if}
-      </div>
-    </div>
-  {/if}
+  </div>
 </div>
 
+{#if acknowledging}
+  {@const covered = acknowledging}
+  <ConfirmDialog
+    title="Acknowledge Problem Alerts"
+    message={`Acknowledge ${plural(covered.count, 'problem alert')} of this node, the newest raised ${formatDateTime(covered.upTo)}, for every operator? The line clears until a new problem alert is raised; the notification history keeps them, marked acknowledged.`}
+    confirmLabel="Acknowledge"
+    confirmStyle="primary"
+    onconfirm={() => void acknowledgeProblemAlerts(covered)}
+    oncancel={() => (acknowledging = null)}
+  />
+{/if}
+
 <style>
+  /* The page answers to its own width, not the window's: the sidebar
+     takes a fixed part of it. */
   .overview {
-    max-width: none;
+    container: overview / inline-size;
   }
 
-  .section-group {
-    margin-top: var(--space-5);
+  /* The shell's content area clips what overflows it, which would keep
+     the filter bar from sticking to the top of the window. */
+  :global(main.content:has(> .overview)) {
+    overflow: visible;
   }
 
-  .section-group:first-child {
-    margin-top: 0;
+  .page {
+    display: flex;
+    flex-direction: column;
   }
 
-  .section-header {
-    flex: 1;
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 20px;
+    margin-bottom: 14px;
+  }
+
+  h1 {
     margin: 0;
-    padding: var(--space-2) var(--space-3);
-    background: var(--color-bg-input);
-    border-radius: var(--radius-md);
-    font-size: 0.875rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    font-weight: 600;
-    color: var(--color-text-heading);
   }
 
   .node-line {
-    margin: 0 0 var(--space-3);
-    font-size: var(--text-sm);
+    margin: 2px 0 0;
+    font-size: var(--text-base);
   }
 
   .node-line a {
     color: var(--color-text-muted);
-    text-decoration: none;
   }
 
   .node-line a:hover {
-    color: var(--color-primary);
+    color: var(--color-primary-text);
   }
 
-  .tone-green { color: var(--color-green-text); }
   .tone-orange { color: var(--color-orange-text); }
   .tone-red { color: var(--color-red-text); }
 
-  /* Needs attention */
-
-  .attention {
-    margin-bottom: var(--space-5);
-    padding: var(--space-3) var(--space-4);
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-xl);
-  }
-
-  .attention h2 {
-    margin: 0 0 var(--space-2);
-    font-size: 0.875rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    font-weight: 600;
-    color: var(--color-text-heading);
-  }
-
-  .attention ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-
-  .attention li {
+  .fresh {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
-  }
-
-  .attention-line {
-    flex: 1;
-    display: block;
-    padding: var(--space-1) var(--space-3);
-    border-left: 3px solid;
-    border-radius: var(--radius-md);
-    text-decoration: none;
-    font-size: var(--text-md);
-  }
-
-  .attention-line.red {
-    border-left-color: var(--color-red);
-    color: var(--color-red-text);
-    background: rgba(239, 68, 68, 0.08);
-  }
-
-  .attention-line.orange {
-    border-left-color: var(--color-orange);
-    color: var(--color-orange-text);
-    background: rgba(245, 158, 11, 0.08);
-  }
-
-  .attention-line:hover {
-    text-decoration: underline;
-  }
-
-  .all-clear {
+    gap: 7px;
     margin: 0;
-    color: var(--color-green-text);
-  }
-
-  /* Every row as tall as the tallest card, so a card with a second
-     detail line does not stand out from the others of its group. */
-  .card-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-    grid-auto-rows: 1fr;
-    gap: var(--space-3);
-  }
-
-  /* Animations */
-
-  .detail-anim {
-    display: grid;
-    grid-template-rows: 0fr;
-    transition: grid-template-rows 0.35s ease;
-  }
-
-  .detail-anim:not(.open) {
-    pointer-events: none;
-  }
-
-  .detail-anim.open {
-    grid-template-rows: 1fr;
-  }
-
-  .detail-anim-inner {
-    overflow: hidden;
-    min-height: 0;
-  }
-
-  /* Helper / Getting Started banner */
-
-  .helper-banner {
-    animation: banner-in 0.3s ease-out;
-    background: var(--color-primary-subtle);
-    border: 1px solid var(--color-primary);
-    border-radius: var(--radius-xl);
-    padding: var(--space-5);
-    margin-bottom: var(--space-4);
-  }
-
-  .helper-banner.closing {
-    animation: banner-out 0.3s ease-in forwards;
-  }
-
-  @keyframes banner-in {
-    from { opacity: 0; transform: translateY(-1rem); }
-    to { opacity: 1; transform: translateY(0); }
-  }
-
-  @keyframes banner-out {
-    from { opacity: 1; transform: translateY(0); }
-    to { opacity: 0; transform: translateY(-1rem); }
-  }
-
-  .helper-banner-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: var(--space-4);
-  }
-
-  .helper-banner-header h2 {
-    margin: 0 0 var(--space-1);
-    font-size: 1.125rem;
-    color: var(--color-text-heading);
-  }
-
-  .helper-subtitle {
-    margin: 0;
-    font-size: var(--text-md);
-    color: var(--color-text-muted);
-    line-height: 1.5;
-  }
-
-  .helper-banner .btn-icon {
-    flex-shrink: 0;
-  }
-
-  .setup-steps {
-    list-style: none;
-    padding: 0;
-    margin: var(--space-4) 0 var(--space-3);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-2);
-  }
-
-  .setup-step {
-    border-radius: var(--radius-md);
-    background: var(--color-bg-card);
-    border: 1px solid var(--color-border);
-    padding: var(--space-2) var(--space-4);
-  }
-
-  .setup-step.done {
-    border-left: 3px solid var(--color-green);
-  }
-
-  .step-row {
-    display: flex;
-    align-items: first baseline;
-    gap: var(--space-3);
-  }
-
-  .step-check {
-    flex-shrink: 0;
-    font-size: 0.875rem;
-    line-height: 1;
-  }
-
-  .setup-step.done .step-check {
-    color: var(--color-green);
-    font-weight: 700;
-  }
-
-  .step-content {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .step-toggle {
-    display: inline;
-    background: none;
-    border: none;
-    padding: 0;
-    cursor: pointer;
-    text-align: left;
-    color: var(--color-text);
-    font-size: var(--text-md);
-  }
-
-  .step-toggle strong {
-    color: var(--color-text-heading);
-    margin-right: var(--space-2);
-  }
-
-  .step-summary {
-    color: var(--color-text-muted);
-    font-size: var(--text-sm);
-  }
-
-  .chevron {
-    display: inline-block;
-    font-size: 0.625rem;
-    transition: transform var(--transition-fast);
+    font-size: var(--text-base);
     color: var(--color-text-muted);
   }
 
-  .chevron::after {
-    content: '\25BC';
-  }
-
-  .chevron.expanded {
-    transform: rotate(180deg);
-  }
-
-  .step-detail {
-    margin: 0;
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-    line-height: 1.5;
-  }
-
-  .step-row .btn {
-    flex-shrink: 0;
-  }
-
-  .dismiss-label {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-    cursor: pointer;
-  }
-
-  .dismiss-label input {
-    accent-color: var(--color-primary);
-  }
-
-  /* Section helper toggle */
-
-  .section-header-row {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    margin-bottom: var(--space-2);
-  }
-
-  .helper-toggle {
-    flex-shrink: 0;
-    width: 1.5rem;
-    height: 1.5rem;
+  .dot {
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    border: 1px solid var(--color-primary);
-    background: none;
-    color: var(--color-primary);
-    font-size: 0.75rem;
-    font-weight: 700;
-    cursor: pointer;
+    background: var(--color-green);
+  }
+
+  .stale {
+    font-weight: 600;
+    color: var(--color-red-text);
+  }
+
+  .stale .dot {
+    background: var(--color-text-muted);
+  }
+
+  .fresh button {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: 3px 10px;
+    background: var(--color-bg-card);
+    font-size: var(--text-base);
+    font-weight: 400;
+    color: var(--color-text);
+  }
+
+  .fresh button:hover {
+    border-color: var(--color-primary);
+  }
+
+  .fresh button:focus-visible,
+  .node-line a:focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+
+  .traffic {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 6px;
+  }
+
+  .message {
     display: flex;
+    flex-direction: column;
     align-items: center;
     justify-content: center;
-    transition: background-color var(--transition-fast), color var(--transition-fast);
+    gap: var(--space-3);
+    min-height: 240px;
+    padding: var(--space-5);
+    background: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-xl);
+    font-size: var(--text-md);
+    text-align: center;
   }
 
-  .helper-toggle:hover,
-  .helper-toggle.active {
-    background: var(--color-primary);
-    color: white;
+  .message p {
+    margin: 0;
   }
 
-  .section-helper-text {
-    margin: 0 0 var(--space-2) 0;
-    padding: var(--space-3);
-    font-size: var(--text-sm);
-    color: var(--color-text-muted);
-    line-height: 1.5;
-    background: var(--color-primary-subtle);
-    border-radius: var(--radius-md);
-    border-left: 3px solid var(--color-primary);
+  .nodes,
+  .low,
+  .access {
+    margin-top: 14px;
+  }
+
+  .low {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(290px, 1fr);
+    align-items: start;
+    gap: 14px;
+  }
+
+  .health:only-child {
+    grid-column: 1 / -1;
+  }
+
+  @container overview (max-width: 860px) {
+    .low {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  /* Narrow, what is wrong now comes before the filters and the charts. */
+  @container overview (max-width: 620px) {
+    .low {
+      display: contents;
+    }
+
+    .health {
+      order: 1;
+      margin-top: 12px;
+    }
+
+    .page > :global(.filters) {
+      order: 2;
+    }
+
+    .traffic { order: 3; }
+    .nodes { order: 4; }
+
+    .routes {
+      order: 5;
+      margin-top: 14px;
+    }
+
+    .access { order: 6; }
   }
 </style>

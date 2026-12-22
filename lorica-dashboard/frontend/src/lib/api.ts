@@ -110,6 +110,8 @@ export interface FleetQueryParams {
   route?: string;
   /** Exact WAF rule category. Ignored by the access-log endpoint. */
   category?: string;
+  /** First digit of the response status. Ignored by the WAF endpoint. */
+  status_class?: number;
   from?: string;
   to?: string;
   before_id?: number;
@@ -163,6 +165,7 @@ export function fleetQuery(params: FleetQueryParams): string {
   if (params.node) q.set('node', params.node);
   if (params.route) q.set('route', params.route);
   if (params.category) q.set('category', params.category);
+  if (params.status_class) q.set('status_class', String(params.status_class));
   if (params.from) q.set('from', params.from);
   if (params.to) q.set('to', params.to);
   if (params.before_id !== undefined) q.set('before_id', String(params.before_id));
@@ -3090,6 +3093,10 @@ export const api = {
   getCacheStats: () =>
     request<CacheStatsResponse>('GET', '/cache/stats'),
 
+  /** HTTP traffic counts over the intervals `edges` draws (`docs/architecture/traffic-history.md`). */
+  getTrafficHistory: (params: TrafficHistoryQuery) =>
+    request<TrafficHistory>('GET', `/traffic/history${trafficHistoryQuery(params)}`),
+
   // Ban List
   listBans: () =>
     request<BanListResponse>('GET', '/bans'),
@@ -4222,6 +4229,118 @@ export interface UpdateBackendRequest {
   tls_skip_verify?: boolean;
   tls_sni?: string;
   h2_upstream?: boolean;
+}
+
+// ---- Traffic history ----
+
+/** What security refused, by the feature that refused. */
+export interface TrafficBlocked {
+  total: number;
+  waf: number;
+  rate_limit: number;
+  banned_ip: number;
+  /** The IP blocklist, or a route's allow and deny lists. */
+  ip_list: number;
+  country: number;
+  ai_crawler: number;
+  slow_request: number;
+}
+
+/** Latency read from added histograms: the percentiles are estimates. */
+export interface TrafficLatency {
+  count: number;
+  average_ms: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+}
+
+/** The counts every object of the traffic history carries. */
+export interface TrafficCounts {
+  requests: number;
+  status_2xx: number;
+  status_3xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  status_500: number;
+  status_502: number;
+  status_503: number;
+  status_504: number;
+  blocked: TrafficBlocked;
+  bytes_sent: number;
+  cache_lookups: number;
+  cache_hits: number;
+  sla_judged: number;
+  sla_met: number;
+  /** `null` when nothing was timed. */
+  latency: TrafficLatency | null;
+}
+
+/** `[start, end)`, in Unix seconds. */
+export interface TrafficInterval extends TrafficCounts {
+  start: number;
+  end: number;
+  /** By the node that recorded the most of it; 0 is a gap, not a quiet interval. */
+  recorded_minutes: number;
+  /** How many of the chosen nodes recorded any of it. */
+  nodes: number;
+}
+
+export interface TrafficRoute extends TrafficCounts {
+  route_id: string;
+}
+
+export interface TrafficNode extends TrafficCounts {
+  /** `TRAFFIC_LOCAL_NODE` for the node that answers. */
+  node_id: string;
+  name: string | null;
+  /** The node left the cluster and had recorded part of the range. */
+  removed: boolean;
+  /** Unix seconds; `null` for a node that never recorded. */
+  recorded_from: number | null;
+  recorded_until: number | null;
+}
+
+/** `GET /api/v1/traffic/history`. */
+export interface TrafficHistory {
+  /** False when the node could not open its history database: every list is then empty. */
+  available: boolean;
+  recording_since: number | null;
+  span_seconds: number;
+  intervals: TrafficInterval[];
+  total: TrafficCounts;
+  /** Honours the node of the query, not its route. */
+  routes: TrafficRoute[];
+  /** Honours the route of the query, not its node. */
+  nodes: TrafficNode[];
+  /** The last whole minutes the chosen nodes had time to report; `null` before any was recorded. */
+  recent: (TrafficCounts & { start: number; end: number }) | null;
+  pace: { requests: number; requests_yesterday: number | null } | null;
+}
+
+export interface TrafficHistoryQuery {
+  /** Unix seconds, ascending, on whole minutes. */
+  edges: readonly number[];
+  /** Where the totals stop, inside the edges. */
+  until?: number;
+  route?: string;
+  /** Absent for every node. */
+  node?: string;
+}
+
+/** The node id the history gives to the node that answers. */
+export const TRAFFIC_LOCAL_NODE = 'local';
+
+/** The route id the history files the requests that matched no route under. */
+export const TRAFFIC_NO_ROUTE = '_unknown';
+
+/** The query string of a traffic history read; an absent filter is not sent. */
+export function trafficHistoryQuery(params: TrafficHistoryQuery): string {
+  const query = new URLSearchParams({ edges: params.edges.join(',') });
+  if (params.until !== undefined) query.set('until', String(params.until));
+  if (params.route) query.set('route', params.route);
+  if (params.node) query.set('node', params.node);
+  return `?${query}`;
 }
 
 export interface CacheStatsResponse {

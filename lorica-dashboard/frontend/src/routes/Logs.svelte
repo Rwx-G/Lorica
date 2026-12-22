@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import { api, type LogEntry, type LogsQuery } from '../lib/api';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
@@ -18,19 +18,23 @@
     readFleetPages,
     toDatetimeLocal,
   } from '../lib/log-view';
-  import { hostFilterOf } from '../lib/route-links';
+  import { hostFilterOf, logsFiltersOf } from '../lib/route-links';
   import { currentQuery } from '../lib/router';
   import { logsViewOf, streamOf, type LogsView } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
+  import { sinceText } from '../lib/traffic-periods';
   import { visibleInterval } from '../lib/visible-interval';
+  import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
 
   // HTTP access log or stream access log (Story 12.9), as the link that
   // opened the page asks; the stream table may arrive filtered on one
-  // stream, the HTTP one on one route's host.
+  // stream, the HTTP one on one route's host, one node, one class of
+  // status and one stretch of time.
   const openedWith = get(currentQuery);
   let view = $state<LogsView>(logsViewOf(openedWith));
   const linkedStream = streamOf(openedWith);
+  const linked = logsFiltersOf(openedWith);
 
   let entries: LogEntry[] = $state([]);
   let total = $state(0);
@@ -46,8 +50,10 @@
   let searchText = $state('');
   let filterRoute = $state(hostFilterOf(openedWith));
   let filterClientIp = $state('');
-  let filterStatusCategory = $state('');
+  let filterStatusCategory = $state(linked.status);
   let filterTimeRange = $state('');
+  /** The stretch of time a link asked for. It stands in for the time range until it is removed or a range is picked. */
+  let linkedWindow = $state(linked.window ?? null);
   let filterLimit = $state(500);
   /**
    * Node filter choice (Story 9.7 AC #5): `''` for this node, a
@@ -55,7 +61,7 @@
    * the control plane's own traffic is never fanned in, so no fan-in
    * read can show it.
    */
-  let filterNode = $state('');
+  let filterNode = $state(linked.node);
   /** Where the next read goes. Without `canReadFleet` there is no filter, so always here. */
   const scope = $derived<NodeScope>($canReadFleet ? nodeScope(filterNode) : { store: 'local' });
   /** Whether the next read goes to the FAN-IN store; the live tail follows it. */
@@ -115,11 +121,15 @@
     else showClearConfirm = true;
   }
 
-  /** The status bounds of the status filter's choice, if it has any. */
+  /** The first digit of the status filter's choice, if it has one. */
+  function statusClass(category: string): number | null {
+    return /^[1-5]xx$/.test(category) ? Number(category.charAt(0)) : null;
+  }
+
+  /** The same as the bounds this node's own log is filtered by. */
   function statusBounds(category: string): { status_min: number; status_max: number } | null {
-    const hundreds = Number(category.charAt(0));
-    if (!category.endsWith('xx') || !Number.isInteger(hundreds) || hundreds < 1) return null;
-    return { status_min: hundreds * 100, status_max: hundreds * 100 + 99 };
+    const hundreds = statusClass(category);
+    return hundreds === null ? null : { status_min: hundreds * 100, status_max: hundreds * 100 + 99 };
   }
 
   /** The search, host, client IP and status filters on screen, as the backend reads them. */
@@ -166,6 +176,10 @@
     }
     if (filterRoute.trim() && !e.host.includes(filterRoute.trim())) return false;
     if (filterClientIp.trim() && !e.client_ip.startsWith(filterClientIp.trim())) return false;
+    if (linkedWindow) {
+      const at = Date.parse(e.timestamp);
+      if (at < linkedWindow.from || at > linkedWindow.to) return false;
+    }
     return true;
   }
 
@@ -187,21 +201,26 @@
 
   async function loadLogs() {
     const params: LogsQuery = { ...screenFilters(), limit: filterLimit };
-    const from = rangeStart(filterTimeRange);
+    const from = linkedWindow ? new Date(linkedWindow.from).toISOString() : rangeStart(filterTimeRange);
+    const to = linkedWindow ? new Date(linkedWindow.to).toISOString() : null;
     if (from) params.time_from = from;
+    if (to) params.time_to = to;
+    const status = statusClass(filterStatusCategory);
     tailSinceRead = [];
 
     const outcome = await readScoped(scope, {
       local: () => api.getLogs(params),
       // On a control plane with a follower picked, or all of them, read
       // the FAN-IN store rather than this node's own log. It filters on
-      // host and time only, so the page hides the other filters there.
+      // host, status and time only, so the page hides the other filters there.
       fanIn: (node) =>
         readFleetPages(filterLimit, (page) =>
           api.getFleetLogs({
             ...(node ? { node } : {}),
             ...(filterRoute.trim() ? { route: filterRoute.trim() } : {}),
+            ...(status === null ? {} : { status_class: status }),
             ...(from ? { from } : {}),
+            ...(to ? { to } : {}),
             ...page,
           }),
         ),
@@ -259,6 +278,22 @@
     loading = true;
     void loadLogs();
   }
+
+  function showAnyTime() {
+    linkedWindow = null;
+    void loadLogs();
+  }
+
+  // A link that names a node may be opened before this page knows it is
+  // on a control plane, and the first read is then this node's own log.
+  let fleetReadable = get(canReadFleet);
+  $effect(() => {
+    if ($canReadFleet === fleetReadable) return;
+    fleetReadable = $canReadFleet;
+    untrack(() => {
+      if (filterNode !== '') selectNode(filterNode);
+    });
+  });
 
   async function handleClearLogs() {
     const res = await api.clearLogs();
@@ -424,9 +459,9 @@
       offerAllFollowers
       onchange={selectNode}
     />
-    <!-- The fan-in read filters on host and time only. A search, client
-         IP or status filter left on screen there would filter nothing,
-         so they are hidden rather than shown and ignored. -->
+    <!-- The fan-in read filters on host, status and time only. A search or
+         a client IP filter left on screen there would filter nothing, so
+         they are hidden rather than shown and ignored. -->
     {#if !readsFanIn}
       <input
         type="text"
@@ -450,14 +485,23 @@
       bind:value={filterRoute}
       onkeydown={(e) => { if (e.key === 'Enter') loadLogs(); }}
     />
-    {#if !readsFanIn}
-      <select class="filter-select" bind:value={filterStatusCategory} onchange={loadLogs}>
-        {#each statusCategories as cat (cat.value)}
-          <option value={cat.value}>{cat.label}</option>
-        {/each}
-      </select>
+    <select class="filter-select" aria-label="Filter by status" bind:value={filterStatusCategory} onchange={loadLogs}>
+      {#each statusCategories as cat (cat.value)}
+        <option value={cat.value}>{cat.label}</option>
+      {/each}
+    </select>
+    {#if linkedWindow}
+      <span class="time-window">
+        {sinceText(linkedWindow.from, Date.now())} to {sinceText(linkedWindow.to, Date.now())}
+        <button type="button" class="btn-icon" aria-label="Show any time" title="Show any time" onclick={showAnyTime}><Icon name="x" size={14} /></button>
+      </span>
     {/if}
-    <select class="filter-select" bind:value={filterTimeRange} onchange={loadLogs}>
+    <select
+      class="filter-select"
+      aria-label="Filter by time"
+      bind:value={filterTimeRange}
+      onchange={() => { linkedWindow = null; void loadLogs(); }}
+    >
       {#each TIME_RANGES as tr (tr.value)}
         <option value={tr.value}>{tr.label}</option>
       {/each}
@@ -634,6 +678,7 @@
 
   .filters {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-3);
     margin-bottom: var(--space-4);
@@ -662,6 +707,18 @@
 
   .route-input {
     width: 180px;
+  }
+
+  .time-window {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    padding-left: var(--space-3);
+    border-radius: var(--radius-md);
+    background: var(--color-primary-subtle);
+    color: var(--color-primary-text);
+    font-size: var(--text-md);
+    white-space: nowrap;
   }
 
   .ip-input {
