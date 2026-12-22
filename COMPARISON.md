@@ -271,6 +271,7 @@
 
 ### Lorica Strengths
 
+- **Traffic history** (v1.12.2) - requests, 5xx, response time and what security refused, charted over 60 days from a database Lorica keeps itself, for one node or the whole cluster. No Prometheus and no Grafana to run for it.
 - **Passive SLA monitoring** - Unique feature. No competitor offers built-in SLA tracking from real traffic. Since v1.11.0 it counts a request the backend failed (connect refused or timed out, read timeout, reset) as a failure, and covers layer-4 streams too (availability, and connect latency on TCP).
 - **Active SLA probes** - Combined with passive SLA, provides comprehensive uptime monitoring.
 - **Built-in load testing** - Unique. No competitor includes this.
