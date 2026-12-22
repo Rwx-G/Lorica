@@ -90,6 +90,7 @@ mod proxy_h1;
 mod proxy_h2;
 mod proxy_purge;
 mod proxy_trait;
+mod read_ahead;
 pub mod subrequest;
 
 use subrequest::{BodyMode, Ctx as SubrequestCtx};
@@ -612,6 +613,59 @@ pub struct Session {
     shutdown_flag: Arc<AtomicBool>,
 }
 
+/// Lorica: [`Session::write_response_tasks`] on the fields it needs.
+async fn write_tasks(
+    downstream: &mut HttpSession,
+    modules: &mut HttpModuleCtx,
+    mut tasks: Vec<HttpTask>,
+) -> Result<bool> {
+    let mut seen_upgraded = downstream.was_upgraded();
+    for task in tasks.iter_mut() {
+        match task {
+            HttpTask::Header(resp, end) => {
+                modules.response_header_filter(resp, *end).await?;
+            }
+            HttpTask::Body(data, end) => {
+                modules.response_body_filter(data, *end)?;
+            }
+            HttpTask::UpgradedBody(data, end) => {
+                seen_upgraded = true;
+                modules.response_body_filter(data, *end)?;
+            }
+            HttpTask::Trailer(trailers) => {
+                if let Some(buf) = modules.response_trailer_filter(trailers)? {
+                    // Write the trailers into the body if the filter
+                    // returns a buffer.
+                    //
+                    // Note, this will not work if end of stream has already
+                    // been seen or we've written content-length bytes.
+                    // (Trailers should never come after upgraded body)
+                    *task = HttpTask::Body(Some(buf), true);
+                }
+            }
+            HttpTask::Done => {
+                // `Done` can be sent in certain response paths to mark end
+                // of response if not already done via trailers or body with
+                // end flag set.
+                // If the filter returns body bytes on Done,
+                // write them into the response.
+                //
+                // Note, this will not work if end of stream has already
+                // been seen or we've written content-length bytes.
+                if let Some(buf) = modules.response_done_filter()? {
+                    if seen_upgraded {
+                        *task = HttpTask::UpgradedBody(Some(buf), true);
+                    } else {
+                        *task = HttpTask::Body(Some(buf), true);
+                    }
+                }
+            }
+            _ => { /* Failed */ }
+        }
+    }
+    downstream.response_duplex_vec(tasks).await
+}
+
 impl Session {
     fn new(
         downstream_session: impl Into<Box<HttpSession>>,
@@ -727,59 +781,13 @@ impl Session {
             .await
     }
 
-    pub async fn write_response_tasks(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
-        let mut seen_upgraded = self.was_upgraded();
-        for task in tasks.iter_mut() {
-            match task {
-                HttpTask::Header(resp, end) => {
-                    self.downstream_modules_ctx
-                        .response_header_filter(resp, *end)
-                        .await?;
-                }
-                HttpTask::Body(data, end) => {
-                    self.downstream_modules_ctx
-                        .response_body_filter(data, *end)?;
-                }
-                HttpTask::UpgradedBody(data, end) => {
-                    seen_upgraded = true;
-                    self.downstream_modules_ctx
-                        .response_body_filter(data, *end)?;
-                }
-                HttpTask::Trailer(trailers) => {
-                    if let Some(buf) = self
-                        .downstream_modules_ctx
-                        .response_trailer_filter(trailers)?
-                    {
-                        // Write the trailers into the body if the filter
-                        // returns a buffer.
-                        //
-                        // Note, this will not work if end of stream has already
-                        // been seen or we've written content-length bytes.
-                        // (Trailers should never come after upgraded body)
-                        *task = HttpTask::Body(Some(buf), true);
-                    }
-                }
-                HttpTask::Done => {
-                    // `Done` can be sent in certain response paths to mark end
-                    // of response if not already done via trailers or body with
-                    // end flag set.
-                    // If the filter returns body bytes on Done,
-                    // write them into the response.
-                    //
-                    // Note, this will not work if end of stream has already
-                    // been seen or we've written content-length bytes.
-                    if let Some(buf) = self.downstream_modules_ctx.response_done_filter()? {
-                        if seen_upgraded {
-                            *task = HttpTask::UpgradedBody(Some(buf), true);
-                        } else {
-                            *task = HttpTask::Body(Some(buf), true);
-                        }
-                    }
-                }
-                _ => { /* Failed */ }
-            }
-        }
-        self.downstream_session.response_duplex_vec(tasks).await
+    pub async fn write_response_tasks(&mut self, tasks: Vec<HttpTask>) -> Result<bool> {
+        write_tasks(
+            &mut self.downstream_session,
+            &mut self.downstream_modules_ctx,
+            tasks,
+        )
+        .await
     }
 
     /// Mark the upstream headers as modified by caching. This should lead to range filters being

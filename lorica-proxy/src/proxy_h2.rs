@@ -18,6 +18,7 @@ use futures::StreamExt;
 use super::*;
 use crate::proxy_cache::{range_filter::RangeBodyFilter, ServeFromCache};
 use crate::proxy_common::*;
+use crate::read_ahead::ReadAhead;
 use http::{header::CONTENT_LENGTH, Method, StatusCode};
 use lorica_cache::CachePhase;
 use lorica_core::protocols::http::custom::CUSTOM_MESSAGE_QUEUE_SIZE;
@@ -295,7 +296,7 @@ where
     }
 
     // returns whether server (downstream) session can be reused
-    async fn bidirection_down_to_up(
+    pub(crate) async fn bidirection_down_to_up(
         &self,
         session: &mut Session,
         client_body: &mut h2::SendStream<bytes::Bytes>,
@@ -373,6 +374,7 @@ where
         // use cache when upstream revalidates (or TODO: error)
         let mut serve_from_cache = ServeFromCache::new();
         let mut range_body_filter = proxy_cache::range_filter::RangeBodyFilter::new();
+        let mut read_ahead = ReadAhead::default();
 
         /* duplex mode
          * see the Same function for h1 for more comments
@@ -461,7 +463,7 @@ where
                     };
                 },
 
-                task = rx.recv(), if !response_state.upstream_done() => {
+                task = read_ahead.next(&mut rx), if !response_state.upstream_done() => {
                     if let Some(t) = task {
                         debug!("upstream event: {:?}", t);
                         if serve_from_cache.should_discard_upstream() {
@@ -472,7 +474,7 @@ where
                         let mut tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
                         tasks.push(t);
                         // tokio::task::unconstrained because now_or_never may yield None when the future is ready
-                        while let Some(maybe_task) = tokio::task::unconstrained(rx.recv()).now_or_never() {
+                        while let Some(maybe_task) = tokio::task::unconstrained(read_ahead.next(&mut rx)).now_or_never() {
                             if let Some(t) = maybe_task {
                                 tasks.push(t);
                             } else {
@@ -482,7 +484,16 @@ where
 
                         /* run filters before sending to downstream */
                         let mut filtered_tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
-                        for mut t in tasks {
+                        for (mut t, cached) in tasks {
+                            if cached {
+                                if serve_from_cache.should_send_to_downstream() {
+                                    filtered_tasks.push(
+                                        self.h2_response_filter(session, t, ctx,
+                                            &mut serve_from_cache,
+                                            &mut range_body_filter, true).await?);
+                                }
+                                continue;
+                            }
                             if self.revalidate_or_stale(session, &mut t, ctx).await {
                                 serve_from_cache.enable();
                                 response_state.enable_cached_response();
@@ -512,7 +523,9 @@ where
                             continue;
                         }
 
-                        let response_done = session.write_response_tasks(filtered_tasks).await?;
+                        let response_done = read_ahead
+                            .write_response(session, filtered_tasks, &mut rx)
+                            .await?;
                         if session.was_upgraded() {
                             // it is very weird if the downstream session decides to upgrade
                             // since the client h2 session cannot, return an error on this case
@@ -532,7 +545,7 @@ where
                         &mut range_body_filter, true).await?;
                     debug!("serve_from_cache task {task:?}");
 
-                    match session.write_response_tasks(vec![task]).await {
+                    match read_ahead.write_response(session, vec![task], &mut rx).await {
                         Ok(b) => response_state.maybe_set_cache_done(b),
                         Err(e) => if serve_from_cache.is_miss() {
                             // give up writing to downstream but wait for upstream cache write to finish

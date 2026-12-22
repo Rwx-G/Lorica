@@ -944,6 +944,12 @@ impl HttpCache {
         }
     }
 
+    /// Lorica: whether a response body is being written to the cache.
+    pub fn is_writing(&self) -> bool {
+        matches!(self.phase, CachePhase::Miss | CachePhase::Expired)
+            && self.inner_enabled().miss_handler.is_some()
+    }
+
     /// Finish cache admission
     ///
     /// If [self] is dropped without calling this, the cache admission is considered incomplete and

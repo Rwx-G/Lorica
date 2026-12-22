@@ -87,10 +87,11 @@ const WAF_BODY_SCAN_DEFAULT: usize =
 
 /// In-memory cache storage backend (leaked to 'static for the Storage trait).
 ///
-/// The responses being written hold [CACHE_SIZE_LIMIT] together at most, beside
-/// the complete ones the eviction manager counts.
+/// The eviction manager keeps the complete responses under [CACHE_SIZE_LIMIT].
+/// Those being written, and those evicted that a client is still reading, get
+/// as much again.
 pub static CACHE_BACKEND: Lazy<MemCache> =
-    Lazy::new(|| MemCache::with_write_budget(CACHE_SIZE_LIMIT));
+    Lazy::new(|| MemCache::with_body_budget(2 * CACHE_SIZE_LIMIT));
 
 /// LRU eviction manager that enforces [CACHE_SIZE_LIMIT].
 /// When new entries are admitted and the total tracked size exceeds the limit,

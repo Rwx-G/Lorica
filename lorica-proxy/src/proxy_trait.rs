@@ -407,6 +407,10 @@ pub trait ProxyHttp {
     ///
     /// This function will be called every time a piece of response body is received. The `body` is
     /// **not the entire response body**.
+    ///
+    /// Lorica: not for the pieces of a response being cached that arrive while the client is
+    /// being written to (`read_ahead`), nor is [Self::upstream_response_trailer_filter()]. Lorica
+    /// implements neither.
     fn upstream_response_body_filter(
         &self,
         _session: &mut Session,

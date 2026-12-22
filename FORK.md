@@ -566,9 +566,19 @@ lives in.
     once and nothing after; upstream sends it the body asked for the cache.
     `SessionV2::write_response_header` ends HEAD, 204 and 304 with the
     header, as HTTP/1 does.
-  - `MemCache::with_write_budget` bounds what the writes hold together;
-    an entry weighs its header, key and overhead beside its body; a hit
-    serves slices of the stored body, never a copy.
+  - `MemCache::with_body_budget` bounds the bodies in memory, from the
+    first byte written to the last reader; an entry weighs its header, key
+    and overhead beside its body; a hit serves slices of the stored body,
+    never a copy.
+  - `read_ahead.rs`: while a write to the client is pending and the
+    response is being cached, the HTTP/1 and HTTP/2 upstream loops read on
+    and cache it, up to `READ_AHEAD_MAX` ahead of a client that is not
+    itself served from the copy. The upstream body and trailer filters of
+    `ProxyHttp` do not see what is read ahead; Lorica implements neither.
+    `proxy_custom.rs`, which Lorica does not use, is left as it was. The
+    body branch of `cache_http_task` is `cache_body_task`, and
+    `Session::write_response_tasks` is `write_tasks`, so that both can run
+    at once.
   - `PartialHit` fails when the write it follows is abandoned (open
     upstream PR #932), and `update_meta` answers `false` for an object
     that is gone, where upstream panics.
