@@ -79,7 +79,15 @@ An audit of the whole product and what it found, fixed. There is no schema migra
 
 ### Security
 
-These come from an audit of the whole product.
+These come from an audit of the whole product. Five advisories cover them:
+
+- [GHSA-3xwf-6523-jp9w](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-3xwf-6523-jp9w) (high): the response cache served one client what belonged to another, or to a protected route.
+- [GHSA-3fq3-g8j8-j94c](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-3fq3-g8j8-j94c) (high): a client without an account could exhaust a node's memory through the cache, or its connections by not reading.
+- [GHSA-c43r-8x3h-ghjq](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-c43r-8x3h-ghjq) (high): behind forward authentication, a client could reach a refused path or pass for another user.
+- [GHSA-wjxp-27jv-7fqv](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-wjxp-27jv-7fqv) (medium): a Viewer could read credentials stored in routes, probes and load tests.
+- [GHSA-244x-qcpm-84gv](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-244x-qcpm-84gv) (medium): several WAF rules never ran, and encoded request bodies went past the others.
+
+What changed:
 
 - **Every WAF rule runs on what it is written for.** A first pass chose the values worth examining from a list of fixed strings that had not followed the rules. Several rules could not fire at all (`%00`, backup files, `${IFS}`, PowerShell commands, GraphQL introspection, numeric internal addresses, serialized Java and PHP objects), and others missed common spellings such as `1 or 2=2` or `x && id`. That pass is now made of the rules themselves. **A route in blocking mode may refuse requests it used to let through:** check the WAF events after the upgrade; a rule can be disabled on its own.
 - **A request body can no longer hide from the WAF in its encoding.** JSON and XML escapes and UTF-16 or UTF-32 text are decoded before the rules read them. A body in a charset Lorica cannot read, such as UTF-7 or EBCDIC, trips the new rule 920160. A body sent with several `Content-Type` headers is read as each of them.
