@@ -19,7 +19,7 @@
 # every `kind="access"` sample it reports came from a worker report.
 #
 # Every request carries its phase as its first path segment
-# (`/warmup/1`, `/burst/1`, `/pad/1aaa...`), which the frame body repeats
+# (`/warmup/1`, `/burst/1`, `/pad/1"""...`), which the frame body repeats
 # in its `path` (the query string is not logged), so each phase's frames
 # are counted on their own and per worker PID.
 #
@@ -66,11 +66,11 @@ DEAD_FIRE=20
 # for shows, instead of sleeping a fixed time.
 ROUND=8
 MAX_ROUNDS=30
-# The stream transport cuts a message body at 7168 bytes; a path past
-# that guarantees a truncated access message. It has to be the path: the
-# access event logs `uri.path()`, so a long query string never reaches
-# the body.
-OVERSIZE_PAD=7500
+# The stream transport cuts a message body at 7168 bytes. The access event
+# keeps the first 4096 bytes of the path (and nothing of the query
+# string), so a long path alone fits: this one is made of quotes, which
+# JSON writes on two bytes each.
+OVERSIZE_PAD=4096
 
 # Sum of one counter family's samples on the supervisor's /metrics,
 # keeping only the samples that carry every label given after the name.
@@ -277,7 +277,7 @@ NON_200=$(fire_parallel "$FIRE" burst)
 
 # Oversized requests, in rounds until their frames carry two PIDs, so
 # the truncated count is a sum over workers too.
-PAD=$(head -c "$OVERSIZE_PAD" /dev/zero | tr '\0' 'a')
+PAD=$(head -c "$OVERSIZE_PAD" /dev/zero | tr '\0' '"')
 PAD_FIRED=0
 PAD_PIDS=0
 for round in $(seq 1 "$MAX_ROUNDS"); do
