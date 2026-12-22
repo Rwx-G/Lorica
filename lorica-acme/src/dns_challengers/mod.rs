@@ -107,6 +107,27 @@ impl DnsChallengeConfig {
     }
 }
 
+/// Most bytes of a provider's refusal an error quotes.
+const ERROR_BODY_MAX_BYTES: usize = 4096;
+
+/// The start of `response`'s body, for the error that reports its status.
+/// Read no further than [`ERROR_BODY_MAX_BYTES`]: the text is logged and
+/// shown, and whoever answers for the provider chooses its length.
+async fn error_body(mut response: reqwest::Response) -> String {
+    let mut body: Vec<u8> = Vec::new();
+    while body.len() < ERROR_BODY_MAX_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(e) => {
+                return format!("<failed to read response body: {}>", e.without_url());
+            }
+        }
+    }
+    body.truncate(ERROR_BODY_MAX_BYTES);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// Trait for DNS providers that can create and delete ACME challenge TXT records.
 #[async_trait::async_trait]
 pub trait DnsChallenger: Send + Sync {

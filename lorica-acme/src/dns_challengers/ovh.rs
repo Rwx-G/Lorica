@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-use super::DnsChallenger;
+use super::{error_body, DnsChallenger};
 
 /// Per-request timeout for the OVH API client (v1.5.1 audit L-7).
 /// Pre-fix, the client was built with `reqwest::Client::new()`
@@ -86,6 +86,9 @@ impl OvhDnsChallenger {
             .map_err(|e| format!("OVH API client trust roots: {e}"))?;
         let client = lorica_tls::http_client::client_builder(tls)
             .timeout(OVH_HTTP_TIMEOUT)
+            // A redirect would send the credential to a host the
+            // configuration does not name.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("OVH API client: {e}"))?;
         Ok(Self {
@@ -188,10 +191,7 @@ impl OvhDnsChallenger {
             .await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            let body = error_body(resp).await;
             return Err(format!("OVH delete TXT returned {status}: {body}"));
         }
         Ok(())
@@ -203,10 +203,7 @@ impl OvhDnsChallenger {
         let resp = self.ovh_request(reqwest::Method::POST, &path, None).await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            let body = error_body(resp).await;
             return Err(format!("OVH zone refresh returned {status}: {body}"));
         }
         Ok(())
@@ -231,14 +228,14 @@ impl DnsChallenger for OvhDnsChallenger {
             .await?;
 
         let status = resp.status();
+        if !status.is_success() {
+            let body = error_body(resp).await;
+            return Err(format!("OVH create TXT returned {status}: {body}"));
+        }
         let body: serde_json::Value = resp
             .json()
             .await
             .map_err(|e| format!("OVH create TXT response parse error: {e}"))?;
-
-        if !status.is_success() {
-            return Err(format!("OVH create TXT returned {status}: {body}"));
-        }
 
         // Store record ID for later deletion
         if let Some(id) = body.get("id").and_then(|v| v.as_u64()) {

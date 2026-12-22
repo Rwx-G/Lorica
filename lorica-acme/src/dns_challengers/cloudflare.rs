@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use tracing::info;
 
-use super::DnsChallenger;
+use super::{error_body, DnsChallenger};
 
 /// Per-request timeout for the Cloudflare API client (v1.5.1
 /// audit L-7). Pre-fix, the client was built with
@@ -69,6 +69,9 @@ impl CloudflareDnsChallenger {
             .map_err(|e| format!("Cloudflare API client trust roots: {e}"))?;
         let client = lorica_tls::http_client::client_builder(tls)
             .timeout(CLOUDFLARE_HTTP_TIMEOUT)
+            // A redirect would send the credential to a host the
+            // configuration does not name.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Cloudflare API client: {e}"))?;
         Ok(Self {
@@ -96,10 +99,7 @@ impl CloudflareDnsChallenger {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            let body = error_body(resp).await;
             return Err(format!("Cloudflare API delete returned {status}: {body}"));
         }
         Ok(())
@@ -131,10 +131,7 @@ impl DnsChallenger for CloudflareDnsChallenger {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("<failed to read response body: {e}>"));
+            let body = error_body(resp).await;
             return Err(format!("Cloudflare API returned {status}: {body}"));
         }
 
