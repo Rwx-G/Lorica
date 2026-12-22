@@ -76,18 +76,51 @@ export function rememberSectionState(storage: Storage, section: string, open: bo
 /** The class `app.css` pulses an element with, or outlines it under reduced motion. */
 const FLASH = 'field-flash';
 
+/** How long a revealed section is kept in place while the page settles. */
+const SETTLE_MS = 5_000;
+
+/** What says the operator took the page over: it is theirs to scroll. */
+const TAKEOVER_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+
 /**
- * Bring a section a link opened into view: scroll to it, move focus to
- * its header so a screen reader announces where the link led, and flash
- * it. Under reduced motion the scroll jumps and the flash is an outline,
- * which stays until focus leaves the section.
+ * Keep `anchor` where `scroll` put it while the sections of `page` load
+ * what they show: each grows on its own answer, and one above the anchor
+ * pushes it away from where a single scroll was aimed. Ends at the first
+ * thing the operator does, after `SETTLE_MS`, or when called.
  */
-export function revealSettingsSection(anchor: HTMLElement, reducedMotion: boolean): void {
-  anchor.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+function holdInView(page: HTMLElement, scroll: () => void): () => void {
+  let height = page.offsetHeight;
+  const observer = new ResizeObserver(() => {
+    if (page.offsetHeight === height) return;
+    height = page.offsetHeight;
+    scroll();
+  });
+  const release = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    for (const event of TAKEOVER_EVENTS) window.removeEventListener(event, release);
+  };
+  const timer = setTimeout(release, SETTLE_MS);
+  for (const event of TAKEOVER_EVENTS) window.addEventListener(event, release, { passive: true });
+  observer.observe(page);
+  return release;
+}
+
+/**
+ * Bring a section of `page` a link opened into view: scroll to it and
+ * hold it there while the page settles, move focus to its header so a
+ * screen reader announces where the link led, and flash it. Under reduced
+ * motion the scroll jumps and the flash is an outline, which stays until
+ * focus leaves the section. Answers what stops holding it.
+ */
+export function revealSettingsSection(page: HTMLElement, anchor: HTMLElement, reducedMotion: boolean): () => void {
+  const scroll = () => anchor.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+  scroll();
   anchor.querySelector<HTMLElement>('.settings-collapsible-header')?.focus({ preventScroll: true });
   anchor.classList.remove(FLASH);
   // Restart the pulse when the same section is revealed twice.
   void anchor.offsetWidth;
   anchor.classList.add(FLASH);
   anchor.addEventListener('focusout', () => anchor.classList.remove(FLASH), { once: true });
+  return holdInView(page, scroll);
 }

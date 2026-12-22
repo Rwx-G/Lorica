@@ -326,10 +326,18 @@ describe('Settings section links', () => {
   let scrolled: Mock<(arg?: boolean | ScrollIntoViewOptions) => void>;
 
   beforeEach(() => {
-    // jsdom lays nothing out and has neither scrollIntoView nor matchMedia.
+    // jsdom lays nothing out and has no scrollIntoView, matchMedia or
+    // ResizeObserver; `settings-sections.test.ts` covers what the last does.
     scrolled = vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>();
     Element.prototype.scrollIntoView = scrolled;
     vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: false }));
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
     answerPageLoad();
   });
 
