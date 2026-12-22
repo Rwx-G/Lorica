@@ -84,10 +84,20 @@ use crate::fd_passing::{
 };
 
 /// How long the supervisor waits for a worker's answer to one message
-/// before it moves on, the two-phase reload's Prepare timeout. A worker's
-/// release after a live-transfer commit runs inside it, before its
-/// `transferred` answer (Story 12.16).
+/// before it moves on, the two-phase reload's Prepare timeout.
 pub const STREAM_CTL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a worker's release after a live-transfer commit may take,
+/// on top of [`STREAM_CTL_ACK_TIMEOUT`], before its `transferred`
+/// answer (Story 12.16). The release writes each committed item's
+/// `Transferred` row and gives back its tracker entry, permit, backend
+/// slot and gauges, so it grows with the batch, up to `lorica-stream`'s
+/// `MAX_TRANSFER_ITEMS`: a full batch on a slow host outlasts the ack
+/// timeout, and the supervisor would report a pair that committed as
+/// unanswered. `lorica-stream`'s
+/// `the_release_of_a_full_transfer_fits_the_answer_budget` holds a full
+/// batch, projected from a debug build, under it.
+pub const TRANSFER_RELEASE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Most sockets one `attach` message carries.
 pub const ATTACH_MAX_SOCKETS: usize = MAX_FDS;

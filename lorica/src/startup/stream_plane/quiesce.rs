@@ -22,7 +22,9 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use lorica_api::upgrade::{PairAbort, PairEnd};
 use lorica_stream::ReleaseCause;
-use lorica_worker::stream_ctl::{DrainEnd, DrainedEntry, QuiesceReason, StreamCtlMsg, TransferEnd};
+use lorica_worker::stream_ctl::{
+    DrainEnd, DrainedEntry, QuiesceReason, StreamCtlMsg, TransferEnd, TRANSFER_RELEASE_BUDGET,
+};
 use tracing::{info, warn};
 
 use super::exchange::{Answer, WorkerSlot};
@@ -202,10 +204,12 @@ fn pair_end(end: TransferEnd) -> PairEnd {
 /// The longest a worker takes to answer its `transfer` under `timeout`:
 /// its steps, each bounded by `timeout`
 /// ([`lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS`]),
-/// then the release and the answer itself within `ack_timeout`.
+/// then the release within [`TRANSFER_RELEASE_BUDGET`] and the answer
+/// itself within `ack_timeout`.
 pub(crate) fn transfer_answer_bound(timeout: Duration, ack_timeout: Duration) -> Duration {
     timeout
         .saturating_mul(lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS)
+        .saturating_add(TRANSFER_RELEASE_BUDGET)
         .saturating_add(ack_timeout)
 }
 

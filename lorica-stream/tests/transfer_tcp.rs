@@ -51,7 +51,7 @@ use lorica_tls::http_client::config_builder;
 use lorica_tls::{RootCertStore, ServerName, TlsConnector};
 use lorica_worker::fd_passing::StreamProto;
 use lorica_worker::stream_ctl::{
-    QuiesceReason, StreamCtlMsg, StreamSocket, STREAM_CTL_ACK_TIMEOUT,
+    QuiesceReason, StreamCtlMsg, StreamSocket, TRANSFER_RELEASE_BUDGET,
 };
 use lorica_worker::stream_sockets::bind_tcp_stream_listener;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
@@ -969,7 +969,7 @@ async fn an_item_the_new_region_cannot_admit_stays_and_drains_the_others_transfe
 /// The release after `COMMITTED` ([`ParkedBatch::commit`]: each item's
 /// `Transferred` row, its tracker entry, caps permit and backend slot
 /// given back) runs before the worker's `transferred` answer, which the
-/// supervisor waits for within one [`STREAM_CTL_ACK_TIMEOUT`] past the
+/// supervisor waits for within [`TRANSFER_RELEASE_BUDGET`] past the
 /// protocol's steps. Timed over as many live connections as one test
 /// holds without nearing a descriptor limit, then projected linearly to
 /// [`MAX_TRANSFER_ITEMS`], it fits that budget, in a debug build at that.
@@ -995,7 +995,7 @@ async fn the_release_of_a_full_transfer_fits_the_answer_budget() {
     let took = started.elapsed();
     let projected = took.mul_f64(f64::from(MAX_TRANSFER_ITEMS) / f64::from(CONNECTIONS));
     assert!(
-        projected < STREAM_CTL_ACK_TIMEOUT,
+        projected < TRANSFER_RELEASE_BUDGET,
         "{took:?} for {CONNECTIONS} connections, {projected:?} projected to {MAX_TRANSFER_ITEMS}"
     );
     println!(
