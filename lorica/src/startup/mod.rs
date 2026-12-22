@@ -35,6 +35,7 @@ pub(crate) mod supervisor;
 pub(crate) mod telemetry_drain;
 pub(crate) mod waf_forward;
 pub(crate) mod worker;
+pub(crate) mod worker_lines;
 
 use std::collections::VecDeque;
 use std::sync::Arc;

@@ -82,9 +82,11 @@
 //! `/proc/self/status`), which the server processes log, so the lineage
 //! is visible as it grows.
 //!
-//! What it leaves: binding an address the node does not own, which is
-//! what `CAP_NET_RAW` is granted for; the hardening guide and the threat
-//! model say so.
+//! What it leaves to a process holding `CAP_NET_RAW`: binding an address
+//! the node does not own, which is what the capability is granted for,
+//! and marking one datagram at a time through a `SOL_SOCKET`/`SO_MARK`
+//! control message of `sendmsg(2)`, which sits in memory a classic BPF
+//! filter cannot read. The hardening guide and the threat model say so.
 
 use std::io;
 

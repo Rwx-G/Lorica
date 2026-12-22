@@ -43,6 +43,7 @@
 //! since the supervisor started hold a cell.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::hash::siphash13_u64;
 use crate::table::{tagged_hash, window, CLAIMING, MAX_PROBE};
@@ -73,6 +74,12 @@ const TAG_HALF_OPEN: u64 = 2;
 /// descheduled, and a claimer cannot die alone: its process is the
 /// waiter's.
 const CLAIM_YIELD_EVERY: u32 = 64;
+
+/// How long a publication waits for a claim in flight. Far past any
+/// descheduling: only a worker writing the shared region out of turn
+/// leaves a claim that never settles, and it must not hang the
+/// supervisor.
+const CLAIM_WAIT: Duration = Duration::from_secs(1);
 
 /// One key's published state. ABI fixed: mapped across processes.
 #[repr(C, align(32))]
@@ -172,8 +179,9 @@ fn digest(hash_key: [u64; 2], route_id: &str, backend: &str) -> u64 {
 impl BreakerStates {
     /// Write `state` as `key`'s published state, giving the key a cell
     /// the first time. Returns `false`, writing nothing, when every cell
-    /// of the key's window holds another key; the key then reads as
-    /// unknown and its workers keep asking the supervisor.
+    /// of the key's window holds another key or a claim there never
+    /// settles; the key then reads as unknown and its workers keep asking
+    /// the supervisor.
     ///
     /// Publications of one key must not run concurrently (the supervisor
     /// publishes under the lock of the registry entry it changed);
@@ -198,7 +206,11 @@ impl BreakerStates {
                     // Never passed while in flight: the key being claimed
                     // could be one a lookup would then find past a cell
                     // it reads as free.
-                    CLAIMING => wait_for_claim(cell),
+                    CLAIMING => {
+                        if !claim_settles(cell) {
+                            return false;
+                        }
+                    }
                     k if k == key.tagged && cell.check.load(Ordering::Acquire) == key.check => {
                         cell.state.store(word, Ordering::Release);
                         return true;
@@ -211,16 +223,17 @@ impl BreakerStates {
     }
 
     /// `key`'s published state: [`BreakerState::Closed`] for a key never
-    /// published, `None` when the key's window is full of other keys and
-    /// the table cannot tell.
+    /// published, `None` when the table cannot tell: the key's window is
+    /// full of other keys, or a cell on the way is being claimed, maybe
+    /// for this one.
     pub fn lookup(&self, key: BreakerKey) -> Option<BreakerState> {
         for cell in window(&self.cells, key.tagged) {
             match cell.key.load(Ordering::Acquire) {
                 // A key's cell lies before every free cell of its window
                 // (cells are never freed and a claim never passes one in
-                // flight), so the key was never published, or is being
-                // published for the first time: closed until now.
-                0 | CLAIMING => return Some(BreakerState::Closed),
+                // flight), so the key was never published.
+                0 => return Some(BreakerState::Closed),
+                CLAIMING => return None,
                 k if k == key.tagged && cell.check.load(Ordering::Acquire) == key.check => {
                     return Some(BreakerState::decode(cell.state.load(Ordering::Acquire)));
                 }
@@ -245,17 +258,23 @@ impl BreakerStates {
     }
 }
 
-/// Wait until the claim in flight on `cell` publishes its key.
-fn wait_for_claim(cell: &BreakerCell) {
+/// Wait until the claim in flight on `cell` publishes its key. Returns
+/// `false` if it is still in flight after [`CLAIM_WAIT`].
+fn claim_settles(cell: &BreakerCell) -> bool {
+    let deadline = Instant::now() + CLAIM_WAIT;
     let mut spins = 0u32;
     while cell.key.load(Ordering::Acquire) == CLAIMING {
         spins = spins.wrapping_add(1);
         if spins.is_multiple_of(CLAIM_YIELD_EVERY) {
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::yield_now();
         } else {
             std::hint::spin_loop();
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -348,6 +367,18 @@ mod tests {
         for k in &keys[..MAX_PROBE] {
             assert_eq!(t.lookup(*k), Some(BreakerState::HalfOpen));
         }
+    }
+
+    #[test]
+    fn a_claim_that_never_settles_refuses_the_publication_and_reads_unknown() {
+        let t = BreakerStates::new_zeroed();
+        let k = key("stream:s1", "192.0.2.10:5432");
+        let first = window(&t.cells, k.tagged)
+            .next()
+            .expect("a window has a first cell");
+        first.key.store(CLAIMING, Ordering::Release);
+        assert!(!t.publish(k, BreakerState::Open { until_ns: 5 }));
+        assert_eq!(t.lookup(k), None, "never closed: its circuit is open");
     }
 
     #[test]

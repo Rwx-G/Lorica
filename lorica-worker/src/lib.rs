@@ -27,6 +27,7 @@
 #![warn(clippy::all)]
 #![cfg(unix)]
 
+mod exec_image;
 pub mod fd_passing;
 pub mod hot_upgrade;
 pub mod manager;
@@ -69,9 +70,6 @@ pub enum WorkerError {
 
     #[error("fork failed: {0}")]
     Fork(nix::Error),
-
-    #[error("execv failed: {0}")]
-    Exec(nix::Error),
 
     #[error("failed to duplicate file descriptor: {0}")]
     DupFd(nix::Error),

@@ -78,3 +78,12 @@ pub use stream_caps::{
 };
 pub use table::{now_ns, tagged_hash, AtomicHashTable, Slot, MAX_PROBE, SATURATED};
 pub use window::{CountKind, WindowedCount};
+
+/// Fix the size of the memfd behind a region for good: every process
+/// mapping it holds the descriptor, and an access past the end of a
+/// shortened one is a SIGBUS.
+fn seal_size(fd: &std::os::fd::OwnedFd) -> nix::Result<()> {
+    use nix::fcntl::{fcntl, FcntlArg, SealFlag};
+    let seals = SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SEAL;
+    fcntl(fd, FcntlArg::F_ADD_SEALS(seals)).map(|_| ())
+}
