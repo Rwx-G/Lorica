@@ -493,25 +493,6 @@ pub(crate) async fn redeem_with_store(
     })
 }
 
-/// How large the fan-in database and its write-ahead log currently
-/// are, for the storage watermark (Story 9.6 AC #8).
-///
-/// The WAL counts: it is where recently ingested rows actually live
-/// until a checkpoint, so ignoring it would let the watermark read
-/// low exactly while ingest was at its heaviest.
-///
-/// Returns 0 when the files cannot be stated, which fails OPEN on
-/// purpose: an unreadable stat must not shed the fleet's telemetry.
-/// A genuine storage failure surfaces as a write error on the next
-/// ingest, which is refused and logged rather than guessed at here.
-fn telemetry_db_bytes(data_dir: &std::path::Path) -> u64 {
-    ["cluster-telemetry.db", "cluster-telemetry.db-wal"]
-        .iter()
-        .filter_map(|name| std::fs::metadata(data_dir.join(name)).ok())
-        .map(|meta| meta.len())
-        .sum()
-}
-
 /// The binary's redemption and lifecycle hooks: the store, the CA
 /// (through the control-plane handle), the audit log and the alert
 /// dispatcher behind the transport crate's traits.
@@ -552,8 +533,6 @@ struct FleetState {
     telemetry: Option<Arc<ClusterTelemetryStore>>,
     /// Per-node ingest budgets and the storage watermark (AC #8).
     quota: IngestQuota,
-    /// Where the fan-in database lives, for the storage watermark.
-    data_dir: std::path::PathBuf,
     /// The same reload signal every configuration mutation fires, so a
     /// roster write that changes what a `node_selector` resolves to
     /// runs a replication round like any other configuration change
@@ -884,11 +863,9 @@ impl SessionHandler for FleetHandlers {
             };
 
             // The storage watermark's input. Off the executor with the
-            // rest of the blocking work: two stats are cheap, but this
-            // handler is careful to offload everything else and an
-            // inconsistency here is a regression magnet.
-            let data_dir = self.data_dir.clone();
-            let used = tokio::task::spawn_blocking(move || telemetry_db_bytes(&data_dir))
+            // rest of the blocking work.
+            let measured = Arc::clone(telemetry);
+            let used = tokio::task::spawn_blocking(move || measured.used_bytes())
                 .await
                 .map_err(|e| format!("the storage watermark task failed: {e}"))?;
             let stats = IngestStats {
@@ -1046,12 +1023,17 @@ impl SessionHandler for FleetHandlers {
         let node_id = node_id.to_string();
         Box::pin(async move {
             let accepted = &self.control.accepted;
-            if !accepted.expected_for(&node_id).is_behind(&applied) {
+            let expected = accepted.expected_for(&node_id);
+            if !expected.is_behind(&applied) {
                 // The node is where the fleet is. If it was quarantined
                 // for slow or refused Prepares, it has converged on its
                 // own and belongs back in the commit set, which is the
                 // release the documentation promises.
-                if self.control.replication.release(&node_id) {
+                if self
+                    .control
+                    .replication
+                    .release_converged(&node_id, expected.generation)
+                {
                     info!(
                         node_id,
                         "node released from replication quarantine: it converged"
@@ -1624,7 +1606,9 @@ fn spawn_replication_watch(
 /// only record the control plane can ever hold is the audit row that
 /// follower fans in. A node that asserts the bit without ever sending the
 /// row is either lagging by a drain cycle or lying, and the drift alert
-/// says which of the two it cannot rule out (backlog #78).
+/// says which of the two it cannot rule out (backlog #78). The row is
+/// the node's own statement too: it shows the window went through the
+/// node's audit trail, not that an operator opened it.
 async fn break_glass_is_corroborated(log_store: &Option<Arc<LogStore>>, node_id: &str) -> bool {
     let Some(log_store) = log_store.clone() else {
         return false;
@@ -1677,19 +1661,18 @@ fn spawn_drift_watch(
                 let Some(entry) = report.drifted.iter().find(|d| d.node_id == node_id) else {
                     continue;
                 };
-                // A node in break-glass is drifted BY DESIGN: the
-                // operator opened the window. Say so instead of paging
-                // as if it were a fault, but only when the control plane
-                // holds the follower's own `cluster.break_glass.open`
-                // row: the bit rides the heartbeat and a compromised
-                // node could otherwise keep itself out of every commit
-                // round and have the drift paged as operator action
-                // (backlog #78).
+                // A node in break-glass is drifted BY DESIGN. Say so
+                // instead of paging as if it were a fault, and say
+                // whether the node's own `cluster.break_glass.open` row
+                // came with the bit (backlog #78). Both are the node's
+                // word, so the alert states them as such.
                 let corroborated = entry.break_glass
                     && break_glass_is_corroborated(&log_store.store(), &node_id).await;
                 let summary = if entry.break_glass && corroborated {
                     format!(
-                        "cluster node {} ({}) is in break-glass and diverges from generation {}",
+                        "cluster node {} ({}) reports break-glass, its audit trail records the \
+                         opening, and it diverges from generation {}: check that an operator \
+                         opened the window",
                         entry.name, node_id, report.current_generation
                     )
                 } else if entry.break_glass {
@@ -2058,7 +2041,6 @@ pub(crate) async fn spawn_cluster_plane(
         renewals: StdMutex::new(HashMap::new()),
         telemetry,
         quota: IngestQuota::new(),
-        data_dir: opts.data_dir.clone(),
         config_reload: opts.config_reload.clone(),
     })));
 
@@ -2871,7 +2853,6 @@ mod tests {
             renewals: StdMutex::new(HashMap::new()),
             telemetry: None,
             quota: IngestQuota::new(),
-            data_dir: data_dir.path().to_path_buf(),
             config_reload,
         }));
         {

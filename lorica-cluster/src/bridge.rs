@@ -66,7 +66,7 @@
 use crate::certs::{cert_bundle_defect, CertBundle, MAX_CERT_BUNDLES, MAX_CERT_PULL_IDS};
 use crate::challenge::challenge_defect;
 use crate::messages::{
-    ban_duration_is_valid, ban_reason_is_valid, ban_target_is_valid, cert_id_is_valid,
+    ban_duration_is_valid, ban_reason_is_valid, canonical_ban_target, cert_id_is_valid,
     challenge_token_is_valid, cluster_request, config_hash_is_valid, sla_pull_defect,
     stream_plane_report_defect, telemetry_audit_row_defect, ClusterRequest, NodeResources,
     ReportedPorts, ReservedPortsReport, SlaPull, StreamPlaneReport, TelemetryPush,
@@ -500,14 +500,16 @@ pub fn translate_control_plane_request(request: &ClusterRequest) -> FollowerBrid
             // The address becomes a key in the data-plane ban map and
             // the reason reaches a log line and the API: bound both
             // here rather than trusting a control plane to be sane.
-            if !ban_target_is_valid(&ban.client_ip)
-                || !ban_reason_is_valid(&ban.reason)
-                || !ban_duration_is_valid(ban.duration_s)
-            {
+            // The map is looked up in one spelling, and a control plane
+            // before 1.12.1 sends the operator's.
+            let Some(client_ip) = canonical_ban_target(&ban.client_ip) else {
+                return FollowerBridgeOutcome::ProtocolViolation;
+            };
+            if !ban_reason_is_valid(&ban.reason) || !ban_duration_is_valid(ban.duration_s) {
                 return FollowerBridgeOutcome::ProtocolViolation;
             }
             FollowerBridgeOutcome::Serve(FollowerAction::ApplyBan {
-                client_ip: ban.client_ip.clone(),
+                client_ip,
                 duration_s: ban.duration_s,
                 reason: ban.reason.clone(),
             })
@@ -544,7 +546,7 @@ mod tests {
 
     use super::*;
     use crate::messages::{
-        CertMaterial, CertPull, CertPush, ChallengePublish, ClusterFrame, ConfigPrepare,
+        BanPush, CertMaterial, CertPull, CertPush, ChallengePublish, ClusterFrame, ConfigPrepare,
         ConfigPull, Heartbeat, Hello, StreamBindingReport, StreamBindingState, BODY_KIND_HELLO,
         MAX_CHALLENGE_KEY_AUTHORIZATION_BYTES, MAX_CHALLENGE_TOKEN_BYTES, MAX_CONFIG_HASH_BYTES,
     };
@@ -1057,6 +1059,28 @@ Injected: 1"
                 "id {bad_id:?}"
             );
         }
+    }
+
+    /// The ban map is looked up in one spelling, and a control plane
+    /// before 1.12.1 sends the one the operator typed.
+    #[test]
+    fn a_pushed_ban_is_applied_in_the_spelling_requests_match() {
+        let push = |client_ip: &str| {
+            translate_control_plane_request(&ClusterRequest::ban_push(BanPush {
+                client_ip: client_ip.to_string(),
+                duration_s: 600,
+                reason: "manual".to_string(),
+            }))
+        };
+        assert_eq!(
+            push("2001:DB8:0:0::1"),
+            FollowerBridgeOutcome::Serve(FollowerAction::ApplyBan {
+                client_ip: "2001:db8::1".to_string(),
+                duration_s: 600,
+                reason: "manual".to_string(),
+            })
+        );
+        assert_eq!(push("everyone"), FollowerBridgeOutcome::ProtocolViolation);
     }
 
     #[test]

@@ -1692,9 +1692,33 @@ pub const MAX_BAN_REASON_BYTES: usize = 64;
 /// forever, and accepting arbitrary text here would let a control
 /// plane write log lines through a follower.
 pub fn ban_target_is_valid(client_ip: &str) -> bool {
-    !client_ip.is_empty()
-        && client_ip.len() <= MAX_BAN_TARGET_BYTES
-        && client_ip.parse::<std::net::IpAddr>().is_ok()
+    canonical_ban_target(client_ip).is_some()
+}
+
+/// The address a ban target names, in the one spelling the data plane
+/// looks a client up by; `None` for a value [`ban_target_is_valid`]
+/// refuses.
+///
+/// The ban map is keyed by text. A ban stored under another spelling of
+/// the address (upper case, zero groups written out, an IPv4-mapped
+/// form) reads as applied and matches no request.
+///
+/// ```
+/// use lorica_cluster::messages::canonical_ban_target;
+/// assert_eq!(
+///     canonical_ban_target("2001:DB8:0:0::1").as_deref(),
+///     Some("2001:db8::1")
+/// );
+/// assert_eq!(canonical_ban_target("not-an-address"), None);
+/// ```
+pub fn canonical_ban_target(client_ip: &str) -> Option<String> {
+    if client_ip.len() > MAX_BAN_TARGET_BYTES {
+        return None;
+    }
+    client_ip
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|address| address.to_canonical().to_string())
 }
 
 /// Longest a fleet-wide ban may last: a day.
@@ -2183,6 +2207,24 @@ mod tests {
     use prost::Message;
 
     use super::*;
+
+    #[test]
+    fn a_ban_target_has_one_spelling_and_only_an_address_has_one() {
+        for (given, canonical) in [
+            ("192.0.2.10", "192.0.2.10"),
+            ("::ffff:192.0.2.10", "192.0.2.10"),
+            ("2001:DB8::1", "2001:db8::1"),
+            ("2001:0db8:0:0:0:0:0:1", "2001:db8::1"),
+        ] {
+            assert_eq!(canonical_ban_target(given).as_deref(), Some(canonical));
+            assert!(ban_target_is_valid(given), "{given}");
+        }
+        let long = "1".repeat(MAX_BAN_TARGET_BYTES + 1);
+        for refused in ["", "example.com", "192.0.2.10:443", "[2001:db8::1]", &long] {
+            assert_eq!(canonical_ban_target(refused), None, "{refused}");
+            assert!(!ban_target_is_valid(refused), "{refused}");
+        }
+    }
 
     /// The published wire contract. The Rust types are hand-written
     /// prost derives (no protoc at build time); this test is the drift

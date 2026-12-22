@@ -472,6 +472,11 @@ applied. A node that fails Prepare on
 without it: a wedged or hostile follower cannot veto every
 configuration change in the fleet. Three consecutive evictions
 quarantine a node, which then converges by pull instead of by push.
+So do three consecutive refusals: each one aborts a round for every
+node. A node quarantined for transport failures is addressed again as
+soon as it reports the fleet's generation; one that refused sits out one
+round first, then two, four and up to 32 each time it refuses again, and
+starts from zero once it takes a Prepare.
 
 The honest statement of the guarantee: **all-or-none holds on Prepare,
 best-effort on Commit, eventually consistent after.** There is no
@@ -767,8 +772,10 @@ and not as proof. A follower opens its window through its own
 management API, which means the only record the control plane can hold
 is the `cluster.break_glass.open` audit row that follower fans in. When
 a drifted node asserts break-glass and that row has arrived, the alert
-says the node is in break-glass and diverges, because an operator did
-that on purpose. When the row has not arrived, the alert says the node
+says that the node reports break-glass and that its audit trail records
+the opening. The row is written and sent by the node too: it is not
+proof that an operator opened the window, so confirm it with whoever
+did. When the row has not arrived, the alert says the node
 *claims* break-glass and carries `break_glass_corroborated: false`: a
 node that took itself out of every commit round without an operator
 opening a window looks exactly like a compromised one, and it is not
@@ -1140,11 +1147,14 @@ A **per-node quota** bounds rows and bytes per minute for each node
 independently. Bytes as well as rows, because rows are variable length
 and a node sending maximum-length paths in every row costs far more
 disk than the same count of ordinary ones. A node over its budget has
-the excess dropped and counted; the others are unaffected.
+the excess dropped and counted; the others are unaffected. The text of
+one stored row is held to 4 KiB in all, its longest fields losing their
+end.
 
 A **storage watermark** sheds every node at once when the fan-in
 database reaches its cap, including a node well inside its quota. It
-caps that database's own size rather than watching free disk: free
+caps what that database holds, the room freed by deleted rows not
+counted, rather than watching free disk: free
 disk moves for reasons that have nothing to do with the fleet, so a
 floor on it would shed telemetry because something else filled the
 volume, and would keep accepting long after the database had become
@@ -1268,7 +1278,11 @@ Bans fan in for visibility, and an operator can ban across the fleet:
 POST /api/v1/cluster/bans   {"client_ip": "192.0.2.10", "duration_s": 3600}
 ```
 
-Two things about this are worth knowing before relying on it.
+Know what it does not do before relying on it.
+
+**A ban covers HTTP, not streams.** Like every ban, it refuses the
+client's requests to routes. A layer-4 stream does not read the ban
+list; refuse the address there with the stream's own access rules.
 
 **Automatic per-node auto-ban is not replicated.** A WAF auto-ban or a
 rate-limit auto-ban bans that client on every worker of the node that

@@ -75,6 +75,29 @@ pub const DEFAULT_ROWS_PER_NODE: u64 = 100_000;
 /// can stall the ingest writer.
 pub const RETENTION_CHUNK: u64 = 2_000;
 
+/// The most text one fanned-in row keeps, in bytes.
+///
+/// Rows are kept by number, so without it the size of what one node
+/// stores is that node's choice, and one node could fill the database
+/// the whole fleet shares.
+pub const ROW_TEXT_MAX: usize = 4096;
+
+/// `fields` cut to [`ROW_TEXT_MAX`] in all, by one length no field
+/// exceeds: a long path loses its end, a short field nothing.
+fn clipped<const N: usize>(fields: [&str; N]) -> [&str; N] {
+    let mut lengths = fields.map(str::len);
+    lengths.sort_unstable();
+    let mut budget = ROW_TEXT_MAX;
+    for (index, length) in lengths.into_iter().enumerate() {
+        let share = budget / (N - index);
+        if length > share {
+            return fields.map(|field| &field[..field.floor_char_boundary(share)]);
+        }
+        budget -= length;
+    }
+    fields
+}
+
 /// Default page size for a fan-in query.
 pub const DEFAULT_PAGE: u32 = 100;
 
@@ -466,7 +489,29 @@ impl ClusterTelemetryStore {
         })
     }
 
-    /// Store one node's batch, stamping every row with `node_id`.
+    /// How much of the database holds data, for the storage watermark
+    /// (Story 9.6 AC #8): the rows still in the write-ahead log counted,
+    /// the pages that deleted rows left free not. SQLite reuses those
+    /// before it grows the file, and never shrinks it, so the file's
+    /// size would keep the watermark shut once retention had made room.
+    ///
+    /// Returns 0 when SQLite does not answer, which fails OPEN on
+    /// purpose: that must not shed the fleet's telemetry, and a genuine
+    /// storage failure surfaces as a write error on the next ingest.
+    pub fn used_bytes(&self) -> u64 {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT (page_count - freelist_count) * page_size
+                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_or(0, |bytes| u64::try_from(bytes).unwrap_or(0))
+    }
+
+    /// Store one node's batch, stamping every row with `node_id`. A row
+    /// keeps [`ROW_TEXT_MAX`] bytes of text at most.
     ///
     /// `node_id` is the caller's, taken from the authenticated
     /// session; nothing in `access`, `waf` or `stream` is trusted to
@@ -505,21 +550,34 @@ impl ClusterTelemetryStore {
                 )
                 .map_err(|e| format!("failed to prepare the access insert: {e}"))?;
             for row in access {
+                let [timestamp, method, path, host, backend, error, client_ip, xff_proxy_ip, source, request_id] =
+                    clipped([
+                        &row.timestamp,
+                        &row.method,
+                        &row.path,
+                        &row.host,
+                        &row.backend,
+                        &row.error,
+                        &row.client_ip,
+                        &row.xff_proxy_ip,
+                        &row.source,
+                        &row.request_id,
+                    ]);
                 stmt.execute(rusqlite::params![
                     node_id,
-                    row.timestamp,
-                    row.method,
-                    row.path,
-                    row.host,
+                    timestamp,
+                    method,
+                    path,
+                    host,
                     i64::from(row.status),
                     i64::try_from(row.latency_ms).unwrap_or(i64::MAX),
-                    row.backend,
-                    row.error,
-                    row.client_ip,
+                    backend,
+                    error,
+                    client_ip,
                     i64::from(row.is_xff),
-                    row.xff_proxy_ip,
-                    row.source,
-                    row.request_id,
+                    xff_proxy_ip,
+                    source,
+                    request_id,
                 ])
                 .map_err(|e| format!("failed to store a fanned-in access row: {e}"))?;
             }
@@ -535,18 +593,29 @@ impl ClusterTelemetryStore {
                 )
                 .map_err(|e| format!("failed to prepare the WAF insert: {e}"))?;
             for row in waf {
+                let [description, category, matched_field, matched_value, timestamp, client_ip, route_hostname, action] =
+                    clipped([
+                        &row.description,
+                        &row.category,
+                        &row.matched_field,
+                        &row.matched_value,
+                        &row.timestamp,
+                        &row.client_ip,
+                        &row.route_hostname,
+                        &row.action,
+                    ]);
                 stmt.execute(rusqlite::params![
                     node_id,
                     i64::from(row.rule_id),
-                    row.description,
-                    row.category,
+                    description,
+                    category,
                     i64::from(row.severity),
-                    row.matched_field,
-                    row.matched_value,
-                    row.timestamp,
-                    row.client_ip,
-                    row.route_hostname,
-                    row.action,
+                    matched_field,
+                    matched_value,
+                    timestamp,
+                    client_ip,
+                    route_hostname,
+                    action,
                 ])
                 .map_err(|e| format!("failed to store a fanned-in WAF event: {e}"))?;
             }
@@ -585,6 +654,27 @@ impl ClusterTelemetryStore {
                     refusal_reason,
                     suppressed,
                 } = row;
+                let [timestamp, entry, stream_id, stream_name, protocol, client_ip, proxied_from, backend_id, backend_address, tls_mode, sni, alpn, end_reason, refusal_reason, client_cert_text, detected_protocol_text] =
+                    clipped([
+                        timestamp,
+                        entry,
+                        stream_id,
+                        stream_name,
+                        protocol,
+                        client_ip,
+                        proxied_from,
+                        backend_id,
+                        backend_address,
+                        tls_mode,
+                        sni,
+                        alpn,
+                        end_reason,
+                        refusal_reason,
+                        client_cert.as_deref().unwrap_or_default(),
+                        detected_protocol.as_deref().unwrap_or_default(),
+                    ]);
+                let client_cert = client_cert.as_ref().map(|_| client_cert_text);
+                let detected_protocol = detected_protocol.as_ref().map(|_| detected_protocol_text);
                 stmt.execute(rusqlite::params![
                     node_id,
                     timestamp,
@@ -1259,6 +1349,79 @@ mod tests {
             route_hostname: hostname.to_string(),
             action: "block".to_string(),
         }
+    }
+
+    #[test]
+    fn a_row_keeps_a_bounded_text_and_loses_the_end_of_its_longest_fields() {
+        let (store, _dir) = store();
+        let mut access = access_row("a.example.com", "2026-09-09T10:00:00Z");
+        access.path = "/".to_string() + &"\u{e9}".repeat(1_000_000);
+        access.error = "e".repeat(1_000_000);
+        let mut waf = waf_row("a.example.com", "2026-09-09T10:00:01Z");
+        waf.matched_value = "v".repeat(1_000_000);
+        let mut stream = stream_row("s-1", "2026-09-09T10:00:02Z");
+        stream.client_cert = Some("c".repeat(1_000_000));
+        stream.detected_protocol = None;
+        store
+            .ingest("node-a", &[access], &[waf], &[stream])
+            .expect("ingest");
+
+        let stored = store.query_access(&FleetQuery::default()).expect("query");
+        assert_eq!(stored[0].host, "a.example.com");
+        assert_eq!(stored[0].request_id, "req-1");
+        assert!(stored[0].path.starts_with("/\u{e9}"));
+        let conn = store.conn.lock();
+        for (table, text) in [
+            (
+                "fleet_access_logs",
+                "timestamp || method || path || host || backend || error || client_ip \
+                 || xff_proxy_ip || source || request_id",
+            ),
+            (
+                "fleet_waf_events",
+                "description || category || matched_field || matched_value || timestamp \
+                 || client_ip || route_hostname || action",
+            ),
+            (
+                "fleet_stream_logs",
+                "timestamp || entry || stream_id || stream_name || protocol || client_ip \
+                 || proxied_from || backend_id || backend_address || tls_mode || sni || alpn \
+                 || end_reason || refusal_reason || client_cert",
+            ),
+        ] {
+            let bytes: i64 = conn
+                .query_row(
+                    &format!("SELECT length(CAST({text} AS BLOB)) FROM {table}"),
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("measure");
+            assert!(
+                (ROW_TEXT_MAX as i64 - 8..=ROW_TEXT_MAX as i64).contains(&bytes),
+                "{table}: {bytes}"
+            );
+        }
+    }
+
+    /// The watermark reads this: counting the file, it stayed shut after
+    /// retention had made room, until somebody replaced the database.
+    #[test]
+    fn deleted_rows_give_their_room_back_to_the_watermark() {
+        let (store, _dir) = store();
+        let empty = store.used_bytes();
+        let mut row = access_row("a.example.com", "2026-09-09T10:00:00Z");
+        row.path = "p".repeat(ROW_TEXT_MAX);
+        store
+            .ingest("node-a", &vec![row; 500], &[], &[])
+            .expect("ingest");
+        let full = store.used_bytes();
+        assert!(full > empty + (500 * ROW_TEXT_MAX) as u64, "{empty} {full}");
+        store.forget_node("node-a").expect("forget");
+        assert!(
+            store.used_bytes() < empty + 100_000,
+            "{}",
+            store.used_bytes()
+        );
     }
 
     #[test]
