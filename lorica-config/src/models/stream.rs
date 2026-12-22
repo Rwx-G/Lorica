@@ -28,6 +28,7 @@ use crate::route_selection::{
     canonical_hostname, validate_hostname_syntax, ROUTE_REDIRECT_HOSTNAME_SHAPE,
     STREAM_SERVER_NAME_SHAPE,
 };
+use crate::validation::route::GROUP_NAME_MAX_LEN;
 
 /// The most ports one stream's range may span, both ends included.
 ///
@@ -1956,8 +1957,10 @@ impl Stream {
                 self.name
             ));
         }
-        if self.group_name.len() > 64 {
-            return Err("group_name must be <= 64 characters".to_string());
+        if self.group_name.len() > GROUP_NAME_MAX_LEN {
+            return Err(format!(
+                "group_name must be <= {GROUP_NAME_MAX_LEN} characters"
+            ));
         }
         if !is_identifier_alphabet(&self.group_name) {
             return Err(
@@ -3978,6 +3981,16 @@ pub(crate) mod tests {
         assert!(s.validate().is_ok());
         s.name.push('a');
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn the_group_name_shares_the_route_bound() {
+        let mut s = stream("s", "edge", StreamProtocol::Tcp, 9000);
+        s.group_name = "g".repeat(GROUP_NAME_MAX_LEN);
+        assert!(s.validate().is_ok());
+        s.group_name.push('g');
+        let refusal = s.validate().expect_err("one past GROUP_NAME_MAX_LEN");
+        assert!(refusal.contains("group_name"), "{refusal}");
     }
 
     #[test]
