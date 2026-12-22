@@ -329,7 +329,8 @@ backend on `5432` checked through its exporter on `9187`, for one.
   validation; the connect-time check of the stream engine does not run
   on probes.
 - **It is a port, not a payload.** An automation token with
-  `backends:write` and the MCP config tier may set and clear it.
+  `backends:write` and the MCP config tier may set and clear it, except
+  on a backend that keeps a custom check (below).
 - On the management API, a create without it probes the traffic port;
   an update leaves it as stored when the field is absent and clears it
   with `null`. `0` is refused (`422`).
@@ -465,8 +466,10 @@ send bytes an operator chose to the backend's host on every probe. So:
   automation token, and the MCP config tier through it, may set
   `tcp_connect`, `http`, `tcp_template` and `udp_template`, and the
   `health_check_port`, may keep a stored custom check exactly as it is,
-  and may move a backend from one to any of those kinds; it may not
-  create one or change one (`403`, preview included). The rule is
+  on the address and the check port it was written for, and may move a
+  backend from one to any of those kinds; it may not create one, change
+  one or move one to another address or check port (`403`, preview
+  included). The rule is
   `HEALTH_CHECK_PAYLOAD` in
   `lorica-automation-policy/src/protections.rs`; `docs/automation.md`
   and `docs/mcp.md` say how each surface applies it.

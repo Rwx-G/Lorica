@@ -219,8 +219,9 @@ the token preferably injected through `LORICA_PROMETHEUS_SCRAPE_TOKEN`
 rather than stored in the settings:
 
 - `lorica_http_requests_total{route_id, status_code}` - request throughput
-- `lorica_http_request_duration_seconds` - latency histogram
-- `lorica_backend_health{backend_id}` - backend health status
+- `lorica_http_request_duration_seconds` - latency histogram (under
+  `--workers`, on the supervisor's `/metrics` since 1.12.0)
+- `lorica_backend_health{backend_id, address}` - backend health status
 - `lorica_active_connections` - current connection count
 - `lorica_log_store_up{role, worker_id}` - 0 while a process cannot
   open `access-log.db` and persists no audit trail, access logs or WAF

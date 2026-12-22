@@ -116,7 +116,8 @@ runners reads `a + b`, one figure per runner.
 
 `run.sh` does not run `bot`, `bot-workers`, `rdns`, `otel` and
 `otel-workers` (bot challenges, rDNS bypass, OTLP traces); run each with
-`docker compose --profile <name> run --rm <name>-smoke`. Their runners
+`docker compose --profile <name> run --rm <name>-smoke` (the two workers
+profiles' services are `bot-smoke-workers` and `otel-smoke-workers`). Their runners
 print the same last line, with the profile `unannounced`.
 
 The two intentional gaps in the Docker harness are:
@@ -165,7 +166,8 @@ clears an advisory is `fix(security)`.
 ### Code Quality
 
 Before submitting, run the gates CI runs, on Linux or inside the
-`rust:1-bookworm` image with `cmake` and `protobuf-compiler` installed.
+`rust:1-bookworm` image with `cmake`, `protobuf-compiler`, `libkrb5-dev`
+and `libclang-dev` installed (the last two for the AD CS client, as above).
 The commands, crate lists included, live in `.github/workflows/ci.yml`
 and nowhere else: a copy of them here ran half of CI's test set before
 anyone noticed. Print them from the workflow and run each line:

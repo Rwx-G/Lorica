@@ -805,8 +805,9 @@ back its own last rows.
 ## 7a. The stream plane (v1.11.0)
 
 Epic 12 added two cross-process mechanisms beside the three above, for
-the stream listeners (`lorica-stream`). Neither reuses (A) or (B)
-as they stood, for the reasons given in each part.
+the stream listeners (`lorica-stream`), and a third in v1.12.0 for the
+live transfer of stream connections across a hot upgrade (7a.4). None
+reuses (A) or (B) as they stood, for the reasons given in each part.
 
 ### 7a.1 The stream control channel
 
@@ -823,20 +824,30 @@ message keeps one payload, its tokens and its descriptors atomic, so the
 typed-tag discipline of the fork bundle carries over unchanged.
 
 **Messages.** A message is a text payload of space-separated tokens
-plus, for the two messages that carry descriptors, one `SCM_RIGHTS`
+plus, for the messages that carry descriptors, one `SCM_RIGHTS`
 descriptor per socket token. The supervisor attaches a binding's
 sockets to a worker, detaches a binding, asks the worker to reload its
 stream table (`refresh`), hands it a stream's caps region (`caps`, one
-memfd, 7a.2), and quiesces it for a stop or an upgrade. The worker
+memfd, 7a.2), and quiesces it for a stop or an upgrade. Since v1.12.0,
+on a hot upgrade and before that quiesce, it also hands the worker its
+end of the live-transfer channel to the next generation's worker of
+the same slot (`transfer`, one descriptor, 7a.4). The worker
 answers each with an ack and a count, or a nack whose reason is a fixed
-token, never free text; after an upgrade quiesce it also sends its
+token, never free text, and a `transfer` with `transferred` once the
+transfer is over; after an upgrade quiesce it also sends its
 drain report. The message type, the tokens and their size bounds are
 `lorica-worker/src/stream_ctl.rs`, shared by worker mode and
 single-process mode, where the same type crosses an in-process channel
 with owned descriptors instead of `SCM_RIGHTS`.
 
 **Flow control.** Stop-and-wait per worker: the supervisor sends the
-next message only after the previous one's answer or its 2 s timeout.
+next message only after the previous one's answer or its 2 s timeout
+(`STREAM_CTL_ACK_TIMEOUT`). A `transfer` is the exception: its answer
+is awaited for the transfer's steps, each bounded by
+`stream_transfer_timeout_ms`, then the release of what committed
+within `TRANSFER_RELEASE_BUDGET` (`lorica-worker/src/stream_ctl.rs`),
+then the ack timeout (`transfer_answer_bound`,
+`lorica/src/startup/stream_plane/quiesce.rs`).
 An attach carries at most 32 descriptors, so a 1,024-port range is
 chunked, and stop-and-wait bounds the descriptors in flight to 32 per
 worker. That matters because descriptors in flight are charged to the
@@ -874,7 +885,9 @@ the count of workers serving it from the acks.
   logs it.
 - **A hot upgrade** hands the stream listeners and the UDP slot
   sockets to the new generation in the upgrade transfer table, slot
-  `k` to worker `k` ([hot-upgrade.md](../hot-upgrade.md#what-the-drain-does)).
+  `k` to worker `k` ([hot-upgrade.md](../hot-upgrade.md#what-the-drain-does)),
+  and since v1.12.0 the established connections and sessions that can
+  cross (7a.4).
 
 ### 7a.2 The stream-caps region
 
@@ -920,7 +933,9 @@ regions, and a retired region is dropped once its total is 0. Regions
 are never shared across process generations (the upgrade transfer table
 carries no memfd), so a layout version change has no consequence across
 a hot upgrade, and during an upgrade's drain each generation counts in
-its own regions.
+its own regions. A connection or session the live transfer hands over
+(7a.4) is admitted in the new generation's regions before the old
+generation releases it from its own, so it is never outside a cap.
 
 ### 7a.3 What stays per process
 
@@ -933,6 +948,54 @@ limiter is per process too: each worker writes at most one refusal row
 per stream and reason per 10 s window, so a node writes at most `W`,
 bounded and independent of the attacker's rate; a shared limiter would
 buy a factor of `W` for a cross-process lock.
+
+### 7a.4 The live-transfer channel (v1.12.0)
+
+**Why a fourth channel.** A hot upgrade that hands established
+connections to the new generation moves descriptors and connection
+state between two workers of different processes, neither of which is
+the other's supervisor. So the two workers of one slot talk directly,
+and no supervisor copies a byte of what crosses: one `AF_UNIX` /
+`SOCK_SEQPACKET` socketpair per worker slot, created by the outgoing
+supervisor. One end reaches its worker `k` in the stream control
+`transfer` message (7a.1); the other reaches the incoming generation's
+worker `k` in its fork bundle under its own typed tag. The supervisors
+broker the pairs over `<data_dir>/upgrade/xfer.sock`, served to one
+peer only: the kernel's credentials of the connecting process
+(`SO_PEERCRED`) must carry the broker's effective uid and the pid of
+the supervisor it forked. An incoming supervisor running another
+worker count is refused, and one that does not pull at all, a binary
+without live transfer included, leaves the outgoing side transferring
+nothing and waiting for nothing (`lorica-worker/src/transfer.rs`).
+
+**Flow control.** Stop-and-wait per frame, owned by the sender: a frame
+that carries descriptors returns only once the peer has read it, so at
+most one frame's descriptors are in flight, for the same
+`ETOOMANYREFS` reason as 7a.1. Every wait is bounded by a deadline.
+
+**Protocol.** The steps, from the incoming worker's `HELLO` to the
+outgoing worker's release once it reads `COMMITTED`, are the table at
+the head of `lorica/src/stream_transfer.rs`; the frames, each checked
+against a named maximum, are `lorica-stream/src/transfer/frame.rs`.
+Per item it is all or fallback: the incoming worker admits each item in
+its own generation's caps (7a.2) before it answers `READY`, the
+outgoing one resumes what `READY` refused and lets go of the rest only
+once `COMMITTED` is read, and every way out before then leaves each
+connection on exactly one side, never both and never neither. What
+stays drains as in 1.11.x.
+
+**UDP.** Both generations hold the same slot sockets. While a stream's
+transfer runs neither reads them: datagrams wait in the receive queue,
+the old generation stops counting `slot_overflow` at the park and hands
+its count over, and the new one counts on from there
+(`lorica-stream/src/transfer/slots.rs`). A session the old generation
+keeps goes on receiving its client's datagrams through the new one over
+the same channel after the commit.
+
+The switches are the replicated settings `stream_transfer_on_upgrade`
+and `stream_transfer_timeout_ms` and each stream's
+`transfer_on_upgrade`; what crosses and what drains, for an operator,
+is [hot-upgrade.md](../hot-upgrade.md#live-transfer).
 
 ## 8. Concurrency invariants
 

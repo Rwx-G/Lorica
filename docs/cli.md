@@ -52,5 +52,8 @@ credential; it has no `--token` flag, the secret is only ever an output.
 `upgrade` prints the node's upgrade preview on standard error before it
 uploads (since 1.11.0): the drain delay `worker_drain_timeout_s` sets, whether
 an earlier generation still drains, and per stream the connections open now
-and what the upgrade does to them (`docs/hot-upgrade.md`).
+and what the upgrade does to them, since 1.12.0 split into the
+connections the live transfer would hand over and those that drain.
+`upgrade --preview` (since 1.12.0) also prints the last upgrade's report
+this process received (`docs/hot-upgrade.md`).
 The global `--data-dir` goes before the subcommand.

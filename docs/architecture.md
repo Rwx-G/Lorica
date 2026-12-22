@@ -142,8 +142,7 @@ This document supplements the Pingora framework architecture by defining how new
 - `hostname`: TEXT - Incoming hostname to match (e.g., `example.com`)
 - `path_prefix`: TEXT - Path prefix to match (default: `/`)
 - `certificate_id`: TEXT (nullable, FK) - Associated TLS certificate
-- `load_balancing`: TEXT - The balancing algorithm, a `LoadBalancing` variant (`lorica-config/src/models/enums.rs`, the one list). Since 1.12.0 it holds only an algorithm 1.11.x can read: `p2c` is stored as `least_conn` here
-- `load_balancing_ext`: TEXT (nullable, since 1.12.0) - The algorithm a 1.11.x binary does not know (`p2c`), read only while `load_balancing` still holds `least_conn` (`load_balancing_to_columns` and `load_balancing_from_columns` in `lorica-config/src/store/row_helpers.rs`)
+- `load_balancing`: TEXT - The balancing algorithm, a `LoadBalancing` variant (`lorica-config/src/models/enums.rs`, the one list); the columns as they are stored today are in [data-models-and-schema-changes.md](architecture/data-models-and-schema-changes.md)
 - `waf_enabled`: BOOLEAN - Whether WAF is active for this route
 - `waf_mode`: TEXT - `detection` or `blocking` (when WAF enabled)
 - `enabled`: BOOLEAN - Whether the route is active

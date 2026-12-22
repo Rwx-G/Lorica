@@ -9,7 +9,8 @@ merging any change that touches the proxy hot path, the WAF
 evaluator, the breaker, or the canary hashing.
 
 The e2e suite's performance phase, which compares streams with nginx
-and the release with the previous one, is described in [Layer-4 parity
+and the release with a previous one, and checks TCP stream connections
+across a hot upgrade, is described in [Layer-4 parity
 harness](#layer-4-parity-harness) below.
 
 ## Headline figures
@@ -151,13 +152,16 @@ harness = false
 ## Layer-4 parity harness
 
 The performance phase of the e2e suite (`tests-e2e-docker/perf/`,
-Story 12.12) measures streams against nginx `stream` and the release
-against the previous one. It is separate from the Criterion benches
+Stories 12.12 and 12.18) measures streams against nginx `stream`, the
+release against a previous one, and TCP connections across a signed hot
+upgrade. It is separate from the Criterion benches
 above, from the `bench/` directory and from `lorica-bench`, which is
 Lorica's own SLA and load-test feature. What it gates on is a ratio
 taken on one machine in one run, never an absolute number: the same
 figures on other hardware move together, and a ratio is what the parity
-claim and NFR1 are stated in. The thresholds are the acceptance criteria
+claim and NFR1 are stated in. The upgrade measurement is the one
+exception: it gates on a count of connections, every one transferred
+and intact, and only reports its throughput. The thresholds are the acceptance criteria
 of Story 12.12 in the [PRD](prd/epic-12-v1.11.0.md); `CHECKS` in
 `perf/analyse.py` holds them, with which checks gate and which are only
 reported, and every summary prints them beside the ratios.
@@ -166,10 +170,11 @@ reported, and every summary prints them beside the ratios.
 
 Compose project `lorica-e2e-perf` (`tests-e2e-docker/docker-compose.perf.yml`):
 
-- **Three proxies on one cpuset**: Lorica as built from the tree, the
-  latest released binary, 1.10.10 for 1.11.0 (the signed `.deb`, verified
-  with `gpgv` against the published key when the image is built; the
-  `perf-lorica-baseline` service names the version), and nginx with its
+- **Three proxies on one cpuset**: Lorica as built from the tree, a
+  released binary, the version `NFR1_BASELINE` names in `perf/analyse.py`
+  (1.10.10 for 1.11.0, 1.11.2 for 1.12.0; the signed `.deb`, verified
+  with `gpgv` against the published key when the image is built by the
+  `perf-lorica-baseline` service), and nginx with its
   `stream` module. Each runs as many workers as the proxy cpuset has cores, and
   Lorica runs in worker mode, since its stream runtime has one thread
   per process. All three stay up; the load alternates between them, so
@@ -226,16 +231,31 @@ gated verdict `INCONCLUSIVE (environment)`.
   per 1,000 sessions is the PSS of the Lorica container's processes
   (`smaps_rollup`, so the shared-memory region is not counted once per
   worker), reported, not gated.
-- **NFR1**, three arms: **B**, the latest release; **L0**, the release
-  under test with no stream; **L1**, the same with one idle TCP stream
-  bound. B is the latest release rather than the one the cycle started
-  from, so the ratio measures this release alone and not the patch
-  releases merged into it. `oha`
+- **NFR1**, three arms: **B**, the released baseline (`NFR1_BASELINE`);
+  **L0**, the release under test with no stream; **L1**, the same with
+  one idle TCP stream bound. B is a recent release rather than the one
+  the cycle started from, so the ratio leaves out the patch releases
+  merged into this one up to B. `oha`
   measures requests per second closed loop, then the p99 at a fixed rate
   of half B's saturation throughput, with coordinated-omission
   correction. Plain HTTP gates; HTTPS is reported only, because the
   release binary and the e2e build compile the crypto library with
   different C compilers.
+- **TCP across a hot upgrade** (`tcp-upgrade`, Story 12.18, run last):
+  `UPGRADE_CONNECTIONS_PER_WORKER` long TCP connections per proxy worker
+  (`perf/run-perf.sh`) through a plain TCP stream, every byte checked
+  both ways by the hot-upgrade profile's checker
+  (`perf/upgrade_traffic.py`), while the node is hot-upgraded, through
+  the management API, to this tree's own binary, signed. One arm, no
+  ratio. The gate is correctness alone: on every upgrade, warm-up
+  included, every connection open at the upgrade is transferred, none
+  is drained or broken, and every byte arrives intact; one failed
+  upgrade fails the check. The throughput is reported: the lowest
+  one-second window overlapping the upgrade window, and the mean over
+  that window, each as a ratio of the steady state before the upgrade.
+  The upgrade window runs from the binary's upload to the moment the
+  replaced generation has finished, so it holds the upload's
+  verification and staging as well as the handover.
 
 ### Statistics and verdicts
 
@@ -283,7 +303,9 @@ decision is recorded in Story 12.12 before the release pull request.
 
 **Output**, under `tests-e2e-docker/results/`: `perf-<ts>.runs.jsonl`
 (every run as it lands, with its raw numbers and the environment record),
-`perf-<ts>.samples/`, `perf-<ts>.json` and `perf-summary.md` (one row per
+`perf-<ts>.samples/`, `perf-<ts>.upgrade/` (the upgrade measurement's
+evidence, with the stream's log rows), `perf-<ts>.json` and
+`perf-summary.md` (one row per
 check: values, spreads or intervals, ratio, threshold, attempts,
 verdict). The analysis is `perf/analyse.py`, standard library only, run
 inside the `perf-tools` container, so the host needs no Python;

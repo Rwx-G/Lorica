@@ -119,7 +119,7 @@
 
 **Key Interfaces:**
 - `WorkerManager` - Create, monitor, restart workers
-- Worker binary mode: `lorica worker --id <id> --fd <fd> --scm <scm_fd>`
+- Worker binary mode: `lorica worker --id <id> --cmd-fd <fd> --data-dir <dir>`, the command socketpair over which the listening sockets and the other descriptors arrive
 - FD passing via SCM_RIGHTS
 
 **Dependencies:**
@@ -134,7 +134,8 @@
 **Integration Points:** The supervisor (or the single-process driver, `lorica/src/startup/stream_plane/`) reads the streams this node binds from `lorica-config`, binds their sockets itself (so the unit's `CAP_NET_BIND_SERVICE` covers privileged ports), and hands them to each worker over a third, `SOCK_SEQPACKET` socketpair per worker, the stream control channel. Each worker runs a `StreamRuntime` on a thread and tokio runtime of its own, applying what that channel sends. A TCP stream is one listening socket every worker shares; a UDP stream is one socket per worker in a `SO_REUSEPORT` group. Per-node caps and rates live in one shared-memory region per stream (`lorica-shmem`). The engines reach what the binary owns (backend selection, the circuit breaker, DNS resolution, the global connection filter, the IP blocklist and GeoIP) through narrow seams `lorica/src/stream_engine.rs` implements over the instances HTTP already uses, and hand a record per connection or session to an observer that writes the stream access log and the stream SLA.
 
 **Key Interfaces:**
-- Stream control messages (`lorica-worker/src/stream_ctl.rs`): attach a binding's sockets, detach it, refresh the stream table, hand over a caps region, quiesce for a stop or an upgrade; each answered by an ack or a fixed-token nack, and a worker's drain report after an upgrade
+- Stream control messages (`lorica-worker/src/stream_ctl.rs`): attach a binding's sockets, detach it, refresh the stream table, hand over a caps region, quiesce for a stop or an upgrade, and since v1.12.0 hand a worker its live-transfer channel before an upgrade quiesce (`transfer`, answered by `transferred` once the transfer is over); each other message answered by an ack or a fixed-token nack, and a worker's drain report after an upgrade
+- Live transfer (v1.12.0): at a hot upgrade, old worker `k` hands new worker `k` its established TCP connections and UDP sessions over a `SOCK_SEQPACKET` channel of their own (`lorica-worker/src/transfer.rs`), by the protocol of `lorica/src/stream_transfer.rs` over the engine side in `lorica-stream/src/transfer/`; what does not cross drains as before
 - `StreamHandler` / `DatagramHandler`: the TCP and UDP engines behind the accept and receive loops; the UDP handler is synchronous, so a flood cannot queue work inside the receive loop
 - The admission sequence every connection or session passes before a byte is forwarded, and the connection tracker that drains and closes with a closed set of end reasons (`StreamEndReason`, `lorica-config`)
 - The fd budget, bind states and budget view the management API serves

@@ -124,8 +124,10 @@
 >
 > - `access-log.db` via `lorica-api/src/log_store.rs`: `access_logs`,
 >   `waf_events`, `notification_history`, `audit_log`, `audit_log_meta`,
->   `audit_log_fanned_in_backup`, and since v1.11.0
->   `stream_access_logs` (created by `lorica-api/src/stream_logs.rs`).
+>   `audit_log_fanned_in_backup`, since v1.11.0
+>   `stream_access_logs` (created by `lorica-api/src/stream_logs.rs`),
+>   and since v1.12.0 `notification_acknowledgement`, the node's "seen
+>   up to" mark over its problem alerts, never replicated.
 > - `cluster-telemetry.db` via `lorica-fleet/src/telemetry_store.rs`
 >   on a control-plane node: `fleet_access_logs`, `fleet_waf_events`,
 >   `fleet_bans`, and since v1.11.0 `fleet_stream_logs`.
@@ -188,6 +190,14 @@
 >   route. Every one is additive, so 1.10.7 still opens the database
 >   after a rollback (`docs/hot-upgrade.md`, "Rollback"). The column
 >   sets are the `STREAM_*_COLUMNS` constants beside the migrations.
+> - v1.11.2 (migrations 82-84), the first above the floor:
+>   `certificates.acme_contact_email` (82), the contact an ACME
+>   certificate renews with; `certificate_renewals` (83) and its
+>   `leaf_fingerprint` (84), each certificate's last renewal attempt,
+>   the issuing node's own state, not replicated.
+> - v1.11.3 (migration 85): `certificates.issuer_cert_pem`, the
+>   certificate that issued a leaf when the served bundle stops before
+>   it, replicated with the certificate so every node can staple.
 > - v1.12.0 (migrations from 86, Epic 12 Phase 2, numbered from 85
 >   until 1.11.3's migration 85 was taken in): `load_balancing_ext`
 >   on `routes` and `streams` (86), nullable, where an algorithm 1.11.x

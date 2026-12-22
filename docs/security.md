@@ -41,6 +41,12 @@ uploads are gated on an operator-managed Ed25519 signature; see
 drains for `worker_drain_timeout_s` and extends systemd's stop timeout while
 it does, so `TimeoutStopSec` no longer has to exceed the drain.
 
+Since 1.12.0 every Lorica process also installs a seccomp filter of its
+own, which refuses raw and packet sockets, io_uring and the socket
+options that bypass routing, and a transparent TCP stream needs
+`CAP_NET_RAW`, which only an opt-in drop-in grants
+([hardening guide](security/hardening-guide.md#transparent-streams-the-capability-drop-in)).
+
 ### Network
 - Management API binds to **localhost only** (127.0.0.1)
 - Use socat or SSH tunnel for remote administration

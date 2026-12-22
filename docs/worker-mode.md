@@ -103,6 +103,10 @@ stream socket again.
 - **A stop or a hot upgrade drains streams** for
   `worker_drain_timeout_s`, as it does HTTP requests
   ([hot-upgrade.md, "What the drain does"](hot-upgrade.md#what-the-drain-does)).
+  Since 1.12.0 a hot upgrade first hands established stream connections
+  and UDP sessions over, old worker `k` to new worker `k`, and drains
+  only what it does not transfer
+  ([hot-upgrade.md, "Live transfer"](hot-upgrade.md#live-transfer)).
 
 ---
 

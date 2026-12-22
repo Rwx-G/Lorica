@@ -209,7 +209,7 @@ exits never hands anything over; what it held died with it.
 | Setting | Where | Default | What it does |
 |---|---|---|---|
 | `stream_transfer_on_upgrade` | global, Settings, replicated fleet policy | on | The node-wide switch. Off, every stream connection drains as in 1.11.x. |
-| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | `GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, in milliseconds, within `STREAM_TRANSFER_TIMEOUT_MS_MIN` to `STREAM_TRANSFER_TIMEOUT_MS_MAX` (`lorica-config/src/models/settings.rs`) | The bound on each step of an old worker's handover, `GlobalSettings::STREAM_TRANSFER_STEPS` of them (the wait for the new worker's hello, the park, the handing over up to the new worker's `READY`, the commit or the abort, the wait for `COMMITTED`); a step that takes longer aborts that worker's transfer, and its connections drain. It bounds each step, not the handover: one worker's part takes at most `STREAM_TRANSFER_STEPS` times the setting, and what it parked forwards nothing for at most one step fewer, the park being the second step. The old supervisor waits for each worker's answer that long plus its acknowledgement timeout. A value outside the range is refused (`422`, naming the setting). |
+| `stream_transfer_timeout_ms` | global, Settings, replicated fleet policy | `GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS`, in milliseconds, within `STREAM_TRANSFER_TIMEOUT_MS_MIN` to `STREAM_TRANSFER_TIMEOUT_MS_MAX` (`lorica-config/src/models/settings.rs`) | The bound on each step of an old worker's handover, `GlobalSettings::STREAM_TRANSFER_STEPS` of them (the wait for the new worker's hello, the park, the handing over up to the new worker's `READY`, the commit or the abort, the wait for `COMMITTED`); a step that takes longer aborts that worker's transfer, and its connections drain. It bounds each step, not the handover: one worker's part takes at most `STREAM_TRANSFER_STEPS` times the setting, and what it parked forwards nothing for at most one step fewer, the park being the second step. After a commit the old worker then releases what crossed (its `transferred` log rows, permits and backend slots) within a budget of its own, `TRANSFER_RELEASE_BUDGET` (`lorica-worker/src/stream_ctl.rs`). The old supervisor waits for each worker's answer that long, plus that release budget, plus its acknowledgement timeout (`transfer_answer_bound` in `lorica/src/startup/stream_plane/quiesce.rs`). A value outside the range is refused (`422`, naming the setting). |
 | `transfer_on_upgrade` | per stream, the stream form's "Hot upgrade" section | on | Off, that stream's connections drain while the others transfer: a sensitive stream during the first upgrades with transfer, or long-lived connections that should reconnect to pick up new backends or weights. Accepted on every stream; on one that drains on upgrade it changes nothing, and the dashboard hides it there. |
 
 Both global settings are read once, at the handoff, so a change applies
@@ -998,7 +998,8 @@ migration to. Every statement 1.11.x runs on `routes`, `streams` and
   stream) comes back with that check on: 1.12.0 does not probe it and
   its followers keep replicating, but a write to it or its links is
   refused until it gets a check that fits or `health_check_enabled:
-  false` (`docs/health-checks.md`, "Rolling back").
+  false` (`docs/health-checks.md`, "Rolling back, and checks a binary
+  does not know").
 - **A UDP stream setting `close_on_backend_down` cannot be edited under
   1.11.x.** 1.12.0 accepts the setting on UDP; 1.11.x refuses it there
   on every write of the stream (its `Stream::validate` requires the

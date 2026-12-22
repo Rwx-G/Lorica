@@ -81,7 +81,7 @@ These crates do not exist in upstream Pingora:
 | `lorica-metrics` | Shared Prometheus registry + cross-worker counter aggregation |
 | `lorica-challenge` | Bot-protection challenge engine (PoW / captcha / cookie) |
 | `lorica-geoip` | GeoIP / ASN country and network lookups |
-| `lorica-shmem` | Anonymous `memfd` shared region for per-IP WAF flood / auto-ban counters |
+| `lorica-shmem` | Anonymous `memfd` shared regions: per-IP WAF flood / auto-ban counters and, since v1.11.0, the stream breaker states and the stream caps |
 | `lorica-cluster` | Multi-node fleet: enrollment, the mutually authenticated cluster plane, configuration and certificate replication, telemetry fan-in |
 | `lorica-mcp` | Management MCP server: a scope-gated tool surface over the automation plane, spoken over stdio or over a path on the automation listener |
 | `lorica-automation-policy` | The automation plane's policy as data: scope vocabulary, MCP tier table, admin settings allowlist, one-way protections |

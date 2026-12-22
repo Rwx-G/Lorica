@@ -109,7 +109,7 @@ section.
 The local form stays documented for whoever holds the passphrase:
 
 ```bash
-git tag -s -a vX.Y.Z -m "vX.Y.Z: <merge commit subject, without the PR number>"
+git tag -s -a vX.Y.Z -m "<merge commit subject, without the PR number>"
 git push origin vX.Y.Z
 ```
 
@@ -203,7 +203,8 @@ grep -E '^\s+run: cargo test' .github/workflows/ci.yml | sed -E 's/^\s+run: //'
 # `description: "..."` per rule struct (both vecs).
 grep -c 'description: "' lorica-waf/src/rules.rs
 grep -rn 'OWASP-inspired\|OWASP CRS' README.md COMPARISON.md docs/
-# The dashboard tour quotes the count without naming OWASP:
+# The dashboard tour no longer quotes the count (since 1.12.0); expect
+# no hit here:
 grep -n '[0-9]\+ WAF rules\|[0-9]\+ rule toggles' docs/dashboard.md
 
 # Crate counts quoted in README.md and CONTRIBUTING.md ("a Rust

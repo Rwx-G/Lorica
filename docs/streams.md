@@ -243,9 +243,10 @@ applies the table above: every statement inside `stream {}`, at its top
 or in a `server`, an `upstream` or a `map`, becomes the Lorica fields
 its row names, or is reported with its line. Nothing is dropped
 silently. An `include` anywhere in `stream {}` (at its top, in a
-`server`, an `upstream` or a `map`) is asked for as an HTTP one is: the
-analysis step holds the import until the file it names is pasted and
-the configuration parsed again. The analysis step annotates each stream line, the preview
+`server`, an `upstream` or a `map`) is asked for as an HTTP one is, on
+the analysis step, and the configuration parsed again once it is
+pasted; until then it holds back, in the preview, only the streams that
+read it, not the whole import. The analysis step annotates each stream line, the preview
 lists every stream and backend the import would create before anything
 is applied, and the HTTP side of the import is unchanged.
 
@@ -257,7 +258,9 @@ What it makes:
   stream on `::`, which Lorica binds dual-stack; an information line
   says so. Two such wildcards that differ in `ssl` or `proxy_protocol`,
   or sit in two `server` blocks, stay two streams and are reported: they
-  would share one socket, so the second is refused when applied. A stream is named from its upstream or map and its ports
+  would share one socket, so the preview holds the second back until
+  one of them is left out. A stream is named from its upstream or map
+  (`stream` when it proxies to an address) and its ports
   (`pg-5432`, `dns-53-udp`), in the stream name alphabet and unique
   against the streams that exist.
 - **Backends from each `upstream`**, one per `server` line, with its
@@ -664,7 +667,7 @@ not rely on it.
 Each field's type, range and default is in `lorica-api/openapi.yaml`
 (`StreamResponse`, `StreamUdpSettings`, `StreamMatchRule`,
 `StreamTlsTerminate`, `StreamUpstreamTls`); the constants are on `Stream`
-and `UdpSettings` in `lorica-config/src/models/stream.rs`. Which protocol
+and `UdpSettings`, or at module level, in `lorica-config/src/models/stream.rs`. Which protocol
 takes which TCP-engine field, and why a UDP stream must leave the others
 at their default, is decided in one place, `TCP_ENGINE_FIELDS` in the
 same file: a UDP stream sending a non-default value of a TCP-only field
@@ -679,12 +682,12 @@ worker process counts on its own.
 | Field | Applies to | Scope | Notes |
 |---|---|---|---|
 | `name` | both | fleet | Unique, the `node_selector` alphabet, up to `STREAM_NAME_MAX_LEN`. Logs, metrics and errors name the stream by it. |
-| `group_name` | both | | Classification label, under the route rule: ASCII lowercase letters, digits, `-` and `_`, at most 64 bytes. |
+| `group_name` | both | | Classification label, under the route rule: ASCII lowercase letters, digits, `-` and `_`, at most `GROUP_NAME_MAX_LEN` bytes (`lorica_config::validation::route`). |
 | `protocol` | both | | `tcp` or `udp`. |
 | `enabled` | both | | Disabled: replicated, bound nowhere, ports kept. |
 | `listen_address`, `port_first`, `port_last` | both | per node | See [Concepts](#concepts). |
 | `node_selector` | both | fleet | Empty is fleet-wide, the control plane included; a non-empty selector is never bound on the control plane. |
-| `backend_ids`, `backup_backend_ids` | both | | Empty on a TLS stream, whose links are per rule. |
+| `backend_ids`, `backup_backend_ids` | both | | Empty on a stream whose `tls_mode` is not `none`, whose links are per rule. |
 | `backend_max_active` | both | per node | The cap of each capped link (nginx `max_conns`); HTTP routes sharing the backend do not count against it. Range `Stream::MAX_ACTIVE_RANGE`. |
 | `transfer_on_upgrade` | both | | On by default (since 1.12.0). Off, a hot upgrade drains the stream's connections or sessions instead of handing them to the new binary ([A hot upgrade](#a-hot-upgrade)). Accepted on every stream; it changes nothing on one that drains on upgrade, nor while the node's `stream_transfer_on_upgrade` is off. |
 
@@ -768,7 +771,7 @@ worker. The same holds in single-process mode.
 A range binds all its ports or none: if one fails, the ports already
 bound are closed and the failing port is reported.
 
-**Bind states** (`StreamBindState` in `openapi.yaml`, `BindStateKind`
+**Bind states** (`StreamBindState` and, per node, `StreamNodeState` in `openapi.yaml`, `BindStateKind`
 in `lorica-stream/src/state.rs`, per stream and per node):
 
 | State | Meaning |
@@ -785,7 +788,7 @@ The failure kinds are `StreamBindFailureKind` in `openapi.yaml`
 held by another process (`address_in_use`) or an address not on the node
 (`address_not_available`) is retried every
 `STREAM_BIND_RETRY_INTERVAL` (`lorica/src/startup/stream_plane/mod.rs`,
-10 s in 1.11.0); every other kind waits for the next configuration
+10 s in 1.12.0); every other kind waits for the next configuration
 change (`retryable` in `lorica/src/startup/stream_plane/bind.rs`).
 `transparent_capability` (since 1.12.0) is a `transparent` stream on a
 node whose processes may not set `IP_TRANSPARENT`; only a restart with
@@ -824,7 +827,7 @@ never eat into what HTTP needs. From the process's soft limit `L`
 At the packaged limit, `S` is 31,744 (a test,
 `packaged_limit_gives_the_documented_figures`, holds the figure).
 
-Four constraints hold for the streams a node binds:
+These constraints hold for the streams a node binds:
 
 1. Their listening sockets (one per port) stay within the
    `stream_listen_socket_cap` setting (per node; default and maximum are
@@ -1094,7 +1097,11 @@ down by its health check" log line carry. The ones a UDP backend
 causes:
 
 - `connect_failed`: the backend's host answered with an ICMP port
-  unreachable, which fails the probe at once;
+  unreachable, which fails the probe at once, or the address resolved
+  to nothing usable;
+- `connect_timeout`: resolving the address did not complete before the
+  deadline;
+- `send_failed`: the kernel refused the datagram;
 - `read_failed`: another ICMP error came back, a host or network
   unreachable;
 - `response_timeout`: nothing came back before the deadline, the case of
@@ -1179,7 +1186,7 @@ opposite direction keeps flowing (nginx keeps `proxy_half_close` off by
 default). The natural end is `client_close` when the client side ended
 first, `backend_close` otherwise.
 
-There is **no `splice(2)` or zero-copy** path in 1.11.0: a splice
+There is **no `splice(2)` or zero-copy** path in 1.12.0: a splice
 pipeline needs a pipe per direction, six fds per connection instead of
 two, which would divide what the fd budget admits by three, and the
 parity reference, nginx `stream`, copies through userspace buffers too.
@@ -1216,7 +1223,7 @@ must not be empty and refuses `/0`:
   whose `tls_mode` is `none`, which reads nothing first, and for a
   client a `detect` stream's `silent_client` rule routed before it sent
   a byte, the backend connection is already open by then);
-- there is no `optional` mode on streams in 1.11.0: a trusted peer that
+- there is no `optional` mode on streams in 1.12.0: a trusted peer that
   sends no header is refused;
 - the address the header carries is the client for every source control
   of [Protecting a stream](#protecting-a-stream), the access log and the
@@ -1343,8 +1350,8 @@ Two rules hold, at validation and again at every connect:
   automation) or a listen port of any stream that node binds, this one
   included, **flag or not** (`409`, `stream_local_backend`). This is
   also what keeps a stream from forwarding to itself. Since 1.12.0 the
-  rule covers the backend's `health_check_port` too, which every probe
-  reaches on the same host; it is checked at validation only, since
+  rule covers the backend's `health_check_port` too, when its checks
+  are on, since every probe then reaches it on the same host; it is checked at validation only, since
   probes run in the health loop and not through the connect-time check.
   Since 1.12.0 one shape is let through: the HTTPS hairpin, below.
 
@@ -1497,8 +1504,8 @@ sixteenth is refused on `worker_fds`
 
 ## TLS at layer 4
 
-A TCP stream treats TLS in one of three modes (`tls_mode`), and since
-1.12.0 a fourth, `detect`, routes TLS clients as `passthrough` does
+A TCP stream treats TLS by its `tls_mode`, and since
+1.12.0 the mode `detect` routes TLS clients as `passthrough` does
 beside other protocols (see
 [Protocol detection on a shared port](#protocol-detection-on-a-shared-port)):
 
@@ -1520,7 +1527,7 @@ Which fields each mode takes is the table under
 A TLS stream routes by `match_rules`, each a name, a matcher, and the
 backends serving it (`backend_ids`, `backup_backend_ids`,
 `backend_max_active` per rule; a backend serves at most one rule of a
-stream). Two matchers read a ClientHello, and they are the only kinds a
+stream). The matchers below read a ClientHello, and they are the only kinds a
 `passthrough` or `terminate` stream takes (the protocol kinds of a
 `detect` stream are refused there with `422`):
 
@@ -1658,8 +1665,8 @@ verified, never its subject.
 ### Upstream TLS
 
 `upstream_tls` opens TLS from Lorica to the backends, on a `none` stream
-(origination) or a terminating one (re-encryption); a passthrough stream
-refuses it. The backend's own `tls_upstream`, `tls_sni` and
+(origination) or a terminating one (re-encryption); a passthrough or
+`detect` stream refuses it. The backend's own `tls_upstream`, `tls_sni` and
 `tls_skip_verify` are HTTP-route fields and never apply.
 
 - The backend certificate is **verified by default**, against the public
@@ -1707,8 +1714,9 @@ the two sides. The PROXY header sent to a backend is never counted.
 A TLS session Lorica terminates or originates holds keys no other
 process can take over, so these streams carry `drains_on_upgrade: true`
 and a "drains on upgrade" badge: a hot upgrade drains their connections
-whatever the transfer settings say, while it hands those of a
-passthrough or plain stream to the new binary (see
+whatever the transfer settings say, while, with those settings on and
+in workers mode, it hands those of a passthrough, `detect` or plain
+stream to the new binary (see
 [A hot upgrade](#a-hot-upgrade) and
 [Live transfer](hot-upgrade.md#live-transfer)). A passthrough stream's
 connections cross once their ClientHello is read and their backend
@@ -1735,7 +1743,7 @@ A rule of a `detect` stream carries one matcher of `StreamMatcherKind`
 (`lorica-config/src/models/stream.rs`), the closed set every surface
 derives its list from; the signatures are in
 `lorica-stream/src/detect.rs`, each with its byte vectors in the unit
-tests beside it. The two TLS kinds behave as on a passthrough stream,
+tests beside it. The TLS kinds (`StreamMatcherKind::reads_tls`) behave as on a passthrough stream,
 with their ambiguity rule; every other kind appears in at most one rule
 of a stream (`422` for a second), and no signature is configurable.
 
@@ -1773,7 +1781,9 @@ below happens before any backend connection is opened, and before any
 byte is forwarded:
 
 1. **A trusted peer's PROXY header first**, when the stream accepts
-   them, under the same deadline as detection. A peer outside the trust
+   them, by the detection deadline or `HEADER_READ_TIMEOUT` after
+   accept, whichever comes first (`proxy_header_invalid` when the
+   latter does). A peer outside the trust
    list whose first bytes are a PROXY signature ends
    `proxy_header_invalid`, as on every stream.
 2. **Then the client's first bytes**, from the same buffer (bytes read
@@ -1786,10 +1796,11 @@ byte is forwarded:
      `detected_protocol` holds the matcher's kind word, and the rule's
      match is counted (`lorica_stream_rule_matched_total{stream_id,
      rule}`, which on a detect stream counts TLS, detected and silent
-     matches alike). A TLS client also gets its SNI, ALPN and ECH in the
+     matches alike). A TLS client also gets its SNI and ALPN in the
      row, counts as a parsed ClientHello
-     (`lorica_stream_clienthello_total{outcome="parsed"}`), and, without
-     SNI, on `lorica_stream_no_sni_matched_total`. `parsed` is the only
+     (`lorica_stream_clienthello_total{outcome="parsed"}`), an ECH offer
+     on `lorica_stream_ech_offered_total`, and, without SNI, on
+     `lorica_stream_no_sni_matched_total`. `parsed` is the only
      ClientHello outcome a detect stream counts: bytes that are not a
      valid ClientHello are judged by the other signatures and end
      `no_match`, not `invalid_client_hello`;
@@ -2237,7 +2248,7 @@ A TCP connection is **pending** from accept while it still has a
 pre-forwarding read to finish (a trusted peer's PROXY header, a
 ClientHello, or on a `detect` stream the bytes detection reads, a
 silent client's wait included), and gives its pending slot back once a
-backend is being chosen. A plain TCP stream with neither reads nothing first and never
+backend is being chosen. A plain TCP stream with none of these reads nothing first and never
 holds one. The stream holds at most `min(max_pending_connections,
 max_connections)` pending connections on a node, and one source at most
 that over `PENDING_SOURCE_SHARE_DIVISOR` (at least one), so filling the
@@ -2263,7 +2274,7 @@ counterpart.
 
 Every refusal increments `lorica_stream_refused_total{stream_id,reason}`.
 The access-log rows of refusals, and of the ends before forwarding
-(`clienthello_timeout`, `proxy_header_invalid`), are limited per stream
+(`clienthello_timeout`, `proxy_header_invalid`, `detection_timeout`), are limited per stream
 and word to one row per process (each worker, or the single process)
 every `REFUSAL_LOG_WINDOW` (`lorica-stream/src/refusal_log.rs`),
 then one `refusals_suppressed` row carrying the count, so an attacker
@@ -2314,7 +2325,7 @@ reason of its own. The word lists are closed enums, and every surface
 | End reasons | `StreamEndKind` (`lorica-config/src/models/stream.rs`) | not enumerated; an unknown `end_reason` filter of `/api/v1/stream-logs` is a `400` listing the accepted words |
 | Refusal reasons | `StreamRefusal`, same file | `StreamRefusal` |
 | Datagram drop reasons | `DatagramDropReason`, same file | `StreamDatagramDropReason` |
-| Bind failure kinds | `lorica_stream::state` | `StreamBindFailureKind` |
+| Bind failure kinds | `BindFailureKind` (`lorica-worker/src/stream_sockets.rs`, re-exported by `lorica_stream::state`) | `StreamBindFailureKind` |
 
 Each variant's doc comment says when it is used. The families, briefly:
 
@@ -2614,9 +2625,10 @@ the same delay. [Live transfer](hot-upgrade.md#live-transfer) has what
 moves and what drains, why, the protocol and its fallbacks. On a
 `proxy_protocol_accept` stream whose `tls_mode` is `none`, a direct
 client whose first bytes are still being checked against a PROXY
-signature crosses too, and the new generation finishes the check; on a
-stream that reads before choosing, that check is part of the first
-reads, which drain.
+signature crosses too, and the new generation finishes the check, as
+does one a `detect` stream's `silent_client` rule routed before it sent
+a byte; on a stream that reads before choosing, that check is otherwise
+part of the first reads, which drain.
 
 Live transfer needs both binaries to have it: **an upgrade from 1.11.x
 to 1.12.0, and a hot rollback from 1.12.0 to 1.11.x, drain every
@@ -2683,8 +2695,10 @@ upgrade confirmation shows it.
 connections were handed to it, how many the old one closed at the
 deadline and how many finished on their own, in
 `lorica_hot_upgrade_stream_connections_total{stream_id, outcome}`
-(`transferred`, `drained`, `finished`), beside the unchanged
-`lorica_hot_upgrade_total`, and serves the whole report, with whether
+(`transferred`, `drained`, `finished`), and the datagrams the replaced
+generation dropped on a UDP stream's full slot sockets in
+`lorica_hot_upgrade_stream_slot_overflow_total{stream_id}`, beside the
+unchanged `lorica_hot_upgrade_total`, and serves the whole report, with whether
 the transfer ran, at `GET /api/v1/system/upgrade/report`. Each
 connection or session that crossed has a `transferred` row in the
 stream log, written at the handover by the old generation: an event,

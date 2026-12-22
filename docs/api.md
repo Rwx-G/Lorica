@@ -99,11 +99,16 @@ method Operator minimum, is in
 - **400 and 422.** `400` means the request could not be understood (a
   malformed parameter, a body that does not parse); `422` means it was
   understood and refused on its merits (a value over its cap, a reference to
-  no row). Handlers written before that split answer `400` for both.
+  no row). Handlers written before that split answer `400` for both,
+  except the settings: since 1.12.0 every ranged setting refuses a value
+  past its bound with `422`, and two settings left inconsistent with
+  each other still answer `400`.
 - **A request the API cannot read.** An endpoint refuses a request it
   cannot read before the handler runs, with the same error envelope.
   For a JSON body: `422 unprocessable_entity` for a body that parses
-  but does not fit (an unknown field, a wrong type, a missing field;
+  but does not fit (an unknown field on an endpoint that refuses them,
+  as the streams, capture and AD CS bodies do, while the route and
+  backend bodies ignore one; a wrong type, a missing field;
   the message names it), `400 bad_request` for a body that is not JSON,
   `415 unsupported_media_type` without `Content-Type: application/json`,
   and `413 payload_too_large` over the endpoint's size limit. A path or

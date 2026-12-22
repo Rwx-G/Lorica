@@ -1041,8 +1041,8 @@ and never their values (`GET /automation/v1/logs?limit,offset,search`):
 which filters a token reached for is what separates two reads of one
 path, and Story 9.9's rule that no payload is stored still holds. The
 same requests are counted per declared path template by
-`automation_requests_by_path_total`, beside the plane-wide
-`automation_requests_total`. With the `otel` build each request runs in
+`lorica_automation_requests_by_path_total`, beside the plane-wide
+`lorica_automation_requests_total`. With the `otel` build each request runs in
 an `automation_request` span carrying its method and path, never its
 query, around every gate and the handler: the management API's
 `api_request` span, on this listener.

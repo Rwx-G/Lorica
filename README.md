@@ -107,8 +107,8 @@ explains. Then add a backend and a route from the Routes page, or
 | [REST API](docs/api.md) | Authentication, roles, conventions and areas of the management API; the endpoints are in [`openapi.yaml`](lorica-api/openapi.yaml) |
 | [Observability](docs/observability.md) | SLA, Prometheus metrics, access logs, syslog and OTLP log export, with worked examples |
 | [Traffic capture](docs/capture.md) | Capture rules, budgets, the record, redaction, sinks |
-| [Layer-4 streams](docs/streams.md) | TCP and UDP streams: the nginx and HAProxy equivalence table, every field, the fd budget and UDP capacity, TLS passthrough and termination, protections, end reasons, observability, drains |
-| [Health checks](docs/health-checks.md) | Active health checks: HTTP, TCP connect, TCP templates and send/expect probes |
+| [Layer-4 streams](docs/streams.md) | TCP and UDP streams: the nginx and HAProxy equivalence table and the nginx `stream {}` import, every field, the fd budget and UDP capacity, TLS passthrough and termination, transparent proxying, protocol detection on a shared port, protections, end reasons, observability, drains and live transfer |
+| [Health checks](docs/health-checks.md) | Active health checks: HTTP, TCP connect, TCP and UDP templates and send/expect probes, the check port |
 | [Security](docs/security.md), [hardening guide](docs/security/hardening-guide.md), [threat model](docs/security/threat-model.md) | What is protected, how, and what is not |
 | [AI crawlers](docs/ai-crawlers.md) | The AI / LLM crawler deny-list |
 | [AD CS](docs/adcs.md) | AD CS certificate enrollment: authority-side prerequisites, network and time, issuance, renewal, adoption, the failed state, troubleshooting by failing step |
@@ -116,7 +116,7 @@ explains. Then add a backend and a route from the Routes page, or
 | [Automation API](docs/automation.md) | The CI automation API: the listener, tokens and scopes, the environment resource, GitLab pipelines and OIDC |
 | [MCP server](docs/mcp.md) | The management MCP server: the three tiers, minting a token, configuring a client over stdio or Streamable HTTP, what each tier cannot see or change, the audit |
 | [Worker mode](docs/worker-mode.md), [tuning](docs/tuning.md) | `--workers`, kernel and file-descriptor tuning, a production readiness checklist |
-| [Hot upgrade](docs/hot-upgrade.md) | Replacing the running binary with no dropped connections |
+| [Hot upgrade](docs/hot-upgrade.md) | Replacing the running binary with no dropped connections, and carrying established stream connections to the new one |
 | [Benchmarks](docs/benchmarks.md) | Headline figures, microbenchmarks, the layer-4 parity harness |
 | [Self-proxied dashboard](docs/self-proxy-dashboard.md) | Exposing the dashboard through Lorica itself, and why not to in production |
 | [Source tree](docs/architecture/source-tree.md) | What each crate does |

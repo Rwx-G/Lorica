@@ -96,7 +96,10 @@ names when it is created or enabled, on the running process and without
 a restart, and closes them when it is disabled or deleted. A fresh
 install has no stream, so nothing else listens until you create one.
 Ports below 1024 work under the packaged unit, which keeps
-`CAP_NET_BIND_SERVICE`.
+`CAP_NET_BIND_SERVICE`. A transparent TCP stream (since 1.12.0) also
+needs `CAP_NET_RAW`, which the packaged unit does not grant: the
+[hardening guide](security/hardening-guide.md#transparent-streams-the-capability-drop-in)
+has the opt-in drop-in and its cost.
 
 The management plane on 9443 is served over TLS. On first boot Lorica
 generates a self-signed certificate (SANs `localhost`, the machine
@@ -348,7 +351,11 @@ set, with `PrivateTmp=yes`, `NoNewPrivileges=yes`, `RestrictNamespaces=yes`
 and `RestrictSUIDSGID=yes` among the rest (`dist/lorica.service` has the full
 list, [security.md](security.md#systemd-production-deployment) the summary).
 The single writable path is `/var/lib/lorica`, and the data directory is
-preserved across upgrades.
+preserved across upgrades. Since 1.12.0 every Lorica process also
+installs a seccomp filter of its own at start, with or without the unit,
+and exits with status 1 where it cannot install it, except on a kernel
+without seccomp filters, where it logs a warning and runs unfiltered
+(`docs/security/hardening-guide.md`).
 
 ## Hot binary upgrade
 

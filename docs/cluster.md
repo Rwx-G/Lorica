@@ -457,8 +457,13 @@ alert on the follower that refused it. A value a write on the follower
 would refuse but a control plane may have stored before the rule
 existed is not such a refusal: since 1.11.2 a backend's `http` health
 check path and the custom security preset names (a bad shape, a name
-two presets share) are applied as sent, and the follower logs each row
-at WARN, naming the backend or the preset, once per round. Refusing
+two presets share) are applied as sent, and since 1.12.0 so are a
+backend whose enabled check does not fit its links (a UDP kind on a
+route or a TCP stream, another kind on a UDP stream; the health loop
+leaves it unprobed) and a backend without an enabled check under a
+port-range stream that sets `close_on_backend_down`; the follower logs
+each row at WARN, naming the backend or the preset, once per round
+(`kept_outside_write_rules` in `lorica-config/src/store/replica.rs`). Refusing
 them would stop every change from reaching the fleet over a value the
 node can serve as it is; a write that changes it is held to the rule. A notification channel's auth header never reaches a
 follower at all: channels ride the blob as digests and are not
@@ -1499,8 +1504,9 @@ roughly twenty thousand series on a node with twenty routes. Adding a
 would invert the choice this product already made one level down,
 where per-worker counters are aggregated into a single supervisor-side
 counter with no `worker` label rather than being labelled per worker.
-`/metrics` is also pass-through by default, which would put the whole
-fleet's traffic profile on an unauthenticated endpoint.
+`/metrics` can also be left pass-through (`metrics_require_auth` off;
+it is on by default since 1.7.0), which would put the whole fleet's
+traffic profile on an unauthenticated endpoint.
 
 Only the cluster-plane series carry `node_id`, and those are bounded
 by fleet size.
@@ -1517,7 +1523,7 @@ scrape_configs:
       "match[]":
         - '{__name__=~"lorica_cluster_.*"}'
         - '{__name__=~"lorica_waf_.*"}'
-        - '{__name__=~"lorica_requests_.*"}'
+        - '{__name__=~"lorica_http_requests_.*"}'
     static_configs:
       - targets:
           - "prometheus-edge-01.internal.example.org:9090"
