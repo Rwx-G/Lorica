@@ -13,6 +13,18 @@ Author: Rwx-G
 
 ### Changed
 
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.12.1] - 2026-12-22
+
+An audit of the whole product and what it found, fixed. There is no schema migration and the configuration format does not change. Before upgrading a node with a WAF route in blocking mode, read the first entry of Security.
+
+### Changed
+
 - **The Cluster page lists the control plane.** The roster showed only the nodes enrolled with it. The control plane now comes first, as "This node" with the address joining nodes dial, its version, schema, fleet generation and stream bindings, also before any node has enrolled. `GET /api/v1/cluster/status` gains `schema_version`, on both APIs.
 - **A request waits 10 seconds in all for another one to fill the cache.** Past 10 seconds one of the waiting requests took over and the others waited for it in turn, 10 seconds each time. A request that has waited 10 seconds now goes to the backend, uncached unless it is the one that takes over.
 - **Cache entries weigh what they take, and hits no longer copy the body.** The 128 MiB limit counted response bodies only; it now counts the headers, the URL and the bookkeeping of each entry, so fewer small responses fit. All the bodies in memory, counting those being written and those evicted that a client is still reading, take 256 MiB at most; past it a response is served and not stored.
@@ -56,8 +68,6 @@ Author: Rwx-G
 - **A settings write that fails leaves the previous settings whole.** The keys written before the failure stayed.
 - **The access log export applies its `client_ip` filter**, which it documented and ignored.
 - **The API documents state two stream rules as the API applies them.** An `http` health check was documented as "HTTP routes only"; a backend of a TCP stream takes one too and is probed by it, and only a backend of a UDP stream refuses it (`422`). The stream requests' `backend_ids`, `backup_backend_ids` and `backend_max_active` were documented as empty "on a TLS stream"; they are empty on any stream whose `tls_mode` is not `none`, `detect` included. No behaviour changes.
-
-### Removed
 
 ### Security
 

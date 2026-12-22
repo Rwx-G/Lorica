@@ -48,10 +48,10 @@ cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check
 cd tests-e2e-docker && ./run.sh --build
 ```
 
-At 1.12.0 the two product-crate steps run 5825 Rust tests and the
-forked-crate step 1044; the rustls build runs 617 more, most of them the
+At 1.12.1 the two product-crate steps run 5958 Rust tests and the
+forked-crate step 1067; the rustls build runs 623 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 2848
+so they are left out of the forked figure. The frontend suite is 2857
 Vitest cases across 141 files.
 
 The `lorica` binary crate carries 39 end-to-end binaries under

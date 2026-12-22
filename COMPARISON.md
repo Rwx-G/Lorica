@@ -1,6 +1,6 @@
 # Lorica - Competitive Feature Comparison
 
-> Last updated: 2026-12-22 | Lorica v1.12.0
+> Last updated: 2026-12-22 | Lorica v1.12.1
 >
 > **Legend:** Y = Yes | N = No | P = Partial | Paid = Paid/Enterprise only | Plug = Plugin, third-party module or external agent (not built-in) | ? = not verified | - = not applicable
 >
@@ -457,7 +457,7 @@ The `ProxyHttp` trait in `lorica-proxy/src/proxy_trait.rs` defines the hooks the
 | `fail_to_proxy()` | Custom error pages + maintenance mode | v1.2.0 |
 | `should_serve_stale()` | Stale-while-error, and stale-while-revalidate by answering `true` on `None` (the background refresh is the framework's own revalidation) | v1.2.0 / v1.3.0 |
 | `logging()` | Structured access logs (JSON with `--log-format`) | v1.2.0 |
-| `is_purge()` | Cache purge via the HTTP PURGE method, from loopback and trusted proxies only (`purge_response_filter()` keeps its default) | v1.2.0 |
+| `is_purge()` | Cache purge via the HTTP PURGE method, from loopback and trusted proxies only, on their own behalf (`purge_response_filter()` keeps its default) | v1.2.0 |
 | `response_body_filter()` | Response body rewriting | v1.3.0 |
 | `cache_vary_filter()` | Cache Vary partitioning | v1.3.0 |
 | Root span in `request_filter()` + `#[tracing::instrument]` on `upstream_request_filter()`, `response_filter()`, `fail_to_proxy()` and `logging()` + W3C traceparent | OpenTelemetry tracing (OTLP) | v1.4.0 |
@@ -491,7 +491,7 @@ All the cache capabilities are now wired:
 | ~~Cache Predictor~~ | `lorica-cache/src/predictor.rs` | Learn-uncacheable short-circuit | Medium | v1.3.0 |
 | ~~Vary/Variance~~ | `lorica-cache/src/variance.rs` | `Vary`-header cache partitioning | Medium | v1.3.0 |
 | ~~Stale-while-revalidate~~ | `lock.rs` `stale_writer` | Serve stale + background refresh | Low | v1.2.0 / v1.3.0 |
-| ~~Streaming Miss~~ | `storage.rs` `lookup_streaming_write()` | Serve partial content while still fetching from upstream - reduces TTFB for cache misses | Medium | Active by default: `MemCache` supports streaming partial writes (`lorica-cache/src/memory.rs`); no Lorica test covers it yet |
+| ~~Streaming Miss~~ | `storage.rs` `lookup_streaming_write()` | Serve partial content while still fetching from upstream - reduces TTFB for cache misses | Medium | Active by default (`lorica-cache/src/memory.rs`), for a response that declares its length; since v1.12.1 the requests waiting for one of undeclared length get the complete copy |
 
 ### TLS / mTLS (lorica-core)
 
@@ -539,7 +539,7 @@ Baseline audit of Pingora-coded-but-unused capabilities, updated as each one shi
 | ~~Request mirroring~~ | Medium | Medium | v1.3.0 |
 | ~~Canary / traffic split~~ | Medium | High | v1.3.0 |
 | ~~Header-based routing~~ | Low-Medium | High | v1.3.0 |
-| ~~Streaming cache miss~~ | Medium | Medium | Active by default (`MemCache`), not yet tested |
+| ~~Streaming cache miss~~ | Medium | Medium | Active by default, for a response that declares its length |
 | Upstream response header filter | Low | Low | Hook tapped in v1.10.7 for WebSocket timeouts; header changes before caching still untapped |
 | Custom protocol connectors | High | Low | Untapped |
 
