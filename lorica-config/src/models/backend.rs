@@ -57,8 +57,9 @@ pub struct Backend {
     /// so a token with `backends:write` may set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_port: Option<u16>,
-    /// `Enabled` / `Draining` / `Disabled`. Updated by the drain
-    /// controller; the LB skips anything that is not `Enabled`.
+    /// Where the backend stands in rotation ([`LifecycleState`]).
+    /// Updated by the drain controller; the load balancer skips
+    /// anything that is not `Normal`.
     pub lifecycle_state: LifecycleState,
     /// Live connection counter, maintained by the proxy layer.
     pub active_connections: i32,

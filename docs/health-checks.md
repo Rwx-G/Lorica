@@ -25,7 +25,7 @@ have.
 | `kind` | What one probe does | Healthy when |
 |---|---|---|
 | `tcp_connect` | Opens a TCP connection to the backend's address. The default. | The connection completes. |
-| `http` | Sends a GET of `path` to the backend the way the proxy reaches it: over TLS when `tls_upstream` is on, with `tls_sni` as the server name when set, and over HTTP/2 when `h2_upstream` is on (h2c in plaintext). HTTP routes only. | The answer has a success status. |
+| `http` | Sends a GET of `path` to the backend the way the proxy reaches it: over TLS when `tls_upstream` is on, with `tls_sni` as the server name when set, and over HTTP/2 when `h2_upstream` is on (h2c in plaintext). On a backend of a route or of a TCP stream; a backend of a UDP stream refuses it. | The answer has a success status. |
 | `tcp_template` | Connects, sends the bytes of a template the release ships, reads the answer. Plaintext TCP. | The answer matches one of the template's expected answers. |
 | `tcp_send_expect` | Connects, sends bytes the operator chose (or nothing), reads the answer. Plaintext TCP. | The answer matches one of the operator's expected answers. |
 | `udp_template` | Sends the datagram of a template the release ships, waits for a datagram back. Since 1.12.0. | A datagram back matches one of the template's expected answers. |

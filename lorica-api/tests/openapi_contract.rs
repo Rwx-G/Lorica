@@ -1490,6 +1490,36 @@ fn every_stream_log_entry_kind_is_named_wherever_a_reader_meets_the_word() {
 }
 
 #[test]
+fn the_silent_client_matcher_names_exactly_the_kinds_it_is_refused_beside() {
+    // The schema tells a client which rules a `silent_client` rule may not
+    // sit beside. Those are the kinds whose clients may wait for the
+    // server; a kind that changes side in `clients_may_wait` must change
+    // the sentence too.
+    use lorica_config::models::StreamMatcherKind;
+    let description = schema_block(MANAGEMENT_DOCUMENT, "StreamSilentClientMatcher")
+        .into_iter()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("description:"))
+        .skip(1)
+        .take_while(|line| !line.ends_with(':'))
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        description.contains("Refused (422)"),
+        "the description of StreamSilentClientMatcher was not found: {description:?}"
+    );
+    for kind in StreamMatcherKind::all() {
+        let word = format!("`{}`", kind.as_str());
+        assert_eq!(
+            description.contains(&word),
+            kind.clients_may_wait(),
+            "StreamSilentClientMatcher's description and `clients_may_wait` disagree on {word}: \
+             {description}"
+        );
+    }
+}
+
+#[test]
 fn every_upgrade_field_of_a_stream_is_named_by_the_automation_reads_of_it() {
     // A stream drains on a hot upgrade for the TLS it holds keys for or
     // because its own transfer setting is off (Story 12.16); a reader of

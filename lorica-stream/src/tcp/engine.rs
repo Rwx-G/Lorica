@@ -85,7 +85,9 @@
 //! unchanged; no rule able to match, or the buffer full undecided, ends
 //! `refused(no_match)`; the deadline ends `detection_timeout`. A
 //! `silent_client` rule routes a client that has sent no byte
-//! `after_ms` after accept. Nothing is terminated.
+//! `after_ms` after it started listening for one: after accept, or
+//! after a trusted PROXY header, whose own time never counts. Nothing
+//! is terminated.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

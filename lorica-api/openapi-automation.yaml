@@ -2397,7 +2397,8 @@ components:
       type: object
       description: >-
         An HTTP GET of `path` on the backend; a 2xx answer is healthy.
-        HTTP routes only.
+        On a backend of a route or of a TCP stream; a backend of a UDP
+        stream refuses it (422).
       required: [kind, path]
       additionalProperties: false
       properties:

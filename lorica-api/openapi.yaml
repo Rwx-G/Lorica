@@ -10838,8 +10838,9 @@ components:
       type: object
       description: >-
         An HTTP GET of `path` on the backend, over TLS when
-        `tls_upstream` is on; a 2xx answer is healthy. HTTP routes only:
-        a stream never speaks HTTP to its backends.
+        `tls_upstream` is on; a 2xx answer is healthy. On a backend of a
+        route or of a TCP stream; a backend of a UDP stream refuses it
+        (422).
       required: [kind, path]
       additionalProperties: false
       properties:
@@ -13455,8 +13456,9 @@ components:
             `udp_send_expect` check (422 naming the stream). A
             local backend needs `allow_local_backend` (422) and never
             reaches a node's port (409, `stream_local_backend`). Absent or
-            empty on a TLS stream, whose backends are listed per rule
-            (422 naming the field and the mode otherwise).
+            empty on a stream whose `tls_mode` is not `none` (`detect`
+            included), whose backends are listed per rule (422 naming the
+            field and the mode otherwise).
         backup_backend_ids:
           type: array
           items:
@@ -13465,15 +13467,15 @@ components:
             Existing backend ids used only when no primary is a
             candidate, on a stream with at least one primary (422
             otherwise); none may also be in `backend_ids`. Absent or
-            empty on a TLS stream.
+            empty on a stream whose `tls_mode` is not `none`.
         backend_max_active:
           allOf:
             - $ref: "#/components/schemas/StreamResponse/properties/backend_max_active"
           description: >-
             The cap of each capped link, every key in `backend_ids` or
             `backup_backend_ids` (422 otherwise); absent caps none.
-            Absent or empty on a TLS stream (422 naming the field and the
-            mode otherwise).
+            Absent or empty on a stream whose `tls_mode` is not `none`
+            (422 naming the field and the mode otherwise).
 
     UpdateStreamRequest:
       type: object
@@ -13592,21 +13594,22 @@ components:
             type: string
           description: >-
             Replaces the primaries; absent keeps them. Absent or empty
-            on a TLS stream.
+            on a stream whose `tls_mode` is not `none`.
         backup_backend_ids:
           type: array
           items:
             type: string
           description: >-
             Replaces the backups; absent keeps them. Absent or empty on
-            a TLS stream.
+            a stream whose `tls_mode` is not `none`.
         backend_max_active:
           allOf:
             - $ref: "#/components/schemas/StreamResponse/properties/backend_max_active"
           description: >-
             Replaces every cap, each key a backend the stream links once
             the update is applied (422 otherwise); absent, each link still
-            written keeps its stored cap. Absent or empty on a TLS stream.
+            written keeps its stored cap. Absent or empty on a stream
+            whose `tls_mode` is not `none`.
 
     Certificate:
       type: object

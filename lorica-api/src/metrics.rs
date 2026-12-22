@@ -1983,7 +1983,8 @@ static LOG_WRITE_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     )
 });
 
-/// Bump the dropped-log-write counter for `kind` (`"access"` or `"waf"`).
+/// Bump the dropped-log-write counter for `kind`, the queue the entry
+/// was meant for (the help text of `LOG_WRITE_DROPPED_TOTAL` names them).
 pub fn inc_log_write_dropped(kind: &str) {
     LOG_WRITE_DROPPED_TOTAL.with_label_values(&[kind]).inc();
 }

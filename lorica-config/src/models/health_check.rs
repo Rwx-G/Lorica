@@ -85,9 +85,10 @@ pub fn default_probe_timeout_ms() -> u32 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HealthCheck {
-    /// An HTTP GET of `path` on the backend; a 2xx or 3xx answer is
-    /// healthy. HTTP routes only: a stream never speaks HTTP to its
-    /// backends.
+    /// An HTTP GET of `path` on the backend; a 2xx answer is healthy.
+    /// It fits a backend of a route or of a TCP stream, whatever the
+    /// stream carries; a backend of a UDP stream refuses it
+    /// (`health_check_misfits` in `models/stream.rs`).
     Http {
         /// The request path, e.g. `/healthz`, query string included.
         path: String,
