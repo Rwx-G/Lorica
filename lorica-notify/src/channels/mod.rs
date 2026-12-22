@@ -60,6 +60,27 @@ fn http_client() -> Result<&'static reqwest::Client, NotifyError> {
         .map_err(|reason| NotifyError::Webhook(reason.clone()))
 }
 
+/// How much of a refused send's answer an error quotes, in bytes.
+const REFUSAL_TEXT_MAX: usize = 1024;
+
+/// What the endpoint answered with a refusal, for the error the
+/// operator reads: its first [`REFUSAL_TEXT_MAX`] bytes, no more of it
+/// being read, with control characters made spaces since the text ends
+/// up in the log.
+async fn refusal_text(mut response: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while body.len() < REFUSAL_TEXT_MAX {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(_) if body.is_empty() => return "<no body>".to_string(),
+            Err(_) => break,
+        }
+    }
+    body.truncate(REFUSAL_TEXT_MAX);
+    String::from_utf8_lossy(&body).replace(char::is_control, " ")
+}
+
 /// Errors from notification delivery.
 #[derive(Debug, thiserror::Error)]
 pub enum NotifyError {
@@ -613,6 +634,59 @@ mod tests {
             }
         });
         port
+    }
+
+    /// A listener that refuses one request with a body that never ends.
+    fn refusing_without_end() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup: bind");
+        let port = listener.local_addr().expect("test setup: addr").port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut scratch = [0u8; 4096];
+                let _ = stream.read(&mut scratch);
+                let _ = write!(stream, "HTTP/1.1 500 No\r\nConnection: close\r\n\r\n");
+                while stream.write_all(b"no\nway\x1b[2J").is_ok() {}
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn an_endless_refusal_is_quoted_in_part_and_without_control_characters() {
+        let event = AlertEvent::new(AlertType::WafAlert, "test");
+        for slack in [false, true] {
+            let config = WebhookConfig {
+                url: format!("http://127.0.0.1:{}/", refusing_without_end()),
+                auth_header: None,
+            };
+            let refused = if slack {
+                slack::send(&config, &event).await
+            } else {
+                webhook::send(&config, &event).await
+            };
+            let error = refused.expect_err("a 500 is a failure").to_string();
+            assert!(error.contains("no way"), "{error}");
+            assert!(error.len() < REFUSAL_TEXT_MAX + 100, "{}", error.len());
+            assert!(!error.contains(char::is_control), "{error:?}");
+        }
+    }
+
+    /// The path of an incoming webhook is its credential.
+    #[tokio::test]
+    async fn a_failed_send_does_not_name_the_url() {
+        let event = AlertEvent::new(AlertType::WafAlert, "test");
+        let config = WebhookConfig {
+            url: "http://127.0.0.1:1/services/planted-secret".into(),
+            auth_header: None,
+        };
+        for refused in [
+            webhook::send(&config, &event).await,
+            slack::send(&config, &event).await,
+        ] {
+            let error = refused.expect_err("nothing listens").to_string();
+            assert!(!error.contains("planted-secret"), "{error}");
+        }
     }
 
     #[tokio::test]
