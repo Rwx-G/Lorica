@@ -66,13 +66,32 @@ dashboard (Story 8.3):
   WAF, SLA, probes, load tests, cache, bans; read-only settings),
   `viewer` (read-only; certificate downloads and config export are
   blocked, and stored secrets are masked in every response).
+- **What a Viewer reads masked since 1.12.1.** The values that can carry
+  a credential read as `[redacted]`: a route's proxy header values,
+  header rule values and forward-auth address (userinfo and query), the
+  query values of a backend's or an SLA probe's path, a load test's
+  request header values, body and URL (userinfo and query), and any URL
+  quoted by a probe error or an alert of the notification history. The
+  first Viewer accounts (1.6.0) to 1.12.0 read them whole: rotate a
+  credential stored there if a Viewer account was held by someone who
+  must not have it. A write that sends the mask back is refused, so it
+  is never stored.
+- **An Operator's config export lists no account (since 1.12.1).**
+  `POST /api/v1/config/export` writes the `[[users]]` rows, password
+  hashes redacted, for a SuperAdmin only, as `/api/v1/users` answers
+  only one. An import of a file without them leaves the accounts as they
+  are; one that carries them is held to the username rule of the users
+  page and refuses a password hash that is not an Argon2 string.
 - Authorization is a single fail-closed policy middleware
   (`lorica-api/src/middleware/authorize.rs`): any state-mutating
   method requires Operator minimum by default, so a future endpoint
   cannot accidentally ship Viewer-mutable.
 - Sessions carry the role at login; any role change, disable, or
   admin password reset invalidates every session of the target user
-  immediately (no stale-privilege window).
+  immediately (no stale-privilege window). A login or a password change
+  that crosses one of them opens its session on the account as it is
+  then: none on a disabled account, one with the new role on a demoted
+  one.
 - **The session cookie is `__Host-lorica_session` (since 1.11.1)**,
   `HttpOnly; Secure; SameSite=Strict; Path=/`. A browser stores a
   `__Host-` cookie only when it is `Secure`, has `Path=/` and no
@@ -90,6 +109,18 @@ dashboard (Story 8.3):
 - Login rejects disabled accounts with the same generic message and
   post-verification timing as a wrong password (no account
   enumeration oracle).
+- **Login attempts are limited per address and username (since
+  1.12.1)**, under a looser ceiling per address over every username
+  (`LOGIN_MAX` and `LOGIN_ADDRESS_MAX` in
+  `lorica-api/src/middleware/rate_limit.rs`). The listener binds
+  loopback, so behind an SSH tunnel or a proxied dashboard every
+  operator has the same address: before, a few wrong passwords from any
+  of them kept all of them out for a minute. What remains: someone who
+  can reach the login page and knows a username can hold that one
+  account's login for as long as they keep trying, or every login by
+  exceeding the address ceiling. Restrict the dashboard route to the
+  management network. The other management budgets belong to the signed-in
+  account.
 - **The forced password change is enforced by the server (since
   1.11.0).** After the first run or an admin reset, a session that
   owes a password change reaches the password change
@@ -174,7 +205,10 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   `bot_stash_per_prefix_max` default 100 per /24 IPv4 or /48 IPv6):
   over-cap challenge issuance is REFUSED with `503 Retry-After: 30`
   instead of evicting legitimate pending challenges, so captcha
-  flooding cannot OOM the process or displace honest users.
+  flooding cannot OOM the process or displace honest users. Since
+  v1.12.1 both caps are looked at before a captcha image is drawn, so a
+  refused request costs no drawing, and the IPv6 cap counts the /48 as
+  written here; it counted each /64 of it apart before.
 - **Per-route mirror concurrency** (`mirror_max_concurrent_per_route`
   default 32, `mirror_max_concurrent_global` default 4096): shadow /
   mirror sub-requests use a per-route semaphore plus a coarse global
@@ -190,6 +224,49 @@ Story 8.9 hardening knobs, all live-reloadable via settings:
   included, so a shadow backend never sees a request the primary was
   protected from. Before v1.11.0 it was set up right after backend
   selection, ahead of the IP lists, Basic auth and the WAF.
+  Since v1.12.1 the copy also carries what the primary is told about the
+  request under the same names: the client address, the scheme, the
+  identity the auth service returned and the route's `proxy_headers`,
+  never what the client wrote there (next section but one).
+
+### Who may try a password, and how often (v1.12.1)
+
+A route's IP lists and its GeoIP list are applied before Basic auth,
+`return_status` and `redirect_to`, so an address they refuse gets a 403
+and neither a password to try nor the route's own answer. Two requests
+stay outside them: an ACME challenge, and `/robots.txt` on a route that
+serves the AI-crawler one and has no Basic auth.
+
+On a route with Basic auth:
+
+- **The password is verified whatever the username**, so the time an
+  answer takes does not tell a known username from an unknown one.
+- **Failed attempts are limited per client address** (per /64 for IPv6),
+  over every route together: `BASIC_AUTH_MAX_FAILURES` within a sliding
+  `BASIC_AUTH_FAILURE_WINDOW`. Past it the answer is 429 with a
+  `Retry-After`, and the password is not verified. A request without
+  credentials is a plain 401 and does not count.
+- **Verifications running at once are bounded**
+  (`BASIC_AUTH_MAX_VERIFICATIONS`), since each costs a thread and the
+  memory of the hash. An attempt that finds none free within
+  `BASIC_AUTH_VERIFICATION_WAIT` is answered 429.
+- **A credential verified lately is accepted ahead of both**, for
+  `BASIC_AUTH_CREDENTIAL_TTL`: a signed-in user is not locked out by
+  someone guessing from the same address.
+
+The constants are in `lorica/src/proxy_wiring/basic_auth.rs`. The counts
+are kept per process, so under `--workers` each worker has its own.
+
+### Headers a backend can believe (v1.12.1)
+
+Lorica sets or removes a number of request headers on the way to a
+backend: `Host`, `X-Real-IP`, the `X-Forwarded-*` it writes, the
+verified-crawler pair, the route's forward-auth `response_headers`, its
+`proxy_headers` and its `proxy_headers_remove`. A backend that exposes
+headers as CGI-style variables (PHP, WSGI, Rack) reads `Remote_User` and
+`Remote-User` as one, so a client header spelled with `_` for a `-` of
+one of these names is dropped, for the primary and for a mirror. Any
+other header with an underscore is forwarded as sent.
 
 ### Route access controls refuse what they cannot enforce (v1.11.0)
 
@@ -481,6 +558,17 @@ token may switch the flag on and never off (`docs/mcp.md`), and a
 token's route that folds case is weighed against every route it would
 take a spelling from, as one that takes a path is.
 
+On a route with forward auth, the auth service has rules of its own on
+the path it is told in `X-Forwarded-Uri`, which Lorica cannot compare.
+Since v1.12.1 it is asked about both readings: first the path as sent,
+then, when the second reading differs by more than the letter case of
+its hex digits, that one with the same query. The request goes on only
+when both are allowed, with the identity headers of the first answer;
+a refusal of the second is returned as any refusal is. For
+`/public/../admin` the service is thus asked about `/admin` too. A path
+with one reading, which is every path a browser sends, still costs one
+request, and each verdict is cached on its own.
+
 #### When Lorica answers 400, and what to do about it
 
 Lorica answers 400 (`Bad request`) to exactly one class of path: a
@@ -598,6 +686,11 @@ bundle (`mtls.ca_cert_pem`), on top of the HTTPS listener's handshake.
 - **Changes.** A bundle edit reaches the route's check on reload. The
   listener only learns a CA no route trusted at startup on a restart,
   and until then refuses its certificates at the handshake.
+- **No revocation check.** Neither a CRL nor OCSP is consulted for a
+  client certificate, and a chain is judged once per connection, so a
+  certificate revoked by its CA, or one that expires while its
+  connection is open, is still accepted: to cut a client off before its
+  certificate expires, change the bundle or `allowed_organizations`.
 - **Bounds.** A client certificate chain is kept for verification up
   to a bounded count and size (`PeerCertChain::MAX_CERTIFICATES` and
   `MAX_BYTES` in `lorica-core`), far above any real chain; a longer one
@@ -613,10 +706,21 @@ chunk is buffered.
 `application/x-www-form-urlencoded`, `application/xml`, `text/xml`,
 every `text/` subtype, and the RFC 6839 structured suffixes `+json`
 and `+xml` (so `application/activity+json` and
-`application/atom+xml`). The media type is read up to the first `;`,
-so `charset` parameters do not matter, and the comparison is
-case-insensitive. Everything else, **an absent or malformed
+`application/atom+xml`). The media type is read up to the first `;`
+and compared without regard to case. A request that declares several
+types, on several lines or separated by commas, is inspected when one
+of them is in the list (since 1.12.1): which one counts is the
+backend's choice. Everything else, **an absent or malformed
 `Content-Type` included**, is not inspected.
+
+**In what encoding (since 1.12.1).** The rules read the text the
+backend will read. UTF-16 and UTF-32 are recognised by their byte order
+mark or their first bytes, and the escapes of JSON (`\u003c`) and XML
+(`&lt;`, `&#60;`, the entities a document declares) are resolved. A
+body in an encoding that spells ASCII characters otherwise, such as
+UTF-7 or EBCDIC, or whose `charset` Lorica does not know, trips rule
+920160: a blocking route refuses it. A client that sends an unusual but
+harmless charset is let through by disabling that rule.
 
 **Why the list is that list.** The engine scans text, and a binary
 upload is not text: before 1.11.1 a body that did not decode as UTF-8
@@ -954,6 +1058,20 @@ per request before any stage can answer it:
 The result is only as narrow as `trusted_proxies`: a range clients can
 also connect from, or a front proxy that passes the header through
 without appending, lets a client choose its address again.
+
+**What counts as one IPv6 client (v1.12.1).** One subscriber holds a /64
+at least and can use any address in it, so whatever is counted or
+decided automatically per client is counted per /64: the per-IP scope of
+a rate limit, the rate-limit and WAF violations behind an automatic ban,
+the failed Basic auth attempts. The ban then holds on the network and is
+listed under its first address (`2001:db8:1:2::`), which lifts it when
+unbanned. An IPv4 address counts by itself, written as IPv4-mapped IPv6
+or not. A ban an operator sets on a full IPv6 address stays on that
+address alone; one set on the first address of a /64 covers the /64.
+
+A route's GeoIP list is not an access control: a client whose address is
+not in the GeoIP database, or has no country there, passes an allowlist
+as well as a denylist, and so does everyone while no database is loaded.
 
 `X-Forwarded-Proto` follows the same trust. On a plain-HTTP connection
 from a peer inside `trusted_proxies` that did not come through a PROXY

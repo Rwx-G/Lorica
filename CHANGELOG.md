@@ -17,10 +17,23 @@ Author: Rwx-G
 - **A request waits 10 seconds in all for another one to fill the cache.** Past 10 seconds one of the waiting requests took over and the others waited for it in turn, 10 seconds each time. A request that has waited 10 seconds now goes to the backend, uncached unless it is the one that takes over.
 - **Cache entries weigh what they take, and hits no longer copy the body.** The 128 MiB limit counted response bodies only; it now counts the headers, the URL and the bookkeeping of each entry, so fewer small responses fit. All the bodies in memory, counting those being written and those evicted that a client is still reading, take 256 MiB at most; past it a response is served and not stored.
 - **An `HTTP PURGE` covers every variant of its URL**, http and https, and the backends of every header rule and traffic split.
+- **WAF rules trip less on ordinary traffic.** An `id` parameter or cookie, a `.zip` download, an inline image, a sentence with quoted words, a browser on PowerShell 7 or a script using `python-httpx` no longer match a rule by themselves. The rule on HTTP methods (920150) reads the request method, not every value.
+- **A client that stops reading is disconnected after the route's `send_timeout_s`**, 60 seconds by default. The setting bounded the writes to the backend only, so such a client held its connection, and the backend's, for as long as it liked. A slow client that keeps reading is not cut.
+- **IP lists and GeoIP come before Basic auth, `return_status` and `redirect_to`.** An address the route refuses is no longer asked for a password.
+- **Per-IP limits and automatic bans count an IPv6 client by its /64**, the network one subscriber holds. Such a ban is listed as `2001:db8:1:2::`; a ban set by hand on a full address stays exact.
+- **Changing where a stored secret is sent asks for the secret again.** An SMTP password, a webhook's or the OTLP logs' authorization header is no longer carried to another host, port or scheme: the write answers `400` unless it sends the secret too.
+- **Rate limits of the management API are per account.** Behind a tunnel or a proxy, every operator shared one budget. Five wrong passwords now hold back one username from one address, with a ceiling of 60 attempts per address.
+- **One log export runs at a time**; a second one waits 5 seconds, then answers `429`.
+- **A cached route honours `Accept-Encoding` as written**: `gzip;q=0` refuses gzip, and two headers that accept the same codings share one copy.
+- **`lorica_cache_body_bytes` and `lorica_cache_storage_full_total`** show the memory cached bodies take and the responses not stored for lack of room.
+- **A log row keeps the first 4 KiB of a path and a WAF event the first 1 KiB of what matched.** Either could take as much as the client sent.
 - **Dependencies refreshed.** The dashboard builds with vite 8.4.5.
 
 ### Fixed
 
+- **A follower that keeps refusing the configuration no longer stops the fleet.** Three refusals set it aside, but its next report brought it back and it aborted the following round. It now sits out one round, then two, four and up to 32 while it keeps refusing.
+- **The fan-in database makes room again once full.** Its limit was compared with the size of the file, which deleting rows does not reduce, so a full database went on refusing rows. It now counts what the database holds.
+- **A worker that cannot start its program ends.** Its process went on as a second supervisor on the same sockets and database. It could happen while a package upgrade had replaced the binary under a running node.
 - **A compressed response larger than the route caches no longer fails.** On a route with both the cache and compression, a text response whose declared length exceeds `cache_max_bytes` failed on the first request for its URL: a `500`, or a transfer cut off once the response had started. Compression drops the `Content-Length` the cache decides on, so the cache found out only on reaching the cap. The response is now served whole and not stored, as `cache_max_bytes` documents; a response that only compression would have brought under the cap is no longer stored either.
 - **An Overview link to Settings stays on its section.** The page scrolled to the section once, while the sections above it were still loading and growing, so it ended up short of it. It now follows the section until the page has settled or the operator scrolls, clicks or types.
 - **The nginx import counts the blocks of `stream {}`.** Its analysis reported "0 upstream block(s)" for a configuration whose only `upstream` is in `stream {}`; server blocks likewise.
@@ -32,20 +45,51 @@ Author: Rwx-G
 - **A response cut short by the backend is no longer passed off as complete.** A request served from a copy still being written ended normally when the backend broke off. It now fails, as the first one does.
 - **A `no-cache` response is not served stale, and the route's stale windows apply.** A response with `Cache-Control: no-cache` was served for up to 10 seconds without asking the backend. With any other `Cache-Control`, the route's `stale_while_revalidate_s` and `stale_if_error_s` were ignored for 10 and 60 seconds; the backend's own directives still win.
 - **A `no-transform` response is not compressed.**
+- **A healthy backend is no longer taken out by requests the cache asks and drops.** A `HEAD`, conditional or range request on a cached route counted as a backend failure when the response turned out not to be cacheable, and enough of them opened the circuit breaker.
+- **When the cache has no room for a response, the requests waiting for it go to the backend at once** instead of one after the other. When the client filling the cache stops reading, they do so after 5 seconds.
+- **A rewritten response from an HTTP/1.0 backend is delimited for the client that asked.** Its length changes with the rewrite, and an HTTP/1.1 client was not told where the body ends.
+- **A mirror copy carries the headers the primary request gets**: client address, scheme, identity and `proxy_headers`, instead of what the client wrote there.
+- **`/lorica/bot/*` belongs to the backend where no enabled route uses bot protection.**
+- **The cap on pending challenges counts an IPv6 client by its /48**, as documented; it counted the /64.
+- **Without workers, the WAF blocks counted toward an automatic ban expire** as they do with workers. They were kept for the life of the process.
+- **A fleet ban on an IPv6 address is enforced however the address is written.** One not in the canonical form was reported as applied and blocked nobody. Lifting a ban accepts any form too.
+- **A settings write that fails leaves the previous settings whole.** The keys written before the failure stayed.
+- **The access log export applies its `client_ip` filter**, which it documented and ignored.
 - **The API documents state two stream rules as the API applies them.** An `http` health check was documented as "HTTP routes only"; a backend of a TCP stream takes one too and is probed by it, and only a backend of a UDP stream refuses it (`422`). The stream requests' `backend_ids`, `backup_backend_ids` and `backend_max_active` were documented as empty "on a TLS stream"; they are empty on any stream whose `tls_mode` is not `none`, `detect` included. No behaviour changes.
 
 ### Removed
 
 ### Security
 
-These concern routes with `cache_enabled`, off by default, and come from an audit of the response cache.
+These come from an audit of the whole product.
+
+- **Every WAF rule runs on what it is written for.** A first pass chose the values worth examining from a list of fixed strings that had not followed the rules. Several rules could not fire at all (`%00`, backup files, `${IFS}`, PowerShell commands, GraphQL introspection, numeric internal addresses, `jndi`, serialized Java and PHP objects), and others missed common spellings such as `1 or 2=2` or `x && id`. That pass is now made of the rules themselves. **A route in blocking mode may refuse requests it used to let through:** check the WAF events after the upgrade; a rule can be disabled on its own.
+- **A request body can no longer hide from the WAF in its encoding.** JSON and XML escapes and UTF-16 or UTF-32 text are decoded before the rules read them. A body in a charset Lorica cannot read, such as UTF-7 or EBCDIC, trips the new rule 920160. A body sent with several `Content-Type` headers is read as each of them.
+- **Forward auth is asked about the path the backend may read.** `/public/../admin` was allowed as `/public/...` and could be served as `/admin`. When a path has a second reading, the auth service is now asked about both and has to allow both; a path with one reading still costs one request. The service also receives the host and the cookies of an HTTP/2 request as the backend does.
+- **A client can no longer pass a header Lorica sets by writing it with an underscore.** Many backends read `Remote_User` or `X_Real_IP` as `Remote-User` or `X-Real-IP`. Those spellings are dropped; other headers with an underscore go through.
+- **Basic auth passwords can no longer be guessed without limit.** Failures are limited per address and answered `429` with `Retry-After`, and an unknown username takes as long as a known one.
+- **A Viewer no longer reads the credentials an Operator stored.** Since 1.6.0 the API showed a Viewer the proxy headers, header rule values and forward-auth address of routes, the paths of probes and health checks, and the headers, body and URL of load tests. A Viewer now reads `[redacted]` there. **If someone who must not know such a credential held a Viewer account, change it.**
+- **An automation token with grants reads the logs, WAF events and SLA of its own hostnames only.** It read those of the whole node. A token with read scopes and no grant still does.
+- **An automation token can no longer send new traffic to a backend outside its `allowed_backend_cidrs`** by reusing one an operator linked elsewhere on the route.
+- **A session ends with the account's rights.** A login or a password change crossing a demotion or a disable could leave a session open.
+- **An Operator's configuration export no longer lists the accounts, and an import refuses an account the API would not create**, such as one whose password is not a hash.
+- **A certificate download leaves an audit row**, and a log export no longer delays the audit trail.
+- **DNS providers and the OTLP test follow no redirect**, which could carry the credentials to another host. The error of an active probe no longer quotes the probe's URL.
+- **The supervisor checks what its workers send it.** Only its own processes can connect, and a message is bounded in size, in the length of the ban it asks for and in how long the auth answer it shares is kept.
+- **Upgrading the `.deb` no longer follows a link left in the data directory.** Its script, run by root, set the owner and mode of `exported-certs`; the `lorica` account could put a link there and be given the directory it pointed to. The `.rpm` was not affected.
+- **A webhook or Slack error no longer carries the channel's URL**, which holds its secret, and a remote server's answer is cut short before it is logged.
+- **One follower can no longer fill the fan-in database with oversized rows**: the text of a stored row is held to 4 KiB.
+- **The break-glass alert no longer claims an operator opened the window.** That record comes from the node itself; the alert says so.
+- **The memory the workers share cannot be resized** by a process holding it, and one that corrupts it can no longer hang the supervisor.
+
+The following concern routes with `cache_enabled`, off by default.
 
 - **A cache entry belongs to one route.** The key was the `Host` as sent followed by the path, so a `Host` holding part of a path (`app.example.com/reports`) could read or replace the entry of another route, past that route's access controls. A host with anything but a host and a port is now refused (`400`), on every route, and the key holds the route, the scheme and the backends a header rule or a traffic split chose.
 - **A response that sets a cookie is not stored.** One client's `Set-Cookie` was served to the others. A response with `Vary: *` is not stored either.
 - **A client can no longer choose what the cache stores.** The backend received its `X-Forwarded-Host`, `Forwarded`, `X-Original-URL` and similar headers, which the key does not hold. On a request the cache handles, they are now dropped unless a trusted proxy sent them, as are the two headers naming a verified crawler. A header sent on several lines counts whole when a response varies on it.
 - **The memory of the cache is bounded.** Entries with an empty body counted for nothing, responses being written were not counted, and each reader held a copy of the whole body, or kept an evicted one.
 - **Requests carrying `Proxy-Authorization`, or headers from the route's auth service, bypass the cache.** The response made for one user could be served to another.
-- **A `PURGE` forwarded by a trusted proxy or a local tunnel is judged on the client it names.** Anyone behind one could purge. A refused `PURGE` no longer touches the cache.
+- **A `PURGE` forwarded by a trusted proxy or a local tunnel is judged on the client it names.** Anyone behind one could purge. A refused `PURGE` no longer touches the cache and answers `403`.
 
 ## [1.12.0] - 2026-12-22
 
