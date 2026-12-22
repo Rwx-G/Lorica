@@ -13,7 +13,13 @@ Author: Rwx-G
 
 ### Changed
 
+- **Dependencies refreshed.** The dashboard builds with vite 8.4.5.
+
 ### Fixed
+
+- **A compressed response larger than the route caches no longer fails.** On a route with both the cache and compression, a text response whose declared length exceeds `cache_max_bytes` failed on the first request for its URL: a `500`, or a transfer cut off once the response had started. Compression drops the `Content-Length` the cache decides on, so the cache found out only on reaching the cap. The response is now served whole and not stored, as `cache_max_bytes` documents; a response that only compression would have brought under the cap is no longer stored either.
+- **A cached response is compressed on a route with a body rewrite.** The rewrite does not run on a response the cache stores, but compression still waited for it, so a response of a type the rewrite targets went out uncompressed. What the cache refuses is rewritten, then compressed, as before.
+- **The API documents state two stream rules as the API applies them.** An `http` health check was documented as "HTTP routes only"; a backend of a TCP stream takes one too and is probed by it, and only a backend of a UDP stream refuses it (`422`). The stream requests' `backend_ids`, `backup_backend_ids` and `backend_max_active` were documented as empty "on a TLS stream"; they are empty on any stream whose `tls_mode` is not `none`, `detect` included. No behaviour changes.
 
 ### Removed
 
