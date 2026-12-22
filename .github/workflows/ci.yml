@@ -617,7 +617,7 @@ jobs:
   # there. These are the oldest distributions the packages support.
   run-on-oldest:
     name: Run on ${{ matrix.image }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     needs: build-binaries
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
