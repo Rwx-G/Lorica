@@ -1200,14 +1200,15 @@ retention pass also logs it at WARN.
 ### Reading it
 
 ```
-GET /api/v1/cluster/logs?node=<node_id>&route=shop.example.com&from=...&to=...
+GET /api/v1/cluster/logs?node=<node_id>&route=shop.example.com&status_class=5&from=...&to=...
 GET /api/v1/cluster/waf-events?node=<node_id>
 GET /api/v1/stream-logs?node=<node_id>&stream_id=<UUID>
 ```
 
 All three are cursor-paginated and return no total. Pass the previous
 page's `next_cursor` as `before_id`; a null `next_cursor` is the last
-page. The absent total is deliberate: a `COUNT(*)` per page on an
+page. `status_class` (since 1.12.2) is the first digit of the status, `5`
+for the 5xx. The absent total is deliberate: a `COUNT(*)` per page on an
 aggregated table is a full scan under the store lock, so a dashboard
 polling it would stall the ingest writer.
 

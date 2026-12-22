@@ -7462,6 +7462,12 @@ paths:
           schema: { type: string }
           description: Substring match on the request host.
         - in: query
+          name: status_class
+          schema: { type: integer, minimum: 1, maximum: 5 }
+          description: >-
+            First digit of the response status, `5` for the 5xx (since
+            1.12.2). Access logs only.
+        - in: query
           name: from
           schema: { type: string }
           description: Inclusive lower bound on the origin timestamp, RFC 3339.

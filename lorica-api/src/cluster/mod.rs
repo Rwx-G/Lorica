@@ -1578,6 +1578,9 @@ pub struct FleetLogsQuery {
     /// Exact WAF rule category. Ignored by the access-log endpoint,
     /// which has no such column.
     pub category: Option<String>,
+    /// First digit of the response status, 1 to 5. Ignored by the WAF
+    /// endpoint, which has no such column.
+    pub status_class: Option<u8>,
     /// Inclusive lower bound on the origin timestamp, RFC 3339.
     pub from: Option<String>,
     /// Inclusive upper bound on the origin timestamp, RFC 3339.
@@ -1595,6 +1598,7 @@ impl FleetLogsQuery {
             node_id: self.node.clone(),
             route: self.route.clone(),
             category: self.category.clone(),
+            status_class: self.status_class,
             from: self.from.clone(),
             to: self.to.clone(),
             before_id: self.before_id,
@@ -1629,6 +1633,11 @@ pub async fn fleet_logs(
     QueryParams(params): QueryParams<FleetLogsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
+    if let Some(class) = params.status_class.filter(|class| !(1..=5).contains(class)) {
+        return Err(ApiError::BadRequest(format!(
+            "status_class must be 1 to 5, got {class}"
+        )));
+    }
     let telemetry = runtime
         .telemetry
         .clone()
