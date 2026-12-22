@@ -121,6 +121,8 @@ where
             // readers don't need to do it
             NeverEnabled
             | StorageError
+            | StorageFull
+            | ClientTooSlow
             | InternalError
             | Deferred
             | CacheLockGiveUp
@@ -167,6 +169,10 @@ mod tests {
         predictor.mark_uncacheable(&key, NoCacheReason::InternalError);
         assert!(predictor.cacheable_prediction(&key));
         predictor.mark_uncacheable(&key, NoCacheReason::StorageError);
+        assert!(predictor.cacheable_prediction(&key));
+        // Lorica: nor what says nothing about the response itself
+        predictor.mark_uncacheable(&key, NoCacheReason::StorageFull);
+        predictor.mark_uncacheable(&key, NoCacheReason::ClientTooSlow);
         assert!(predictor.cacheable_prediction(&key));
 
         // origin explicitly said uncacheable

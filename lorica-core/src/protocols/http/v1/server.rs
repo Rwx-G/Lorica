@@ -28,13 +28,18 @@ use once_cell::sync::Lazy;
 use percent_encoding::{percent_encode, AsciiSet, CONTROLS};
 use regex::bytes::Regex;
 use std::any::Any;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::body::{BodyReader, BodyWriter};
 use super::common::*;
 use crate::protocols::http::{
-    authority::validate_request_authority, body_buffer::FixedBuffer, date, HttpTask,
+    authority::validate_request_authority,
+    body_buffer::FixedBuffer,
+    date,
+    write_progress::{BoundedWrite, WriteProgress, DEFAULT_DOWNSTREAM_WRITE_TIMEOUT},
+    HttpTask,
 };
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::utils::{BufRef, KVRef};
@@ -66,6 +71,11 @@ pub struct HttpSession {
     keepalive_timeout: KeepaliveStatus,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    /// Lorica: how far the writes to the client have come.
+    write_progress: Arc<WriteProgress>,
+    /// Lorica: whether a write timed out. The client may have got a part of it, so nothing can
+    /// follow, and it reads nothing anyway.
+    write_timed_out: bool,
     /// Lorica: bound on the whole request header, from its first byte.
     header_timeout: Option<Duration>,
     /// Lorica: how long the last request header took, first byte to complete.
@@ -114,6 +124,8 @@ impl HttpSession {
             socket_digest: underlying_stream.get_socket_digest(),
         });
 
+        let write_progress = Arc::new(WriteProgress::new(digest.socket_digest.clone()));
+
         HttpSession {
             underlying_stream,
             buf: Bytes::new(), // zero size, with be replaced by parsed header later
@@ -127,7 +139,9 @@ impl HttpSession {
             response_written: None,
             request_header: None,
             read_timeout: Some(Duration::from_secs(60)),
-            write_timeout: None,
+            write_timeout: Some(DEFAULT_DOWNSTREAM_WRITE_TIMEOUT),
+            write_progress,
+            write_timed_out: false,
             header_timeout: None,
             header_read_duration: None,
             total_drain_timeout: None,
@@ -543,6 +557,7 @@ impl HttpSession {
     /// Write the response header to the client.
     /// This function can be called more than once to send 1xx informational headers excluding 101.
     pub async fn write_response_header(&mut self, mut header: Box<ResponseHeader>) -> Result<()> {
+        self.check_write_timed_out()?;
         if header.status.is_informational() && self.ignore_info_resp(header.status.into()) {
             debug!("ignoring informational headers");
             return Ok(());
@@ -638,21 +653,48 @@ impl HttpSession {
 
         let mut write_buf = BytesMut::with_capacity(INIT_HEADER_BUF_SIZE);
         http_resp_header_to_buf(&header, &mut write_buf).unwrap();
-        match self.underlying_stream.write_all(&write_buf).await {
-            Ok(()) => {
-                // flush the stream if 1xx header or there is no response body
-                if flush || self.body_writer.finished() {
-                    self.underlying_stream
-                        .flush()
-                        .await
-                        .or_err(WriteError, "flushing response header")?;
-                }
-                self.response_written = Some(header);
-                self.body_bytes_sent += write_buf.len();
-                Ok(())
-            }
-            Err(e) => Error::e_because(WriteError, "writing response header", e),
+        // flush the stream if 1xx header or there is no response body
+        let flush = flush || self.body_writer.finished();
+        let mut stream = BoundedWrite::new(
+            &mut self.underlying_stream,
+            &self.write_progress,
+            self.write_timeout,
+        );
+        let mut written = stream
+            .write_all(&write_buf)
+            .await
+            .or_err(WriteError, "writing response header");
+        if written.is_ok() && flush {
+            written = stream
+                .flush()
+                .await
+                .or_err(WriteError, "flushing response header");
         }
+        if stream.stalled() {
+            return Err(self.write_timeout_error("writing response header"));
+        }
+        written?;
+        self.response_written = Some(header);
+        self.body_bytes_sent += write_buf.len();
+        Ok(())
+    }
+
+    /// Lorica: the error of a write that timed out, after which the session writes nothing more.
+    fn write_timeout_error(&mut self, writing: &str) -> Box<Error> {
+        self.write_timed_out = true;
+        self.set_keepalive(None);
+        Error::explain(
+            WriteTimedout,
+            format!("{writing}: the client did not take it in time"),
+        )
+        .into_down()
+    }
+
+    fn check_write_timed_out(&mut self) -> Result<()> {
+        if self.write_timed_out {
+            return Err(self.write_timeout_error("writing after a write timed out"));
+        }
+        Ok(())
     }
 
     /// Return the response header if it is already sent.
@@ -768,11 +810,10 @@ impl HttpSession {
         is_buf_keepalive(self.get_header(header::CONNECTION))
     }
 
-    // calculate write timeout from min_send_rate if set, otherwise return write_timeout
-    fn write_timeout(&self, buf_len: usize) -> Option<Duration> {
-        let Some(min_send_rate) = self.min_send_rate.filter(|r| *r > 0) else {
-            return self.write_timeout;
-        };
+    // Lorica: the bound on a whole write that min_send_rate asks for, if set. Upstream falls back
+    // to write_timeout here, which bounds the time without progress instead.
+    fn send_rate_timeout(&self, buf_len: usize) -> Option<Duration> {
+        let min_send_rate = self.min_send_rate.filter(|r| *r > 0)?;
 
         // min timeout is 1s
         let ms = (buf_len.max(min_send_rate) as f64 / min_send_rate as f64) * 1000.0;
@@ -831,11 +872,20 @@ impl HttpSession {
         self.write_response_header(Box::new(resp.clone())).await
     }
 
-    async fn do_write_body(&mut self, buf: &[u8]) -> Result<Option<usize>> {
-        let written = self
-            .body_writer
-            .write_body(&mut self.underlying_stream, buf)
-            .await;
+    async fn do_write_body(
+        &mut self,
+        buf: &[u8],
+        stall_timeout: Option<Duration>,
+    ) -> Result<Option<usize>> {
+        let mut stream = BoundedWrite::new(
+            &mut self.underlying_stream,
+            &self.write_progress,
+            stall_timeout,
+        );
+        let written = self.body_writer.write_body(&mut stream, buf).await;
+        if stream.stalled() {
+            return Err(self.write_timeout_error("writing body"));
+        }
 
         if let Ok(Some(num_bytes)) = written {
             self.body_bytes_sent += num_bytes;
@@ -848,44 +898,30 @@ impl HttpSession {
     /// to be written, e.g., writing more bytes than what the `Content-Length` header suggests
     pub async fn write_body(&mut self, buf: &[u8]) -> Result<Option<usize>> {
         // TODO: check if the response header is written
-        match self.write_timeout(buf.len()) {
-            Some(t) => match timeout(t, self.do_write_body(buf)).await {
+        self.check_write_timed_out()?;
+        match self.send_rate_timeout(buf.len()) {
+            Some(t) => match timeout(t, self.do_write_body(buf, None)).await {
                 Ok(res) => res,
-                Err(_) => Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}")),
+                Err(_) => Err(self.write_timeout_error("writing body at the minimum rate")),
             },
-            None => self.do_write_body(buf).await,
+            None => self.do_write_body(buf, self.write_timeout).await,
         }
     }
 
-    async fn do_write_body_buf(&mut self) -> Result<Option<usize>> {
+    async fn write_body_buf(&mut self) -> Result<Option<usize>> {
         // Don't flush empty chunks, they are considered end of body for chunks
         if self.body_write_buf.is_empty() {
             return Ok(None);
         }
 
-        let written = self
-            .body_writer
-            .write_body(&mut self.underlying_stream, &self.body_write_buf)
-            .await;
-
-        if let Ok(Some(num_bytes)) = written {
-            self.body_bytes_sent += num_bytes;
-        }
+        let mut buf = std::mem::take(&mut self.body_write_buf);
+        let written = self.write_body(&buf).await;
 
         // make sure this buf is safe to reuse
-        self.body_write_buf.clear();
+        buf.clear();
+        self.body_write_buf = buf;
 
         written
-    }
-
-    async fn write_body_buf(&mut self) -> Result<Option<usize>> {
-        match self.write_timeout(self.body_write_buf.len()) {
-            Some(t) => match timeout(t, self.do_write_body_buf()).await {
-                Ok(res) => res,
-                Err(_) => Error::e_explain(WriteTimedout, format!("writing body, timeout: {t:?}")),
-            },
-            None => self.do_write_body_buf().await,
-        }
     }
 
     fn maybe_force_close_body_reader(&mut self) {
@@ -900,11 +936,22 @@ impl HttpSession {
     /// For chunked encoding response, this call will also send the last chunk.
     /// For upgraded sessions, this call will also close the reading of the client body.
     pub async fn finish_body(&mut self) -> Result<Option<usize>> {
-        let res = self.body_writer.finish(&mut self.underlying_stream).await?;
-        self.underlying_stream
-            .flush()
-            .await
-            .or_err(WriteError, "flushing body")?;
+        self.check_write_timed_out()?;
+        let mut stream = BoundedWrite::new(
+            &mut self.underlying_stream,
+            &self.write_progress,
+            self.write_timeout,
+        );
+        let mut finished = self.body_writer.finish(&mut stream).await;
+        if finished.is_ok() {
+            if let Err(e) = stream.flush().await {
+                finished = Error::e_because(WriteError, "flushing body", e);
+            }
+        }
+        if stream.stalled() {
+            return Err(self.write_timeout_error("finishing body"));
+        }
+        let res = finished?;
 
         trace!(
             "finish body (response body writer), upgraded: {}",
@@ -1038,8 +1085,20 @@ impl HttpSession {
 
     /// Close the connection abruptly. This allows to signal the client that the connection is closed
     /// before dropping [`HttpSession`]
+    ///
+    /// Lorica: this sends what is still buffered first, so it waits for the client no longer than
+    /// a write does, and not at all once a write timed out: then dropping the session is what
+    /// closes the connection.
     pub async fn shutdown(&mut self) {
-        let _ = self.underlying_stream.shutdown().await;
+        if self.write_timed_out {
+            return;
+        }
+        let mut stream = BoundedWrite::new(
+            &mut self.underlying_stream,
+            &self.write_progress,
+            self.write_timeout,
+        );
+        let _ = stream.shutdown().await;
     }
 
     /// Set the server keepalive timeout.
@@ -1083,9 +1142,14 @@ impl HttpSession {
         self.header_read_duration
     }
 
-    /// Sets the downstream write timeout. This will trigger if we're unable
-    /// to write to the stream after `timeout`. If a `min_send_rate` is
-    /// configured then the `min_send_rate` calculated timeout has higher priority.
+    /// Sets the downstream write timeout: how long a write may go without
+    /// the client taking anything. It does not bound a write as a whole, so
+    /// a slow client that keeps reading is not cut. If a `min_send_rate` is
+    /// configured then the `min_send_rate` calculated timeout has higher
+    /// priority for the body.
+    ///
+    /// Lorica: [`DEFAULT_DOWNSTREAM_WRITE_TIMEOUT`] unless set, where
+    /// upstream waits without bound; `None` still does.
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         self.write_timeout = timeout;
     }
@@ -1093,6 +1157,11 @@ impl HttpSession {
     /// Gets the downstream write timeout.
     pub fn get_write_timeout(&self) -> Option<Duration> {
         self.write_timeout
+    }
+
+    /// Lorica: how far the writes to the client have come.
+    pub fn write_progress(&self) -> Arc<WriteProgress> {
+        self.write_progress.clone()
     }
 
     /// Sets the total drain timeout. For HTTP/1.1, reusing a session requires
@@ -1282,6 +1351,20 @@ impl HttpSession {
         }
     }
 
+    async fn flush_response(&mut self) -> Result<()> {
+        self.check_write_timed_out()?;
+        let mut stream = BoundedWrite::new(
+            &mut self.underlying_stream,
+            &self.write_progress,
+            self.write_timeout,
+        );
+        let flushed = stream.flush().await;
+        if stream.stalled() {
+            return Err(self.write_timeout_error("flushing response"));
+        }
+        flushed.or_err(WriteError, "flushing response")
+    }
+
     // TODO: use vectored write to avoid copying
     pub async fn response_duplex_vec(&mut self, mut tasks: Vec<HttpTask>) -> Result<bool> {
         let n_tasks = tasks.len();
@@ -1312,10 +1395,7 @@ impl HttpSession {
                 HttpTask::Failed(e) => {
                     // flush the data we have and quit
                     self.write_body_buf().await.map_err(|e| e.into_down())?;
-                    self.underlying_stream
-                        .flush()
-                        .await
-                        .or_err(WriteError, "flushing response")?;
+                    self.flush_response().await.map_err(|e| e.into_down())?;
                     return Err(e);
                 }
             }
@@ -2586,24 +2666,29 @@ mod tests_stream {
         let expected = Duration::from_secs(5);
 
         http_stream.set_write_timeout(Some(expected));
-        assert_eq!(Some(expected), http_stream.write_timeout(50));
+        assert_eq!(Some(expected), http_stream.get_write_timeout());
+        assert!(http_stream.send_rate_timeout(50).is_none());
     }
 
     #[test]
-    fn test_get_write_timeout_none() {
+    fn test_get_write_timeout_default() {
         let http_stream = HttpSession::new(Box::new(Builder::new().build()));
-        assert!(http_stream.write_timeout(50).is_none());
+        assert_eq!(
+            http_stream.get_write_timeout(),
+            Some(DEFAULT_DOWNSTREAM_WRITE_TIMEOUT)
+        );
+        assert!(http_stream.send_rate_timeout(50).is_none());
     }
 
     #[test]
     fn test_get_write_timeout_min_send_rate_zero() {
         let mut http_stream = HttpSession::new(Box::new(Builder::new().build()));
         http_stream.set_min_send_rate(Some(0));
-        assert!(http_stream.write_timeout(50).is_none());
+        assert!(http_stream.send_rate_timeout(50).is_none());
 
         let mut http_stream = HttpSession::new(Box::new(Builder::new().build()));
         http_stream.set_min_send_rate(None);
-        assert!(http_stream.write_timeout(50).is_none());
+        assert!(http_stream.send_rate_timeout(50).is_none());
     }
 
     #[test]
@@ -2614,7 +2699,7 @@ mod tests_stream {
         http_stream.set_write_timeout(Some(Duration::from_secs(60)));
         http_stream.set_min_send_rate(Some(5000));
 
-        assert_eq!(Some(expected), http_stream.write_timeout(149000));
+        assert_eq!(Some(expected), http_stream.send_rate_timeout(149000));
     }
 
     #[test]
@@ -2623,7 +2708,177 @@ mod tests_stream {
         let expected = Duration::from_secs(1);
 
         http_stream.set_min_send_rate(Some(1));
-        assert_eq!(Some(expected), http_stream.write_timeout(0));
+        assert_eq!(Some(expected), http_stream.send_rate_timeout(0));
+    }
+
+    /// Lorica: a session over TCP whose client asked for `/` and reads as little as it can.
+    async fn session_with_a_small_client() -> (HttpSession, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut client = socket
+            .connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut stream: crate::protocols::l4::stream::Stream = accepted.into();
+        use crate::protocols::GetSocketDigest as _;
+        use std::os::fd::AsRawFd as _;
+        stream.set_socket_digest(crate::protocols::SocketDigest::from_raw_fd(
+            stream.as_raw_fd(),
+        ));
+        let mut session = HttpSession::new(Box::new(stream));
+        session.read_request().await.unwrap();
+        (session, client)
+    }
+
+    fn header_declaring(length: usize) -> Box<ResponseHeader> {
+        let mut header = ResponseHeader::build(StatusCode::OK, None).unwrap();
+        header.insert_header(CONTENT_LENGTH, length).unwrap();
+        Box::new(header)
+    }
+
+    /// More than any socket buffer takes in.
+    const LARGE_BODY: usize = 32 * 1024 * 1024;
+
+    /// Lorica: a client that closes its window and keeps the connection.
+    #[tokio::test]
+    async fn a_client_that_reads_nothing_is_given_up() {
+        let (mut session, client) = session_with_a_small_client().await;
+        session.set_write_timeout(Some(Duration::from_millis(300)));
+        let writing = async {
+            session
+                .write_response_header(header_declaring(LARGE_BODY))
+                .await
+                .unwrap();
+            let error = session
+                .write_body(&vec![b'x'; LARGE_BODY])
+                .await
+                .unwrap_err();
+            assert_eq!(error.etype(), &WriteTimedout, "{error}");
+            assert_eq!(error.esource(), &lorica_error::ErrorSource::Downstream);
+            // Nothing waits for that client again.
+            let again = Instant::now();
+            assert!(session.write_body(b"more").await.is_err());
+            assert!(session.finish_body().await.is_err());
+            assert!(session.reuse().await.unwrap().is_none());
+            assert!(again.elapsed() < Duration::from_millis(300));
+        };
+        tokio::time::timeout(Duration::from_secs(20), writing)
+            .await
+            .expect("still writing to a client that reads nothing");
+        drop(client);
+    }
+
+    /// Lorica: the same before the body, and on the way out, where nothing says it is a write.
+    #[tokio::test]
+    async fn no_write_waits_for_a_client_without_bound() {
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let session = || async move {
+            // Holds less than a response header.
+            let (mut client, server) = tokio::io::duplex(64);
+            client.write_all(request).await.unwrap();
+            let mut session = HttpSession::new(Box::new(server));
+            session.read_request().await.unwrap();
+            session.set_write_timeout(Some(Duration::from_millis(100)));
+            (session, client)
+        };
+        let checks = async {
+            let (mut header, _client) = session().await;
+            let error = header
+                .write_response_header(header_declaring(1))
+                .await
+                .unwrap_err();
+            assert_eq!(error.etype(), &WriteTimedout, "{error}");
+            assert_eq!(error.esource(), &lorica_error::ErrorSource::Downstream);
+
+            let (mut failed, mut client) = session().await;
+            let writing = failed.write_response_header(header_declaring(1024));
+            let mut head = [0; 64];
+            let (written, _) = tokio::join!(writing, async {
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.rotate_left(1);
+                    head[63] = client.read_u8().await.unwrap();
+                }
+            });
+            written.unwrap();
+            let tasks = vec![
+                HttpTask::Body(Some(Bytes::from(vec![b'x'; 1024])), false),
+                HttpTask::Failed(Error::new_up(ReadError)),
+            ];
+            let error = failed.response_duplex_vec(tasks).await.unwrap_err();
+            assert_eq!(error.etype(), &WriteTimedout, "{error}");
+            assert_eq!(error.esource(), &lorica_error::ErrorSource::Downstream);
+        };
+        tokio::time::timeout(Duration::from_secs(10), checks)
+            .await
+            .expect("a write waits for a client that reads nothing");
+    }
+
+    /// Lorica: the timeout is on the wait between two pieces, not on what is written.
+    #[tokio::test]
+    async fn a_slow_client_that_keeps_reading_is_not_cut() {
+        const TIMEOUT: Duration = Duration::from_millis(400);
+        const LENGTH: usize = 256 * 1024;
+        let (mut client, server) = tokio::io::duplex(LENGTH / 16);
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut session = HttpSession::new(Box::new(server));
+        session.read_request().await.unwrap();
+        session.set_write_timeout(Some(TIMEOUT));
+        let started = Instant::now();
+        let writing = async {
+            session
+                .write_response_header(header_declaring(LENGTH))
+                .await
+                .unwrap();
+            let written = session.write_body(&vec![b'x'; LENGTH]).await;
+            assert_eq!(written.unwrap(), Some(LENGTH));
+            session.finish_body().await.unwrap();
+            drop(session);
+        };
+        let reading = async {
+            let mut piece = vec![0; LENGTH / 16];
+            while client.read(&mut piece).await.unwrap() > 0 {
+                tokio::time::sleep(TIMEOUT / 4).await;
+            }
+        };
+        tokio::join!(writing, reading);
+        assert!(started.elapsed() > TIMEOUT * 3, "{:?}", started.elapsed());
+    }
+
+    /// Lorica: a full send buffer takes nothing until a good part of it is free, however long
+    /// that is for a client that reads all the while.
+    #[tokio::test]
+    async fn a_client_slower_than_the_send_buffer_is_not_cut() {
+        const TIMEOUT: Duration = Duration::from_millis(300);
+        let (mut session, mut client) = session_with_a_small_client().await;
+        session.set_write_timeout(Some(TIMEOUT));
+        let writing = async {
+            session
+                .write_response_header(header_declaring(LARGE_BODY))
+                .await
+                .unwrap();
+            session.write_body(&vec![b'x'; LARGE_BODY]).await
+        };
+        let reading = async {
+            let mut piece = vec![0; 8 * 1024];
+            let started = Instant::now();
+            while started.elapsed() < TIMEOUT * 10 {
+                client.read_exact(&mut piece).await.unwrap();
+                tokio::time::sleep(TIMEOUT / 20).await;
+            }
+        };
+        tokio::select! {
+            written = writing => panic!("ended while the client was reading: {written:?}"),
+            () = reading => {}
+        }
     }
 
     #[tokio::test]

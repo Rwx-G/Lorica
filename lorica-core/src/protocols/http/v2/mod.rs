@@ -29,7 +29,7 @@ async fn reserve_and_send(
     writer: &mut SendStream<Bytes>,
     remaining: &mut Bytes,
     end: bool,
-) -> Result<()> {
+) -> Result<usize> {
     // reserve remaining bytes then wait
     writer.reserve_capacity(remaining.len());
     let res = std::future::poll_fn(|cx| writer.poll_capacity(cx)).await;
@@ -40,10 +40,11 @@ async fn reserve_and_send(
             let n = ready.or_err(H2Error, "while waiting for capacity")?;
             let remaining_size = remaining.len();
             let data_to_send = remaining.split_to(std::cmp::min(remaining_size, n));
+            let sent = data_to_send.len();
             writer
                 .send_data(data_to_send, remaining.is_empty() && end)
                 .or_err(WriteError, "while writing h2 request body")?;
-            Ok(())
+            Ok(sent)
         }
     }
 }
@@ -54,6 +55,18 @@ pub async fn write_body(
     data: Bytes,
     end: bool,
     write_timeout: Option<Duration>,
+) -> Result<()> {
+    write_body_noting_progress(writer, data, end, write_timeout, |_| {}).await
+}
+
+/// Lorica: [`write_body`], which calls `on_progress` with the size of each piece the peer made room
+/// for.
+async fn write_body_noting_progress(
+    writer: &mut SendStream<Bytes>,
+    data: Bytes,
+    end: bool,
+    write_timeout: Option<Duration>,
+    on_progress: impl Fn(usize),
 ) -> Result<()> {
     let mut remaining = data;
 
@@ -66,7 +79,7 @@ pub async fn write_body(
     }
 
     loop {
-        match write_timeout {
+        let sent = match write_timeout {
             Some(t) => match timeout(t, reserve_and_send(writer, &mut remaining, end)).await {
                 Ok(res) => res?,
                 Err(_) => Error::e_explain(
@@ -74,10 +87,9 @@ pub async fn write_body(
                     format!("while writing h2 request body, timeout: {t:?}"),
                 )?,
             },
-            None => {
-                reserve_and_send(writer, &mut remaining, end).await?;
-            }
-        }
+            None => reserve_and_send(writer, &mut remaining, end).await?,
+        };
+        on_progress(sent);
         if remaining.is_empty() {
             return Ok(());
         }
@@ -100,7 +112,10 @@ mod test {
     use lorica_timeout::sleep;
 
     use crate::protocols::{
-        http::v2::server::{self, handshake, H2Accept, HttpSession},
+        http::{
+            v2::server::{self, handshake, H2Accept, HttpSession},
+            write_progress::DEFAULT_DOWNSTREAM_WRITE_TIMEOUT,
+        },
         Digest,
     };
 
@@ -266,12 +281,92 @@ mod test {
                     .err()
                     .unwrap();
                 assert_eq!(err.etype(), &lorica_error::ErrorType::WriteTimedout);
+                assert_eq!(err.esource(), &lorica_error::ErrorSource::Downstream);
             }));
         }
 
         for handle in handles {
             // ensure no panics
             assert!(handle.await.is_ok());
+        }
+    }
+
+    /// Lorica: a client that opens its window a little at a time gets a write that takes several
+    /// times the timeout. The one that never opens it again is cut.
+    #[tokio::test]
+    async fn the_write_timeout_is_on_the_wait_for_the_window() {
+        const TIMEOUT: Duration = Duration::from_millis(400);
+        const WINDOW: usize = 1024;
+        const WINDOWS: usize = 12;
+        for keeps_reading in [true, false] {
+            let (client, server) = duplex(65536);
+            let client = tokio::spawn(async move {
+                let (mut requests, connection) = h2::client::Builder::new()
+                    .initial_window_size(WINDOW as u32)
+                    .handshake::<_, Bytes>(client)
+                    .await
+                    .unwrap();
+                let connection = tokio::spawn(connection);
+                let request = http::Request::get("https://example.com/").body(()).unwrap();
+                let (response, _) = requests.send_request(request, true).unwrap();
+                let mut body = response.await.unwrap().into_body();
+                let mut read = 0;
+                while let Some(Ok(piece)) = body.data().await {
+                    read += piece.len();
+                    if keeps_reading {
+                        tokio::time::sleep(TIMEOUT / 4).await;
+                        let _ = body.flow_control().release_capacity(piece.len());
+                    }
+                }
+                connection.abort();
+                read
+            });
+
+            let mut connection = handshake(Box::new(server), None).await.unwrap();
+            let digest = Arc::new(Digest::default());
+            let Some(H2Accept::Session(mut session)) =
+                HttpSession::from_h2_conn(&mut connection, digest.clone())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a request");
+            };
+            assert_eq!(
+                session.get_write_timeout(),
+                Some(DEFAULT_DOWNSTREAM_WRITE_TIMEOUT)
+            );
+            session.set_write_timeout(Some(TIMEOUT));
+            let writing = async move {
+                let header = Box::new(ResponseHeader::build(200, None).unwrap());
+                session.write_response_header(header, false).unwrap();
+                let started = std::time::Instant::now();
+                let body = Bytes::from(vec![b'x'; WINDOWS * WINDOW]);
+                (session.write_body(body, true).await, started.elapsed())
+            };
+            let serving = tokio::spawn(writing);
+            let accepting = async {
+                while let Ok(Some(_)) =
+                    HttpSession::from_h2_conn(&mut connection, digest.clone()).await
+                {
+                }
+            };
+            let (served, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(serving, accepting)
+            })
+            .await
+            .expect("still writing to a closed window");
+            let (written, took) = served.unwrap();
+            let read = client.await.unwrap();
+            if keeps_reading {
+                written.unwrap();
+                assert_eq!(read, WINDOWS * WINDOW);
+                assert!(took > TIMEOUT * 2, "{took:?}");
+            } else {
+                let error = written.unwrap_err();
+                assert_eq!(error.etype(), &lorica_error::ErrorType::WriteTimedout);
+                assert_eq!(error.esource(), &lorica_error::ErrorSource::Downstream);
+                assert_eq!(read, WINDOW);
+            }
         }
     }
 

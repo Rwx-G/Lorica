@@ -219,20 +219,20 @@ where
                                     request_done = false;
                                 }
                             }
-                            let type_str = task.type_str();
-                            let result = tx.send(task)
-                                .await.or_err_with(
-                                    InternalError,
-                                    || format!("Failed to send upstream task {type_str}{} to pipe",
-                                        if response_done { " (end)" } else {""})
-                                );
+                            let sent = tx.send(task).await;
                             // If the request is upgraded, the downstream pipe can early exit
                             // when the downstream connection is closed.
                             // In that case, this function should ignore that the pipe is closed.
                             // So that this function could read the rest events from rx including
                             // the closure, then exit.
-                            if result.is_err() && !client_session.was_upgraded() {
-                                return result.map(|_| upstream_can_reuse);
+                            if sent.is_err() && !client_session.was_upgraded() {
+                                // Lorica: not an error. A downstream half that failed ends
+                                // `try_join!` before this half runs again, so the receiver is
+                                // gone because the client has its whole answer: a HEAD or a 304
+                                // whose body the backend is still sending. Upstream Pingora
+                                // fails the request here, which counts against the backend.
+                                debug!("downstream finished before the upstream response");
+                                return Ok(false);
                             }
                         },
                         Err(e) => {
@@ -254,6 +254,13 @@ where
                             return Ok(false)
                         }
                     }
+                },
+
+                // Lorica: the same as the failed send above, for a backend that has nothing more
+                // to say for now, as the HTTP/2 half does.
+                _ = tx.closed(), if !response_done && !client_session.was_upgraded() => {
+                    debug!("downstream finished before the upstream response");
+                    return Ok(false);
                 },
 
                 body = rx.recv(), if !request_done => {
@@ -701,7 +708,7 @@ where
                     .cache_http_task(session, &task, ctx, serve_from_cache)
                     .await
                 {
-                    session.cache.disable(NoCacheReason::StorageError);
+                    session.cache.disable(NoCacheReason::for_write_error(&e));
                     if serve_from_cache.is_miss_body() {
                         // if the response stream cache body during miss but write fails, it has to
                         // give up the entire request
@@ -1039,6 +1046,51 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("failed:  "), "{message}");
+    }
+
+    /// Lorica: a client that takes the header alone (HEAD, 304) has its whole answer while the
+    /// backend, asked for the body to fill the cache, still sends it or is about to. The
+    /// downstream half is over by then, which is no failure of the backend.
+    #[tokio::test]
+    async fn a_client_that_has_its_whole_answer_is_no_upstream_error() {
+        const LENGTH: usize = 1 << 20;
+        let proxy = HttpProxy::new(NoopProxy, Arc::new(ServerConf::default()));
+        for body_follows in [true, false] {
+            let (stream, mut origin) = tokio::io::duplex(1024);
+            let mut client = HttpSessionV1::new(Box::new(stream));
+            let request = RequestHeader::build("GET", b"/", None).unwrap();
+            client
+                .write_request_header(Box::new(request))
+                .await
+                .unwrap();
+            read_until_head_end(&mut origin).await;
+            let answering = tokio::spawn(async move {
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {LENGTH}\r\n\r\n");
+                origin.write_all(header.as_bytes()).await.unwrap();
+                if body_follows {
+                    let _ = origin.write_all(&vec![b'x'; LENGTH]).await;
+                }
+                std::future::pending::<()>().await;
+                drop(origin);
+            });
+
+            let (to_downstream, mut from_upstream) = mpsc::channel(TASK_BUFFER_SIZE);
+            let (to_upstream, from_downstream) = mpsc::channel(TASK_BUFFER_SIZE);
+            to_upstream.send(HttpTask::Body(None, true)).await.unwrap();
+            let upstream_half =
+                proxy.proxy_handle_upstream(&mut client, to_downstream, from_downstream);
+            let downstream_half = async move {
+                let header = from_upstream.recv().await.unwrap();
+                assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+            };
+            let (reuse, ()) = time::timeout(Duration::from_secs(5), async {
+                tokio::join!(upstream_half, downstream_half)
+            })
+            .await
+            .expect("still reading a response nobody takes");
+            assert!(!reuse.expect("a client that has its answer is no error"));
+            answering.abort();
+        }
     }
 
     async fn read_until_head_end(stream: &mut tokio::io::DuplexStream) {

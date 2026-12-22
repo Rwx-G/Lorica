@@ -607,7 +607,8 @@ pub trait ProxyHttp {
                     ErrorSource::Upstream => 502,
                     ErrorSource::Downstream => {
                         match e.etype() {
-                            WriteError | ReadError | ConnectionClosed => {
+                            // Lorica: a client that stopped reading takes no error page either
+                            WriteError | WriteTimedout | ReadError | ConnectionClosed => {
                                 /* conn already dead */
                                 0
                             }

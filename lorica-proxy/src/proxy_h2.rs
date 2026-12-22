@@ -663,7 +663,7 @@ where
                     .cache_http_task(session, &task, ctx, serve_from_cache)
                     .await
                 {
-                    session.cache.disable(NoCacheReason::StorageError);
+                    session.cache.disable(NoCacheReason::for_write_error(&e));
                     if serve_from_cache.is_miss_body() {
                         // if the response stream cache body during miss but write fails, it has to
                         // give up the entire request
@@ -925,9 +925,13 @@ pub(crate) async fn pipe_up_to_down_response(
                     .await;
                 return Ok(());
             }
-            tx.send(HttpTask::Header(resp_header, eos))
-                .await
-                .or_err(InternalError, "sending h2 headers to pipe")?;
+            // Lorica: here and below, a send fails only when the downstream half finished and
+            // the client has its whole answer (a HEAD or a 304 whose body is still coming). A
+            // downstream half that failed ends `try_join!` before this one runs again. Upstream
+            // Pingora fails the request, which counts against the backend.
+            if tx.send(HttpTask::Header(resp_header, eos)).await.is_err() {
+                return Ok(());
+            }
         }
         Err(e) => {
             // If upstream errored, then push error to downstream and then quit
@@ -976,19 +980,9 @@ pub(crate) async fn pipe_up_to_down_response(
                      * misread as the terminating chunk */
                     continue;
                 }
-                let sent = tx
-                    .send(HttpTask::Body(Some(data), eos))
-                    .await
-                    .or_err(InternalError, "sending h2 body to pipe");
-                // If the response with content-length is sent to an HTTP1 downstream,
-                // bidirection_down_to_up() could decide that the body has finished and exit without
-                // waiting for this function to signal the eos. In this case tx being closed is not
-                // a sign of error. It should happen if the only thing left for the h2 to send is
-                // an empty data frame with eos set.
-                if sent.is_err() && eos && empty {
+                if tx.send(HttpTask::Body(Some(data), eos)).await.is_err() {
                     return Ok(());
                 }
-                sent?;
             }
             Err(e) => {
                 // Similar to above, push the error to downstream and then quit
@@ -1024,10 +1018,8 @@ pub(crate) async fn pipe_up_to_down_response(
 
     let trailers = trailers.map(Box::new);
 
-    if trailers.is_some() {
-        tx.send(HttpTask::Trailer(trailers))
-            .await
-            .or_err(InternalError, "sending h2 trailer to pipe")?;
+    if trailers.is_some() && tx.send(HttpTask::Trailer(trailers)).await.is_err() {
+        return Ok(());
     }
 
     tx.send(HttpTask::Done)
@@ -1594,6 +1586,49 @@ mod tests {
         .expect("the attempt is still waiting for a response 3 s after a 200 ms write timeout");
         let e = result.expect_err("a timed-out upload must fail the attempt");
         assert_eq!(e.etype(), &WriteTimedout, "{e}");
+    }
+
+    /// Lorica: as `a_client_that_has_its_whole_answer_is_no_upstream_error` of `proxy_h1.rs`, for
+    /// an HTTP/2 backend. The receiver goes after the header or before it.
+    #[tokio::test]
+    async fn a_client_that_has_its_whole_answer_is_no_h2_upstream_error() {
+        for takes_the_header in [true, false] {
+            let (io, server_io) = tokio::io::duplex(1 << 16);
+            let answering = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let mut body = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                body.send_data(Bytes::from(vec![b'x'; 1 << 20]), true)
+                    .unwrap();
+                while connection.accept().await.is_some() {}
+            });
+            let connection = lorica_core::connectors::http::v2::handshake(Box::new(io), 1, None)
+                .await
+                .unwrap();
+            let mut client = connection.spawn_stream().await.unwrap().unwrap();
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request.insert_header("host", "example.com").unwrap();
+            client
+                .write_request_header(Box::new(request), true)
+                .unwrap();
+
+            let (tx, mut rx) = mpsc::channel(TASK_BUFFER_SIZE);
+            let downstream_half = async move {
+                if takes_the_header {
+                    let header = rx.recv().await.unwrap();
+                    assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+                }
+            };
+            let (piped, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(pipe_up_to_down_response(&mut client, tx), downstream_half)
+            })
+            .await
+            .expect("still reading a response nobody takes");
+            piped.expect("a client that has its answer is no error");
+            answering.abort();
+        }
     }
 
     /// What [`run_h2_client_upload_stop`] saw.

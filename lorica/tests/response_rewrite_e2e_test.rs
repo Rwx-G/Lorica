@@ -1080,6 +1080,57 @@ async fn a_rewritten_body_is_compressed_after_the_rewrite() {
     );
 }
 
+/// The rewrite changes the length, and the client is told where the body
+/// ends: by chunks, or by the end of the connection for one that knows no
+/// chunks. An origin that answers in HTTP/1.0 changes nothing to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rewritten_body_is_delimited_for_the_client_that_asked() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let origin = spawn_scripted_origin(Arc::new(|_req| {
+        let response = static_response("text/html", b"<p>old</p>");
+        let head = String::from_utf8(response).unwrap();
+        head.replacen("HTTP/1.1", "HTTP/1.0", 1).into_bytes()
+    }))
+    .await;
+    let route = test_route(Some(simple_cfg(vec![literal("old", "renewed")])));
+    let harness = harness_for(route, origin).await;
+
+    for (version, chunked) in [("HTTP/1.1", true), ("HTTP/1.0", false)] {
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", harness.port))
+            .await
+            .unwrap();
+        let host = format!("127.0.0.1:{}", harness.port);
+        client
+            .write_all(format!("GET / {version}\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let mut part = [0u8; 4096];
+        while !answer.ends_with(if chunked {
+            b"0\r\n\r\n"
+        } else {
+            b"</p>" as &[u8]
+        }) {
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut part))
+                .await
+                .unwrap_or_else(|_| panic!("{version}: {:?}", String::from_utf8_lossy(&answer)))
+                .unwrap();
+            assert_ne!(read, 0, "{version}: {:?}", String::from_utf8_lossy(&answer));
+            answer.extend_from_slice(&part[..read]);
+        }
+        let answer = String::from_utf8(answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        let head = head.to_ascii_lowercase();
+        assert_eq!(
+            head.contains("transfer-encoding: chunked"),
+            chunked,
+            "{head}"
+        );
+        assert!(!head.contains("content-length"), "{head}");
+        assert!(body.contains("<p>renewed</p>"), "{body}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rewritten_body_for_a_client_without_accept_encoding_stays_plain() {
     let origin = spawn_scripted_origin(Arc::new(|_req| {

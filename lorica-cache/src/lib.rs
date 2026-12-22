@@ -20,7 +20,7 @@ use http::{method::Method, request::Parts as ReqHeader, response::Parts as RespH
 use key::{CacheHashKey, CompactCacheKey, HashBinary};
 use lock::WritePermit;
 use log::warn;
-use lorica_error::Result;
+use lorica_error::{Error, ErrorType, Result};
 use lorica_http::ResponseHeader;
 use lorica_timeout::timeout;
 use std::time::{Duration, Instant, SystemTime};
@@ -128,6 +128,12 @@ pub enum NoCacheReason {
     PredictedResponseTooLarge,
     /// Due to internal caching storage error
     StorageError,
+    /// Lorica: the storage has no room for this response now. Whoever waits for it fetches it
+    /// from the origin: waiting in turn to be refused as well would only queue them.
+    StorageFull,
+    /// Lorica: the client the response is fetched for takes it so slowly that the copy was given
+    /// up. Whoever waits for it fetches it from the origin.
+    ClientTooSlow,
     /// Due to other types of internal issues
     InternalError,
     /// will be cacheable but skip cache admission now
@@ -149,7 +155,19 @@ pub enum NoCacheReason {
     Custom(&'static str),
 }
 
+/// Lorica: the error of a write to a storage that has no room for it.
+pub const ERR_STORAGE_FULL: ErrorType = ErrorType::Custom("cache storage full");
+
 impl NoCacheReason {
+    /// Lorica: the reason to give for a response whose write to the cache failed with `error`.
+    pub fn for_write_error(error: &Error) -> Self {
+        if *error.etype() == ERR_STORAGE_FULL {
+            Self::StorageFull
+        } else {
+            Self::StorageError
+        }
+    }
+
     /// Convert [NoCacheReason] as `str`, for logging and debugging.
     pub fn as_str(&self) -> &'static str {
         use NoCacheReason::*;
@@ -159,6 +177,8 @@ impl NoCacheReason {
             ResponseTooLarge => "ResponseTooLarge",
             PredictedResponseTooLarge => "PredictedResponseTooLarge",
             StorageError => "StorageError",
+            StorageFull => "StorageFull",
+            ClientTooSlow => "ClientTooSlow",
             InternalError => "InternalError",
             Deferred => "Deferred",
             DeclinedToUpstream => "DeclinedToUpstream",
@@ -395,9 +415,11 @@ impl HttpCache {
                         // for now still allow next request try to acquire to avoid thundering herd
                         DeclinedToUpstream => LockStatus::TransientError,
                         // no need for the lock anymore
-                        OriginNotCache | ResponseTooLarge | PredictedResponseTooLarge => {
-                            LockStatus::GiveUp
-                        }
+                        OriginNotCache
+                        | ResponseTooLarge
+                        | PredictedResponseTooLarge
+                        | StorageFull
+                        | ClientTooSlow => LockStatus::GiveUp,
                         Custom(reason) => lock_ctx.cache_lock.custom_lock_status(reason),
                         // should never happen, NeverEnabled shouldn't hold a lock
                         NeverEnabled => panic!("NeverEnabled holds a write lock"),

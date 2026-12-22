@@ -26,7 +26,7 @@ use crate::trace::SpanHandle;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
-use lorica_error::*;
+use lorica_core::protocols::http::v1::common::header_value_content_length;
 use parking_lot::RwLock;
 use std::any::Any;
 use std::collections::HashMap;
@@ -54,46 +54,99 @@ impl CacheObject {
     }
 }
 
+/// Lorica: what all the bodies share.
+struct Budget {
+    limit: usize,
+    spent: AtomicUsize,
+    refusals: AtomicU64,
+}
+
 /// Lorica: the bytes a body holds of the budget all of them share, given back with its last
 /// reference.
 struct Held {
-    spent: Arc<AtomicUsize>,
-    limit: usize,
+    budget: Arc<Budget>,
     bytes: usize,
 }
 
 impl Held {
-    /// Makes sure `total` bytes are held, or fails and changes nothing.
-    fn hold(&mut self, total: usize) -> Result<()> {
+    /// Makes sure `total` bytes are held, or changes nothing. Returns whether they are.
+    fn hold(&mut self, total: usize) -> bool {
+        let Budget { limit, spent, .. } = &*self.budget;
         let more = total.saturating_sub(self.bytes);
         if more == 0 {
-            return Ok(());
+            return true;
         }
         // Taken, then given back if it was too much: two writes that meet at the limit may both be
         // refused, never both admitted.
-        if more > self.limit || self.spent.fetch_add(more, Ordering::Relaxed) > self.limit - more {
-            if more <= self.limit {
-                self.spent.fetch_sub(more, Ordering::Relaxed);
+        if more > *limit || spent.fetch_add(more, Ordering::Relaxed) > limit - more {
+            if more <= *limit {
+                spent.fetch_sub(more, Ordering::Relaxed);
             }
-            return Error::e_explain(
-                ErrorType::InternalError,
-                "the cached bodies in memory take all they may",
-            );
+            return false;
         }
         self.bytes = total;
-        Ok(())
+        true
+    }
+
+    /// Gives back all but `total` bytes.
+    fn keep(&mut self, total: usize) {
+        let excess = self.bytes.saturating_sub(total);
+        self.budget.spent.fetch_sub(excess, Ordering::Relaxed);
+        self.bytes -= excess;
+    }
+
+    fn refuse<T>(&self) -> Result<T> {
+        self.budget.refusals.fetch_add(1, Ordering::Relaxed);
+        Error::e_explain(
+            ERR_STORAGE_FULL,
+            "the cached bodies in memory take all they may",
+        )
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.spent.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.keep(0);
     }
 }
 
+/// Lorica: a body, which holds what is allocated for it rather than what is in it yet.
 pub(crate) struct HeldBody {
     data: Vec<u8>,
     held: Held,
+}
+
+impl HeldBody {
+    /// Allocates room for `total` bytes, or fails if the budget has none.
+    fn reserve(&mut self, total: usize) -> Result<()> {
+        if !self.held.hold(total) {
+            return self.held.refuse();
+        }
+        self.allocate(total)
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        let needed = self.data.len() + data.len();
+        if needed > self.held.bytes {
+            // Doubled as `Vec` does, so that a long body is not moved for each of its pieces.
+            let doubled = needed.max(self.held.bytes.saturating_mul(2));
+            if self.held.hold(doubled) {
+                self.allocate(doubled)?;
+            } else {
+                self.reserve(needed)?;
+            }
+        }
+        self.data.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn allocate(&mut self, total: usize) -> Result<()> {
+        // The size is what a backend declares: more than there is must not end the process.
+        match self.data.try_reserve_exact(total - self.data.len()) {
+            Ok(()) => Ok(()),
+            Err(_) => self.held.refuse(),
+        }
+    }
 }
 
 impl AsRef<[u8]> for HeldBody {
@@ -113,13 +166,9 @@ pub(crate) enum WrittenBody {
 }
 
 impl WrittenBody {
-    fn append(&mut self, data: &[u8], total: usize) -> Result<()> {
+    fn append(&mut self, data: &[u8]) -> Result<()> {
         match self {
-            Self::Growing(body) => {
-                body.held.hold(total)?;
-                body.data.extend_from_slice(data);
-                Ok(())
-            }
+            Self::Growing(body) => body.append(data),
             Self::Complete(_) => panic!("already EOF"),
         }
     }
@@ -140,6 +189,7 @@ impl WrittenBody {
         let body = match std::mem::replace(self, Self::Complete(Bytes::new())) {
             Self::Growing(mut body) => {
                 body.data.shrink_to_fit();
+                body.held.keep(body.data.capacity());
                 Bytes::from_owner(body)
             }
             Self::Complete(body) => body,
@@ -175,15 +225,11 @@ fn remove_temp(temp: &mut TempObjects, key: &str, temp_id: u64) -> Option<TempOb
 }
 
 impl TempObject {
-    fn new(meta: BinaryMeta, readable_while_written: bool, held: Held) -> Self {
+    fn new(meta: BinaryMeta, readable_while_written: bool, body: HeldBody) -> Self {
         let (tx, _rx) = watch::channel(PartialState::Partial(0));
-        let body = WrittenBody::Growing(HeldBody {
-            data: Vec::new(),
-            held,
-        });
         TempObject {
             meta,
-            body: Arc::new(RwLock::new(body)),
+            body: Arc::new(RwLock::new(WrittenBody::Growing(body))),
             bytes_written: Arc::new(tx),
             readable_while_written,
         }
@@ -197,8 +243,7 @@ pub struct MemCache {
     pub(crate) cached: Arc<RwLock<HashMap<String, CacheObject>>>,
     pub(crate) temp: Arc<RwLock<TempObjects>>,
     pub(crate) last_temp_id: AtomicU64,
-    body_budget_spent: Arc<AtomicUsize>,
-    body_budget: usize,
+    body_budget: Arc<Budget>,
 }
 
 impl MemCache {
@@ -216,16 +261,33 @@ impl MemCache {
             cached: Arc::new(RwLock::new(HashMap::new())),
             temp: Arc::new(RwLock::new(HashMap::new())),
             last_temp_id: AtomicU64::new(0),
-            body_budget_spent: Arc::new(AtomicUsize::new(0)),
-            body_budget,
+            body_budget: Arc::new(Budget {
+                limit: body_budget,
+                spent: AtomicUsize::new(0),
+                refusals: AtomicU64::new(0),
+            }),
         }
     }
 
-    fn held(&self) -> Held {
-        Held {
-            spent: self.body_budget_spent.clone(),
-            limit: self.body_budget,
-            bytes: 0,
+    /// Lorica: the bytes the bodies hold now of the budget of [`Self::with_body_budget`]: what is
+    /// allocated for them, so a body being written may count for more than it has yet.
+    pub fn body_bytes_held(&self) -> usize {
+        self.body_budget.spent.load(Ordering::Relaxed)
+    }
+
+    /// Lorica: the responses not stored, since this cache was made, because the bodies held all
+    /// they may.
+    pub fn body_refusals(&self) -> u64 {
+        self.body_budget.refusals.load(Ordering::Relaxed)
+    }
+
+    fn empty_body(&self) -> HeldBody {
+        HeldBody {
+            data: Vec::new(),
+            held: Held {
+                budget: self.body_budget.clone(),
+                bytes: 0,
+            },
         }
     }
 
@@ -408,7 +470,7 @@ impl HandleMiss for MemMissHandler {
             PartialState::Complete(_) => panic!("already EOF"),
         };
         let written = current_bytes + data.len();
-        self.body.write().append(&data, written)?;
+        self.body.write().append(&data)?;
         let new_state = if eof {
             PartialState::Complete(written)
         } else {
@@ -457,15 +519,42 @@ impl Drop for MemMissHandler {
     }
 }
 
-fn hit_from_temp_obj(temp_obj: &TempObject) -> Result<Option<(CacheMeta, HitHandler)>> {
-    let meta = CacheMeta::deserialize(&temp_obj.meta.0, &temp_obj.meta.1)?;
-    let partial = PartialHit {
-        body: temp_obj.body.clone(),
-        bytes_written: temp_obj.bytes_written.subscribe(),
-        bytes_read: 0,
-    };
-    let hit_handler = MemHitHandler::Partial(partial);
-    Ok(Some((meta, Box::new(hit_handler))))
+/// Lorica: what a hit takes of an object under the lock of the cache. Its meta is decoded by
+/// [`FoundObject::into_hit`] after the lock: a decompression there would hold every write back.
+struct FoundObject {
+    meta: BinaryMeta,
+    reader: MemHitHandler,
+}
+
+impl FoundObject {
+    fn written(temp_obj: &TempObject) -> Self {
+        Self {
+            meta: temp_obj.meta.clone(),
+            reader: MemHitHandler::Partial(PartialHit {
+                body: temp_obj.body.clone(),
+                bytes_written: temp_obj.bytes_written.subscribe(),
+                bytes_read: 0,
+            }),
+        }
+    }
+
+    fn stored(obj: &CacheObject, key: &str) -> Self {
+        Self {
+            meta: obj.meta.clone(),
+            reader: MemHitHandler::Complete(CompleteHit {
+                body: obj.body.clone(),
+                weight: obj.weight(key),
+                done: false,
+                range_start: 0,
+                range_end: obj.body.len(),
+            }),
+        }
+    }
+
+    fn into_hit(self) -> Result<(CacheMeta, HitHandler)> {
+        let meta = CacheMeta::deserialize(&self.meta.0, &self.meta.1)?;
+        Ok((meta, Box::new(self.reader)))
+    }
 }
 
 #[async_trait]
@@ -479,27 +568,21 @@ impl Storage for MemCache {
         // always prefer partial read otherwise fresh asset will not be visible on expired asset
         // until it is fully updated
         // no preference on which partial read we get (if there are multiple writers)
-        if let Some(temp_obj) = self
+        let written = self
             .temp
             .read()
             .get(&hash)
             .and_then(|map| map.values().find(|obj| obj.readable_while_written))
-        {
-            hit_from_temp_obj(temp_obj)
-        } else if let Some(obj) = self.cached.read().get(&hash) {
-            let meta = CacheMeta::deserialize(&obj.meta.0, &obj.meta.1)?;
-            let hit_handler = CompleteHit {
-                body: obj.body.clone(),
-                weight: obj.weight(&hash),
-                done: false,
-                range_start: 0,
-                range_end: obj.body.len(),
-            };
-            let hit_handler = MemHitHandler::Complete(hit_handler);
-            Ok(Some((meta, Box::new(hit_handler))))
-        } else {
-            Ok(None)
-        }
+            .map(FoundObject::written);
+        // A write that finished in between is found here: `finish` holds the lock above until it
+        // stored the object.
+        let found = written.or_else(|| {
+            self.cached
+                .read()
+                .get(&hash)
+                .map(|obj| FoundObject::stored(obj, &hash))
+        });
+        found.map(FoundObject::into_hit).transpose()
     }
 
     async fn lookup_streaming_write(
@@ -515,12 +598,14 @@ impl Storage for MemCache {
             .expect("tag must be correct length");
         // Lorica: `None` for a write readers may not follow, or one a purge
         // took away since it began.
-        self.temp
+        let written = self
+            .temp
             .read()
             .get(&hash)
             .and_then(|map| map.get(&write_tag.into()))
             .filter(|obj| obj.readable_while_written)
-            .map_or(Ok(None), hit_from_temp_obj)
+            .map(FoundObject::written);
+        written.map(FoundObject::into_hit).transpose()
     }
 
     async fn get_miss_handler(
@@ -530,16 +615,14 @@ impl Storage for MemCache {
         _trace: &SpanHandle,
     ) -> Result<MissHandler> {
         let hash = key.combined();
-        let declared_length = meta.headers().get(CONTENT_LENGTH);
+        let declared_length = header_value_content_length(meta.headers().get(CONTENT_LENGTH));
         // The declared bytes are held from the start: once readers follow the write, there is no
-        // giving it up.
-        let mut held = self.held();
-        held.hold(
-            declared_length
-                .and_then(|v| v.to_str().ok()?.trim().parse().ok())
-                .unwrap_or(0),
-        )?;
-        let temp_obj = TempObject::new(meta.serialize()?, declared_length.is_some(), held);
+        // giving it up. So a length that says nothing is no declared length.
+        let mut body = self.empty_body();
+        if let Some(length) = declared_length {
+            body.reserve(length)?;
+        }
+        let temp_obj = TempObject::new(meta.serialize()?, declared_length.is_some(), body);
         let temp_id = self.last_temp_id.fetch_add(1, Ordering::Relaxed);
         let miss_handler = MemMissHandler {
             body: temp_obj.body.clone(),
@@ -781,7 +864,7 @@ mod test {
             "meta_value".as_bytes().to_vec(),
         );
 
-        let temp_obj = TempObject::new(meta, true, cache.held());
+        let temp_obj = TempObject::new(meta, true, cache.empty_body());
         let mut map = HashMap::new();
         map.insert(0, temp_obj);
         cache.temp.write().insert(hash.clone(), map);
@@ -980,26 +1063,41 @@ mod test {
             .get_miss_handler(&key("first"), &declaring, span)
             .await
             .unwrap();
-        assert!(MEM_CACHE
+        let Err(refusal) = MEM_CACHE
             .get_miss_handler(&key("second"), &declaring, span)
             .await
-            .is_err());
+        else {
+            panic!("more than the budget was admitted");
+        };
+        assert_eq!(
+            NoCacheReason::for_write_error(&refusal),
+            NoCacheReason::StorageFull
+        );
+        assert_eq!(MEM_CACHE.body_refusals(), 1);
         // Any other is held as it comes.
         let mut third = MEM_CACHE
             .get_miss_handler(&key("third"), &gen_meta(), span)
             .await
             .unwrap();
         third.write_body(vec![0; 40].into(), false).await.unwrap();
-        assert!(third.write_body(vec![0; 1].into(), false).await.is_err());
+        let refusal = third
+            .write_body(vec![0; 1].into(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            NoCacheReason::for_write_error(&refusal),
+            NoCacheReason::StorageFull
+        );
+        assert_eq!(MEM_CACHE.body_refusals(), 2);
 
         drop(first);
         third.write_body(vec![0; 60].into(), true).await.unwrap();
-        let spent = || MEM_CACHE.body_budget_spent.load(Ordering::Relaxed);
+        let spent = || MEM_CACHE.body_bytes_held();
         let (_, mut follower) = {
             // Reads the write it began to follow, then the body the cache keeps of it.
             let temp = MEM_CACHE.temp.read();
             let written = temp.values().next().unwrap().values().next().unwrap();
-            hit_from_temp_obj(written).unwrap().unwrap()
+            FoundObject::written(written).into_hit().unwrap()
         };
         third.finish().await.unwrap();
         let (_, mut stored) = MEM_CACHE
@@ -1016,6 +1114,74 @@ mod test {
         assert_eq!(spent(), 100);
         drop(read);
         assert_eq!(spent(), 0);
+    }
+
+    /// Lorica: what is allocated counts, not what is written yet, and a declared length is
+    /// allocated once.
+    #[tokio::test]
+    async fn a_body_holds_what_is_allocated_for_it() {
+        const PIECES: usize = 9;
+        const PIECE: usize = 1_000;
+        for declared in [true, false] {
+            static MEM_CACHE: Lazy<MemCache> = Lazy::new(|| MemCache::with_body_budget(1 << 20));
+            let span = &Span::inactive().handle();
+            let mut meta = gen_meta();
+            if declared {
+                meta.response_header_mut()
+                    .insert_header("content-length", (PIECES * PIECE).to_string())
+                    .unwrap();
+            }
+            let key = CacheKey::new("", format!("allocated {declared}"), "1");
+            let mut write = MEM_CACHE.get_miss_handler(&key, &meta, span).await.unwrap();
+            let allocation = || {
+                let temp = MEM_CACHE.temp.read();
+                let written = temp.values().next().unwrap().values().next().unwrap();
+                let body = written.body.read();
+                let WrittenBody::Growing(body) = &*body else {
+                    panic!("still being written");
+                };
+                (body.data.as_ptr(), body.data.capacity())
+            };
+            let first = allocation();
+            for _ in 0..PIECES {
+                assert_eq!(MEM_CACHE.body_bytes_held(), allocation().1);
+                write
+                    .write_body(vec![0; PIECE].into(), false)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(MEM_CACHE.body_bytes_held(), allocation().1);
+            if declared {
+                assert_eq!(first, allocation(), "moved");
+                assert_eq!(first.1, PIECES * PIECE);
+            }
+            write.finish().await.unwrap();
+            assert_eq!(MEM_CACHE.body_bytes_held(), PIECES * PIECE);
+            MEM_CACHE.clear_all();
+            assert_eq!(MEM_CACHE.body_bytes_held(), 0);
+        }
+    }
+
+    /// Lorica: a length that cannot be read is none: nothing is held for it, so readers may not
+    /// follow the write.
+    #[tokio::test]
+    async fn an_unreadable_length_is_not_a_declared_one() {
+        static MEM_CACHE: Lazy<MemCache> = Lazy::new(MemCache::new);
+        let span = &Span::inactive().handle();
+        for length in ["ten", "-1", ""] {
+            let mut meta = gen_meta();
+            meta.response_header_mut()
+                .insert_header("content-length", length)
+                .unwrap();
+            let key = CacheKey::new("", format!("length {length}"), "1");
+            let write = MEM_CACHE.get_miss_handler(&key, &meta, span).await.unwrap();
+            assert_eq!(MEM_CACHE.body_bytes_held(), 0, "{length:?}");
+            let follower = MEM_CACHE
+                .lookup_streaming_write(&key, write.streaming_write_tag(), span)
+                .await
+                .unwrap();
+            assert!(follower.is_none(), "{length:?}");
+        }
     }
 
     /// Lorica: a reader far behind the write takes it a piece at a time.

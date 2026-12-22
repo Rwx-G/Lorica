@@ -563,7 +563,7 @@ where
                     .cache_http_task(session, &task, ctx, serve_from_cache)
                     .await
                 {
-                    session.cache.disable(NoCacheReason::StorageError);
+                    session.cache.disable(NoCacheReason::for_write_error(&e));
                     if serve_from_cache.is_miss_body() {
                         // if the response stream cache body during miss but write fails, it has to
                         // give up the entire request
@@ -753,9 +753,11 @@ async fn custom_pipe_up_to_down_response<S: CustomSession>(
 
         match client.check_response_end_or_error(true).await {
             Ok(eos) => {
-                tx.send(HttpTask::Header(resp_header, eos))
-                    .await
-                    .or_err(InternalError, "sending custom headers to pipe")?;
+                // Lorica: here and below, a send fails only when the downstream half finished, as
+                // in `pipe_up_to_down_response` of proxy_h2.rs. Not an error.
+                if tx.send(HttpTask::Header(resp_header, eos)).await.is_err() {
+                    return Ok(());
+                }
             }
             Err(e) => {
                 // If upstream errored, then push error to downstream and then quit
@@ -798,19 +800,9 @@ async fn custom_pipe_up_to_down_response<S: CustomSession>(
                 } else {
                     HttpTask::Body(Some(data), eos)
                 };
-                let sent = tx
-                    .send(body_task)
-                    .await
-                    .or_err(InternalError, "sending custom body to pipe");
-                // If the if the response with content-length is sent to an HTTP1 downstream,
-                // custom_bidirection_down_to_up() could decide that the body has finished and exit without
-                // waiting for this function to signal the eos. In this case tx being closed is not
-                // an sign of error. It should happen if the only thing left for the custom to send is
-                // an empty data frame with eos set.
-                if sent.is_err() && eos && empty {
+                if tx.send(body_task).await.is_err() {
                     return Ok(());
                 }
-                sent?;
             }
             Err(e) => {
                 // Similar to above, push the error to downstream and then quit
@@ -832,10 +824,8 @@ async fn custom_pipe_up_to_down_response<S: CustomSession>(
 
     let trailers = trailers.map(Box::new);
 
-    if trailers.is_some() {
-        tx.send(HttpTask::Trailer(trailers))
-            .await
-            .or_err(InternalError, "sending custom trailer to pipe")?;
+    if trailers.is_some() && tx.send(HttpTask::Trailer(trailers)).await.is_err() {
+        return Ok(());
     }
 
     tx.send(HttpTask::Done)

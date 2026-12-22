@@ -567,15 +567,25 @@ lives in.
     `SessionV2::write_response_header` ends HEAD, 204 and 304 with the
     header, as HTTP/1 does.
   - `MemCache::with_body_budget` bounds the bodies in memory, from the
-    first byte written to the last reader; an entry weighs its header, key
-    and overhead beside its body; a hit serves slices of the stored body,
-    never a copy.
+    first byte written to the last reader, by what is allocated for them;
+    a declared length is allocated once, and only one that parses counts as
+    declared. An entry weighs its header, key and overhead beside its body;
+    a hit serves slices of the stored body, never a copy, and decodes the
+    header outside the lock of the cache. A refusal by the budget is
+    `ERR_STORAGE_FULL`, which `NoCacheReason::for_write_error` tells from
+    the other storage errors: `NoCacheReason::StorageFull` releases the
+    cache lock as `GiveUp`, where upstream has every waiter try in turn.
+    `MemCache::body_bytes_held` and `MemCache::body_refusals` are for the
+    metrics.
   - `read_ahead.rs`: while a write to the client is pending and the
     response is being cached, the HTTP/1 and HTTP/2 upstream loops read on
     and cache it, up to `READ_AHEAD_MAX` ahead of a client that is not
     itself served from the copy. The upstream body and trailer filters of
     `ProxyHttp` do not see what is read ahead; Lorica implements neither.
-    `proxy_custom.rs`, which Lorica does not use, is left as it was. The
+    `proxy_custom.rs`, which Lorica does not use, does not read ahead. A
+    client that takes nothing for `STALLED_CLIENT_TIMEOUT` once
+    `READ_AHEAD_MAX` waits for it costs the copy
+    (`NoCacheReason::ClientTooSlow`), not its own response. The
     body branch of `cache_http_task` is `cache_body_task`, and
     `Session::write_response_tasks` is `write_tasks`, so that both can run
     at once.
@@ -586,6 +596,46 @@ lives in.
   - `CacheLock::release` removes its own entry whatever its status, and
     only its own.
   - `ProxyHttp::also_purged`: the other keys a `PURGE` removes.
+- **`lorica-proxy`, a client that has its whole answer is no upstream
+  failure (v1.12.1).** Sites: `proxy_handle_upstream` in `proxy_h1.rs`,
+  `pipe_up_to_down_response` in `proxy_h2.rs` and
+  `custom_pipe_up_to_down_response` in `proxy_custom.rs`. The downstream
+  half of a request may end before the backend's body does: a HEAD, a 304
+  or a short range answered from a response the backend was asked for
+  whole. Upstream then fails the request with an `InternalError` when the
+  other half sends the next piece, and Lorica's circuit breaker counted it
+  against the backend. Here a failed send ends that half with `Ok`, the
+  HTTP/1 connection not reusable; a downstream half that fails still
+  surfaces its own error, since it ends `try_join!` first. The HTTP/1 half
+  also watches for the end of the other one while it reads, as the HTTP/2
+  half does upstream. An upgraded connection is handled as before. Tests:
+  the two `a_client_that_has_its_whole_answer` tests, and
+  `a_client_served_before_the_backend_is_done_does_not_count_as_a_failure`
+  in `lorica/tests/swr_e2e_test.rs`; the custom path, which Lorica does not
+  use, has none.
+- **`lorica-core`, writes to a client are bounded on progress (v1.12.1).**
+  Sites: `lorica-core/src/protocols/http/write_progress.rs` (new,
+  additive), the writes of `protocols/http/v1/server.rs`
+  (`write_response_header`, `write_body`, `finish_body`, `flush_response`,
+  `shutdown`), `write_body` in `protocols/http/v2/server.rs` and
+  `v2/mod.rs`, `write_progress` on the server `Session`, and the default
+  `fail_to_proxy` in `lorica-proxy/src/proxy_trait.rs`, which sends no
+  error page to a client whose write timed out. Upstream has no write
+  timeout unless one is set, applies it to a whole body write, so that a
+  slow client is cut the sooner the larger the write, and never bounds the
+  header, the flushes or the shutdown. Here a server session starts with
+  `DEFAULT_DOWNSTREAM_WRITE_TIMEOUT` and the timeout is on the time
+  without progress. HTTP/1 progress is what the stream takes or, when that
+  is nothing, what the client acknowledges (`TCP_INFO`), since a full send
+  buffer takes nothing for a while from a slow client; HTTP/2 progress is
+  the capacity the client gives the stream. The error is `WriteTimedout`
+  from `ErrorSource::Downstream`, and an HTTP/1 session writes nothing
+  after it. `min_send_rate` still bounds a whole body write when set, and
+  subrequest and custom sessions are as upstream has them. On an upstream
+  sync, a new write to `underlying_stream` goes through `BoundedWrite`.
+  Tests: the `Lorica:` ones beside `test_get_write_timeout_default` in
+  `v1/server.rs`, and `the_write_timeout_is_on_the_wait_for_the_window` in
+  `v2/mod.rs`.
 - **`lorica-core`, the PROXY protocol parser and encoder (v1.11.0,
   Stories 12.8 and 12.3).**
   Site: `lorica-core/src/protocols/proxy_protocol.rs`, an additive
