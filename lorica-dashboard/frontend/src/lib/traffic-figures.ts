@@ -14,7 +14,7 @@ import {
   type TrafficNode,
 } from './api';
 import { formatBytes } from './format';
-import { clockText, DAY, dayText, periodLength, type Period } from './traffic-periods';
+import { clockText, DAY, dayText, periodEnd, periodLength, type Period } from './traffic-periods';
 
 // ---- Formatting ----
 
@@ -230,18 +230,22 @@ export function settledUntil(view: TrafficView): number {
 }
 
 /**
- * The nodes that were recording inside the period and stopped before the
- * others. Judged against the newest node rather than the viewer's
- * clock, which may be off.
+ * The nodes that stopped reporting before the end of the period, inside
+ * it or before it began. Judged against the newest node rather than the
+ * viewer's clock, which may be off.
  */
-export function silentNodes(history: TrafficHistory): TrafficNode[] {
+function stoppedNodes(history: TrafficHistory): TrafficNode[] {
   const newest = newestRecorded(history);
-  const first = history.intervals[0]?.start ?? 0;
   const last = history.intervals[history.intervals.length - 1]?.end ?? 0;
   return history.nodes.filter(
-    ({ removed, recorded_until: until }) =>
-      !removed && until !== null && newest - until > LATE_S && until > first && until < last,
+    ({ removed, recorded_until: until }) => !removed && until !== null && newest - until > LATE_S && until < last,
   );
+}
+
+/** The nodes that stopped reporting inside the period, which a chart can mark. */
+export function silentNodes(history: TrafficHistory): TrafficNode[] {
+  const first = history.intervals[0]?.start ?? 0;
+  return stoppedNodes(history).filter((node) => (node.recorded_until ?? 0) > first);
 }
 
 // ---- The comparison ----
@@ -250,8 +254,10 @@ export function silentNodes(history: TrafficHistory): TrafficNode[] {
 export interface Comparison {
   current: TrafficCounts;
   earlier: TrafficCounts;
-  /** The silent nodes' counts on each side, taken out of what can be added up. */
+  /** The counts on each side of the nodes that stopped reporting, taken out of what can be added up. */
   leftOut: { name: string; current: TrafficCounts; earlier: TrafficCounts | null }[];
+  /** The nodes that recorded too little of the earlier period to be compared. */
+  joined: string[];
   /** The share of the elapsed part each side has minutes for. */
   currentCoverage: number;
   earlierCoverage: number;
@@ -270,31 +276,64 @@ function coverage(intervals: readonly TrafficInterval[], until: number): number 
   return share(recorded, elapsed);
 }
 
+/** Under this share of the elapsed time, two totals are not over the same thing. */
+const COMPARABLE_COVERAGE = 0.9;
+
 /**
- * `node` is the chosen one, `''` for all: only then can a silent node be
- * set aside. `untilS` and `earlierUntilS` are where each period stops.
+ * `node` is the chosen one, `''` for all: only then can the others hide
+ * one that stopped or came later. `untilS` and `earlierUntilS` are where
+ * each period stops.
  */
 export function compare(
   history: TrafficHistory,
   earlier: TrafficHistory,
   scope: { node: string; untilS: number; earlierUntilS: number; nameOf: (node: TrafficNode) => string },
 ): Comparison {
-  const leftOut = (scope.node === '' ? silentNodes(history) : []).map((node) => ({
-    name: scope.nameOf(node),
-    current: node,
-    earlier: earlier.nodes.find((other) => other.node_id === node.node_id) ?? null,
-  }));
+  const all = scope.node === '';
+  const stopped = all ? stoppedNodes(history) : [];
+  const leftOut = stopped
+    .map((node) => ({
+      name: scope.nameOf(node),
+      current: node,
+      earlier: earlier.nodes.find((other) => other.node_id === node.node_id) ?? null,
+    }))
+    .filter((node) => node.current.requests + (node.earlier?.requests ?? 0) > 0);
+  const start = earlier.intervals[0]?.start ?? 0;
+  const latest = start + (1 - COMPARABLE_COVERAGE) * (scope.earlierUntilS - start);
+  const joined = (all ? history.nodes : [])
+    .filter((node) => !node.removed && !stopped.includes(node) && node.requests > 0 && (node.recorded_from ?? 0) > latest)
+    .map(scope.nameOf);
   return {
     current: history.total,
     earlier: earlier.total,
     leftOut,
+    joined,
     currentCoverage: coverage(history.intervals, scope.untilS),
     earlierCoverage: coverage(earlier.intervals, scope.earlierUntilS),
   };
 }
 
-/** Under this share of the elapsed time, two totals are not over the same thing. */
-const COMPARABLE_COVERAGE = 0.9;
+/** The comparison a view makes, `null` when it makes none. */
+export function comparisonOf(view: TrafficView, nameOf: (node: TrafficNode) => string): Comparison | null {
+  if (!view.earlier) return null;
+  return compare(view.history, view.earlier, {
+    node: view.node,
+    untilS: Math.min(view.now, periodEnd(view.period)) / 1000,
+    earlierUntilS: view.earlierUntilS,
+    nameOf,
+  });
+}
+
+/** Why the two periods cannot be compared, `null` when they can. */
+export function notComparable(comparison: Comparison, versus: string): string | null {
+  if (comparison.earlierCoverage === 0) return `nothing recorded for ${versus} yet`;
+  if (comparison.earlierCoverage < COMPARABLE_COVERAGE) return `only part of ${versus} was recorded`;
+  if (comparison.currentCoverage < COMPARABLE_COVERAGE) return 'only part of this time was recorded';
+  if (comparison.joined.length > 0) return `${someNodes(comparison.joined)} recorded only part of ${versus}`;
+  return null;
+}
+
+const someNodes = (names: readonly string[]) => (names.length === 1 ? names[0] : `${names.length} nodes`);
 
 /** How far a figure moves before it is called a change: percentiles are estimates. */
 const NOTABLE = { count: 0.005, latency: 0.25 };
@@ -307,10 +346,9 @@ export interface Delta {
 /** How the figure compares with the earlier period, in the words under it. */
 export function deltaOf(metric: Metric, comparison: Comparison, versus: string): Delta {
   const plain = (text: string): Delta => ({ text, direction: null });
-  if (comparison.earlierCoverage === 0) return plain(`nothing recorded for ${versus} yet`);
-  if (comparison.earlierCoverage < COMPARABLE_COVERAGE) return plain(`only part of ${versus} was recorded`);
-  if (comparison.currentCoverage < COMPARABLE_COVERAGE) return plain('only part of this time was recorded');
-  // Percentiles cannot be taken out of one another, so a silent node stays in the response time.
+  const why = notComparable(comparison, versus);
+  if (why !== null) return plain(why);
+  // Percentiles cannot be taken out of one another, so a node that stopped stays in the response time.
   const leftOut = metric.lines ? [] : comparison.leftOut;
   const without = (total: TrafficCounts, side: 'current' | 'earlier') => {
     const whole = metric.amount(total);
@@ -326,7 +364,7 @@ export function deltaOf(metric: Metric, comparison: Comparison, versus: string):
   const change = (now - was) / was;
   if (Math.abs(change) < (metric.lines ? NOTABLE.latency : NOTABLE.count)) return plain(`no clear change from ${versus}`);
   const names = leftOut.map((node) => node.name);
-  const suffix = names.length === 0 ? '' : `, without ${names.length === 1 ? names[0] : `${names.length} nodes`}`;
+  const suffix = names.length === 0 ? '' : `, without ${someNodes(names)}`;
   if (change >= 2) {
     const times = now / was;
     return plain(`${times < 9.95 ? times.toFixed(1) : wholeText(times)} times ${versus}${suffix}`);

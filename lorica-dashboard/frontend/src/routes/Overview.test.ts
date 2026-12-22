@@ -493,6 +493,30 @@ describe('Overview charts', () => {
     expect(within(dialog).getByRole('link', { name: 'Open logs' })).toBeInTheDocument();
   });
 
+  it('stay open on an interval while the figures are read again', async () => {
+    await drawn();
+    const dialog = await openInterval('Requests', 8);
+    const button = within(dialog).getByRole('button', { name: 'Zoom in here' });
+    button.focus();
+    const when = dialog.textContent;
+    const reads = asked().length;
+    await vi.advanceTimersByTimeAsync(REFRESH_MS);
+    await waitFor(() => expect(asked().length).toBeGreaterThan(reads));
+    expect(document.activeElement).toBe(button);
+    expect(dialog.textContent).toBe(when);
+
+    await fireEvent.click(screen.getByRole('button', { name: '6h' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Interval' })).toBeNull());
+  });
+
+  it('offer no logs for what the logs cannot be filtered on', async () => {
+    hash.set('/?route=_unknown');
+    await drawn();
+    const dialog = await openInterval('Requests', 8);
+    expect(within(dialog).getByRole('button', { name: 'Zoom in here' })).toBeInTheDocument();
+    expect(within(dialog).queryByRole('link')).toBeNull();
+  });
+
   it('zoom into an interval and back out', async () => {
     await drawn();
     const dialog = await openInterval('Requests', 8);
@@ -548,6 +572,31 @@ describe('Overview figures under the charts', () => {
 });
 
 describe('Overview routes table', () => {
+  it('compare no traffic sent with a period barely recorded', async () => {
+    history().mockImplementation(async (query) => {
+      const { edges } = query;
+      return query.until === undefined ? answer(query) : { data: trafficHistory(edges, edges[5]) };
+    });
+    await drawn();
+    expect(figureText('Traffic sent')).toMatch(/to clients$/);
+  });
+
+  it('count a route on target only when its SLA judged a request', async () => {
+    history().mockImplementation(async (query) =>
+      answer(query, { routes: [trafficRoute('r1', counts(100)), trafficRoute('r2', counts(100, { sla_judged: 0, sla_met: 0 }))] }),
+    );
+    await drawn();
+    expect(figureText('Route SLA')).toMatch(/the one route on target$/);
+  });
+
+  it('calls no route deleted while the list of routes cannot be read', async () => {
+    vi.mocked(api.listRoutes).mockResolvedValue(FAILURE as never);
+    await drawn();
+    const table = screen.getByRole('table');
+    expect(await within(table).findByText('route r1')).toBeInTheDocument();
+    expect(screen.getByText(/could not be read.*routes \(store busy\)/)).toBeInTheDocument();
+  });
+
   it('names the routes, the requests that matched none, and a route deleted since', async () => {
     history().mockImplementation(async (query) =>
       answer(query, {
@@ -557,7 +606,7 @@ describe('Overview routes table', () => {
     await drawn();
     const table = screen.getByRole('table');
     await waitFor(() => expect(within(table).getByText(/shop\.example\.com/)).toBeInTheDocument());
-    expect(within(table).getByText(/No route matched/)).toBeInTheDocument();
+    expect(within(table).getByText('No route')).toBeInTheDocument();
     expect(within(table).getByText(/deleted route deadbeef/)).toBeInTheDocument();
 
     // Looked for once more, then left alone.
@@ -613,6 +662,13 @@ describe('Overview security and access', () => {
     await drawn();
     expect(figureText('Blocklist IPs')).toBe('1,234 refreshed 3 hours ago');
     expect(screen.queryByText(/^IP blocklist not refreshed for/)).toBeNull();
+  });
+
+  it('shows the stream connections refused by country, which no chart counts', async () => {
+    const day = windowCounts({ covered_seconds: 86_400, geoip_refused_stream_connections: 31 });
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({ data: securitySummary({ last_24h: day }) });
+    await drawn();
+    expect(figureText('Streams refused by country, last 24 hours')).toBe('31 connections');
   });
 
   it('shows nothing for a feature that is off', async () => {
@@ -1044,6 +1100,18 @@ describe('Overview in a cluster', () => {
     expect(get(currentQuery).get('node')).toBeNull();
   });
 
+  it('says a chosen node has sent nothing, and keeps the nodes on screen', async () => {
+    clusterStatus.set(fleet());
+    hash.set('/?node=n1');
+    history().mockImplementation(async (query) => {
+      const { data } = answer(query);
+      return { data: { ...data, recording_since: null, nodes: nodes(data.nodes[0].recorded_until ?? 0) } };
+    });
+    render(Overview);
+    expect(await screen.findByText(/^web-01 has sent no traffic figures yet/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /^Nodes/ })).toBeInTheDocument();
+  });
+
   it('lists a node that left the cluster last, as removed and not as a problem', async () => {
     clusterStatus.set(fleet());
     history().mockImplementation(async (query) => {
@@ -1057,7 +1125,7 @@ describe('Overview in a cluster', () => {
     const last = within(table).getAllByRole('row').at(-1)!;
     expect(text(last)).toMatch(/^3f9a1c22\s*Removed/);
     expect(within(last).queryByRole('button')).toBeNull();
-    expect(screen.queryByText(/stops? reporting/)).toBeNull();
+    expect(document.querySelector('rect[fill^="url(#hatch-"]')).toBeNull();
     expect(screen.getByText('Nothing to report')).toBeInTheDocument();
   });
 

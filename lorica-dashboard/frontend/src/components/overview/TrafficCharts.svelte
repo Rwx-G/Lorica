@@ -51,7 +51,8 @@
 
   interface Reading {
     metric: MetricId;
-    index: number;
+    /** The interval, by its start: a refresh moves the bars. */
+    start: number;
     x: number;
     y: number;
     pinned: boolean;
@@ -66,7 +67,8 @@
   let opener: Element | null = null;
 
   const metrics = Object.values(METRICS);
-  const current = $derived(reading ? (view.history.intervals[reading.index] ?? null) : null);
+  const index = $derived(reading ? view.history.intervals.findIndex((interval) => interval.start === reading?.start) : -1);
+  const current = $derived(index < 0 ? null : view.history.intervals[index]);
 
   const silent = $derived.by(() => {
     const nodes = view.node === '' ? silentNodes(view.history) : [];
@@ -123,8 +125,8 @@
       opener = document.activeElement;
       kept = true;
     }
-    reading = { metric, index, x, y, pinned };
     const interval = view.history.intervals[index];
+    reading = { metric, start: interval.start, x, y, pinned };
     if (how === 'key') {
       const lines = linesOf(metric, index).map((line) => `${line.value} ${line.name}`.trim());
       spoken = `${whenOf(interval)}: ${lines.join(', ')}`;
@@ -134,7 +136,7 @@
     if (how === 'enter') tip?.querySelector<HTMLElement>('a, button')?.focus();
     if (metric !== 'blocked' && isRecorded(interval) && logLinks(metric, interval).length > 0) {
       const answer = await logsKept(interval);
-      if (reading?.pinned && reading.index === index) kept = answer;
+      if (reading?.pinned && reading.start === interval.start) kept = answer;
     }
   }
 
@@ -148,12 +150,17 @@
     if (event && wasPinned && opener instanceof SVGElement) opener.focus();
   }
 
-  // A pinned interval belongs to the period it was read in.
+  /** What is charted, apart from the time passing. */
+  const charted = $derived(JSON.stringify([view.period.step, view.period.versus, view.route, view.node]));
+
+  // An interval read belongs to what was charted then: a refresh of the
+  // same leaves it open, until it runs off the start of the charts.
   $effect(() => {
-    void view.period.edges[0];
-    void view.route;
-    void view.node;
+    void charted;
     reading = null;
+  });
+  $effect(() => {
+    if (index < 0) reading = null;
   });
 
   // Beside the pointer, on the side that has room, inside this section and the window.
@@ -192,7 +199,7 @@
       {nodeName}
       {notes}
       {onroute}
-      cursor={reading?.index ?? null}
+      cursor={index < 0 ? null : index}
       onread={(index, x, y, how) => void read(metric.id, index, x, y, how)}
       onleave={leave}
     />
@@ -211,7 +218,7 @@
       bind:this={tip}
     >
       <div class="when">{whenOf(current)}</div>
-      {#each linesOf(reading.metric, reading.index) as line, i (i)}
+      {#each linesOf(reading.metric, index) as line, i (i)}
         <div class="row">
           <i style:background={line.mark ? `var(${line.mark})` : undefined}></i>
           {#if line.value}<b>{line.value}</b>{/if}
@@ -219,7 +226,7 @@
         </div>
       {/each}
       {#if isRecorded(current)}
-        {#if reading.pinned}
+        {#if reading.pinned && (canZoom || links.length > 0 || reading.metric === 'blocked')}
           <div class="actions">
             {#if canZoom}
               <button type="button" class="btn btn-secondary btn-sm" onclick={() => onzoom(current)}>Zoom in here</button>
@@ -234,7 +241,7 @@
               <span>Logs are no longer kept for this time</span>
             {/if}
           </div>
-        {:else}
+        {:else if !reading.pinned}
           {@const actions = [canZoom ? 'zoom' : '', reading.metric === 'blocked' ? 'Security' : links.length > 0 ? 'logs' : ''].filter((a) => a !== '')}
           {#if actions.length > 0}<div class="hint">Click for {actions.join(' and ')}</div>{/if}
         {/if}

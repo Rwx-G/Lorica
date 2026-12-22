@@ -84,6 +84,10 @@ describe('healthRows', () => {
     const stream = (state: string) => ({ id: state, name: state, bind: { state }, nodes: null, counters: null }) as unknown as StreamStatus;
     expect(row('streams', { streams: [stream('bound'), stream('pending')] })).toMatchObject({ tone: 'unknown', value: '1/2' });
     expect(row('streams', { streams: [stream('failed')] })).toMatchObject({ tone: 'bad', detail: '1 failed to bind' });
+    // Off, or another node's to bind.
+    const elsewhere = { ...stream('bound'), bind: null } as StreamStatus;
+    expect(row('streams', { streams: [stream('bound'), elsewhere] })).toMatchObject({ tone: 'ok', value: '1/1' });
+    expect(row('streams', { streams: [elsewhere] })).toMatchObject({ tone: 'ok', value: '0/0', detail: 'none to listen for here' });
   });
 
   it('says when the next certificate expires, and the sources', () => {

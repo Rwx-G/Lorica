@@ -23,6 +23,7 @@ import {
   QUARTER,
   RANGE_KEYS,
   rangePeriod,
+  readableZoom,
   RANGES,
   sinceText,
   zoomPeriod,
@@ -195,6 +196,20 @@ describe('zoomPeriod', () => {
     const old = zoomLast(rangePeriod('7d', NOW()), 60);
     expect(old?.step).toBe(QUARTER);
     expect(old?.edges).toHaveLength(25);
+  });
+
+  it('goes on in quarters of an hour once its minutes are gone', () => {
+    const zoom = zoomLast(rangePeriod('7d', NOW()), 2)!;
+    expect(readableZoom(zoom, NOW())).toBe(zoom);
+    const later = NOW() + 2 * DAY + 12 * HOUR;
+    const kept = readableZoom(zoom, later);
+    expect(kept.step).toBe(QUARTER);
+    for (const edges of [kept.edges, kept.earlierEdges]) {
+      expect(edges).toHaveLength(25);
+      expect(edges.every((edge) => edge % QUARTER === 0)).toBe(true);
+    }
+    expect(Math.abs(kept.edges[0] - zoom.edges[0])).toBeLessThan(QUARTER);
+    expect(readableZoom(kept, later)).toBe(kept);
   });
 
   it('opens a whole local day, the day of a clock change included', () => {

@@ -126,6 +126,24 @@ describe('deltaOf', () => {
   });
 });
 
+describe('a node that recorded one side alone', () => {
+  it('is left out when it stopped before the period began, though no chart marks it', () => {
+    const nodes = (until: number, requests: number) => [trafficNode('local', END), trafficNode('web-03', until, counts(requests))];
+    const now = { ...over(1200), nodes: nodes(-600, 0) };
+    const was = { ...over(1500), nodes: nodes(END, 500) };
+    expect(silentNodes(now)).toEqual([]);
+    expect(deltaText(now, was).text).toBe(`+20% vs ${VERSUS}, without web-03`);
+  });
+
+  it('is said to have come later, not counted as growth', () => {
+    const joined = trafficNode('web-03', END, { ...counts(1000), recorded_from: 1800 });
+    const now = { ...over(2000), nodes: [trafficNode('local', END), joined] };
+    expect(deltaText(now, over(1000)).text).toBe(`web-03 recorded only part of ${VERSUS}`);
+    const barely = { ...now, nodes: [now.nodes[0], { ...joined, recorded_from: 120 }] };
+    expect(deltaText(barely, over(1000)).text).toBe(`+100% vs ${VERSUS}`);
+  });
+});
+
 describe('silentNodes', () => {
   it('never counts a node that left the cluster', () => {
     const nodes = [trafficNode('local', END), trafficNode('gone', 1800, { removed: true, name: null })];

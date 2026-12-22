@@ -2,7 +2,7 @@
   import type { TrafficInterval, TrafficNode } from '../../lib/api';
   import { gapsOf } from '../../lib/traffic-chart';
   import {
-    compare,
+    comparisonOf,
     deltaOf,
     headlineOf,
     isRecorded,
@@ -20,7 +20,7 @@
     type Metric,
     type TrafficView,
   } from '../../lib/traffic-figures';
-  import { intervalText, isLive, perStep, periodEnd } from '../../lib/traffic-periods';
+  import { intervalText, isLive, perStep } from '../../lib/traffic-periods';
   import TrafficChart from './TrafficChart.svelte';
 
   interface Props {
@@ -60,20 +60,8 @@
 
   const live = $derived(isLive(view.period, view.now));
   const headline = $derived(headlineOf(metric, view.history));
-  const delta = $derived(
-    view.earlier
-      ? deltaOf(
-          metric,
-          compare(view.history, view.earlier, {
-            node: view.node,
-            untilS: Math.min(view.now, periodEnd(view.period)) / 1000,
-            earlierUntilS: view.earlierUntilS,
-            nameOf: nodeName,
-          }),
-          view.period.versus,
-        )
-      : null,
-  );
+  const comparison = $derived(comparisonOf(view, nodeName));
+  const delta = $derived(comparison && deltaOf(metric, comparison, view.period.versus));
   const pulse = $derived(live && !stale ? pulseOf(metric, view.history, targetPct) : null);
   const peak = $derived(peakOf(metric, view.history.intervals));
   const mainRoute = $derived(metric.id === 'errors' && view.route === '' ? mainErrorRoute(view.history) : null);

@@ -102,16 +102,23 @@ function streamsRow({ streams, streamHour, streamRates }: HealthInputs): HealthR
   const base = { key: 'streams', title: 'Streams', href: '#/streams' };
   if (!streams) return [unread(base.key, base.title, base.href)];
   if (streams.length === 0) return [];
-  const states = streams.map((stream) => bindSummary(stream)?.state);
+  // One without a state is off, or not this node's to bind.
+  const states = streams.flatMap((stream) => bindSummary(stream)?.state ?? []);
   const bound = states.filter((state) => state === 'bound').length;
   const failed = states.filter((state) => state === 'failed').length;
   const breaches = streamHour?.breaches.length ?? 0;
   return [
     {
       ...base,
-      tone: failed > 0 || breaches > 0 ? 'bad' : bound < streams.length ? 'unknown' : 'ok',
+      tone: failed > 0 || breaches > 0 ? 'bad' : bound < states.length ? 'unknown' : 'ok',
       detail: sentence(
-        failed > 0 ? `${failed} failed to bind` : bound < streams.length ? `${streams.length - bound} not listening yet` : 'listening',
+        failed > 0
+          ? `${failed} failed to bind`
+          : bound < states.length
+            ? `${states.length - bound} not listening yet`
+            : states.length > 0
+              ? 'listening'
+              : 'none to listen for here',
         [
           streamHour?.successPct == null ? '' : `SLA ${streamHour.successPct.toFixed(2)}% over the last hour`,
           breaches > 0 ? `${breaches} below target` : '',
@@ -120,7 +127,7 @@ function streamsRow({ streams, streamHour, streamRates }: HealthInputs): HealthR
           .filter((part) => part !== '')
           .join(', '),
       ),
-      value: `${bound}/${streams.length}`,
+      value: `${bound}/${states.length}`,
     },
   ];
 }

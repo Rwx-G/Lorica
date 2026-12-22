@@ -65,9 +65,10 @@
   import { showToast } from '../lib/toast';
   import {
     belowTarget,
+    comparisonOf,
     DEFAULT_SLA_TARGET_PCT,
-    isRecorded,
     middleText,
+    notComparable,
     percentText,
     shortText,
     trafficBytesText,
@@ -82,6 +83,7 @@
     HOUR,
     periodText,
     rangePeriod,
+    readableZoom,
     sinceText,
     zoomPeriod,
     type Period,
@@ -197,7 +199,7 @@
   const nodeName = (node: TrafficNode) => historyNodeName(node, localName);
 
   const names = $derived(routeNames(routes));
-  const routeName = (id: string) => historyRouteName(id, names);
+  const routeName = (id: string) => historyRouteName(id, names, routesListed);
   const routeOptions = $derived([
     ...routes.map((route) => ({ id: route.id, name: names.get(route.id) ?? '' })).sort((a, b) => a.name.localeCompare(b.name)),
     { id: TRAFFIC_NO_ROUTE, name: NO_ROUTE_NAME },
@@ -233,6 +235,7 @@
     const asked = ++ticket;
     const at = Date.now();
     const { node, route, compare } = selection;
+    if (zoom) zoom = readableZoom(zoom, at);
     const wanted = zoom ?? rangePeriod(selection.range, at);
     const key = JSON.stringify([selection, zoom?.edges[0] ?? null, zoom?.step ?? null]);
     const until = earlierUntil(wanted, at);
@@ -269,14 +272,19 @@
   }
 
   let routesReadAt = 0;
+  /** Whether the last read of the routes was answered. */
+  let routesListed = $state(false);
   /** The route ids already looked for, so a deleted route is not looked for at every refresh. */
   let soughtRoutes: string[] = [];
 
   async function readRoutes() {
     const res = await api.listRoutes();
-    if (res.error) return;
-    routes = res.data?.routes ?? [];
-    routesReadAt = Date.now();
+    routesListed = !res.error;
+    if (!res.error) {
+      routes = res.data?.routes ?? [];
+      routesReadAt = Date.now();
+    }
+    return res;
   }
 
   async function nameRoutes() {
@@ -384,6 +392,7 @@
     deliveries = take('alert deliveries', r.deliveries);
     security = take('security summary', r.security);
     tokens = take('automation tokens', r.tokens)?.tokens ?? null;
+    take('routes', r.routes);
     failedReads = failures;
 
     const samples = streamSamples(streams ?? [], at);
@@ -692,7 +701,7 @@
 
   /** The history, once there is one to show. */
   const recorded = $derived(view?.history.available && view.history.recording_since !== null ? view : null);
-  const rows = $derived(recorded ? routeRows(recorded.history, names, targets) : []);
+  const rows = $derived(recorded ? routeRows(recorded.history, names, targets, routesListed) : []);
   const scoped = (what: string, over: TrafficView) => (what === '' ? over.period.last : `${what}, ${over.period.last}`);
   const viewNode = $derived(view ? view.history.nodes.find((node) => node.node_id === view?.node) : undefined);
 
@@ -702,15 +711,15 @@
       ? wafStats.by_category_1h.reduce((most, category) => (category.count > most.count ? category : most))
       : null;
     if (top) said.WAF = `Most frequent over the last hour on this node: ${top.category} (${top.count})`;
-    const refused = security?.last_24h.geoip_refused_stream_connections ?? 0;
-    if (refused > 0) said.Country = `Stream connections are not counted here: this node refused ${refused} by country ${securityWindowLabel(security!.last_24h, 'over the last 24 hours', 86_400)}`;
     return said;
   });
 
   const figures = $derived.by((): Figure[] => {
     const total = recorded?.history.total;
-    const earlier = recorded?.earlier?.intervals.some(isRecorded) ? recorded.earlier.total : null;
-    const judged = rows.filter((row) => row.id !== TRAFFIC_NO_ROUTE);
+    const comparison = recorded && comparisonOf(recorded, nodeName);
+    const earlier =
+      comparison && comparison.leftOut.length === 0 && notComparable(comparison, '') === null ? comparison.earlier : null;
+    const judged = rows.filter((row) => row.judged);
     const below = judged.filter((row) => row.below).length;
     const slaDetail = !total || total.sla_judged === 0
       ? 'no request judged'
@@ -812,6 +821,16 @@
         title: `${securityWindowLabel(day, 'Over the last 24 hours', 86_400)}: ${day.bot_challenges_shown} served, ${day.bot_challenges_solved} solved, ${day.bot_challenges_failed} failed`,
       });
     }
+    const refused = security?.last_24h.geoip_refused_stream_connections ?? 0;
+    if (security && refused > 0) {
+      list.push({
+        label: `Streams refused by country, ${securityWindowLabel(security.last_24h, 'last 24 hours', 86_400)}`,
+        value: wholeText(refused),
+        detail: 'connections',
+        href: '#/streams',
+        title: 'Stream connections refused by a country filter; the charts count HTTP requests alone',
+      });
+    }
     const usable = tokens ? liveTokens(tokens, now) : [];
     if (usable.length > 0) {
       const expiring = usable.filter((token) => Date.parse(token.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * 86_400_000).length;
@@ -828,6 +847,8 @@
   // ---- From an interval to its logs ----
 
   function logLinks(metric: MetricId, interval: TrafficInterval): LogLink[] {
+    // The logs are filtered on a host name: without one they would show every route's.
+    if (selection.route !== '' && !chosenRoute) return [];
     const link = {
       hostname: chosenRoute?.hostname,
       window: { from: interval.start * 1000, to: interval.end * 1000 },
@@ -962,7 +983,13 @@
         {:else if !view.history.available}
           <div class="message"><p>The traffic history is not available: this node could not open its database. Its log says why. Traffic is served as usual.</p></div>
         {:else if !recorded}
-          <div class="message"><p>No traffic history yet. Figures appear here within two minutes of the first start.</p></div>
+          <div class="message">
+            {#if view.node !== '' && view.node !== TRAFFIC_LOCAL_NODE}
+              <p>{viewNode ? nodeName(viewNode) : 'This node'} has sent no traffic figures yet. A node sends them once it runs Lorica 1.12.2 or later.</p>
+            {:else}
+              <p>No traffic history yet. Figures appear here within two minutes of the first start.</p>
+            {/if}
+          </div>
         {:else}
           <TrafficCharts
             view={recorded}
@@ -981,12 +1008,12 @@
         <FigureStrip label="Other figures" {figures} />
       </div>
 
-      {#if recorded && $clusterStatus && nodeOptions.length > 0}
+      {#if view?.history.available && $clusterStatus && nodeOptions.length > 0}
         <div class="nodes">
           <NodesTable
             rows={nodeRows({
               now,
-              history: recorded.history,
+              history: view.history,
               cluster: $clusterStatus,
               roster,
               drift,
@@ -994,7 +1021,7 @@
               localLoad,
               targetPct,
             })}
-            scope={scoped(recorded.route ? middleText(routeName(recorded.route)) : '', recorded)}
+            scope={scoped(view.route ? middleText(routeName(view.route)) : '', view)}
             {now}
             node={selection.node}
             onnode={(node) => select({ node })}

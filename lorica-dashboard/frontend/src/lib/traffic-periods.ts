@@ -168,6 +168,17 @@ export function zoomPeriod(from: Period, start: number, end: number, now: number
   };
 }
 
+/**
+ * `zoom` as the server still answers it: by the quarter of an hour once
+ * the minutes of either period are no longer kept, `zoom` itself before.
+ */
+export function readableZoom(zoom: Period, now: number): Period {
+  if (zoom.step >= QUARTER || zoom.earlierEdges[0] > now - MINUTES_KEPT_MS) return zoom;
+  const edges = evenEdges(floorTo(periodStart(zoom), QUARTER), QUARTER, Math.round(periodLength(zoom) / QUARTER));
+  const back = edges[0] - shiftDays(edges[0], -1);
+  return { ...zoom, step: QUARTER, edges, earlierEdges: edges.map((edge) => edge - back) };
+}
+
 /** The index of the interval of `edges` that holds `at`, -1 outside them. */
 export function intervalAt(edges: readonly number[], at: number): number {
   if (at < edges[0] || at >= edges[edges.length - 1]) return -1;

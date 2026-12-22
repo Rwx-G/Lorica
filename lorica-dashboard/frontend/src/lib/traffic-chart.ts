@@ -21,7 +21,9 @@ const GRID_LINES = 4;
 export function axisTop(max: number): number {
   if (max <= 0) return GRID_LINES;
   const magnitude = 10 ** Math.floor(Math.log10(max / GRID_LINES));
-  const round = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 10].find((step) => step * magnitude * GRID_LINES >= max) ?? 10;
+  // Every other line is labelled, so a step of 1.25 would label 2.5 requests.
+  const steps = [1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 10].filter((step) => magnitude !== 1 || step !== 1.25);
+  const round = steps.find((step) => step * magnitude * GRID_LINES >= max) ?? 10;
   return Math.max(round * magnitude, max < GRID_LINES ? 1 : 0) * GRID_LINES;
 }
 

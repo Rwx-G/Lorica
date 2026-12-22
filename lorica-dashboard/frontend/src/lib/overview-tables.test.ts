@@ -22,10 +22,11 @@ const NAMES = routeNames([route('a', 'a.example.com'), route('b', 'a.example.com
 
 describe('the names of the routes', () => {
   it('tell two routes of one host apart, and cover a deleted one', () => {
-    expect(historyRouteName('a', NAMES)).toBe('a.example.com');
-    expect(historyRouteName('b', NAMES)).toBe('a.example.com/api');
-    expect(historyRouteName('_unknown', NAMES)).toBe(NO_ROUTE_NAME);
-    expect(historyRouteName('0123456789', NAMES)).toBe('deleted route 01234567');
+    expect(historyRouteName('a', NAMES, true)).toBe('a.example.com');
+    expect(historyRouteName('b', NAMES, true)).toBe('a.example.com/api');
+    expect(historyRouteName('_unknown', NAMES, true)).toBe(NO_ROUTE_NAME);
+    expect(historyRouteName('0123456789', NAMES, true)).toBe('deleted route 01234567');
+    expect(historyRouteName('0123456789', new Map(), false)).toBe('route 01234567');
   });
 });
 
@@ -40,7 +41,7 @@ describe('routeRows', () => {
   });
 
   it("judges each route by its own target, the product's where none was read", () => {
-    const strict = routeRows(history, NAMES, new Map([['b', 98]]));
+    const strict = routeRows(history, NAMES, new Map([['b', 98]]), true);
     expect(strict.map((row) => [row.id, row.high, row.below])).toEqual([
       ['a', true, true],
       ['b', false, false],
@@ -49,7 +50,7 @@ describe('routeRows', () => {
   });
 
   it('puts the routes below target first, unless a column was chosen', () => {
-    const rows = routeRows(history, NAMES, new Map([['a', 90]]));
+    const rows = routeRows(history, NAMES, new Map([['a', 90]]), true);
     expect(sortedRoutes(rows, null).map((row) => row.id)).toEqual(['b', '_unknown', 'a']);
     expect(sortedRoutes(rows, 'requests').map((row) => row.id)).toEqual(['_unknown', 'a', 'b']);
     expect(sortedRoutes(rows, 'errorRate')[0].errorRate).toBe(0.01);

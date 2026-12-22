@@ -15,8 +15,8 @@ import {
 import { belowTarget, DEFAULT_SLA_TARGET_PCT, overAllowance } from './traffic-figures';
 import { sinceText } from './traffic-periods';
 
-/** How to call the requests that matched no route. */
-export const NO_ROUTE_NAME = 'No route matched';
+/** How to call the requests of no route: none matched, or they were refused before one was looked up. */
+export const NO_ROUTE_NAME = 'No route';
 
 /** A route as its host and, where it has one, its path: two routes may share a host. */
 export function routeName(route: Pick<RouteResponse, 'hostname' | 'path_prefix'>): string {
@@ -28,10 +28,13 @@ export function routeNames(routes: readonly RouteResponse[]): Map<string, string
   return new Map(routes.map((route) => [route.id, routeName(route)]));
 }
 
-/** The name of a route id of the history, one deleted since it was recorded included. */
-export function historyRouteName(id: string, names: ReadonlyMap<string, string>): string {
+/**
+ * The name of a route id of the history, one deleted since it was
+ * recorded included. Only a list that was read says one is deleted.
+ */
+export function historyRouteName(id: string, names: ReadonlyMap<string, string>, listed: boolean): string {
   if (id === TRAFFIC_NO_ROUTE) return NO_ROUTE_NAME;
-  return names.get(id) ?? `deleted route ${id.slice(0, 8)}`;
+  return names.get(id) ?? `${listed ? 'deleted route' : 'route'} ${id.slice(0, 8)}`;
 }
 
 function errorRate(counts: TrafficCounts): number {
@@ -48,6 +51,8 @@ export interface RouteRow {
   high: boolean;
   /** The SLA counts of the period miss the route's own target. */
   below: boolean;
+  /** Whether the SLA counts anything of it. */
+  judged: boolean;
   p95: number | null;
   blocked: number;
 }
@@ -57,6 +62,7 @@ export function routeRows(
   history: TrafficHistory,
   names: ReadonlyMap<string, string>,
   targets: ReadonlyMap<string, number>,
+  listed: boolean,
 ): RouteRow[] {
   return history.routes
     .filter((route) => route.requests > 0)
@@ -65,12 +71,13 @@ export function routeRows(
       const target = targets.get(route.route_id) ?? DEFAULT_SLA_TARGET_PCT;
       return {
         id: route.route_id,
-        name: historyRouteName(route.route_id, names),
+        name: historyRouteName(route.route_id, names, listed),
         requests: route.requests,
         errors: route.status_5xx,
         errorRate: errorRate(route),
         high: matched && overAllowance(route.status_5xx, route.requests, target),
         below: matched && belowTarget(route, target),
+        judged: matched && route.sla_judged > 0,
         p95: matched ? (route.latency?.p95_ms ?? null) : null,
         blocked: route.blocked.total,
       };

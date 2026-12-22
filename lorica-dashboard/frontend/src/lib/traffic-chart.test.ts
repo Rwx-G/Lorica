@@ -11,7 +11,7 @@ const plotWith = (rows: ReturnType<typeof intervals>, metric = METRICS.requests)
 
 describe('axisTop', () => {
   it('covers the highest value with four round steps', () => {
-    for (const max of [1, 3, 7, 42, 99, 133, 7_792, 60_900, 3_400_000]) {
+    for (const max of [1, 3, 5, 7, 9, 42, 99, 133, 7_792, 60_900, 3_400_000]) {
       const top = axisTop(max);
       expect(top).toBeGreaterThanOrEqual(max);
       expect(top).toBeLessThanOrEqual(Math.max(4, max * 2));
