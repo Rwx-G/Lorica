@@ -1662,6 +1662,12 @@ services:
       dockerfile: tests-e2e-docker/Dockerfile
     entrypoint: ["/entrypoint-mcp.sh"]
     profiles: ["mcp"]
+    # The Story 12.10 IV1 stream listens on 40100, inside the ephemeral
+    # range, and mcp-smoke shares this network namespace: one of its own
+    # outgoing connections drawing that port made the stream's bind fail
+    # with address_in_use. Reserved, no connect() picks it.
+    sysctls:
+      net.ipv4.ip_local_reserved_ports: "40100"
     volumes:
       - lorica-mcp-data:/var/lib/lorica
       - shared-mcp:/shared

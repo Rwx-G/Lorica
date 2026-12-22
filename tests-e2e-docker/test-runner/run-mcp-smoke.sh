@@ -549,6 +549,13 @@ IV2_PAYLOAD_ADDR="192.0.2.42:6379"
 RAW_CHECK='{"kind":"tcp_send_expect","send":{"text":"PING\r\n"},"expect":[{"match":"prefix","bytes":{"text":"+PONG"}}]}'
 
 # ---- 12.10 IV1: the create, as the dashboard sends it ----------------
+# The port sits in the ephemeral range and this runner shares the node's
+# network namespace: docker-compose.yml reserves it there (lorica-mcp,
+# sysctls), or one of this script's own connections may hold it when the
+# stream binds. A fixture moved to another port fails here, not by chance.
+if ! tr ',' '\n' < /proc/sys/net/ipv4/ip_local_reserved_ports | grep -qx "$IV1_PORT"; then
+    j_fail "$J_IV1" "port $IV1_PORT is not in this namespace's ip_local_reserved_ports (docker-compose.yml, lorica-mcp)"
+fi
 mgmt_call POST /api/v1/backends \
     "{\"name\":\"l4j-iv1-backend\",\"address\":\"$IV1_BACKEND_ADDR\",\"health_check_enabled\":false}"
 IV1_BID=$(json "$MGMT_BODY" "SELECT doc->>'\$.data.id' FROM d")
