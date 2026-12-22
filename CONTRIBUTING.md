@@ -48,13 +48,13 @@ cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check
 cd tests-e2e-docker && ./run.sh --build
 ```
 
-At 1.11.3 the two product-crate steps run 5433 Rust tests and the
+At 1.12.0 the two product-crate steps run 5825 Rust tests and the
 forked-crate step 1044; the rustls build runs 617 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 2017
-Vitest cases across 124 files.
+so they are left out of the forked figure. The frontend suite is 2848
+Vitest cases across 141 files.
 
-The `lorica` binary crate carries 38 end-to-end binaries under
+The `lorica` binary crate carries 39 end-to-end binaries under
 `lorica/tests/` that drive a real Pingora `Server` against mock backends
 (mTLS, the certificate for a client dialing an IP, the post-quantum key
 exchange of the TLS listeners, header values and redirect targets outside
@@ -62,7 +62,8 @@ ASCII, response rewriting, mirroring, forward auth, stale-while-revalidate,
 the connection pre-filter, canary and header routing, config reload, rate
 limits and their cross-worker sync, the circuit breaker, the downstream
 idle timeout, the timeouts of an upgraded tunnel, the RPC plane, PROXY
-protocol on the HTTP listeners and the TCP, UDP and TLS stream engines). They run as part of `cargo test -p lorica`.
+protocol on the HTTP listeners, the TCP, UDP and TLS stream engines and the
+live transfer of UDP sessions across a hot upgrade). They run as part of `cargo test -p lorica`.
 
 ### Docker end-to-end suites
 

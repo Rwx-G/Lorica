@@ -11,6 +11,20 @@ Author: Rwx-G
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.12.0] - 2026-12-22
+
+Schema migrations 86 to 90 and canonical configuration format 4: upgrade every follower before the control plane; no configuration change reaches any node in between, and traffic is unaffected (`docs/cluster.md`, "From 1.11.x to 1.12.0"). A node rolled back to 1.11.x keeps serving: what it does with the new values is in `docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x".
+
+### Added
+
 - **Weighted power of two choices balances routes and streams** (`load_balancing: p2c`, "Power of two choices" in the dashboard; nginx `random two least_conn`, HAProxy `balance random(2)`). Each selection draws two distinct backends, each in proportion to its weight, and keeps the one with fewer open connections, the first on a tie. Like `least_conn`, it counts connections per worker process; on a UDP stream a session counts as a connection. It is stored so that a node rolled back to 1.11.x still starts: `load_balancing` holds `least_conn` and a new nullable `load_balancing_ext` column holds `p2c` (migration 86), and 1.12.0 reads the extension only while `load_balancing` still says `least_conn`, so an algorithm changed under 1.11.x is kept on the way back. The OpenAPI route schemas list `least_conn`, which they omitted, and `p2c`.
 - **A TCP stream can connect to its backends from the client's address** (`transparent`, off by default; nginx `proxy_bind $remote_addr transparent`, HAProxy `source 0.0.0.0 usesrc client`), so a backend sees the client as its TCP peer. The address is the one a trusted PROXY header carried, the socket peer otherwise; a PROXY `LOCAL` header leaves from the node's own address and counts on `lorica_stream_transparent_fallback_total{stream_id}`, and a backend of the other address family than the client is passed over (`source_family_mismatch`). It is refused on UDP streams and with `source_addresses` (`422`), carries an orange "transparent" badge, is written from the management plane only, and is stored in `streams.transparent` (migration 87). It needs `CAP_NET_RAW` or `CAP_NET_ADMIN` in the workers, neither of which the packaged unit grants: the hardening guide has the opt-in drop-in (it grants `CAP_NET_RAW`), its cost and the policy routing the backends' replies need. A node whose processes cannot set `IP_TRANSPARENT`, checked once at process start, holds the stream failed with the new bind failure kind `transparent_capability`, with the `stream.bind_failed` audit row and the `stream_bind_failed` alert, and the dashboard says to grant the capability and restart; a hot upgrade keeps the old capabilities.
 - **UDP backends get active health checks**, so a UDP service that stops answering without sending ICMP (a hung DNS resolver), which the circuit breaker never sees, is marked down and leaves its streams (nginx Plus `health_check udp`, HAProxy Enterprise). Two new kinds of `health_check`: `udp_template`, a template of the new UDP catalogue (`UDP_CHECK_TEMPLATES`, which ships `dns`: a query for the root name servers under a transaction ID each probe draws afresh, passed by any response carrying that ID back whatever the response code, since the check proves the server answers, not that a name resolves; an answer to another query, or one forged by a sender who did not see the query, does not count), and `udp_send_expect`, a datagram of the operator's own with the answers that count, any datagram back when none is listed. A probe sends one datagram from a connected UDP socket in the health loop and waits under the check's `timeout_ms`; an ICMP port unreachable fails it at once as `connect_failed`, silence fails it at the deadline as `response_timeout`, and datagrams that match nothing as `no_match`. Probes leave from the node's own address, ignore the stream's `source_addresses` and use no raw socket. Templates are offered, never applied: an existing UDP backend keeps passive detection until an operator picks a check, and the dashboard suggests `dns` for a UDP stream on port 53. `udp_send_expect` carries a payload, so it is written from the management plane only (`403` to a token, refused by the MCP tools, its `send` masked below Operator), while a token and the MCP config tier may set `udp_template`.
@@ -70,8 +84,6 @@ Author: Rwx-G
 - **No `backend_down` alert for a status that was not stored.** A backend deleted while its probe ran raised the alert, then failed to store the status.
 - **A worker's metrics report carries the routes the configuration serves, not every route it ever answered for.** Each committed reload now drops the request counts and latency series of the routes it no longer serves, in every process, single-process mode included, so `/metrics` sheds them too. Before, route churn grew the report without bound, and past the 1 MiB command-channel frame the supervisor would no longer receive that worker's reports until it restarted.
 - **A route served under wildcard names only keeps its mirror concurrency cap across reloads.** The reload kept the per-route mirror semaphores of the routes indexed under exact names and dropped the others, so every reload rebuilt a `*.`-only route's semaphore with all its permits free while the mirrors already in flight held the old one's, letting that route run more shadow requests at once than `mirror_max_concurrent_per_route` allows.
-
-### Removed
 
 ### Security
 

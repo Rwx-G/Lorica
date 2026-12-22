@@ -1,6 +1,6 @@
 # Lorica - Competitive Feature Comparison
 
-> Last updated: 2026-12-18 | Lorica v1.11.3
+> Last updated: 2026-12-22 | Lorica v1.12.0
 >
 > **Legend:** Y = Yes | N = No | P = Partial | Paid = Paid/Enterprise only | Plug = Plugin, third-party module or external agent (not built-in) | ? = not verified | - = not applicable
 >
@@ -425,12 +425,11 @@ These features are either unique to Lorica or extremely rare among competitors:
 
 ## Summary: Remaining Gaps
 
-All table-stakes features (forward auth, basic auth, mTLS, retries, custom error pages, etc.) are shipped. All major differentiators planned through v1.11.0 are shipped: v1.6.0 added the hot binary upgrade, multi-user RBAC and the AI/LLM crawler deny-list; v1.7.0 added the multi-node cluster and the syslog / OTLP log export; v1.8.0 added conditional request capture and the CI automation API with GitLab OIDC; v1.9.0 added the management MCP server in three tiers; v1.10.0 added certificate enrollment from Active Directory Certificate Services (first packaged in v1.10.1); v1.11.0 added TCP and UDP stream proxying at parity with nginx `stream {}`. Remaining gaps are by design or planned for future versions.
+All table-stakes features (forward auth, basic auth, mTLS, retries, custom error pages, etc.) are shipped. All major differentiators planned through v1.12.0 are shipped: v1.6.0 added the hot binary upgrade, multi-user RBAC and the AI/LLM crawler deny-list; v1.7.0 added the multi-node cluster and the syslog / OTLP log export; v1.8.0 added conditional request capture and the CI automation API with GitLab OIDC; v1.9.0 added the management MCP server in three tiers; v1.10.0 added certificate enrollment from Active Directory Certificate Services (first packaged in v1.10.1); v1.11.0 added TCP and UDP stream proxying at parity with nginx `stream {}`; v1.12.0 took it beyond parity with weighted power of two choices, transparent TCP streams, active UDP health checks, protocol detection on a shared port, the live transfer of stream connections across a hot upgrade and the import of nginx `stream {}` blocks. Remaining gaps are by design or planned for future versions.
 
 | Gap | Plan |
 |---|---|
 | HTTP/3 (QUIC) | Planned for v2.0.0. Upstream Pingora has no QUIC code yet: [issue #95](https://github.com/cloudflare/pingora/issues/95) is open and labelled a long-term goal, and the `quiche::h3` PRs #514 and #524 were closed unmerged |
-| Stream proxying beyond parity | v1.12.0 ([Epic 12](docs/prd/epic-12-v1.11.0.md), Phase 2): weighted power of two choices (`p2c`, on routes and streams), transparent TCP streams from the client's address, active UDP health checks with a check port, protocol detection on a shared port with the HTTPS hairpin, the live transfer of stream connections and UDP sessions across a hot upgrade, and the import of nginx `stream {}` blocks are built |
 | Service discovery (Docker labels, K8s Ingress) | Out of scope by design. Lorica targets standalone edge / bastion, not in-cluster deployment |
 | Config providers (etcd, Consul) | Out of scope by design. Same rationale as service discovery |
 | ACME TLS-ALPN-01 | Low priority. HTTP-01 and DNS-01 cover all real-world scenarios |
