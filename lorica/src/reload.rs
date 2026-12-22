@@ -839,7 +839,9 @@ pub(crate) async fn apply_bot_secret_from_store(store: &Arc<Mutex<ConfigStore>>)
 /// secret, writes it back and installs it. Cookies signed with the
 /// previous bytes stop validating, an accepted degradation for a
 /// cleared or corrupt row. A [`BotSecretRole::ReadsStored`] process
-/// warns and keeps what it has installed. Reloads that find a valid
+/// warns and keeps what it has installed. A secret that changed also
+/// empties this process's bot verdict cache, which would otherwise keep
+/// accepting the cookies the former one signed. Reloads that find a valid
 /// row install it (idempotent - dedup is by value, not by "already run
 /// once").
 ///
@@ -902,6 +904,7 @@ pub async fn apply_bot_secret(store: &Arc<Mutex<ConfigStore>>, role: BotSecretRo
     }
 
     lorica_challenge::secret::install(bytes);
+    crate::bot::forget_verdicts();
 
     if persist_back {
         let hex = encode_bot_secret_hex(&bytes);
@@ -2020,6 +2023,7 @@ mod bot_secret_hex_tests {
     use super::{
         apply_bot_secret, encode_bot_secret_hex, parse_bot_secret_hex, BotSecretRole, ConfigStore,
     };
+    use serial_test::serial;
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -2045,6 +2049,7 @@ mod bot_secret_hex_tests {
     /// A worker that finds the row cleared (an import) or garbled stores
     /// nothing: only the supervisor writes the secret every worker reads.
     #[tokio::test]
+    #[serial(verdict_cache)]
     async fn a_worker_never_stores_a_secret_of_its_own() {
         for hex in ["", "not-hex"] {
             let store = store_holding(hex).await;
@@ -2056,6 +2061,7 @@ mod bot_secret_hex_tests {
     /// The settling process replaces a cleared or garbled row with a
     /// valid secret, and keeps a valid one as it is.
     #[tokio::test]
+    #[serial(verdict_cache)]
     async fn the_settling_process_stores_a_secret_when_the_row_has_none() {
         for hex in ["", "not-hex"] {
             let store = store_holding(hex).await;
@@ -2070,6 +2076,26 @@ mod bot_secret_hex_tests {
         let store = store_holding(&valid).await;
         apply_bot_secret(&store, BotSecretRole::Settles).await;
         assert_eq!(stored_hex(&store).await, valid);
+    }
+
+    /// A cached cookie is accepted without being verified again, so the
+    /// cookies of a secret an operator rotated away stayed good until
+    /// they expired.
+    #[tokio::test]
+    #[serial(verdict_cache)]
+    async fn a_changed_secret_forgets_the_verdicts_of_the_former_one() {
+        let prefix = lorica_challenge::IpPrefix::from_ip("192.0.2.10".parse().expect("literal"));
+        let cached = || crate::bot::cache_check("r", &prefix, "cookie", 1_900_000_000).is_some();
+        let first = store_holding(&encode_bot_secret_hex(&[0x11; 32])).await;
+        apply_bot_secret(&first, BotSecretRole::ReadsStored).await;
+        crate::bot::cache_insert("r", &prefix, "cookie", 2_000_000_000);
+
+        apply_bot_secret(&first, BotSecretRole::ReadsStored).await;
+        assert!(cached(), "an unchanged secret keeps them");
+
+        let rotated = store_holding(&encode_bot_secret_hex(&[0x22; 32])).await;
+        apply_bot_secret(&rotated, BotSecretRole::ReadsStored).await;
+        assert!(!cached(), "a changed one drops them");
     }
 
     #[test]

@@ -219,43 +219,93 @@ pub(crate) fn negotiate_encoding<'a>(
     accept_encoding: impl Iterator<Item = &'a HeaderValue>,
     preferred: &[CompressionEncoding],
 ) -> Option<CompressionEncoding> {
-    let mut named: [Option<u16>; CompressionEncoding::ALL.len()] =
-        [None; CompressionEncoding::ALL.len()];
-    let mut any: Option<u16> = None;
-    for value in accept_encoding {
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        for member in value.split(',') {
-            let mut parts = member.split(';');
-            let coding = parts.next().unwrap_or("").trim();
-            if coding.is_empty() {
-                continue;
-            }
-            let Some(quality) = quality_of(parts) else {
-                continue;
-            };
-            let slot = if coding == "*" {
-                &mut any
-            } else if coding.eq_ignore_ascii_case("x-gzip") {
-                &mut named[index_of(CompressionEncoding::Gzip)]
-            } else if let Some(encoding) = CompressionEncoding::ALL
-                .into_iter()
-                .find(|e| coding.eq_ignore_ascii_case(e.token()))
-            {
-                &mut named[index_of(encoding)]
-            } else {
-                continue;
-            };
-            if slot.is_none() {
-                *slot = Some(quality);
-            }
-        }
-    }
+    let accepted = AcceptedCodings::parse(accept_encoding);
     preferred
         .iter()
         .copied()
-        .find(|encoding| named[index_of(*encoding)].or(any).is_some_and(|q| q > 0))
+        .find(|encoding| accepted.accepts(accepted.named[index_of(*encoding)]))
+}
+
+/// The qualities, in thousandths, a client's `Accept-Encoding` gives.
+#[derive(Default)]
+struct AcceptedCodings {
+    named: [Option<u16>; CompressionEncoding::ALL.len()],
+    /// Which Lorica does not encode, and some backends do.
+    deflate: Option<u16>,
+    any: Option<u16>,
+}
+
+impl AcceptedCodings {
+    fn parse<'a>(accept_encoding: impl Iterator<Item = &'a HeaderValue>) -> Self {
+        let mut accepted = Self::default();
+        for value in accept_encoding {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            for member in value.split(',') {
+                let mut parts = member.split(';');
+                let coding = parts.next().unwrap_or("").trim();
+                if coding.is_empty() {
+                    continue;
+                }
+                let Some(quality) = quality_of(parts) else {
+                    continue;
+                };
+                let slot = if coding == "*" {
+                    &mut accepted.any
+                } else if coding.eq_ignore_ascii_case("x-gzip") {
+                    &mut accepted.named[index_of(CompressionEncoding::Gzip)]
+                } else if coding.eq_ignore_ascii_case("deflate") {
+                    &mut accepted.deflate
+                } else if let Some(encoding) = CompressionEncoding::ALL
+                    .into_iter()
+                    .find(|e| coding.eq_ignore_ascii_case(e.token()))
+                {
+                    &mut accepted.named[index_of(encoding)]
+                } else {
+                    continue;
+                };
+                if slot.is_none() {
+                    *slot = Some(quality);
+                }
+            }
+        }
+        accepted
+    }
+
+    /// Whether a coding given `named`, by name, is accepted.
+    fn accepts(&self, named: Option<u16>) -> bool {
+        named.or(self.any).is_some_and(|quality| quality > 0)
+    }
+}
+
+/// The `Accept-Encoding` the cache reads in `request`, and the backend is
+/// sent when it fills the cache: the codings the client accepts, without
+/// what it wrote around them. `None` when it sent no such header.
+///
+/// A client may write the same choice in as many ways as it likes. Told
+/// apart by their text, one URL would take as many entries as a client has
+/// spellings. The backend is sent the same words, so it cannot answer to a
+/// difference the cache does not see.
+pub(crate) fn cached_accept_encoding(request: &http::HeaderMap) -> Option<String> {
+    let mut lines = request
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .peekable();
+    lines.peek()?;
+    let accepted = AcceptedCodings::parse(lines);
+    let mut codings: Vec<&str> = CompressionEncoding::ALL
+        .into_iter()
+        .filter(|encoding| accepted.accepts(accepted.named[index_of(*encoding)]))
+        .map(|encoding| encoding.token())
+        .collect();
+    if accepted.accepts(accepted.deflate) {
+        codings.push("deflate");
+    }
+    if codings.is_empty() {
+        codings.push("identity");
+    }
+    Some(codings.join(", "))
 }
 
 /// The slot of `encoding` in a per-encoding array.

@@ -3563,11 +3563,11 @@ fn fauth_req(method: &str, path: &str, headers: &[(&str, &str)]) -> lorica_http:
     req
 }
 
-fn header_by(pairs: &[(String, String)], name: &str) -> Option<String> {
+fn header_by(pairs: &[(String, Vec<u8>)], name: &str) -> Option<String> {
     pairs
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
+        .map(|(_, v)| String::from_utf8(v.clone()).expect("a UTF-8 value"))
 }
 
 #[test]
@@ -3949,7 +3949,7 @@ fn a_verdict_identity_changes_with_every_header_the_auth_service_is_sent() {
     let identity = verdict_identity(&sent).unwrap();
     for (i, (name, _)) in sent.iter().enumerate() {
         let mut changed = sent.clone();
-        changed[i].1.push('x');
+        changed[i].1.push(b'x');
         assert_ne!(
             verdict_identity(&changed).as_deref(),
             Some(identity.as_str()),
@@ -3971,12 +3971,12 @@ fn a_verdict_identity_changes_with_every_header_the_auth_service_is_sent() {
 #[test]
 fn a_verdict_identity_cannot_be_forged_by_moving_a_boundary() {
     let a = vec![
-        ("Cookie".to_string(), "ab".to_string()),
-        ("X".to_string(), "c".to_string()),
+        ("Cookie".to_string(), b"ab".to_vec()),
+        ("X".to_string(), b"c".to_vec()),
     ];
     let b = vec![
-        ("Cookie".to_string(), "a".to_string()),
-        ("bX".to_string(), "c".to_string()),
+        ("Cookie".to_string(), b"a".to_vec()),
+        ("bX".to_string(), b"c".to_vec()),
     ];
     assert_ne!(verdict_identity(&a), verdict_identity(&b));
 }

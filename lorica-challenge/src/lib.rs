@@ -192,6 +192,18 @@ impl IpPrefix {
         }
     }
 
+    /// The leading bytes of [`IpPrefix::as_bytes`] that name the network
+    /// pending challenges are capped per: the whole IPv4 /24, the /48 an
+    /// IPv6 prefix belongs to. One site is commonly assigned a /48, and
+    /// with it 65 536 of the /64 a cookie is bound to; capped per /64, it
+    /// could fill the stash of every other visitor on its own.
+    pub fn cap_network(&self) -> &[u8] {
+        match self {
+            IpPrefix::V4(b) => &b[..3],
+            IpPrefix::V6(b) => &b[..6],
+        }
+    }
+
     /// 1 = IPv4, 2 = IPv6. Stored as the discriminator byte in the
     /// cookie payload so the verifier knows how many IP bytes to
     /// consume without relying on length arithmetic.
@@ -228,6 +240,17 @@ mod tests {
         }
         // Significant wire bytes skip the zero-padded 4th octet.
         assert_eq!(IpPrefix::from_ip(ip).as_bytes(), &[203, 0, 113]);
+    }
+
+    #[test]
+    fn two_ipv6_prefixes_of_one_site_share_a_cap_and_not_a_cookie() {
+        let prefix = |ip: &str| IpPrefix::from_ip(ip.parse().unwrap());
+        let (one, other) = (prefix("2001:db8:1:2::1"), prefix("2001:db8:1:3::1"));
+        assert_ne!(one, other);
+        assert_eq!(one.cap_network(), other.cap_network());
+        assert_ne!(one.cap_network(), prefix("2001:db8:2:2::1").cap_network());
+        let v4 = prefix("203.0.113.42");
+        assert_eq!(v4.cap_network(), v4.as_bytes());
     }
 
     #[test]

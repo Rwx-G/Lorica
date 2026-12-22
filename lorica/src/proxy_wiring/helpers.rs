@@ -38,6 +38,7 @@ use once_cell::sync::Lazy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use super::compression::cached_accept_encoding;
 #[cfg(test)]
 use super::Backend;
 use super::MtlsEnforcer;
@@ -893,6 +894,11 @@ pub(crate) fn compute_cache_variance(
 
     let mut vb = VarianceBuilder::new();
     for name in names {
+        if name == http::header::ACCEPT_ENCODING.as_str() {
+            let accepted = cached_accept_encoding(request_headers).unwrap_or_default();
+            vb.add_owned_name_value(name, accepted.into_bytes());
+            continue;
+        }
         // Bytes (not only valid UTF-8) so request headers carrying
         // binary-encoded values still partition the cache deterministically.
         // Every line: the compression and the backend read them all.

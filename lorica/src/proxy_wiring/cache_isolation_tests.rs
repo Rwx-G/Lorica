@@ -237,8 +237,15 @@ async fn a_backend_filling_the_cache_does_not_see_who_asks() {
     const SENT: &[(&str, &str)] = &[
         HOST,
         ("X-Forwarded-Host", "attacker.example"),
+        // Read as the same variable by a CGI-style backend.
+        ("X_Forwarded_Host", "attacker.example"),
         ("Forwarded", "host=attacker.example"),
         ("X-Original-URL", "/admin"),
+        ("X-Original-Host", "attacker.example"),
+        ("X-HTTP-Host-Override", "attacker.example"),
+        ("X-Method-Override", "DELETE"),
+        ("Front-End-Https", "on"),
+        ("X-Url-Scheme", "https"),
     ];
     let mut uncached = make_route("r1", "app.example.com", "/", true);
     uncached.cache_enabled = false;
@@ -271,6 +278,77 @@ async fn a_backend_filling_the_cache_does_not_see_who_asks() {
             !stored,
             "a verified crawler, trusted {trusted:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_response_takes_no_more_than_the_whole_cache_where_the_route_sets_no_limit() {
+    let proxy = proxy(&[]);
+    for (configured, applied) in [
+        (0, CACHE_SIZE_LIMIT),
+        (4096, 4096),
+        (i64::MAX, CACHE_SIZE_LIMIT),
+    ] {
+        let mut route = (*cached_route("r1")).clone();
+        route.cache_max_bytes = configured;
+        let (mut session, _client) = session("GET", "/", &[HOST]).await;
+        let mut ctx = selected(&proxy, &session, Arc::new(route));
+        proxy.request_cache_filter(&mut session, &mut ctx).unwrap();
+        assert_eq!(
+            session.cache.max_file_size_bytes(),
+            Some(applied),
+            "{configured}"
+        );
+    }
+}
+
+/// One choice of codings is one entry, however the client writes it, and
+/// the backend is told no more than the cache reads.
+#[tokio::test]
+async fn an_accepted_encoding_counts_for_what_it_accepts() {
+    let proxy = proxy(&[]);
+    let mut varied = (*cached_route("r1")).clone();
+    varied.cache_vary_headers = vec!["Accept-Encoding".into()];
+    let varied = Arc::new(varied);
+    let now = std::time::SystemTime::now();
+    let stored = CacheMeta::new(now, now, 0, 0, ResponseHeader::build(200, None).unwrap());
+    let mut variances = Vec::new();
+    for (lines, sent) in [
+        (&["gzip, br"][..], Some("gzip, br")),
+        (
+            &["br;q=0.8 , GZIP, x-unknown", "zstd;q=0"],
+            Some("gzip, br"),
+        ),
+        (&["br", "x-gzip"], Some("gzip, br")),
+        (&["*, zstd;q=0, deflate;q=0"], Some("gzip, br")),
+        (&["deflate"], Some("deflate")),
+        (&["identity"], Some("identity")),
+        (&["gzip;q=0"], Some("identity")),
+        (&[], None),
+    ] {
+        let mut headers = vec![HOST];
+        headers.extend(lines.iter().map(|line| ("Accept-Encoding", *line)));
+        let (mut session, _client) = session("GET", "/", &headers).await;
+        let mut ctx = selected(&proxy, &session, Arc::clone(&varied));
+        proxy.request_cache_filter(&mut session, &mut ctx).unwrap();
+        let mut upstream = session.req_header().clone();
+        proxy
+            .upstream_request_filter(&mut session, &mut upstream, &mut ctx)
+            .await
+            .expect("the filter runs");
+        let told: Vec<_> = upstream.headers.get_all("accept-encoding").iter().collect();
+        assert_eq!(told, sent.into_iter().collect::<Vec<_>>(), "{lines:?}");
+        let variance = cache_vary_for_request(Some(&varied), &stored, session.req_header());
+        variances.push((sent, variance));
+    }
+    for (sent, variance) in &variances {
+        for (other_sent, other) in &variances {
+            assert_eq!(
+                sent == other_sent,
+                variance == other,
+                "{sent:?}, {other_sent:?}"
+            );
+        }
     }
 }
 

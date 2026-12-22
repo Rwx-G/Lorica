@@ -18,51 +18,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lorica_config::models::{AiBotPolicy, SpoofedFallback, WafMode};
+use lorica_config::models::{AiBotPolicy, Route, SpoofedFallback, WafMode};
 use lorica_error::Result;
 use lorica_http::ResponseHeader;
-use lorica_proxy::Session;
+use lorica_proxy::{ProxyHttp as _, Session};
 use tracing::{debug, warn};
 
 use super::ai_bot_merged::{self, MergedCrawler, MergedVerification};
+use super::client_address::{counted_address_text, shared_count_subject};
 use super::{
     bot_handlers, build_mirror_forward_headers, canary_bucket, downstream_ssl_digest, extract_host,
     forwarded_client, forwarded_proto, host_without_port, mirror_sample_hit, mtls_refusal_status,
-    render_error_body, request_has_body, route_client_cert, run_forward_auth_keyed, spawn_mirrors,
-    ForwardAuthOutcome, ForwardedClient, HandshakeName, LoricaProxy, MirrorBodyState,
-    MirrorPending, ProxyConfig, RequestCtx, RouteEntry, VerdictCacheEngine, WAF_BODY_SCAN_DEFAULT,
+    render_error_body, request_has_body, route_client_cert, run_forward_auth_on_both_paths,
+    spawn_mirrors, ForwardAuthOutcome, ForwardedClient, HandshakeName, LoricaProxy,
+    MirrorBodyState, MirrorPending, OwnedHeaders, ProxyConfig, RequestCtx, RouteEntry,
+    VerdictCacheEngine, WAF_BODY_SCAN_DEFAULT,
 };
 use crate::ai_bot::build_robots_txt_from_names;
-
-/// Compact a client IP into a `u64` key for the shmem hashtables.
-///
-/// `lorica_shmem` pre-hashes this with its secret siphash key before
-/// slotting, so the only requirement here is a deterministic, low-cost
-/// serialisation of the IP into 64 bits. IPv4 becomes its 32-bit value;
-/// IPv6 folds the two 64-bit halves via XOR; an unparseable string
-/// falls back to a deterministic FNV-1a rollup so malformed inputs
-/// still route consistently (they should not reach this path in
-/// practice).
-pub fn ip_to_shmem_key(ip: &str) -> u64 {
-    use std::net::IpAddr;
-    match ip.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => u32::from(v4) as u64,
-        Ok(IpAddr::V6(v6)) => {
-            let o = v6.octets();
-            let high = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
-            let low = u64::from_be_bytes([o[8], o[9], o[10], o[11], o[12], o[13], o[14], o[15]]);
-            high ^ low
-        }
-        Err(_) => {
-            let mut h: u64 = 0xcbf29ce484222325;
-            for b in ip.as_bytes() {
-                h ^= *b as u64;
-                h = h.wrapping_mul(0x100000001b3);
-            }
-            h
-        }
-    }
-}
 
 /// The window the rate-limit auto-ban weighs violations over: the
 /// threshold is compared to the violations per second of the latest
@@ -589,6 +561,22 @@ fn verified_bot_headers(crawler: &MergedCrawler, verified: bool) -> Vec<(String,
     }
 }
 
+/// Whether `route` has the proxy answer this request with the crawler
+/// list ([`LoricaProxy::check_robots_txt`]).
+fn is_served_robots_txt(session: &Session, route: &Route) -> bool {
+    let req = session.req_header();
+    route.serve_robots_txt && req.uri.path() == "/robots.txt" && req.method == http::Method::GET
+}
+
+/// Whether the route's IP lists and country filter pass over this
+/// request: it asks for the crawler list, which is public (RFC 9309).
+/// Not on a route with Basic auth, where the list is behind a password
+/// already and the exemption would let a refused address try some.
+pub(super) fn is_public_robots_txt(session: &Session, route: &Route) -> bool {
+    is_served_robots_txt(session, route)
+        && (route.basic_auth_username.is_none() || route.basic_auth_password_hash.is_none())
+}
+
 /// `request_filter` stage helpers (audit H-8).
 ///
 /// Each method wraps exactly one sequential check block of the filter
@@ -599,7 +587,9 @@ fn verified_bot_headers(crawler: &MergedCrawler, verified: bool) -> Vec<(String,
 /// next stage.
 impl LoricaProxy {
     /// Stage: bot-protection cross-cutting endpoints (v1.4.0 Epic 3
-    /// story 3.5). Triggers on the two Lorica-handled paths below the
+    /// story 3.5). Skipped while no route uses bot protection
+    /// (`ProxyConfig::uses_bot_protection`): both paths are then the
+    /// backend's. Triggers on the two Lorica-handled paths below the
     /// `/lorica/bot/` namespace: POST `/lorica/bot/solve` (verify a
     /// submitted PoW / captcha, issue verdict cookie) and GET
     /// `/lorica/bot/captcha/{nonce}` (serve the captcha PNG). Both are
@@ -744,8 +734,24 @@ impl LoricaProxy {
         check_ip
     }
 
+    /// Whether an unexpired ban is held on exactly `address`. An expired
+    /// one is dropped.
+    fn is_banned(&self, address: &str) -> bool {
+        let Some(entry) = self.ban_list.get(address) else {
+            return false;
+        };
+        let record = entry.value();
+        if record.banned_at.elapsed() < Duration::from_secs(record.duration_s) {
+            return true;
+        }
+        drop(entry);
+        self.ban_list.remove(address);
+        false
+    }
+
     /// Stage: WAF ban list + global IP blocklist (pre-route). Triggers
-    /// when the client IP carries an unexpired auto-ban or matches the
+    /// when the client IP, or for IPv6 the /64 network automatic bans
+    /// are held on, carries an unexpired ban, or when the IP matches the
     /// IP blocklist; the caller skips this stage entirely for
     /// whitelisted IPs. Terminal: 403 (both variants).
     pub(super) async fn check_ban_and_blocklist(
@@ -754,19 +760,9 @@ impl LoricaProxy {
         ctx: &mut RequestCtx,
         ip: &str,
     ) -> Result<Option<bool>> {
-        let banned = if let Some(entry) = self.ban_list.get(ip) {
-            let rec = entry.value();
-            if rec.banned_at.elapsed() >= Duration::from_secs(rec.duration_s) {
-                drop(entry);
-                // Ban expired - lazy cleanup
-                self.ban_list.remove(ip);
-                false
-            } else {
-                true
-            }
-        } else {
-            false
-        };
+        // An automatic ban on an IPv6 client is held on its /64 network.
+        let counted = counted_address_text(ip);
+        let banned = self.is_banned(ip) || (counted != ip && self.is_banned(&counted));
         if banned {
             ctx.block_reason = Some("IP banned".to_string());
             // Pre-route stage: no route override consultable.
@@ -929,7 +925,8 @@ impl LoricaProxy {
     /// a deliberate trust decision). Terminal: 429 with `Retry-After`.
     /// Record one rate-limit violation by `ip` and decide whether it
     /// earns `ip` a ban. Returns the violations per second that crossed
-    /// `ban_threshold` when it does.
+    /// `ban_threshold` when it does. An IPv6 client is counted with its
+    /// /64 network ([`super::counted_address`]).
     ///
     /// The rate is that of the latest completed
     /// [`RATE_LIMIT_VIOLATION_WINDOW`]. Single-process mode counts in
@@ -946,12 +943,12 @@ impl LoricaProxy {
         now_ns: u64,
     ) -> Option<f64> {
         let Some(region) = self.shmem else {
-            let violation_key = format!("violation:{ip}");
+            let violation_key = format!("violation:{}", counted_address_text(ip));
             self.rate_violations.observe(&violation_key, 1);
             let violations = self.rate_violations.rate(&violation_key);
             return (violations > ban_threshold as f64).then_some(violations);
         };
-        let client = ip_to_shmem_key(ip);
+        let client = shared_count_subject(region, ip)?;
         if !RATE_LIMIT_VIOLATIONS.observe(region, client, now_ns) {
             lorica_api::metrics::inc_rate_limit_auto_ban_uncounted();
         }
@@ -1015,14 +1012,16 @@ impl LoricaProxy {
         }
     }
 
-    /// Ban `ip` for `ban_duration_s` (the route's `auto_ban_duration_s`)
-    /// after [`Self::rate_limit_violation_earns_ban`] said so.
+    /// Ban `ip`, or the /64 network of an IPv6 one, for `ban_duration_s`
+    /// (the route's `auto_ban_duration_s`) after
+    /// [`Self::rate_limit_violation_earns_ban`] said so.
     ///
     /// The ban holds on this process at once. Single-process mode raises
     /// the alert here. A worker has no alert sender and its ban list is
     /// its own, so it queues the ban for the supervisor, which applies it
     /// on every worker and raises the alert once.
     pub fn ban_for_rate_limit_abuse(&self, ip: &str, ban_duration_s: i32, violations: f64) {
+        let ip = &*counted_address_text(ip);
         self.ban_list.insert(
             ip.to_string(),
             lorica_api::ban::BanRecord {
@@ -1083,12 +1082,15 @@ impl LoricaProxy {
             return Ok(None);
         };
 
-        let client_ip = ctx.client_ip_addr.and(ctx.client_ip.as_deref());
+        let client_ip = ctx
+            .client_ip_addr
+            .and(ctx.client_ip.as_deref())
+            .map(counted_address_text);
         let key = super::rate_limit::bucket_key(
             &entry.route.id,
             rule,
             &rl,
-            super::rate_limit::scope_key(&rl, client_ip),
+            super::rate_limit::scope_key(&rl, client_ip.as_deref()),
         );
 
         // Story 8.10 AC #2. Adaptive flood defense: while the proxy-wide
@@ -1219,7 +1221,9 @@ impl LoricaProxy {
     /// Stage: forward authentication. Gates the request on an external
     /// auth service (Authelia / Authentik / Keycloak / oauth2-proxy).
     /// Runs after route match but before header/canary/path rules so a
-    /// denied request never leaks into the backend-selection phase.
+    /// denied request never leaks into the backend-selection phase. A
+    /// path a backend may read another way is asked about under both
+    /// readings ([`run_forward_auth_on_both_paths`]).
     /// On Allow, stashes the harvested response headers in
     /// `ctx.forward_auth_inject`. Terminal: auth-service status (deny /
     /// redirect), or 503 when the auth service is unreachable
@@ -1241,7 +1245,7 @@ impl LoricaProxy {
                 .is_some();
             let scheme = if is_tls { "https" } else { "http" };
             let req = session.req_header();
-            let outcome = run_forward_auth_keyed(
+            let outcome = run_forward_auth_on_both_paths(
                 fa_cfg,
                 req,
                 ctx.client_ip.as_deref(),
@@ -1443,7 +1447,10 @@ impl LoricaProxy {
             if !entry.mirror_backends.is_empty()
                 && mirror_sample_hit(&ctx.request_id, mirror_cfg.sample_percent)
             {
-                let headers = build_mirror_forward_headers(req, &ctx.request_id);
+                let route = ctx.route_snapshot.as_ref().unwrap_or(&entry.route);
+                // The verified-crawler names are for the primary alone.
+                let owned = OwnedHeaders::of(session, ctx, route, &[]);
+                let headers = build_mirror_forward_headers(req, &owned, &ctx.request_id);
                 let path = req
                     .uri
                     .path_and_query()
@@ -1524,101 +1531,6 @@ impl LoricaProxy {
                     .write_response_body(Some(bytes::Bytes::from(body_html)), true)
                     .await?;
                 return Ok(Some(true));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Stage: HTTP Basic Auth (per-route) with credential verification
-    /// cache. The cache avoids running Argon2 (~100ms) on every request
-    /// by caching the hash of verified credentials for 60 seconds.
-    /// Triggers when the route snapshot carries both a username and a
-    /// password hash and the request fails verification. Terminal: 401
-    /// with `WWW-Authenticate`.
-    pub(super) async fn check_basic_auth(
-        &self,
-        session: &mut Session,
-        ctx: &RequestCtx,
-    ) -> Result<Option<bool>> {
-        if let Some(ref route) = ctx.route_snapshot {
-            if let (Some(ref expected_user), Some(ref expected_hash)) =
-                (&route.basic_auth_username, &route.basic_auth_password_hash)
-            {
-                let authorized = session
-                    .req_header()
-                    .headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Basic "))
-                    .and_then(|b64| {
-                        use base64::Engine;
-                        base64::engine::general_purpose::STANDARD.decode(b64).ok()
-                    })
-                    .and_then(|decoded| String::from_utf8(decoded).ok())
-                    .map(|cred| {
-                        let mut parts = cred.splitn(2, ':');
-                        let user = parts.next().unwrap_or("");
-                        let pass = parts.next().unwrap_or("");
-                        if user != expected_user {
-                            return false;
-                        }
-
-                        // Check credential cache before running Argon2.
-                        // Key is the NUL-joined literal "{cred}\0{hash}"
-                        // so two distinct credentials cannot collide on
-                        // a truncated 64-bit digest (which, at a small
-                        // cache size, is not worth the bypass risk).
-                        let mut cache_key =
-                            String::with_capacity(cred.len() + 1 + expected_hash.len());
-                        cache_key.push_str(&cred);
-                        cache_key.push('\0');
-                        cache_key.push_str(expected_hash.as_str());
-
-                        const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
-                        if let Some(verified_at) = self.basic_auth_cache.get(&cache_key) {
-                            if verified_at.elapsed() < AUTH_CACHE_TTL {
-                                return true; // cache hit - skip Argon2
-                            }
-                        }
-
-                        // Cache miss or expired - run full Argon2 verification.
-                        // Parse the hash first; if it's corrupt, deny immediately
-                        // without paying the cost of block_in_place.
-                        if argon2::PasswordHash::new(expected_hash).is_err() {
-                            return false;
-                        }
-                        // Offload CPU-intensive Argon2 to the blocking thread
-                        // pool to avoid stalling the async proxy runtime.
-                        let pass_bytes = pass.as_bytes().to_vec();
-                        let hash_str = expected_hash.to_string();
-                        let ok = tokio::task::block_in_place(|| {
-                            use argon2::PasswordVerifier;
-                            match argon2::PasswordHash::new(&hash_str) {
-                                Ok(h) => argon2::Argon2::default()
-                                    .verify_password(&pass_bytes, &h)
-                                    .is_ok(),
-                                Err(_) => false,
-                            }
-                        });
-                        if ok {
-                            self.basic_auth_cache.insert(cache_key, Instant::now());
-                            // Evict expired entries to prevent unbounded growth
-                            self.basic_auth_cache
-                                .retain(|_, t| t.elapsed() < AUTH_CACHE_TTL);
-                        }
-                        ok
-                    })
-                    .unwrap_or(false);
-
-                if !authorized {
-                    let mut header = ResponseHeader::build(401, None)?;
-                    header.insert_header("WWW-Authenticate", "Basic realm=\"Lorica\"")?;
-                    header.insert_header("Content-Length", "0")?;
-                    session
-                        .write_response_header(Box::new(header), true)
-                        .await?;
-                    return Ok(Some(true));
-                }
             }
         }
         Ok(None)
@@ -1726,14 +1638,8 @@ impl LoricaProxy {
         session: &mut Session,
         entry: &RouteEntry,
     ) -> Result<Option<bool>> {
-        if !entry.route.serve_robots_txt {
+        if !is_served_robots_txt(session, &entry.route) {
             return Ok(None);
-        }
-        {
-            let req = session.req_header();
-            if req.uri.path() != "/robots.txt" || req.method.as_str() != "GET" {
-                return Ok(None);
-            }
         }
         let policy = entry.route.ai_bot_policy.unwrap_or(AiBotPolicy::Off);
         let body: String = if policy == AiBotPolicy::Off {
@@ -2417,6 +2323,38 @@ impl LoricaProxy {
         Ok(None)
     }
 
+    /// Stage: a `PURGE` its sender may not make ([`LoricaProxy::is_purge`]).
+    /// Triggers on a route with a cache, where the method is Lorica's own.
+    /// Passed on, it would reach the backend from Lorica's address, which
+    /// a backend that is a cache itself may take purges from. Terminal:
+    /// 403.
+    pub(super) async fn check_purge(
+        &self,
+        session: &mut Session,
+        ctx: &mut RequestCtx,
+    ) -> Result<Option<bool>> {
+        let Some(route) = ctx.route_snapshot.clone() else {
+            return Ok(None);
+        };
+        if !route.cache_enabled
+            || session.req_header().method.as_str() != "PURGE"
+            || self.is_purge(session, ctx)
+        {
+            return Ok(None);
+        }
+        ctx.block_reason = Some("purge refused".to_string());
+        self.write_error_response(
+            session,
+            403,
+            &ctx.request_id,
+            route.error_page_html.as_deref(),
+            "Purge refused",
+            &[],
+        )
+        .await
+        .map(Some)
+    }
+
     /// Stage: request body limits on the advertised Content-Length.
     /// Covers the per-route `max_request_body_bytes` cap and the WAF
     /// body-scan cap (v1.5.1 audit H-2): when the WAF is going to
@@ -2464,13 +2402,15 @@ impl LoricaProxy {
         // `max_request_body_bytes` alone. The header is read lossily:
         // through `to_str`, one byte outside visible ASCII in a
         // parameter made `application/json` read as no type at all,
-        // and the body went upstream unscanned.
-        let content_type = req
-            .headers
-            .get("content-type")
-            .map(|v| String::from_utf8_lossy(v.as_bytes()));
-        ctx.waf_body_inspect =
-            entry.route.waf_enabled && lorica_waf::body_is_inspectable(content_type.as_deref());
+        // and the body went upstream unscanned. So did reading the first
+        // of several types: the backend chooses which one it believes,
+        // so one inspectable type is enough.
+        ctx.waf_body_inspect = entry.route.waf_enabled
+            && req.headers.get_all("content-type").iter().any(|line| {
+                String::from_utf8_lossy(line.as_bytes())
+                    .split(',')
+                    .any(|media_type| lorica_waf::body_is_inspectable(Some(media_type)))
+            });
 
         // The effective scan window for this request, resolved once
         // (Story 10.6 AC #5). `None` on the route means the crate
@@ -2578,10 +2518,14 @@ impl LoricaProxy {
             .iter()
             .map(|(name, value)| (name.as_str(), String::from_utf8_lossy(value.as_bytes())))
             .collect();
-        let headers: Vec<(&str, &str)> = lossy_values
-            .iter()
-            .map(|(name, value)| (*name, value.as_ref()))
-            .collect();
+        let headers: Vec<(&str, &str)> =
+            std::iter::once((lorica_waf::METHOD_FIELD, req.method.as_str()))
+                .chain(
+                    lossy_values
+                        .iter()
+                        .map(|(name, value)| (*name, value.as_ref())),
+                )
+                .collect();
 
         let waf_mode = match entry.route.waf_mode {
             WafMode::Detection => lorica_waf::WafMode::Detection,
@@ -2629,8 +2573,10 @@ impl LoricaProxy {
                 //   pool.
                 //
                 // - Single-process (`self.shmem.is_none()`): fall back to
-                //   the per-process `waf_violations` DashMap + local
-                //   `ban_list` insertion, as before.
+                //   the per-process `waf_violations` counts + local
+                //   `ban_list` insertion.
+                //
+                // Both count an IPv6 client with its /64 network.
                 if let Some(ip) = check_ip {
                     let config = self.config.load();
                     let threshold = config.waf_ban_threshold;
@@ -2640,22 +2586,25 @@ impl LoricaProxy {
                             // Its return value is not the count (the
                             // supervisor reads that); only a refusal
                             // matters here, and it fails open.
-                            let tagged = region.tagged(ip_to_shmem_key(ip));
-                            let counted =
-                                region
-                                    .waf_auto_ban
-                                    .increment(tagged, 1, lorica_shmem::now_ns());
-                            if counted == lorica_shmem::SATURATED {
+                            let counted = shared_count_subject(region, ip).map(|client| {
+                                region.waf_auto_ban.increment(
+                                    region.tagged(client),
+                                    1,
+                                    lorica_shmem::now_ns(),
+                                )
+                            });
+                            if counted == Some(lorica_shmem::SATURATED) {
                                 lorica_api::metrics::inc_waf_auto_ban_uncounted();
                             }
                         } else {
-                            let violations = self
-                                .waf_violations
-                                .entry(ip.to_string())
-                                .or_insert_with(|| AtomicU64::new(0))
-                                .fetch_add(1, Ordering::Relaxed)
-                                + 1;
-                            if violations >= threshold as u64 {
+                            let ip = &*counted_address_text(ip);
+                            let violations = self.waf_violations.record(ip, Instant::now());
+                            if violations.is_none() {
+                                lorica_api::metrics::inc_waf_auto_ban_uncounted();
+                            }
+                            if let Some(violations) =
+                                violations.filter(|violations| *violations >= u64::from(threshold))
+                            {
                                 let ban_duration = config.waf_ban_duration_s;
                                 self.ban_list.insert(
                                     ip.to_string(),
@@ -2665,7 +2614,7 @@ impl LoricaProxy {
                                         reason: lorica_api::ban::BanReason::WafCriticalRule,
                                     },
                                 );
-                                self.waf_violations.remove(ip);
+                                self.waf_violations.forget(ip);
                                 warn!(
                                     ip = %ip,
                                     violations = %violations,

@@ -293,9 +293,8 @@ impl RoutePolicy {
 #[derive(Debug, Default)]
 pub struct SupervisorRateLimits {
     buckets: DashMap<String, Arc<AuthoritativeBucket>>,
-    /// `None` caches "no such route", so a stale key costs one store
-    /// read per reload rather than one per tick.
-    policies: DashMap<String, Option<Arc<RoutePolicy>>>,
+    /// Of the routes that exist: a key names any other.
+    policies: DashMap<String, Arc<RoutePolicy>>,
 }
 
 impl SupervisorRateLimits {
@@ -394,14 +393,15 @@ impl SupervisorRateLimits {
         store: &tokio::sync::Mutex<ConfigStore>,
     ) -> Option<Arc<RoutePolicy>> {
         if let Some(cached) = self.policies.get(route_id) {
-            return cached.value().clone();
+            return Some(Arc::clone(cached.value()));
         }
         let fetched = store.lock().await.get_route(route_id);
         match fetched {
             Ok(route) => {
-                let policy = route.map(|route| Arc::new(RoutePolicy::of(&route)));
-                self.policies.insert(route_id.to_string(), policy.clone());
-                policy
+                let policy = Arc::new(RoutePolicy::of(&route?));
+                self.policies
+                    .insert(route_id.to_string(), Arc::clone(&policy));
+                Some(policy)
             }
             Err(e) => {
                 // Not cached: a transient store error must not pin the
@@ -700,6 +700,10 @@ mod tests {
             assert!(snapshot.untracked, "{} must be untracked", snapshot.key);
         }
         assert_eq!(limits.bucket_count(), 0, "no bucket for an untracked key");
+        assert!(
+            !limits.policies.contains_key("r-gone"),
+            "nothing kept for a route that does not exist"
+        );
     }
 
     #[tokio::test]

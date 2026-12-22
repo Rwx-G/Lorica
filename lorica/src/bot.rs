@@ -44,10 +44,12 @@
 //! inside `proxy_wiring` avoids a circular dep on the session type.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
 use lorica_challenge::{IpPrefix, Mode};
+use lorica_config::store::bot_stash::BotStashCaps;
 use lorica_config::ConfigStore;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -214,9 +216,39 @@ impl BotEngine {
         (raw, hex)
     }
 
+    /// The capacity cap a new challenge for `ip_prefix` would exceed, or
+    /// `None` when there is room. Lets a caller skip the work of making a
+    /// challenge that [`BotEngine::insert`] would refuse. A store that
+    /// does not answer reads as full, as it does there.
+    pub async fn refusal(
+        &self,
+        ip_prefix: &IpPrefix,
+        max_entries: u32,
+        per_prefix_max: u32,
+    ) -> Option<lorica_config::BotStashInsertOutcome> {
+        use lorica_config::BotStashInsertOutcome;
+        match &self.backend {
+            StashBackend::InMemory(mx) => {
+                in_memory_refusal(&mx.lock(), ip_prefix, max_entries, per_prefix_max)
+            }
+            StashBackend::Sqlite(store) => {
+                let ip_prefix = ip_prefix.clone();
+                stash_blocking(store, move |g| {
+                    g.bot_stash_refusal(&stash_caps(&ip_prefix, max_entries, per_prefix_max))
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(error = %e, "bot_stash_refusal failed");
+                            Some(BotStashInsertOutcome::GlobalCapExceeded)
+                        })
+                })
+                .await
+                .unwrap_or(Some(BotStashInsertOutcome::GlobalCapExceeded))
+            }
+        }
+    }
+
     /// Stash a pending challenge, enforcing the global and
-    /// per-IP-prefix capacity caps (Story 8.9 AC #6, `0` disables a
-    /// cap). Over-cap inserts are REFUSED so a flooder cannot evict
+    /// per-network capacity caps (Story 8.9 AC #6, `0` disables a cap;
+    /// the network is [`IpPrefix::cap_network`]). Over-cap inserts are REFUSED so a flooder cannot evict
     /// legitimate pending challenges; the caller answers
     /// `503 Retry-After`. Overwrites any prior entry with the same
     /// nonce (128-bit random, collisions unobservable in practice).
@@ -238,18 +270,10 @@ impl BotEngine {
         match &self.backend {
             StashBackend::InMemory(mx) => {
                 let mut map = mx.lock();
-                if max_entries > 0 && map.len() >= max_entries as usize && !map.contains_key(&nonce)
+                if let Some(refused) =
+                    in_memory_refusal(&map, &entry.ip_prefix, max_entries, per_prefix_max)
                 {
-                    return BotStashInsertOutcome::GlobalCapExceeded;
-                }
-                if per_prefix_max > 0 {
-                    let prefix_count = map
-                        .values()
-                        .filter(|e| e.ip_prefix == entry.ip_prefix)
-                        .count();
-                    if prefix_count >= per_prefix_max as usize {
-                        return BotStashInsertOutcome::PrefixCapExceeded;
-                    }
+                    return refused;
                 }
                 map.insert(nonce, entry);
                 BotStashInsertOutcome::Inserted
@@ -257,7 +281,8 @@ impl BotEngine {
             StashBackend::Sqlite(store) => {
                 let stash = to_stash(&nonce, &entry);
                 stash_blocking(store, move |g| {
-                    match g.bot_stash_insert(&stash, max_entries, per_prefix_max) {
+                    let caps = stash_caps(&entry.ip_prefix, max_entries, per_prefix_max);
+                    match g.bot_stash_insert(&stash, &caps) {
                         Ok(outcome) => outcome,
                         Err(e) => {
                             tracing::warn!(error = %e, nonce = %nonce, "bot_stash_insert failed");
@@ -375,6 +400,37 @@ impl Default for BotEngine {
 /// shape. The payload JSON captures the mode-specific fields; the
 /// PNG bytes get their own column so we do not round-trip binary
 /// through JSON.
+fn stash_caps(ip_prefix: &IpPrefix, max_entries: u32, per_prefix_max: u32) -> BotStashCaps<'_> {
+    BotStashCaps {
+        ip_prefix_disc: ip_prefix.discriminator(),
+        network: ip_prefix.cap_network(),
+        max_entries,
+        per_prefix_max,
+    }
+}
+
+/// `ConfigStore::bot_stash_refusal` on the in-memory stash.
+fn in_memory_refusal(
+    pending: &HashMap<String, PendingEntry>,
+    ip_prefix: &IpPrefix,
+    max_entries: u32,
+    per_prefix_max: u32,
+) -> Option<lorica_config::BotStashInsertOutcome> {
+    use lorica_config::BotStashInsertOutcome;
+    if max_entries > 0 && pending.len() >= max_entries as usize {
+        return Some(BotStashInsertOutcome::GlobalCapExceeded);
+    }
+    let network = |prefix: &IpPrefix| (prefix.discriminator(), prefix.cap_network().to_vec());
+    let of_client = network(ip_prefix);
+    (per_prefix_max > 0
+        && pending
+            .values()
+            .filter(|entry| network(&entry.ip_prefix) == of_client)
+            .count()
+            >= per_prefix_max as usize)
+        .then_some(BotStashInsertOutcome::PrefixCapExceeded)
+}
+
 fn to_stash(nonce: &str, entry: &PendingEntry) -> lorica_config::BotStashEntry {
     let (kind, payload, png) = match &entry.kind {
         Pending::Pow {
@@ -853,13 +909,37 @@ pub(crate) fn cache_insert(route_id: &str, ip_prefix: &IpPrefix, cookie: &str, e
     VERDICT_CACHE.insert(key, expires_at);
 }
 
-/// Clear the process-wide verdict cache. Used by unit tests to
-/// isolate cache state between test cases. When a "revoke all
-/// cookies" operator action lands (dashboard), drop the cfg guard.
-#[cfg(test)]
-pub(crate) fn cache_reset_for_test() {
+/// What the route id of every bot verdict on the supervisor's shared
+/// cache starts with.
+pub const RPC_VERDICT_PREFIX: &str = "bot\0";
+
+/// Bumped by [`forget_verdicts`].
+static VERDICT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Forget every cached verdict: the cookies behind them were signed with
+/// a secret that is no longer the one in use, and a cached cookie is not
+/// verified again. Called once the new secret is installed. The
+/// supervisor's shared cache follows by [`verdict_generation`].
+pub fn forget_verdicts() {
+    VERDICT_GENERATION.fetch_add(1, Ordering::SeqCst);
     VERDICT_CACHE.clear();
     VERDICT_ORDER.lock().clear();
+}
+
+/// Changes each time this process forgets its bot verdicts.
+pub fn verdict_generation() -> u64 {
+    VERDICT_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Whether the supervisor may share the verdict a worker pushed under
+/// `route_id`. A bot verdict only when the installed secret signed its
+/// cookie: a worker that has not applied a changed secret yet would
+/// otherwise bring back a verdict of the former one. Any other verdict
+/// is not a bot one, and passes.
+pub fn is_shareable_verdict(route_id: &str, cookie: &str, now: i64) -> bool {
+    !route_id.starts_with(RPC_VERDICT_PREFIX)
+        || lorica_challenge::secret::handle()
+            .is_some_and(|secret| lorica_challenge::cookie::verify(cookie, &secret, now).is_ok())
 }
 
 /// Flavour a route_id for the cross-worker bot verdict cache. The
@@ -870,7 +950,7 @@ fn rpc_verdict_route_id(route_id: &str, ip_prefix: &IpPrefix) -> String {
     use std::fmt::Write;
     let prefix_bytes = ip_prefix.as_bytes();
     let mut key = String::with_capacity(4 + route_id.len() + 1 + prefix_bytes.len() * 2);
-    key.push_str("bot\0");
+    key.push_str(RPC_VERDICT_PREFIX);
     key.push_str(route_id);
     key.push('\0');
     for b in prefix_bytes {
@@ -881,8 +961,8 @@ fn rpc_verdict_route_id(route_id: &str, ip_prefix: &IpPrefix) -> String {
 
 /// RPC cache lookup (worker mode). Delegates to the supervisor's
 /// verdict cache via the existing `VerdictLookup` wire protocol.
-/// The supervisor is oblivious to bot-vs-forward_auth - the
-/// `bot\0` route_id prefix is enough to partition namespaces. Returns
+/// The `bot\0` route_id prefix partitions them from the forward-auth
+/// verdicts there. Returns
 /// the cached cookie's `expires_at` in seconds on Allow-hit, `None`
 /// on miss or any RPC failure (fail-open: a flaky supervisor
 /// connection must never DoS the data plane).
@@ -1512,7 +1592,7 @@ mod tests {
     #[test]
     #[serial(verdict_cache)]
     fn verdict_cache_hit_skips_hmac_verify() {
-        cache_reset_for_test();
+        forget_verdicts();
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
         let prefix = IpPrefix::from_ip(ip);
         let cookie = "fake-cookie-string";
@@ -1594,7 +1674,7 @@ mod tests {
     #[test]
     #[serial(verdict_cache)]
     fn verdict_cache_expired_entry_is_miss() {
-        cache_reset_for_test();
+        forget_verdicts();
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
         let prefix = IpPrefix::from_ip(ip);
         let cookie = "stale-cookie";
@@ -1624,7 +1704,7 @@ mod tests {
     #[test]
     #[serial(verdict_cache)]
     fn verdict_cache_fifo_evicts_oldest_when_full() {
-        cache_reset_for_test();
+        forget_verdicts();
         // Insert one more than the cap; the first entry must be
         // gone on the next check.
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
@@ -1638,5 +1718,46 @@ mod tests {
         // A recent one still hits.
         let last = format!("cookie-{}", VERDICT_CACHE_CAP + 9);
         assert!(cache_check("route", &prefix, &last, 1_900_000_000).is_some());
+    }
+
+    /// Two clients of one IPv6 /48 in different /64 share the cap; the
+    /// cookie binding still tells them apart.
+    #[tokio::test]
+    async fn the_per_prefix_cap_counts_an_ipv6_site_as_one_in_both_backends() {
+        use lorica_config::BotStashInsertOutcome;
+        let pending = |ip: &str| PendingEntry {
+            kind: Pending::Pow {
+                nonce_hex: "00".to_string(),
+                difficulty: 14,
+            },
+            mode: Mode::Javascript,
+            route_id: "r".to_string(),
+            ip_prefix: IpPrefix::from_ip(ip.parse().expect("literal")),
+            return_url: "/".to_string(),
+            cookie_ttl_s: 60,
+            expires_at: 2_000_000_000,
+        };
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        for engine in [
+            BotEngine::new(),
+            BotEngine::with_sqlite(Arc::new(tokio::sync::Mutex::new(store))),
+        ] {
+            for (nonce, ip, expected) in [
+                ("a", "2001:db8:1:1::1", BotStashInsertOutcome::Inserted),
+                ("b", "2001:db8:1:2::1", BotStashInsertOutcome::Inserted),
+                (
+                    "c",
+                    "2001:db8:1:3::1",
+                    BotStashInsertOutcome::PrefixCapExceeded,
+                ),
+                ("d", "2001:db8:2:1::1", BotStashInsertOutcome::Inserted),
+            ] {
+                let outcome = engine.insert(nonce.to_string(), pending(ip), 0, 2).await;
+                assert_eq!(outcome, expected, "{ip}");
+            }
+            let taken = engine.take("a").await.expect("stashed");
+            assert_eq!(taken.ip_prefix, pending("2001:db8:1:1::9").ip_prefix);
+            assert_ne!(taken.ip_prefix, pending("2001:db8:1:2::1").ip_prefix);
+        }
     }
 }

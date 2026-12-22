@@ -389,14 +389,22 @@ pub async fn serve_challenge(
                 )
                 .await;
             if outcome != lorica_config::BotStashInsertOutcome::Inserted {
-                lorica_api::metrics::inc_bot_challenge(route_id, mode_str, "stash_full");
-                return write_plain_retry_after(session, 503, "challenge capacity exhausted", 30)
-                    .await;
+                return refuse_over_capacity(session, route_id, mode_str).await;
             }
             html
         }
 
         BotProtectionMode::Captcha => {
+            // Before the image is drawn, which is the expensive part: a
+            // client at its cap would otherwise still have one drawn per
+            // request. `insert` asks again, for the requests that were
+            // drawing at the same time.
+            let refused = engine
+                .refusal(&ip_prefix, stash_max_entries, stash_per_prefix_max)
+                .await;
+            if refused.is_some() {
+                return refuse_over_capacity(session, route_id, mode_str).await;
+            }
             // Build the captcha image + expected text from the
             // configured alphabet. The alphabet was validated at
             // write time so `validate_alphabet` here only fails on
@@ -458,9 +466,7 @@ pub async fn serve_challenge(
                 )
                 .await;
             if outcome != lorica_config::BotStashInsertOutcome::Inserted {
-                lorica_api::metrics::inc_bot_challenge(route_id, mode_str, "stash_full");
-                return write_plain_retry_after(session, 503, "challenge capacity exhausted", 30)
-                    .await;
+                return refuse_over_capacity(session, route_id, mode_str).await;
             }
             html
         }
@@ -484,6 +490,16 @@ pub async fn serve_challenge(
         .write_response_body(Some(Bytes::from(html)), true)
         .await?;
     Ok(true)
+}
+
+/// Answer a request whose challenge has no room in the stash.
+async fn refuse_over_capacity(
+    session: &mut Session,
+    route_id: &str,
+    mode: &str,
+) -> lorica_core::Result<bool> {
+    lorica_api::metrics::inc_bot_challenge(route_id, mode, "stash_full");
+    write_plain_retry_after(session, 503, "challenge capacity exhausted", 30).await
 }
 
 /// Read at most `max_bytes` of the request body, or fail with the
@@ -829,6 +845,64 @@ mod tests {
             let line = status_line(&mut client).await;
             assert!(line.contains(status), "expected {status}: {line}");
             assert_eq!(solved_on(route_id) - before, solved, "{line}");
+        }
+    }
+
+    /// A client at its cap still had an image drawn per request, since
+    /// only the insert that follows the drawing looked at the caps. An
+    /// alphabet no image can be drawn from tells the two apart.
+    #[tokio::test]
+    async fn a_client_at_its_cap_is_refused_before_a_captcha_is_drawn() {
+        let cfg: BotProtectionConfig = serde_json::from_value(
+            serde_json::json!({ "mode": "captcha", "captcha_alphabet": "" }),
+        )
+        .expect("a captcha-mode config");
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test setup: store");
+        let shared = Arc::new(tokio::sync::Mutex::new(store));
+        for engine in [BotEngine::new(), BotEngine::with_sqlite(shared)] {
+            let engine = Arc::new(engine);
+            let pending = PendingEntry {
+                kind: Pending::Pow {
+                    nonce_hex: "00".to_string(),
+                    difficulty: 14,
+                },
+                mode: Mode::Javascript,
+                route_id: "r".to_string(),
+                ip_prefix: IpPrefix::from_ip("2001:db8:1:2::1".parse().expect("literal")),
+                return_url: "/".to_string(),
+                cookie_ttl_s: 60,
+                expires_at: now() + 60,
+            };
+            engine.insert("held".to_string(), pending, 0, 0).await;
+            // The same /48, another /64; then another /48.
+            for (client, caps, body) in [
+                ("2001:db8:1:ff::1", (0, 1), "capacity exhausted"),
+                ("2001:db8:2::1", (1, 0), "capacity exhausted"),
+                ("2001:db8:2::1", (0, 1), "misconfigured"),
+            ] {
+                let (mut session, mut wire) =
+                    open_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+                let client = client.parse().expect("literal");
+                serve_challenge(
+                    &mut session,
+                    &engine,
+                    &cfg,
+                    "r",
+                    client,
+                    "/",
+                    true,
+                    now(),
+                    caps,
+                )
+                .await
+                .expect("the challenge is answered");
+                drop(session);
+                let mut answer = String::new();
+                use tokio::io::AsyncReadExt;
+                wire.read_to_string(&mut answer).await.expect("an answer");
+                assert!(answer.contains(" 503 "), "{client}: {answer}");
+                assert!(answer.contains(body), "{client}: {answer}");
+            }
         }
     }
 

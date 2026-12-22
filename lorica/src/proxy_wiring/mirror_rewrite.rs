@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use once_cell::sync::Lazy;
 
+use super::owned_headers::OwnedHeaders;
 use super::Backend;
 
 /// Built once per process, at startup ([`prepare_client`]) rather than
@@ -343,16 +344,21 @@ pub(crate) fn should_rewrite_response(
 }
 
 /// Build the fixed forward-header set for a mirror sub-request: the
-/// whole request header bag minus hop-by-hop headers, plus the mirror
-/// tag and the propagated request id. Pure function so the filtering
-/// contract is unit-testable without a proxy setup.
+/// client's headers as `owned` rewrites them, minus hop-by-hop ones,
+/// plus the mirror tag and the propagated request id. Under each name
+/// `owned` covers, a shadow backend is told what the primary is told; a
+/// client cannot name itself to one of them alone. `Host` is the
+/// exception: the sub-request names the shadow backend it goes to.
 pub(crate) fn build_mirror_forward_headers(
     req: &lorica_http::RequestHeader,
+    owned: &OwnedHeaders<'_>,
     request_id: &str,
-) -> Vec<(String, String)> {
-    let mut forward_headers: Vec<(String, String)> = Vec::with_capacity(req.headers.len() + 2);
-    forward_headers.push(("X-Lorica-Mirror".into(), "1".into()));
-    forward_headers.push(("X-Request-Id".into(), request_id.to_string()));
+) -> Vec<(String, Vec<u8>)> {
+    let mut req = req.clone();
+    owned.apply(&mut req);
+    let mut forward_headers: Vec<(String, Vec<u8>)> = Vec::with_capacity(req.headers.len() + 2);
+    forward_headers.push(("X-Lorica-Mirror".into(), b"1".to_vec()));
+    forward_headers.push(("X-Request-Id".into(), request_id.into()));
     for (name, value) in req.headers.iter() {
         let n = name.as_str().to_ascii_lowercase();
         if matches!(
@@ -369,20 +375,10 @@ pub(crate) fn build_mirror_forward_headers(
                 // Don't double-set the header we just injected.
                 | "x-lorica-mirror"
                 | "x-request-id"
-                // Never copy a client-forged verified-bot trust value
-                // into a shadow backend. The primary upstream path
-                // strips these unconditionally ; the mirror path must
-                // too, or a client could forge `X-Lorica-Verified-Bot`
-                // straight to a mirror. We do not re-inject the real
-                // verified value into mirrors - just drop the client's.
-                | "x-lorica-verified-bot"
-                | "x-lorica-bot-verification"
         ) {
             continue;
         }
-        if let Ok(v) = value.to_str() {
-            forward_headers.push((name.as_str().to_string(), v.to_string()));
-        }
+        forward_headers.push((name.as_str().to_string(), value.as_bytes().to_vec()));
     }
     forward_headers
 }
@@ -417,7 +413,7 @@ pub struct MirrorPending {
     pub backends: Vec<Backend>,
     pub method: http::Method,
     pub path_and_query: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, Vec<u8>)>,
     pub request_id: String,
     pub max_body_bytes: usize,
     pub route_id: String,
@@ -459,7 +455,7 @@ pub(crate) fn spawn_mirrors(
     resolved_backends: &[Backend],
     method: http::Method,
     path_and_query: String,
-    forward_headers: Vec<(String, String)>,
+    forward_headers: Vec<(String, Vec<u8>)>,
     body: Option<Vec<u8>>,
     request_id: String,
     route_id: String,

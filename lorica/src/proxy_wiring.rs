@@ -183,17 +183,30 @@ fn response_cache_key(
 /// a page from, beside the two Lorica writes itself: `X-Forwarded-For`, and
 /// `X-Forwarded-Proto`, which the cache key holds.
 fn is_unkeyed_forwarding_header(name: &str) -> bool {
-    const OTHERS: [&str; 6] = [
+    const OTHERS: [&str; 11] = [
         "forwarded",
+        "front-end-https",
+        "x-forwarded",
         "x-host",
-        "x-original-url",
-        "x-original-host",
-        "x-rewrite-url",
+        "x-http-host-override",
+        "x-http-method",
         "x-http-method-override",
+        "x-method-override",
+        "x-rewrite-url",
+        "x-scheme",
+        "x-url-scheme",
     ];
     OTHERS.contains(&name)
+        || name.starts_with("x-original-")
         || (name.starts_with("x-forwarded-")
             && !matches!(name, "x-forwarded-for" | "x-forwarded-proto"))
+}
+
+/// The part of a client's `text` that the access log keeps. A path alone
+/// may take 64 KiB, and the log holds rows by number.
+fn as_logged(text: &str) -> &str {
+    const LOGGED_MAX: usize = 4096;
+    &text[..text.floor_char_boundary(LOGGED_MAX)]
 }
 
 /// The Lorica ProxyHttp implementation that routes traffic based on database configuration.
@@ -228,9 +241,9 @@ pub struct LoricaProxy {
     /// forwarder to send them to the supervisor, which applies them on
     /// every worker. Never filled in single-process mode.
     pub rate_limit_bans: Arc<RateLimitBanQueue>,
-    /// Cumulative WAF block counter per IP for WAF auto-ban (single-process fallback).
+    /// WAF blocks per client for the WAF auto-ban, in single-process mode.
     /// In multi-worker mode the supervisor counts globally and broadcasts BanIp commands.
-    pub waf_violations: Arc<DashMap<String, AtomicU64>>,
+    pub waf_violations: Arc<WafViolationCounts>,
     /// Per-route active connection counters for `max_connections` enforcement.
     pub route_connections: Arc<DashMap<String, Arc<AtomicU64>>>,
     /// Global request rate tracker for flood detection, in
@@ -272,6 +285,10 @@ pub struct LoricaProxy {
     /// which would let one bypass Argon2. Same design as the forward
     /// auth verdict cache (see SEC-AUD-01).
     basic_auth_cache: Arc<DashMap<String, Instant>>,
+    /// The recent failed Basic auth attempts of each client, which bound
+    /// how many it may make. This process's own: each worker counts the
+    /// attempts it sees.
+    basic_auth_failures: Arc<BasicAuthFailures>,
     /// Cross-worker shared-memory region. `Some` in worker mode
     /// (populated from the memfd the supervisor passes at fork),
     /// `None` in single-process mode. Holds cross-worker WAF counters
@@ -334,16 +351,18 @@ pub mod bot_handlers;
 pub mod forward_auth;
 #[cfg(test)]
 pub(crate) use forward_auth::{
-    build_forward_auth_headers, run_forward_auth, verdict_cache_key, verdict_cache_reset_for_test,
-    verdict_identity,
+    build_forward_auth_headers, run_forward_auth, run_forward_auth_keyed, verdict_cache_key,
+    verdict_cache_reset_for_test, verdict_identity,
 };
-pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
+pub(crate) use forward_auth::{run_forward_auth_on_both_paths, ForwardAuthOutcome};
 
 mod cache_admission;
 use cache_admission::{cache_admission, over_cache_cap};
 
 mod compression;
-use compression::{compresses_response, rewrite_may_apply, route_response_compression};
+use compression::{
+    cached_accept_encoding, compresses_response, rewrite_may_apply, route_response_compression,
+};
 
 pub mod mirror_rewrite;
 #[cfg(test)]
@@ -354,15 +373,18 @@ pub(crate) use mirror_rewrite::{
     spawn_mirrors, CompiledRewriteRule, MirrorBodyState, MirrorPending, ResponseRewriteState,
 };
 
+mod owned_headers;
+use owned_headers::{dashed, OwnedHeaders};
+
 pub mod helpers;
 // `pub` (not `pub(crate)`) for `canary_bucket` and the mTLS helpers
 // because they're re-exported by integration tests under `tests/`
 // (canary_e2e_test, mtls_e2e_test).
 pub(crate) use helpers::{
     assemble_response_headers, cache_vary_for_request, cors_allow_origin, downstream_ssl_digest,
-    extract_host, forwarded_client, forwarded_proto, host_without_port, merged_cookie_field,
-    path_after_strip, pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html,
-    upstream_forwarded_for, vary_covers, ForwardedClient,
+    extract_host, forwarded_client, forwarded_proto, host_without_port, path_after_strip,
+    pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html, vary_covers,
+    ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
@@ -370,7 +392,8 @@ pub use helpers::{
 };
 #[cfg(test)]
 pub(crate) use helpers::{
-    compute_cache_variance, match_header_rule_backends, pick_traffic_split_backends,
+    compute_cache_variance, match_header_rule_backends, merged_cookie_field,
+    pick_traffic_split_backends, upstream_forwarded_for,
 };
 
 pub mod breaker_reports;
@@ -399,7 +422,18 @@ pub mod ai_bot_merged;
 pub mod filters;
 #[cfg(test)]
 pub(crate) use filters::build_redirect_location;
-pub use filters::{ip_to_shmem_key, RateLimitBan, RateLimitBanQueue};
+pub use filters::{RateLimitBan, RateLimitBanQueue};
+
+pub mod basic_auth;
+use basic_auth::{BasicAuthFailures, BASIC_AUTH_CREDENTIAL_TTL};
+
+pub mod client_address;
+pub use client_address::{counted_address, counted_address_text, shared_count_subject};
+
+pub mod waf_violations;
+pub use waf_violations::WafViolationCounts;
+
+mod waf_body_scan;
 
 pub mod waf_body_budget;
 pub use waf_body_budget::{waf_body_budget, WAF_BODY_SCAN_DEFAULT_INFLIGHT_BYTES};
@@ -423,6 +457,12 @@ impl LoricaProxy {
         // starts rather than on the first request that needs one.
         forward_auth::prepare_client();
         mirror_rewrite::prepare_client();
+        lorica_api::metrics::register_cache_storage_probe(Box::new(|| {
+            lorica_api::metrics::CacheStorageUse {
+                body_bytes: CACHE_BACKEND.body_bytes_held(),
+                refusals: CACHE_BACKEND.body_refusals(),
+            }
+        }));
         Self {
             config,
             log_buffer,
@@ -437,7 +477,7 @@ impl LoricaProxy {
                 filters::RATE_LIMIT_VIOLATION_WINDOW,
             )),
             rate_limit_bans: Arc::new(RateLimitBanQueue::default()),
-            waf_violations: Arc::new(DashMap::new()),
+            waf_violations: Arc::new(WafViolationCounts::default()),
             route_connections: Arc::new(DashMap::new()),
             global_rate: Arc::new(lorica_limits::rate::Rate::new(filters::FLOOD_RATE_WINDOW)),
             cache_hits: Arc::new(AtomicU64::new(0)),
@@ -452,6 +492,7 @@ impl LoricaProxy {
                 lorica_config::models::CIRCUIT_BREAKER_COOLDOWN_S,
             ),
             basic_auth_cache: Arc::new(DashMap::new()),
+            basic_auth_failures: Arc::new(BasicAuthFailures::default()),
             shmem: None,
             rate_limit_buckets: RateLimitEngine::authoritative(),
             verdict_cache: VerdictCacheEngine::local(),
@@ -462,27 +503,30 @@ impl LoricaProxy {
         }
     }
 
-    /// Spawn a background task that prunes expired entries from the
-    /// basic-auth credential cache every `interval`. Without this,
-    /// expired entries linger until the next successful verification
-    /// inserts a new entry (which is when `retain` runs); under a
-    /// sustained password-spray with no successful logins the cache
-    /// would grow until process restart. The task is registered with
-    /// the supplied `TaskTracker` and, like every periodic task here,
-    /// ends when the process's shutdown begins (`lorica_api::shutdown`),
-    /// so the exit drain does not wait on it.
+    /// Spawn a background task that forgets, every `interval`, the
+    /// verified Basic auth credentials and the failed attempts past their
+    /// time, and the idle clients of the single-process WAF counts.
+    /// Without it, an entry nobody asks about again would stay until the
+    /// process restarts. The task is registered with the supplied
+    /// `TaskTracker` and, like every periodic task here, ends when the
+    /// process's shutdown begins (`lorica_api::shutdown`), so the exit
+    /// drain does not wait on it.
     pub fn spawn_basic_auth_cache_prune(
         &self,
         tracker: &tokio_util::task::TaskTracker,
         interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
-        const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
         let cache = Arc::clone(&self.basic_auth_cache);
+        let failures = Arc::clone(&self.basic_auth_failures);
+        let waf_violations = Arc::clone(&self.waf_violations);
         tracker.spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await; // skip the immediate tick
             while lorica_api::shutdown::tick(&mut ticker).await {
-                cache.retain(|_, t| t.elapsed() < AUTH_CACHE_TTL);
+                cache.retain(|_, t| t.elapsed() < BASIC_AUTH_CREDENTIAL_TTL);
+                let now = Instant::now();
+                failures.prune(now);
+                waf_violations.prune(now);
             }
         })
     }
@@ -1144,11 +1188,6 @@ impl ProxyHttp for LoricaProxy {
                 }
             }
 
-            // Bot-protection cross-cutting endpoints (solve + captcha image)
-            if let Some(handled) = self.check_bot_endpoints(session, ctx).await? {
-                return Ok(handled);
-            }
-
             // Global flood tracking (before any other processing)
             self.count_request_for_flood_defence(
                 config.flood_threshold_rps,
@@ -1176,6 +1215,15 @@ impl ProxyHttp for LoricaProxy {
                     if let Some(handled) = self.check_ban_and_blocklist(session, ctx, ip).await? {
                         return Ok(handled);
                     }
+                }
+            }
+
+            // Bot-protection cross-cutting endpoints (solve + captcha
+            // image). After the ban list and the blocklist: a refused
+            // address must not have its answers hashed and verified.
+            if config.uses_bot_protection {
+                if let Some(handled) = self.check_bot_endpoints(session, ctx).await? {
+                    return Ok(handled);
                 }
             }
 
@@ -1263,10 +1311,7 @@ impl ProxyHttp for LoricaProxy {
                 );
                 // The route and the compiled set travel WITH the state.
                 // `ctx.route_id` is only set in `upstream_peer`, which
-                // every early return below (websocket gate, redirect,
-                // rate limit, mTLS, forward_auth, maintenance, basic
-                // auth, return_status, robots, IP lists, AI bot, geoip,
-                // bot protection, WAF) skips, so `logging` would
+                // every early return below skips, so `logging` would
                 // otherwise have no route to look the rules up by and a
                 // rule watching 4xx could never record a refusal.
                 ctx.capture = crate::capture::CaptureState::new(
@@ -1277,6 +1322,10 @@ impl ProxyHttp for LoricaProxy {
                 )
                 .map(Box::new);
             }
+
+            session
+                .downstream_session
+                .set_write_timeout(Some(Duration::from_secs(entry.route.send_timeout_s as u64)));
 
             // Block WebSocket upgrades if disabled on this route
             if let Some(handled) = self.check_websocket_gate(session, ctx, entry).await? {
@@ -1316,6 +1365,28 @@ impl ProxyHttp for LoricaProxy {
                 return Ok(handled);
             }
 
+            // Per-route IP allowlist/denylist, then the GeoIP country
+            // filter. Before every stage that answers the request itself
+            // (Basic auth, `return_status`, `redirect_to`), so a refused
+            // address learns nothing from any of them and gets no
+            // password to try.
+            let mut cached_country = None;
+            if !filters::is_public_robots_txt(session, &entry.route) {
+                if let Some(ref ip) = check_ip {
+                    if let Some(handled) = self.check_ip_allow_deny(session, ctx, entry, ip).await?
+                    {
+                        return Ok(handled);
+                    }
+                }
+                // Resolves the country once and hands it to the
+                // bot-protection stage below.
+                let (geo_handled, country) = self.check_geoip_filter(session, ctx, entry).await?;
+                if let Some(handled) = geo_handled {
+                    return Ok(handled);
+                }
+                cached_country = country;
+            }
+
             // HTTP Basic Auth (per-route, Argon2 with verification cache)
             if let Some(handled) = self.check_basic_auth(session, ctx).await? {
                 return Ok(handled);
@@ -1328,39 +1399,20 @@ impl ProxyHttp for LoricaProxy {
 
             // Story 8.2 AC #10. Auto-served /robots.txt for routes
             // that opted in via `Route.serve_robots_txt = true`.
-            // Lands BETWEEN return_status and ip_allow_deny so a
-            // decommissioned route (return_status=410) keeps
-            // returning 410 for /robots.txt too, while ip_allow_deny
-            // stays an access-policy gate that would over-block the
-            // public /robots.txt endpoint per RFC 9309.
+            // Lands after return_status so a decommissioned route
+            // (return_status=410) keeps returning 410 for /robots.txt
+            // too. The IP lists and the country filter above passed over
+            // it: they would over-block the public /robots.txt endpoint
+            // (RFC 9309).
             if let Some(handled) = self.check_robots_txt(session, entry).await? {
                 return Ok(handled);
             }
 
-            // Per-route IP allowlist/denylist
-            if let Some(ref ip) = check_ip {
-                if let Some(handled) = self.check_ip_allow_deny(session, ctx, entry, ip).await? {
-                    return Ok(handled);
-                }
-            }
-
             // Story 8.2 AC #1 + #3. AI / LLM crawler deny-list.
-            // Lands AFTER ip_allow_deny so a manually-allowlisted IP
-            // bypasses AI policy too, and BEFORE geoip so deny
-            // verdicts don't pay for the mmdb decode_path lookup
-            // unnecessarily.
             if let Some(handled) = self
                 .check_ai_bot(session, ctx, entry, check_ip.as_deref(), &config)
                 .await?
             {
-                return Ok(handled);
-            }
-
-            // Per-route GeoIP country filter; resolves the country once
-            // and hands it to the bot-protection stage below.
-            let (geo_handled, cached_country) =
-                self.check_geoip_filter(session, ctx, entry).await?;
-            if let Some(handled) = geo_handled {
                 return Ok(handled);
             }
 
@@ -1399,6 +1451,10 @@ impl ProxyHttp for LoricaProxy {
                 .await?
             {
                 return Ok(true);
+            }
+
+            if let Some(handled) = self.check_purge(session, ctx).await? {
+                return Ok(handled);
             }
 
             // Request mirroring: fire-and-forget shadow copies. After
@@ -1658,10 +1714,9 @@ impl ProxyHttp for LoricaProxy {
 
         // When the full body is received, run WAF body evaluation
         if end_of_stream {
-            if let Some(ref buf) = ctx.waf_body_buffer {
+            if let Some(buf) = ctx.waf_body_buffer.take() {
                 if !buf.is_empty() {
                     let host = ctx.matched_host.as_deref().unwrap_or("-");
-                    let client_ip = ctx.client_ip.as_deref().unwrap_or("-");
 
                     let waf_mode = match ctx.route_snapshot.as_ref().map(|r| &r.waf_mode) {
                         Some(WafMode::Blocking) => lorica_waf::WafMode::Blocking,
@@ -1673,9 +1728,15 @@ impl ProxyHttp for LoricaProxy {
                     // `lorica_waf_body_scans_total` partition the
                     // bodies a WAF-enabled route saw.
                     lorica_api::metrics::inc_waf_body_scan_outcome("scanned");
-                    let mut verdict = self
-                        .waf_engine
-                        .evaluate_body(waf_mode, buf, host, client_ip);
+                    let (mut verdict, buf) = waf_body_scan::scan(
+                        &self.waf_engine,
+                        waf_mode,
+                        buf,
+                        host,
+                        ctx.client_ip.as_deref().unwrap_or("-"),
+                    )
+                    .await?;
+                    ctx.waf_body_buffer = Some(buf);
 
                     match verdict {
                         lorica_waf::WafVerdict::Blocked(ref mut events) => {
@@ -1819,8 +1880,8 @@ impl ProxyHttp for LoricaProxy {
             return Ok(());
         }
 
-        // Refused, it goes to the backend like any unknown method: what it
-        // answers must not be stored as the page.
+        // `check_purge` answered a refused one. Were it to come here, what
+        // the backend answers it must not be stored as the page.
         if req.method.as_str() == "PURGE" && !self.is_purge(session, ctx) {
             return Ok(());
         }
@@ -1870,12 +1931,13 @@ impl ProxyHttp for LoricaProxy {
             Some(options),
         );
 
-        // Set max cacheable response size from route config
-        if cache_max_bytes > 0 {
-            session
-                .cache
-                .set_max_file_size_bytes(cache_max_bytes as usize);
-        }
+        // No response is worth more than the whole cache: storing one that
+        // large would evict every other, then itself.
+        let max_bytes = usize::try_from(cache_max_bytes)
+            .ok()
+            .filter(|max| *max > 0)
+            .map_or(CACHE_SIZE_LIMIT, |max| max.min(CACHE_SIZE_LIMIT));
+        session.cache.set_max_file_size_bytes(max_bytes);
 
         Ok(())
     }
@@ -2065,6 +2127,7 @@ impl ProxyHttp for LoricaProxy {
                     // Connection already dead - skip response writing
                     match e.etype() {
                         ErrorType::WriteError
+                        | ErrorType::WriteTimedout
                         | ErrorType::ReadError
                         | ErrorType::ConnectionClosed => 0,
                         _ => 400,
@@ -2119,29 +2182,19 @@ impl ProxyHttp for LoricaProxy {
     ) -> Result<Box<HttpPeer>> {
         let req = session.req_header();
 
-        let host: &str = &ctx.request_host;
-
-        let path = req.uri.path();
-
-        // Fast path: request_filter already matched and cached the
-        // entry. Fall back to a fresh find_route only when ctx is
-        // empty (e.g. request_filter returned Ok(false) and we need
-        // to emit a 404 through the normal upstream_peer path).
-        let config_guard;
-        let entry: Arc<RouteEntry> = match ctx.matched_route_entry.as_ref() {
-            Some(cached) => Arc::clone(cached),
-            None => {
-                config_guard = self.config.load();
-                match config_guard.find_route(host, path) {
-                    Some(e) => Arc::clone(e),
-                    None => {
-                        return Error::e_explain(
-                            ErrorType::HTTPStatus(404),
-                            format!("no route configured for host={host} path={path}"),
-                        );
-                    }
-                }
-            }
+        // Only the route `request_filter` matched, whose policy it
+        // applied. It lets a request through without one when none
+        // matched: looked up again here, a route a reload just added
+        // would be served without any of its checks.
+        let Some(entry) = ctx.matched_route_entry.clone() else {
+            return Error::e_explain(
+                ErrorType::HTTPStatus(404),
+                format!(
+                    "no route configured for host={} path={}",
+                    ctx.request_host,
+                    req.uri.path()
+                ),
+            );
         };
 
         ctx.matched_host = Some(entry.route.hostname.clone());
@@ -2220,8 +2273,8 @@ impl ProxyHttp for LoricaProxy {
             return Error::e_explain(
                 ErrorType::HTTPStatus(502),
                 format!(
-                    "no healthy backends for route host={host} path={}",
-                    entry.route.path_prefix
+                    "no healthy backends for route host={} path={}",
+                    ctx.request_host, entry.route.path_prefix
                 ),
             );
         }
@@ -2396,45 +2449,24 @@ impl ProxyHttp for LoricaProxy {
             }
         }
 
-        // Merge HTTP/2 split Cookie headers into a single HTTP/1.1 Cookie header.
-        // HTTP/1.1 backends (especially PHP/Apache) may only read the first one.
-        if let Some(merged) = merged_cookie_field(session.req_header()) {
-            let _ = upstream_request.remove_header("cookie");
-            let _ = upstream_request.insert_header("Cookie", merged);
+        let through_the_cache = session.cache.enabled() || session.cache.bypassing();
+        if through_the_cache {
+            if let Some(accepted) = cached_accept_encoding(&session.req_header().headers) {
+                let _ = upstream_request.insert_header("Accept-Encoding", accepted);
+            }
         }
-
-        // Default proxy headers. X-Forwarded-For extends the chain with
-        // the hop Lorica saw; X-Real-IP names the client Lorica resolved,
-        // the one its own controls and logs use.
-        let req = session.req_header();
-        let peer_ip = session
-            .as_downstream()
-            .client_addr()
-            .and_then(|addr| addr.as_inet())
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_default();
-        let real_ip = ctx.client_ip.as_deref().unwrap_or(&peer_ip).to_string();
-        let xff = upstream_forwarded_for(req, &peer_ip);
-
-        let proto = request_scheme(session, ctx);
-
-        let host_val = extract_host(req).to_string();
-
-        let _ = upstream_request.insert_header("X-Real-IP", &real_ip);
-        let _ = upstream_request.insert_header("X-Forwarded-For", xff);
-        let _ = upstream_request.insert_header("X-Forwarded-Proto", proto);
-        let _ = upstream_request.insert_header("Host", &host_val);
 
         // What the backend answers here may be stored, and served to the
         // others: it must not depend on a forwarding header only this client
-        // sent, which the cache key does not hold.
-        let through_the_cache = session.cache.enabled() || session.cache.bypassing();
+        // sent, which the cache key does not hold. A name is judged as a
+        // backend that reads `_` as `-` judges it, and exempted only as the
+        // cache reads it, under the very name the route varies on.
         if through_the_cache && !filters::forwarded_for_is_trusted(session, &self.config.load()) {
             let unkeyed: Vec<http::HeaderName> = upstream_request
                 .headers
                 .keys()
                 .filter(|name| {
-                    is_unkeyed_forwarding_header(name.as_str())
+                    is_unkeyed_forwarding_header(&dashed(name.as_str()))
                         && !route
                             .cache_vary_headers
                             .iter()
@@ -2447,80 +2479,22 @@ impl ProxyHttp for LoricaProxy {
             }
         }
 
-        // Custom proxy headers from route config (override defaults)
-        // Clone to avoid borrow checker issues with the route snapshot lifetime
-        let custom_headers: Vec<(String, String)> = route
-            .proxy_headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        let remove_headers: Vec<String> = route.proxy_headers_remove.clone();
-
-        // A header the route copies from the auth service's answer is
-        // the auth service's to set, never the client's: drop every
-        // client-sent copy before anything is injected. An answer that
-        // leaves one out (a bypass policy, a user with no groups) used
-        // to let the client's `Remote-User: admin` through as is. Done
-        // on every request of the route, whether the verdict came from
-        // the auth service, the local cache or the supervisor's, and
-        // ahead of the route's own `proxy_headers`, which stay the
-        // operator's to set.
-        if let Some(ref forward_auth) = route.forward_auth {
-            for name in &forward_auth.response_headers {
-                let name = name.trim();
-                if !name.is_empty() {
-                    upstream_request.remove_header(name);
-                }
-            }
-        }
-
-        // As bytes: the API accepts UTF-8 in a configured value, and
-        // `http`'s string conversions refuse anything outside visible
-        // ASCII since 1.6, which would drop the header here.
-        for (name, value) in custom_headers {
-            let _ = upstream_request.insert_header(name, value.as_bytes());
-        }
-        for name in remove_headers {
-            upstream_request.remove_header(&name);
-        }
-
-        // Forward-auth response headers: applied AFTER proxy_headers so
-        // auth-derived values like Remote-User take precedence over any
-        // static proxy_headers with the same name (an operator would be
-        // surprised if their basic `X-User: static` overrode the
-        // authenticated user's identity).
-        // As bytes, which `from_bytes` checks again on the way in: a
-        // value it refuses is skipped rather than failing the request.
-        for (name, value) in ctx.forward_auth_inject.iter() {
-            let _ = upstream_request.insert_header(name.clone(), value.as_slice());
-        }
-
-        // Story 8.2 AC #11 trust-laundering defense. Strip any
-        // client-supplied values for the Lorica-namespaced verified-bot
-        // headers BEFORE injecting our own, on EVERY upstream request.
-        // A non-bot request stages nothing in `ctx.ai_bot_inject`, so
-        // without this unconditional removal a client could forge
-        // `X-Lorica-Verified-Bot: GPTBot` and have it forwarded to the
-        // backend (which trusts the header). The subsequent inject uses
-        // insert_header (overwrite), NOT append_header, so a verified
-        // bot's value also replaces rather than augments any client value.
-        upstream_request.remove_header("X-Lorica-Verified-Bot");
-        upstream_request.remove_header("X-Lorica-Bot-Verification");
-        // Neither goes with a request the cache handles, for the reason above.
-        // As bytes: a custom crawler's name may hold UTF-8, which
-        // `http`'s string conversions refuse since 1.6.
-        for (name, value) in ctx.ai_bot_inject.iter().filter(|_| !through_the_cache) {
-            let _ = upstream_request.insert_header(name.clone(), value.as_bytes());
-        }
+        // A verified crawler's name does not go with a request the cache
+        // handles, for the same reason.
+        let verified_bot = if through_the_cache {
+            &[][..]
+        } else {
+            ctx.ai_bot_inject.as_slice()
+        };
+        OwnedHeaders::of(session, ctx, route, verified_bot).apply(upstream_request);
 
         Ok(())
     }
 
     // An upgraded (101) connection tunnels frames through the downstream
-    // request-body channel, whose read timeout is bounded by the core H1
-    // session default and whose write timeout is unset. Neither follows the
-    // route's Read/Send settings. Align both directions of the downstream
-    // session to the matched route once the upgrade is accepted.
+    // request-body channel, whose read timeout is the core H1 session
+    // default. Align it to the matched route once the upgrade is accepted;
+    // the write timeout is the route's since `request_filter`.
     // Only upgraded requests are affected; a 101 connection is never reused,
     // so there is nothing to restore afterwards.
     async fn upstream_response_filter(
@@ -2540,19 +2514,11 @@ impl ProxyHttp for LoricaProxy {
                     .downstream_session
                     .set_read_timeout(Some(read_timeout));
 
-                let previous_write = session.downstream_session.get_write_timeout();
-                let write_timeout = Duration::from_secs(entry.route.send_timeout_s as u64);
-                session
-                    .downstream_session
-                    .set_write_timeout(Some(write_timeout));
-
                 tracing::debug!(
                     request_id = %ctx.request_id,
                     previous_read = ?previous_read,
                     new_read = ?Some(read_timeout),
-                    previous_write = ?previous_write,
-                    new_write = ?Some(write_timeout),
-                    "upgrade tunnel: downstream read/write timeouts aligned to route"
+                    "upgrade tunnel: downstream read timeout aligned to route"
                 );
             }
         }
@@ -2758,10 +2724,16 @@ impl ProxyHttp for LoricaProxy {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
                 if should_rewrite_response(rr_cfg, ct, ce) {
-                    // Strip Content-Length; the framework will emit the
-                    // rewritten body as chunked. Transfer-Encoding is
-                    // likewise re-derived by the server.
+                    // The rewritten body has another length. Chunked rather
+                    // than ended by the close of the connection, which a
+                    // client cannot tell from a response cut short. An
+                    // HTTP/2 client's session drops the header; HTTP/1.0
+                    // knows no chunks.
                     upstream_response.remove_header("content-length");
+                    if session.req_header().version != http::Version::HTTP_10 {
+                        upstream_response.set_version(http::Version::HTTP_11);
+                        upstream_response.insert_header("Transfer-Encoding", "chunked")?;
+                    }
                     ctx.response_rewrite_state = Some(ResponseRewriteState::Active(Vec::new()));
                     // Resolve compiled rules ONCE from the cached
                     // route entry and hand them to response_body_filter
@@ -2971,9 +2943,9 @@ impl ProxyHttp for LoricaProxy {
         let downstream = session.as_downstream();
         let req = downstream.req_header();
 
-        let method = req.method.as_str();
-        let path = req.uri.path();
-        let host_val = extract_host(req);
+        let method = as_logged(req.method.as_str());
+        let path = as_logged(req.uri.path());
+        let host_val = as_logged(extract_host(req));
         let host = if host_val.is_empty() { "-" } else { host_val };
 
         let status = session
@@ -3000,7 +2972,7 @@ impl ProxyHttp for LoricaProxy {
                 if msg.contains("not a result of an error") || msg.contains("Client closed") {
                     None
                 } else {
-                    Some(msg)
+                    Some(as_logged(&msg).to_string())
                 }
             })
         };
@@ -3212,17 +3184,9 @@ impl ProxyHttp for LoricaProxy {
             // from `ctx.breaker_probe_backend` so a HalfOpen probe can
             // transition the breaker back to Closed on success.
             //
-            // A downstream-origin error (client navigated away, reset the
-            // stream, or dropped the connection mid-flight) carries no signal
-            // about backend health and must NOT feed the breaker: otherwise a
-            // burst of client cancels during a slow page load trips the breaker
-            // and 502s a perfectly healthy backend for the cooldown window.
+            // `breaker_outcome` says which ends carry a signal at all.
             if let Some(ref route_id) = ctx.route_id {
-                let client_aborted = e
-                    .map(|err| err.esource() == &ErrorSource::Downstream)
-                    .unwrap_or(false);
-                if !client_aborted {
-                    let success = e.is_none() && status < 500;
+                if let Some(success) = sla_outcome::breaker_outcome(status, e) {
                     let was_probe = ctx
                         .breaker_probe_backend
                         .as_deref()
@@ -3409,6 +3373,8 @@ fn rewrite_response_chunk(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod access_control_tests;
 #[cfg(test)]
 mod cache_isolation_tests;
 #[cfg(test)]
