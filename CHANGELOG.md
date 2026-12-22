@@ -11,6 +11,18 @@ Author: Rwx-G
 
 ### Added
 
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.12.2] - 2026-12-22
+
+### Added
+
 - **The Overview charts the traffic.** Requests, 5xx errors, response time (p50, p95, p99) and what security blocked, over the last hour, 6 hours, 24 hours, 7 days or 28 days, each against the period before it, for the whole cluster, one node or one route. A click on an interval zooms into it or opens its logs. Under the charts, the nodes and the routes, those below their SLA target first. "Needs attention" stays on top and names what is wrong; what the domain cards showed is under the charts, in "Health now" and two rows of figures.
 - **The fleet's logs filter on the status**, with the filter the Logs page has for this node's own; `GET /api/v1/cluster/logs` takes `status_class`.
 - **The traffic history: 60 days of figures, kept by Lorica itself.** Every node records its requests by status class, response times, what security refused and by which feature, bytes sent, cache hits and SLA verdicts, per route and per minute, in `traffic-history.db` beside its other databases. Kept by the minute for 3 days, then by the quarter of an hour and the hour. No client address or URL is recorded.
@@ -20,12 +32,6 @@ Author: Rwx-G
 ### Changed
 
 - **The request latency histogram has more buckets.** `lorica_http_request_duration_seconds` gains the bounds 2.5, 10 and 30 seconds, where a slow backend's requests all fell between 1 and 5 seconds or past the last bound. A query on `le` finds the bounds it had.
-
-### Fixed
-
-### Removed
-
-### Security
 
 ## [1.12.1] - 2026-12-22
 
