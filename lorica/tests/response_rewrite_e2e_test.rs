@@ -33,7 +33,7 @@ mod common;
 use common::reserve_port;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -322,6 +322,10 @@ impl ProxyHarness {
                 ..Default::default()
             });
             let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, proxy);
+            // HTTP/2 without TLS for the clients that open with it.
+            let mut options = lorica_core::apps::HttpServerOptions::default();
+            options.h2c = true;
+            proxy_service.app_logic_mut().unwrap().server_options = Some(options);
             proxy_service.add_tcp(&proxy_addr);
             let mut server = Server::new(None).unwrap();
             server.add_service(proxy_service);
@@ -1290,5 +1294,440 @@ async fn a_response_larger_than_the_cache_takes_is_delivered_whole_when_compress
             .await
             .unwrap_or_else(|e| panic!("request {request} was cut off: {e}"));
         assert!(gunzip(&body) == page, "request {request}: another body");
+    }
+}
+
+/// A route that caches responses up to `cap` bytes and does nothing else
+/// to them.
+fn caching_up_to(cap: usize) -> Route {
+    let mut route = test_route(None);
+    route.cache_enabled = true;
+    route.cache_max_bytes = cap as i64;
+    route
+}
+
+/// An origin that answers every request with `body` in chunks, `between`
+/// apart, without declaring its length. Counts the requests it gets.
+async fn spawn_counted_chunked_origin(
+    chunks: Vec<Vec<u8>>,
+    between: Duration,
+) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&requests);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let chunks = chunks.clone();
+            let counter = Arc::clone(&counter);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                              ETag: \"v1\"\r\nTransfer-Encoding: chunked\r\n\
+                              Connection: close\r\n\r\n";
+                if stream.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                for chunk in chunks {
+                    let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
+                    framed.extend_from_slice(&chunk);
+                    framed.extend_from_slice(b"\r\n");
+                    if stream.write_all(&framed).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(between).await;
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (addr, requests)
+}
+
+/// `count` chunks of `size` bytes, each filled with its own index.
+fn numbered_chunks(count: u8, size: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|i| vec![i; size]).collect()
+}
+
+fn cache_status(resp: &reqwest::Response) -> Option<&str> {
+    resp.headers()
+        .get("x-cache-status")
+        .map(|v| v.to_str().unwrap())
+}
+
+async fn body_of(resp: reqwest::Response) -> Vec<u8> {
+    assert_eq!(resp.status(), 200);
+    resp.bytes()
+        .await
+        .unwrap_or_else(|e| panic!("the response was cut off: {e}"))
+        .to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_of_undeclared_length_over_the_cap_is_delivered_whole_and_not_stored() {
+    let chunks = numbered_chunks(32, 4_096);
+    let whole = chunks.concat();
+    let (origin, requests) = spawn_counted_chunked_origin(chunks, Duration::ZERO).await;
+    let harness = harness_for(caching_up_to(4_096), origin).await;
+    let url = harness.url() + "over-undeclared";
+
+    for request in 1..=3 {
+        let resp = plain_client().get(&url).send().await.unwrap();
+        assert_ne!(cache_status(&resp), Some("HIT"), "request {request}");
+        assert!(body_of(resp).await == whole, "request {request}");
+        assert_eq!(requests.load(Ordering::SeqCst), request);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_of_undeclared_length_under_the_cap_is_stored() {
+    let chunks = numbered_chunks(8, 1_000);
+    let whole = chunks.concat();
+    let (origin, requests) = spawn_counted_chunked_origin(chunks, Duration::ZERO).await;
+    // The cap is the exact length: the bound is inclusive.
+    let harness = harness_for(caching_up_to(whole.len()), origin).await;
+    let url = harness.url() + "under-undeclared";
+
+    for (request, status) in [(1, "MISS"), (2, "HIT"), (3, "HIT")] {
+        let resp = plain_client().get(&url).send().await.unwrap();
+        assert_eq!(cache_status(&resp), Some(status), "request {request}");
+        assert!(body_of(resp).await == whole, "request {request}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_that_meet_a_response_of_undeclared_length_all_get_it_whole() {
+    // Under the cap the others wait and share the one fetch; over it they
+    // are sent to the origin, since nothing will be stored.
+    for (path, cap, fetches) in [("shared", 1 << 20, 1), ("unshared", 4_096, 4)] {
+        let chunks = numbered_chunks(8, 2_048);
+        let whole = chunks.concat();
+        let (origin, requests) =
+            spawn_counted_chunked_origin(chunks, Duration::from_millis(50)).await;
+        let harness = harness_for(caching_up_to(cap), origin).await;
+        let url = format!("{}{path}", harness.url());
+
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let url = url.clone();
+            clients.push(tokio::spawn(async move {
+                body_of(plain_client().get(&url).send().await.unwrap()).await
+            }));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for (client, task) in clients.into_iter().enumerate() {
+            assert!(task.await.unwrap() == whole, "{path}: client {client}");
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), fetches, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_request_that_takes_no_body_is_answered_when_the_length_is_undeclared() {
+    let chunks = numbered_chunks(8, 1_000);
+    let whole = chunks.concat();
+    let (origin, _) = spawn_counted_chunked_origin(chunks, Duration::ZERO).await;
+    let harness = harness_for(caching_up_to(1 << 20), origin).await;
+
+    let head_url = harness.url() + "undeclared-head";
+    let resp = plain_client().head(&head_url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.bytes().await.unwrap().is_empty());
+    let resp = plain_client().get(&head_url).send().await.unwrap();
+    assert!(body_of(resp).await == whole);
+
+    let conditional_url = harness.url() + "undeclared-conditional";
+    let resp = plain_client()
+        .get(&conditional_url)
+        .header("If-None-Match", "\"v1\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 304);
+    assert!(resp.bytes().await.unwrap().is_empty());
+    let resp = plain_client().get(&conditional_url).send().await.unwrap();
+    assert!(body_of(resp).await == whole);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_waiting_for_a_slow_copy_are_all_released_together() {
+    // Still being sent when the wait ends: whoever takes over as the
+    // writer must not make the others wait for it in turn.
+    let chunks = numbered_chunks(30, 100);
+    let (origin, _) = spawn_counted_chunked_origin(chunks, Duration::from_secs(1)).await;
+    let harness = harness_for(caching_up_to(1 << 20), origin).await;
+    let url = harness.url() + "slow-copy";
+
+    let started = std::time::Instant::now();
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        let url = url.clone();
+        clients.push(tokio::spawn(async move {
+            let client = lorica_tls::http_client::client_builder(
+                lorica_tls::http_client::public().expect("trust roots"),
+            )
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+            let resp = client.get(&url).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            // Kept: a writer that leaves releases the others.
+            (started.elapsed(), resp)
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut answered = Vec::new();
+    for client in clients {
+        answered.push(client.await.unwrap());
+    }
+    for (client, (after, _)) in answered.iter().enumerate() {
+        assert!(
+            *after < Duration::from_secs(14),
+            "client {client}: {after:?}"
+        );
+    }
+}
+
+/// Status and body of `method path` over HTTP/2, as a client that enforces
+/// the protocol reads them.
+async fn answer_over_h2(
+    harness: &ProxyHarness,
+    method: &str,
+    path: &str,
+    if_none_match: Option<&str>,
+) -> (u16, Vec<u8>) {
+    let mut peer = lorica_core::upstreams::peer::HttpPeer::new(
+        ("127.0.0.1", harness.port),
+        false,
+        String::new(),
+    )
+    .unwrap();
+    peer.options.set_http_version(2, 2);
+    let connector = lorica_core::connectors::http::Connector::new(None);
+    let (mut session, _) = connector.get_http_session(&peer).await.unwrap();
+    let mut request =
+        lorica_http::RequestHeader::build(method, format!("/{path}").as_bytes(), None).unwrap();
+    // The authority the HTTP/1.1 client sends: the cache keys on it.
+    request
+        .insert_header("host", format!("127.0.0.1:{}", harness.port))
+        .unwrap();
+    if let Some(etag) = if_none_match {
+        request.insert_header("if-none-match", etag).unwrap();
+    }
+    session
+        .write_request_header(Box::new(request))
+        .await
+        .unwrap();
+    session.finish_request_body().await.unwrap();
+    session.read_response_header().await.unwrap();
+    let status = session.response_header().unwrap().status.as_u16();
+    let mut body = Vec::new();
+    while let Some(chunk) = session
+        .read_response_body()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: {e}"))
+    {
+        body.extend_from_slice(&chunk);
+    }
+    (status, body)
+}
+
+async fn answer_over_h1(
+    harness: &ProxyHarness,
+    method: &str,
+    path: &str,
+    if_none_match: Option<&str>,
+) -> (u16, Vec<u8>) {
+    let mut request =
+        plain_client().request(method.parse().unwrap(), format!("{}{path}", harness.url()));
+    if let Some(etag) = if_none_match {
+        request = request.header("If-None-Match", etag);
+    }
+    let resp = request.send().await.unwrap();
+    (resp.status().as_u16(), resp.bytes().await.unwrap().to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_request_that_takes_no_body_gets_none_and_fills_the_cache() {
+    for (method, etag, status) in [("HEAD", None, 200), ("GET", Some("\"v1\""), 304)] {
+        for h2 in [false, true] {
+            let case = format!("{method}-{status}-h2-{h2}");
+            let chunks = numbered_chunks(8, 1_000);
+            let whole = chunks.concat();
+            let (origin, requests) =
+                spawn_counted_chunked_origin(chunks, Duration::from_millis(20)).await;
+            let harness = harness_for(caching_up_to(1 << 20), origin).await;
+
+            let answer = if h2 {
+                answer_over_h2(&harness, method, &case, etag).await
+            } else {
+                answer_over_h1(&harness, method, &case, etag).await
+            };
+            assert_eq!(answer, (status, Vec::new()), "{case}");
+
+            let resp = plain_client()
+                .get(harness.url() + &case)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(cache_status(&resp), Some("HIT"), "{case}");
+            assert!(body_of(resp).await == whole, "{case}");
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_request_that_takes_no_body_is_answered_when_the_body_is_over_the_cap() {
+    for between in [Duration::ZERO, Duration::from_millis(20)] {
+        for h2 in [false, true] {
+            let chunks = numbered_chunks(8, 1_000);
+            let whole = chunks.concat();
+            let (origin, _) = spawn_counted_chunked_origin(chunks, between).await;
+            let harness = harness_for(caching_up_to(500), origin).await;
+            let answer = if h2 {
+                answer_over_h2(&harness, "HEAD", "capped", None).await
+            } else {
+                answer_over_h1(&harness, "HEAD", "capped", None).await
+            };
+            assert_eq!(answer, (200, Vec::new()), "h2 {h2}, {between:?}");
+            let resp = plain_client()
+                .get(harness.url() + "capped")
+                .send()
+                .await
+                .unwrap();
+            assert!(body_of(resp).await == whole, "h2 {h2}, {between:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_url_the_cache_refused_once_is_compressed_when_it_becomes_cacheable() {
+    const PAGE: &str = "<p>see http://internal.svc:8080 for the details, all of them</p>";
+    let answered = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&answered);
+    let origin = spawn_scripted_origin(Arc::new(move |_req| {
+        let page = static_response("text/html", PAGE.as_bytes());
+        if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            let ok = b"HTTP/1.1 200 OK";
+            let mut refused = b"HTTP/1.1 503 Service Unavailable".to_vec();
+            refused.extend_from_slice(&page[ok.len()..]);
+            refused
+        } else {
+            page
+        }
+    }))
+    .await;
+    let mut route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    route.cache_enabled = true;
+    let harness = harness_for(route, origin).await;
+
+    assert_eq!(get_gzip(&harness, "back").await.status(), 503);
+    // The first good answer still finds the URL bypassed, so it is
+    // rewritten; the cache takes the next one, and wins over the rewrite.
+    let rewritten = PAGE.replace("http://internal.svc:8080", "https://api.example.com");
+    for (request, expected) in [(2, rewritten.as_str()), (3, PAGE), (4, PAGE)] {
+        let resp = get_gzip(&harness, "back").await;
+        assert_eq!(content_encoding(&resp), Some("gzip"), "request {request}");
+        let body = gunzip(&resp.bytes().await.unwrap());
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            expected,
+            "request {request}"
+        );
+    }
+    assert_eq!(
+        answered.load(Ordering::SeqCst),
+        3,
+        "the last came from cache"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_url_over_the_cap_stays_bypassed_though_compressed_it_would_fit() {
+    // The cache asks for the whole body when it means to store it, so the
+    // client's Range reaches the backend only on a bypassed request.
+    let ranged = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ranged);
+    let origin = spawn_scripted_origin(Arc::new(move |req| {
+        if req.to_ascii_lowercase().contains("\r\nrange:") {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        static_response("text/plain", &[b'a'; 4_000])
+    }))
+    .await;
+    let mut route = compressing(caching_up_to(1_000));
+    route.cache_enabled = true;
+    let harness = harness_for(route, origin).await;
+
+    for request in 0..4 {
+        let resp = plain_client()
+            .get(harness.url() + "flip")
+            .header("Accept-Encoding", "gzip")
+            .header("Range", "bytes=0-9")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(content_encoding(&resp), Some("gzip"), "request {request}");
+        resp.bytes().await.unwrap();
+        assert_eq!(ranged.load(Ordering::SeqCst), request, "request {request}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_range_of_a_response_never_stored_is_honoured_whatever_its_size() {
+    let origin = spawn_scripted_origin(Arc::new(|_req| {
+        let page = static_response("text/plain", &[b'a'; 4_000]);
+        let ok = b"HTTP/1.1 200 OK\r\n";
+        let mut out = ok.to_vec();
+        out.extend_from_slice(b"Cache-Control: no-store\r\n");
+        out.extend_from_slice(&page[ok.len()..]);
+        out
+    }))
+    .await;
+    let harness = harness_for(compressing(caching_up_to(1_000)), origin).await;
+    let resp = plain_client()
+        .get(harness.url() + "ranged")
+        .header("Range", "bytes=0-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 206);
+    assert_eq!(resp.bytes().await.unwrap().len(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_over_h2_gets_no_body_when_the_cache_refuses_the_response() {
+    // The backend was asked for the body, for a cache that then does not
+    // want it: too large, or not to be stored.
+    let origin = spawn_scripted_origin(Arc::new(|req| {
+        let page = static_response("text/plain", &[b'a'; 4_000]);
+        if !req.contains("/private ") {
+            return page;
+        }
+        let ok = b"HTTP/1.1 200 OK\r\n";
+        let mut out = ok.to_vec();
+        out.extend_from_slice(b"Cache-Control: no-store\r\n");
+        out.extend_from_slice(&page[ok.len()..]);
+        out
+    }))
+    .await;
+    let harness = harness_for(caching_up_to(1_000), origin).await;
+    for path in ["large", "private"] {
+        let answer = answer_over_h2(&harness, "HEAD", path, None).await;
+        assert_eq!(answer, (200, Vec::new()), "{path}");
     }
 }

@@ -681,6 +681,12 @@ pub trait ProxyHttp {
         false
     }
 
+    /// Lorica: the other keys a purge accepted by [`Self::is_purge`] removes, beside the one of
+    /// [`Self::cache_key_callback`]. The asset is found when any of them is.
+    fn also_purged(&self, _session: &Session, _ctx: &mut Self::CTX) -> Vec<CacheKey> {
+        Vec::new()
+    }
+
     /// This filter is called after the proxy cache generates the downstream response to the purge
     /// request (to invalidate or delete from the HTTP cache), based on the purge status, which
     /// indicates whether the request succeeded or failed.

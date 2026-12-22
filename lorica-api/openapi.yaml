@@ -2560,9 +2560,8 @@ paths:
       tags: [Cache]
       summary: Purge the response cache (requested for a route)
       description: |
-        Cache keys are built from the host, path and query, not from the
-        route, so this clears every cached entry, every route's, and
-        resets the hit and miss counters. The route id is recorded in the
+        Entries cannot be listed by route, so this clears every cached
+        entry, every route's, and resets the hit and miss counters. The route id is recorded in the
         audit row; it is not checked against the routes.
 
         Under `--workers` each worker holds its own cache and this API
@@ -8200,6 +8199,7 @@ components:
           type: string
           enum: [standalone, control_plane, follower]
         build_version:
+          type: string
         schema_version:
           type: integer
           format: int64
@@ -8207,7 +8207,6 @@ components:
             The schema version this node offers at the cluster handshake
             (since 1.12.1): what `schema_version` is in the roster for an
             enrolled node.
-          type: string
         node_id:
           type: string
           nullable: true

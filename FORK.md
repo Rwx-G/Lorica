@@ -539,6 +539,43 @@ lives in.
   with worker CPU per GiB never more than 4.7 % worse. On an upstream
   sync, keep both constants at 64 KiB; taking `L4BufferSettings` makes
   the read-ahead a setting whose Lorica default is 64 KiB.
+- **`lorica-cache` and `lorica-proxy`, a response of undeclared length is
+  not read while it is written (v1.12.1).** Sites: `MemCache` and
+  `MemMissHandler` in `lorica-cache/src/memory.rs`,
+  `HttpCache::set_miss_handler` in `lorica-cache/src/lib.rs`, the body
+  branch of `cache_http_task` in `lorica-proxy/src/proxy_cache.rs`.
+  Upstream serves a miss from the object being written whenever the
+  storage streams partial writes, and fails the request when a body of
+  undeclared length passes `max_file_size_bytes`, cutting off every
+  reader. Here `MemCache` lets readers follow a write only if the
+  response declares its length; `lookup_streaming_write` answers `None`
+  otherwise, which `set_miss_handler` takes as a storage that does not
+  stream (upstream panics): it keeps the cache lock and the client gets
+  the upstream response itself, so passing the cap disables the cache
+  instead of failing. `MemMissHandler::finish` also stores nothing when a
+  purge or an eviction took its object away, where upstream unwraps, and
+  a key goes with its last write. Upstream labels `MemCache` as for tests
+  only; Lorica ships it. On an upstream sync, keep the three sites
+  together. Held by the `Lorica:` tests of `memory.rs` and the
+  `undeclared_length` tests of `lorica/tests/response_rewrite_e2e_test.rs`.
+- **`lorica-cache`, `lorica-proxy` and `lorica-core`, what the audit of the
+  cache changed (v1.12.1).** Each keeps its test next to it, marked
+  `Lorica:`, or in `response_rewrite_e2e_test.rs`:
+  - `ServeFromCache::HeaderOnlyMiss` (`proxy_cache.rs`): a client that
+    takes the header alone (HEAD, 304) while the cache fills gets it at
+    once and nothing after; upstream sends it the body asked for the cache.
+    `SessionV2::write_response_header` ends HEAD, 204 and 304 with the
+    header, as HTTP/1 does.
+  - `MemCache::with_write_budget` bounds what the writes hold together;
+    an entry weighs its header, key and overhead beside its body; a hit
+    serves slices of the stored body, never a copy.
+  - `PartialHit` fails when the write it follows is abandoned (open
+    upstream PR #932), and `update_meta` answers `false` for an object
+    that is gone, where upstream panics.
+  - `no-cache` forbids serving stale (open upstream PR #1159).
+  - `CacheLock::release` removes its own entry whatever its status, and
+    only its own.
+  - `ProxyHttp::also_purged`: the other keys a `PURGE` removes.
 - **`lorica-core`, the PROXY protocol parser and encoder (v1.11.0,
   Stories 12.8 and 12.3).**
   Site: `lorica-core/src/protocols/proxy_protocol.rs`, an additive

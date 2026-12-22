@@ -683,6 +683,14 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
+        // Lorica: these end with their header whatever the caller means to write next, as on
+        // HTTP/1. A HEAD the cache had sent upstream as a GET comes back with a body.
+        let end = end
+            || self.request_header.method == http::Method::HEAD
+            || matches!(
+                header.status,
+                http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+            );
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -714,7 +722,7 @@ impl HttpSession {
         if self.ended {
             // NOTE: in h1, we also track to see if content-length matches the data
             // We have not tracked that in h2
-            warn!("Try to write body after end of stream, dropping the extra data");
+            debug!("Try to write body after end of stream, dropping the extra data");
             return Ok(());
         }
         let Some(writer) = self.send_response_body.as_mut() else {
@@ -791,7 +799,7 @@ impl HttpSession {
                 HttpTask::Header(header, end) => {
                     self.write_response_header(header, end)
                         .map_err(|e| e.into_down())?;
-                    end
+                    self.ended
                 }
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {

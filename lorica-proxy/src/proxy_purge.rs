@@ -73,7 +73,15 @@ where
         SV::CTX: Send + Sync,
     {
         let purge_status = if session.cache.enabled() {
-            match session.cache.purge().await {
+            let mut purged = session.cache.purge().await;
+            for key in self.inner.also_purged(session, ctx) {
+                let Ok(found) = purged else {
+                    break;
+                };
+                session.cache.set_cache_key(key);
+                purged = session.cache.purge().await.map(|also| found || also);
+            }
+            match purged {
                 Ok(found) => {
                     if found {
                         PurgeStatus::Found

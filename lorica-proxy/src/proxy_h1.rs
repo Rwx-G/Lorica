@@ -571,7 +571,8 @@ where
                             return Err(e);
                         }
                     }
-                    if response_state.cached_done() {
+                    // Lorica: over the size cap, the cache is off by now
+                    if response_state.cached_done() && session.cache.enabled() {
                         if let Err(e) = session.cache.finish_hit_handler().await {
                             warn!("Error during finish_hit_handler: {}", e);
                         }

@@ -86,7 +86,7 @@ pub(super) fn make_route(id: &str, hostname: &str, path: &str, enabled: bool) ->
     }
 }
 
-fn make_backend(id: &str, addr: &str) -> Backend {
+pub(super) fn make_backend(id: &str, addr: &str) -> Backend {
     let now = Utc::now();
     Backend {
         id: id.into(),
@@ -1188,6 +1188,13 @@ fn a_host_is_followed_by_a_port_or_nothing_or_it_is_refused() {
         "192.0.2.10:443junk",
         "2001:db8::1",
         ":443",
+        // Not a host at all, though no port or bracket is wrong.
+        "app.example.com/reports",
+        "app.example.com?x",
+        "app.example.com#x",
+        "user@app.example.com",
+        "app.example.com\\x",
+        "app.example.com x",
     ] {
         let mut req = lorica_http::RequestHeader::build("GET", b"/", None).unwrap();
         req.insert_header("Host", malformed).unwrap();
@@ -2203,16 +2210,6 @@ fn test_extract_sticky_backend_empty() {
 fn test_cache_lock_static_initializes() {
     let lock: &'static CacheLock = *CACHE_LOCK;
     let _: &'static lorica_cache::lock::CacheKeyLockImpl = lock;
-}
-
-// ---- Stale-while-error defaults ----
-
-#[test]
-fn test_cache_defaults_accessible() {
-    // Verify the CACHE_DEFAULTS_5MIN static compiles and is usable.
-    // The stale-while-revalidate (10s) and stale-if-error (60s) values
-    // are set inline in the constant definition.
-    let _defaults = &CACHE_DEFAULTS_5MIN;
 }
 
 // ---- HTML escape ----
@@ -4554,18 +4551,18 @@ fn hmap(pairs: &[(&str, &str)]) -> http::HeaderMap {
 
 #[test]
 fn test_variance_no_headers_yields_none() {
-    assert!(compute_cache_variance(&[], "", &hmap(&[]), "/").is_none());
+    assert!(compute_cache_variance(&[], "", &hmap(&[])).is_none());
 }
 
 #[test]
 fn test_variance_route_headers_only() {
     let headers = hmap(&[("accept-encoding", "gzip")]);
-    let v1 = compute_cache_variance(&["Accept-Encoding".to_string()], "", &headers, "/");
+    let v1 = compute_cache_variance(&["Accept-Encoding".to_string()], "", &headers);
     assert!(v1.is_some());
 
     // Different header value -> different variance.
     let headers2 = hmap(&[("accept-encoding", "br")]);
-    let v2 = compute_cache_variance(&["Accept-Encoding".to_string()], "", &headers2, "/");
+    let v2 = compute_cache_variance(&["Accept-Encoding".to_string()], "", &headers2);
     assert_ne!(v1, v2);
 }
 
@@ -4574,10 +4571,10 @@ fn test_variance_route_and_response_vary_merge() {
     let headers = hmap(&[("accept-encoding", "gzip"), ("accept-language", "en")]);
 
     // Only route-configured.
-    let v_route = compute_cache_variance(&["accept-encoding".to_string()], "", &headers, "/");
+    let v_route = compute_cache_variance(&["accept-encoding".to_string()], "", &headers);
 
     // Only response-signalled.
-    let v_resp = compute_cache_variance(&[], "Accept-Encoding", &headers, "/");
+    let v_resp = compute_cache_variance(&[], "Accept-Encoding", &headers);
 
     // Same header from either source should produce the same variance.
     assert_eq!(v_route, v_resp);
@@ -4587,7 +4584,6 @@ fn test_variance_route_and_response_vary_merge() {
         &["accept-encoding".to_string()],
         "Accept-Language",
         &headers,
-        "/",
     );
     assert_ne!(v_route, v_both);
 }
@@ -4599,21 +4595,9 @@ fn test_variance_case_insensitive_and_dedup() {
         &["Accept-Encoding".to_string()],
         "accept-encoding, ACCEPT-ENCODING",
         &headers,
-        "/",
     );
-    let b = compute_cache_variance(&["accept-encoding".to_string()], "", &headers, "/");
+    let b = compute_cache_variance(&["accept-encoding".to_string()], "", &headers);
     assert_eq!(a, b);
-}
-
-#[test]
-fn test_variance_star_anchors_on_uri() {
-    let headers = hmap(&[]);
-    let v_a = compute_cache_variance(&[], "*", &headers, "/a");
-    let v_b = compute_cache_variance(&[], "*", &headers, "/b");
-    let v_a_again = compute_cache_variance(&[], "*", &headers, "/a");
-    assert!(v_a.is_some());
-    assert_ne!(v_a, v_b);
-    assert_eq!(v_a, v_a_again);
 }
 
 #[test]
@@ -4626,8 +4610,8 @@ fn test_variance_missing_request_header_uses_empty_value() {
     let with_header = hmap(&[("accept-encoding", "gzip")]);
     let route = vec!["accept-encoding".to_string()];
 
-    let v_empty = compute_cache_variance(&route, "", &no_header, "/");
-    let v_gzip = compute_cache_variance(&route, "", &with_header, "/");
+    let v_empty = compute_cache_variance(&route, "", &no_header);
+    let v_gzip = compute_cache_variance(&route, "", &with_header);
 
     assert!(v_empty.is_some());
     assert_ne!(v_empty, v_gzip);
@@ -4720,31 +4704,9 @@ fn test_cache_vary_for_request_no_config_no_response_yields_none() {
 }
 
 #[test]
-fn test_cache_vary_for_request_star_anchors_on_path_and_query() {
-    // `Vary: *` -> variance anchored on URI so two URLs don't share a
-    // slot but repeat requests to the same URL still hit a stable
-    // variant.
-    let meta = vary_meta(Some("*"));
-    let req_a = vary_req("GET", "/a?v=1", &[]);
-    let req_a_repeat = vary_req("GET", "/a?v=1", &[]);
-    let req_b = vary_req("GET", "/b", &[]);
-
-    let v_a = cache_vary_for_request(None, &meta, &req_a);
-    let v_a2 = cache_vary_for_request(None, &meta, &req_a_repeat);
-    let v_b = cache_vary_for_request(None, &meta, &req_b);
-
-    assert!(v_a.is_some());
-    assert_eq!(v_a, v_a2);
-    assert_ne!(v_a, v_b);
-}
-
-#[test]
 fn test_cache_predictor_remembers_uncacheable() {
     // Confirm the shared CACHE_PREDICTOR static boots correctly and
-    // behaves as expected against the CacheKey layout used by
-    // `cache_key_callback` (empty namespace, "host+path" primary). This
-    // guards against accidental changes to that layout silently breaking
-    // predictor lookups.
+    // forgets nothing it was told.
     use lorica_cache::predictor::CacheablePredictor;
     let predictor = *CACHE_PREDICTOR;
     let key = CacheKey::new(

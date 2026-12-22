@@ -519,9 +519,28 @@ where
         SV: ProxyHttp,
     {
         // TODO: range
-        let req = session.req_header();
+        let not_modified = self.downstream_not_modified(session, resp, ctx);
+        if not_modified {
+            to_304(resp);
+        }
+        let header_only = not_modified || session.req_header().method == Method::HEAD;
+        if header_only && use_cache.is_on() {
+            // tell cache to stop serving downstream after yielding header
+            // (misses will continue to allow admitting upstream into cache)
+            use_cache.enable_header_only();
+        }
+    }
 
-        let not_modified = match self.inner.cache_not_modified_filter(session, resp, ctx) {
+    fn downstream_not_modified(
+        &self,
+        session: &Session,
+        resp: &ResponseHeader,
+        ctx: &mut SV::CTX,
+    ) -> bool
+    where
+        SV: ProxyHttp,
+    {
+        match self.inner.cache_not_modified_filter(session, resp, ctx) {
             Ok(not_modified) => not_modified,
             Err(e) => {
                 // fail open if cache_not_modified_filter errors,
@@ -532,16 +551,6 @@ where
                 );
                 false
             }
-        };
-
-        if not_modified {
-            to_304(resp);
-        }
-        let header_only = not_modified || req.method == http::method::Method::HEAD;
-        if header_only && use_cache.is_on() {
-            // tell cache to stop serving downstream after yielding header
-            // (misses will continue to allow admitting upstream into cache)
-            use_cache.enable_header_only();
         }
     }
 
@@ -629,9 +638,9 @@ where
                                         session.ignore_downstream_range = true;
                                     }
                                 }
-                                // if the content-length header is not specified, the miss handler
-                                // will count the response size on the fly, aborting the request
-                                // mid-transfer if the max file size is exceeded
+                                // if the content-length header is not specified, the response size
+                                // is counted on the fly, and the admission given up if the max
+                                // file size is exceeded
                             }
                         }
                         if fill_cache {
@@ -644,10 +653,20 @@ where
                             session.cache.set_cache_meta(meta);
                             session.cache.update_variance(variance);
                             // this sends the meta and header
-                            session.cache.set_miss_handler().await?;
-                            if session.cache.miss_body_reader().is_some() {
+                            let writing = session.cache.set_miss_handler().await;
+                            if writing.is_ok() && session.cache.miss_body_reader().is_some() {
                                 serve_from_cache.enable_miss();
+                            } else if session.upstream_headers_mutated_for_cache() {
+                                // Lorica: the origin was asked for the whole response to
+                                // fill the cache, but this client takes the header alone.
+                                let header = cache_hit_header(&session.cache);
+                                if session.req_header().method == Method::HEAD
+                                    || self.downstream_not_modified(session, &header, ctx)
+                                {
+                                    serve_from_cache.enable_header_only_miss(header);
+                                }
                             }
+                            writing?;
                             if *end_stream {
                                 session
                                     .cache
@@ -684,6 +703,14 @@ where
                                 session
                                     .cache
                                     .response_became_uncacheable(NoCacheReason::ResponseTooLarge);
+
+                                // Lorica: the client does not read the object being written,
+                                // so only the copy is dropped. The requests waiting on the
+                                // lock go to the origin.
+                                if session.cache.miss_body_reader().is_none() {
+                                    session.cache.disable(NoCacheReason::ResponseTooLarge);
+                                    return Ok(());
+                                }
 
                                 return Error::e_explain(
                                     ERR_RESPONSE_TOO_LARGE,
@@ -959,7 +986,11 @@ where
 }
 
 fn cache_hit_header(cache: &HttpCache) -> Box<ResponseHeader> {
-    let mut header = Box::new(cache.cache_meta().response_header_copy());
+    // Lorica: not `cache_meta()`, which refuses a miss nobody reads from the cache
+    let meta = cache
+        .maybe_cache_meta()
+        .expect("a response served from the cache or stored in it has its meta");
+    let mut header = Box::new(meta.response_header_copy());
     // convert cache response
 
     // these status codes / method cannot have body, so no need to add chunked encoding
@@ -969,7 +1000,7 @@ fn cache_hit_header(cache: &HttpCache) -> Box<ResponseHeader> {
     // When a stored response is used to satisfy a request without validation, a cache
     // MUST generate an Age header field
     if !cache.upstream_used() {
-        let age = cache.cache_meta().age().as_secs();
+        let age = meta.age().as_secs();
         header.insert_header(http::header::AGE, age).unwrap();
     }
     log::debug!("cache header: {header:?} {:?}", cache.phase());
@@ -2517,6 +2548,10 @@ pub(crate) enum ServeFromCache {
     // This is the starting state for misses, which go to CacheBodyMiss or
     // CacheHeaderOnlyMiss before ending at DoneMiss
     CacheHeaderMiss,
+    // Lorica: should serve this header only, while the upstream response is admitted to a cache
+    // that does not let it be read meanwhile. Holds the header, since the admission can be given
+    // up before it is served
+    HeaderOnlyMiss(Box<ResponseHeader>),
     // should serve cache body but upstream response should be admitted to cache, bool to indicate seek status
     CacheBodyMiss(bool),
     // done serving cache body
@@ -2538,6 +2573,7 @@ impl ServeFromCache {
         matches!(
             self,
             Self::CacheHeaderMiss
+                | Self::HeaderOnlyMiss(_)
                 | Self::CacheHeaderOnlyMiss
                 | Self::CacheBodyMiss(_)
                 | Self::DoneMiss
@@ -2546,8 +2582,8 @@ impl ServeFromCache {
 
     pub fn is_miss_header(&self) -> bool {
         // NOTE: this check is for checking if miss was just enabled, so it is excluding
-        // HeaderOnlyMiss
-        matches!(self, Self::CacheHeaderMiss)
+        // CacheHeaderOnlyMiss
+        matches!(self, Self::CacheHeaderMiss | Self::HeaderOnlyMiss(_))
     }
 
     pub fn is_miss_body(&self) -> bool {
@@ -2572,8 +2608,14 @@ impl ServeFromCache {
         }
     }
 
+    pub fn enable_header_only_miss(&mut self, header: Box<ResponseHeader>) {
+        *self = Self::HeaderOnlyMiss(header);
+    }
+
     pub fn enable_header_only(&mut self) {
         match self {
+            // nothing but the header was going to be served
+            Self::Done | Self::DoneMiss => {}
             Self::CacheBody(_) => *self = Self::Done, // TODO: make sure no body is read yet
             Self::CacheBodyMiss(_) => *self = Self::DoneMiss,
             _ => {
@@ -2599,6 +2641,12 @@ impl ServeFromCache {
             } else {
                 HttpTask::Body(Some(data), false)
             }
+        }
+
+        if let Self::HeaderOnlyMiss(header) = self {
+            let task = HttpTask::Header(header.clone(), true);
+            *self = Self::DoneMiss;
+            return Ok(task);
         }
 
         if !cache.enabled() {
@@ -2664,8 +2712,7 @@ impl ServeFromCache {
                     }
                 }
             }
-            Self::Done => Ok(HttpTask::Done),
-            Self::DoneMiss => Ok(HttpTask::Done),
+            Self::HeaderOnlyMiss(_) | Self::Done | Self::DoneMiss => Ok(HttpTask::Done),
         }
     }
 

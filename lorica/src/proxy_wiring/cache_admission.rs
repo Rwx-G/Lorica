@@ -16,33 +16,56 @@
 //!
 //! Two callers ask: the cache itself (`response_cache_filter`), and the
 //! compression hook, which runs just before it and must know whether the
-//! route's body rewrite can still run. Both ask here, so they cannot
-//! disagree.
+//! route's body rewrite can still run. Both ask here, so they apply one
+//! rule.
 
 use std::time::Duration;
 
 use lorica_cache::cache_control::CacheControl;
 use lorica_cache::filters::resp_cacheable;
-use lorica_cache::{CacheMeta, NoCacheReason, RespCacheable};
+use lorica_cache::{CacheMeta, CacheMetaDefaults, NoCacheReason, RespCacheable};
 use lorica_config::models::Route;
 use lorica_core::protocols::http::v1::common::header_value_content_length;
 use lorica_http::ResponseHeader;
 
-use super::CACHE_DEFAULTS_5MIN;
+/// How long a response stays fresh when the origin sent a `Cache-Control`
+/// that does not say.
+fn default_freshness(status: http::StatusCode) -> Option<Duration> {
+    matches!(status.as_u16(), 200 | 301).then_some(Duration::from_secs(300))
+}
 
 /// Whether the cache of `route` stores `response`.
 ///
-/// When the origin sends `Cache-Control`, it decides alone. When it sends
-/// none, a 200 or 301 is stored with the route's TTL and stale windows.
-/// The size cap is not judged here ([`over_cache_cap`]).
+/// A response that sets a cookie or varies on everything (`Vary: *`) was
+/// made for one client and never is. For any other, `Cache-Control` decides
+/// when the origin sends it; when it sends none, a 200 or 301 is stored
+/// with the route's TTL. The stale windows are the route's unless the
+/// origin sets its own. The size cap is not judged here
+/// ([`over_cache_cap`]).
 pub(crate) fn cache_admission(route: Option<&Route>, response: &ResponseHeader) -> RespCacheable {
+    let varies_on_everything = response
+        .headers
+        .get_all(http::header::VARY)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .any(|name| name.trim() == "*");
+    if varies_on_everything || response.headers.contains_key(http::header::SET_COOKIE) {
+        return RespCacheable::Uncacheable(NoCacheReason::OriginNotCache);
+    }
+    let stale_while_revalidate_s = route.map_or(10, |r| r.stale_while_revalidate_s.max(0) as u32);
+    let stale_if_error_s = route.map_or(60, |r| r.stale_if_error_s.max(0) as u32);
     let cache_control = CacheControl::from_resp_headers(response);
     if cache_control.is_some() {
         return resp_cacheable(
             cache_control.as_ref(),
             response.clone(),
             false, // auth requests already filtered in request_cache_filter
-            &CACHE_DEFAULTS_5MIN,
+            &CacheMetaDefaults::new(
+                default_freshness,
+                stale_while_revalidate_s,
+                stale_if_error_s,
+            ),
         );
     }
 
@@ -55,8 +78,8 @@ pub(crate) fn cache_admission(route: Option<&Route>, response: &ResponseHeader) 
     RespCacheable::Cacheable(CacheMeta::new(
         now + Duration::from_secs(ttl_s),
         now,
-        route.map_or(10, |r| r.stale_while_revalidate_s.max(0) as u32),
-        route.map_or(60, |r| r.stale_if_error_s.max(0) as u32),
+        stale_while_revalidate_s,
+        stale_if_error_s,
         response.clone(),
     ))
 }
@@ -80,6 +103,98 @@ mod tests {
                 .expect("test setup: length");
         }
         response
+    }
+
+    #[test]
+    fn a_response_made_for_one_client_is_not_stored() {
+        for (name, value) in [
+            ("set-cookie", "sid=x"),
+            ("vary", "*"),
+            ("vary", "origin, *"),
+        ] {
+            for cache_control in [None, Some("public, max-age=60")] {
+                let mut response = declaring(None);
+                response
+                    .insert_header(name, value)
+                    .expect("test setup: header");
+                if let Some(value) = cache_control {
+                    response
+                        .insert_header(http::header::CACHE_CONTROL, value)
+                        .expect("test setup: cache-control");
+                }
+                assert!(
+                    matches!(
+                        cache_admission(None, &response),
+                        RespCacheable::Uncacheable(_)
+                    ),
+                    "{name}: {value}, {cache_control:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_stale_windows_are_the_routes_unless_the_backend_sets_them() {
+        let mut route = crate::proxy_wiring::tests::make_route("r1", "app.example.com", "/", true);
+        route.stale_while_revalidate_s = 0;
+        route.stale_if_error_s = 0;
+        for (cache_control, stale) in [
+            (None, false),
+            (Some("max-age=60"), false),
+            (
+                Some("max-age=60, stale-while-revalidate=9, stale-if-error=9"),
+                true,
+            ),
+        ] {
+            let mut response = declaring(None);
+            if let Some(value) = cache_control {
+                response
+                    .insert_header(http::header::CACHE_CONTROL, value)
+                    .expect("test setup: cache-control");
+            }
+            let RespCacheable::Cacheable(meta) = cache_admission(Some(&route), &response) else {
+                panic!("{cache_control:?}: not admitted");
+            };
+            let expired = meta.fresh_until() + Duration::from_secs(1);
+            assert_eq!(
+                meta.serve_stale_while_revalidate(expired),
+                stale,
+                "{cache_control:?}"
+            );
+            assert_eq!(
+                meta.serve_stale_if_error(expired),
+                stale,
+                "{cache_control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_response_that_says_no_cache_is_never_served_stale() {
+        for (cache_control, stale) in [
+            ("no-cache", false),
+            (
+                "no-cache, stale-while-revalidate=30, stale-if-error=30",
+                false,
+            ),
+            ("max-age=60", true),
+        ] {
+            let mut response = declaring(None);
+            response
+                .insert_header(http::header::CACHE_CONTROL, cache_control)
+                .expect("test setup: cache-control");
+            let RespCacheable::Cacheable(meta) = cache_admission(None, &response) else {
+                panic!("{cache_control}: not admitted");
+            };
+            // Just expired: inside both stale windows when there are any.
+            let expired = meta.fresh_until() + Duration::from_secs(1);
+            assert_eq!(
+                meta.serve_stale_while_revalidate(expired),
+                stale,
+                "{cache_control}"
+            );
+            assert_eq!(meta.serve_stale_if_error(expired), stale, "{cache_control}");
+        }
     }
 
     #[test]

@@ -103,10 +103,9 @@
         <div class="warn-banner" role="note">
           <strong>Caching and response body rewrite apply to different requests.</strong>
           This route has response-rewrite rules configured (Transform &rarr; Response body rewrite).
-          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules,
-          and with compression on, the responses a rewrite would have edited go out uncompressed.
+          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules.
           A request the cache bypasses is still rewritten: a method other than GET or HEAD, a request
-          carrying <code>Authorization</code> or <code>Cookie</code>, or one sending
+          carrying <code>Authorization</code>, <code>Proxy-Authorization</code> or <code>Cookie</code>, or one sending
           <code>Cache-Control: no-cache</code> or <code>no-store</code>.
           Turn caching off or clear the rewrite rules for one behaviour on every request.
         </div>
@@ -202,7 +201,7 @@
             {purging ? 'Purging...' : 'Purge cache'}
           </button>
           <span class="hint">
-            Cache entries are keyed by host, path and query, not by route, so this
+            Cache entries cannot be listed by route, so this
             empties the whole response cache: every route's entries, not only this
             one's. Not available when Lorica runs with <code>--workers</code>, where
             each worker holds its own cache.

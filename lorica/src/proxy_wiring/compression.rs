@@ -37,6 +37,7 @@
 use std::collections::HashMap;
 
 use http::HeaderValue;
+use lorica_cache::cache_control::CacheControl;
 use lorica_config::models::{CompressionEncoding, Route};
 use lorica_core::protocols::http::compression::Algorithm;
 use lorica_http::{RequestHeader, ResponseHeader};
@@ -74,6 +75,11 @@ const COMPRESSED_SUFFIXES: &[&str] = &["+json", "+xml"];
 /// least 20 bytes.
 pub(crate) fn compresses_response(upstream_response: &ResponseHeader) -> bool {
     if !COMPRESSED_STATUSES.contains(&upstream_response.status.as_u16()) {
+        return false;
+    }
+    if CacheControl::from_resp_headers(upstream_response)
+        .is_some_and(|cache_control| cache_control.has_key("no-transform"))
+    {
         return false;
     }
     upstream_response
@@ -319,6 +325,20 @@ mod tests {
         let mut chunked = response(200, Some("application/json"));
         chunked.remove_header(&http::header::CONTENT_LENGTH);
         assert!(compresses_response(&chunked));
+    }
+
+    #[test]
+    fn a_response_the_backend_forbids_transforming_is_not_compressed() {
+        for (cache_control, compressed) in [
+            ("no-transform", false),
+            ("public, No-Transform", false),
+            ("public, max-age=60", true),
+        ] {
+            let mut resp = response(200, Some("text/html"));
+            resp.insert_header(http::header::CACHE_CONTROL, cache_control)
+                .unwrap();
+            assert_eq!(compresses_response(&resp), compressed, "{cache_control}");
+        }
     }
 
     #[test]

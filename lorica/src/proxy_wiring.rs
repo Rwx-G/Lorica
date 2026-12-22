@@ -28,7 +28,7 @@ use lorica_cache::key::HashBinary;
 use lorica_cache::lock::CacheLock;
 use lorica_cache::predictor::Predictor;
 use lorica_cache::{
-    CacheKey, CacheMeta, CacheMetaDefaults, CachePhase, MemCache, NoCacheReason, RespCacheable,
+    CacheKey, CacheMeta, CacheOptionOverrides, CachePhase, MemCache, NoCacheReason, RespCacheable,
 };
 use lorica_config::models::{Backend, HealthStatus, LifecycleState, WafMode};
 use lorica_core::protocols::Digest;
@@ -38,7 +38,7 @@ use lorica_http::ResponseHeader;
 use lorica_proxy::{FailToProxy, ProxyHttp, Session};
 use lorica_waf::WafEngine;
 use once_cell::sync::Lazy;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 // ---------------------------------------------------------------------------
 // HTTP cache infrastructure (MemCache storage + LRU eviction)
@@ -86,7 +86,11 @@ const WAF_BODY_SCAN_DEFAULT: usize =
     lorica_config::models::WAF_BODY_SCAN_MAX_BYTES_DEFAULT as usize;
 
 /// In-memory cache storage backend (leaked to 'static for the Storage trait).
-pub static CACHE_BACKEND: Lazy<MemCache> = Lazy::new(MemCache::new);
+///
+/// The responses being written hold [CACHE_SIZE_LIMIT] together at most, beside
+/// the complete ones the eviction manager counts.
+pub static CACHE_BACKEND: Lazy<MemCache> =
+    Lazy::new(|| MemCache::with_write_budget(CACHE_SIZE_LIMIT));
 
 /// LRU eviction manager that enforces [CACHE_SIZE_LIMIT].
 /// When new entries are admitted and the total tracked size exceeds the limit,
@@ -94,13 +98,19 @@ pub static CACHE_BACKEND: Lazy<MemCache> = Lazy::new(MemCache::new);
 static CACHE_EVICTION: Lazy<simple_lru::Manager> =
     Lazy::new(|| simple_lru::Manager::new(CACHE_SIZE_LIMIT));
 
+/// How long a writer keeps the others waiting, and how long one request
+/// waits in all, whatever the number of writers it waited for: past the
+/// first alone, the waiting requests would become the writer one at a time,
+/// each after another full wait. A request that waited this long goes to the
+/// backend and is not stored.
+const CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Cache lock that prevents thundering herd on cache miss.
 /// When multiple requests hit the same uncached key simultaneously, only the
 /// first one fetches from upstream (the writer); others wait for the writer to
-/// finish and then serve the cached response. The lock times out after 10 s so
-/// readers are never blocked indefinitely.
+/// finish and then serve the cached response, `CACHE_LOCK_TIMEOUT` at most.
 static CACHE_LOCK: Lazy<&'static CacheLock> = Lazy::new(|| {
-    let lock = CacheLock::new_boxed(Duration::from_secs(10));
+    let lock = CacheLock::new_boxed(CACHE_LOCK_TIMEOUT);
     Box::leak(lock)
 });
 
@@ -125,20 +135,65 @@ static CACHE_PREDICTOR: Lazy<&'static Predictor<CACHE_PREDICTOR_SHARDS>> = Lazy:
     )))
 });
 
-/// Default cache TTL for cacheable status codes when the origin does not send
-/// explicit `Cache-Control` headers. The route-specific `cache_ttl_s` is used
-/// as the default fresh duration for 200 and 301 responses.
-///
-/// This static is used as a fallback; the per-route TTL is applied by
-/// constructing a fresh [CacheMetaDefaults] in [response_cache_filter].
-const CACHE_DEFAULTS_5MIN: CacheMetaDefaults = CacheMetaDefaults::new(
-    |status| match status.as_u16() {
-        200 | 301 => Some(Duration::from_secs(300)),
-        _ => None,
-    },
-    10, // stale-while-revalidate: serve stale for 10 s while background refresh
-    60, // stale-if-error: serve stale for 60 s when upstream fails
-);
+/// The scheme the client used: TLS on this connection, or what a trusted
+/// proxy reported in `X-Forwarded-Proto`.
+fn request_scheme(session: &Session, ctx: &RequestCtx) -> &'static str {
+    let is_tls = session
+        .digest()
+        .and_then(|d| d.ssl_digest.as_ref())
+        .is_some();
+    if is_tls {
+        "https"
+    } else {
+        ctx.forwarded_proto.unwrap_or("http")
+    }
+}
+
+/// The cache entry of a request: its route, the `backends` a rule or a split
+/// chose over the route's, and its URL. The port is the one the client
+/// wrote, since the backend receives it and may build links with it. A route
+/// or a backend is an id and `request_host` admits no control character, so
+/// the line breaks keep the parts apart.
+fn response_cache_key(
+    session: &Session,
+    ctx: &RequestCtx,
+    scheme: &str,
+    backends: Option<&[Backend]>,
+) -> CacheKey {
+    let req = session.req_header();
+    let route = ctx.route_snapshot.as_ref().map_or("", |r| r.id.as_str());
+    let backends: Vec<&str> = backends
+        .unwrap_or_default()
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect();
+    let host = &ctx.request_host;
+    let authority = extract_host(req);
+    let port = &authority[host_without_port(authority).len()..];
+    let path_and_query = req.uri.path_and_query().map_or("/", |pq| pq.as_str());
+    CacheKey::new(
+        format!("{route}\n{}\n", backends.join(",")),
+        format!("{scheme}://{host}{port}{path_and_query}"),
+        String::new(),
+    )
+}
+
+/// Whether `name` (lower case) is a header some backends build links or pick
+/// a page from, beside the two Lorica writes itself: `X-Forwarded-For`, and
+/// `X-Forwarded-Proto`, which the cache key holds.
+fn is_unkeyed_forwarding_header(name: &str) -> bool {
+    const OTHERS: [&str; 6] = [
+        "forwarded",
+        "x-host",
+        "x-original-url",
+        "x-original-host",
+        "x-rewrite-url",
+        "x-http-method-override",
+    ];
+    OTHERS.contains(&name)
+        || (name.starts_with("x-forwarded-")
+            && !matches!(name, "x-forwarded-for" | "x-forwarded-proto"))
+}
 
 /// The Lorica ProxyHttp implementation that routes traffic based on database configuration.
 pub struct LoricaProxy {
@@ -1735,7 +1790,9 @@ impl ProxyHttp for LoricaProxy {
     /// Caching is enabled when:
     /// - The matched route has `cache_enabled = true`
     /// - The request method is GET or HEAD
-    /// - The request does not carry `Authorization` or `Cookie` headers
+    /// - The request does not carry `Authorization`, `Proxy-Authorization` or
+    ///   `Cookie` headers, and the auth service gave none to send with it
+    /// - A `PURGE` is one [`Self::is_purge`] accepts
     /// - The request does not include `Cache-Control: no-cache` or `no-store`
     fn request_cache_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<()>
     where
@@ -1761,8 +1818,18 @@ impl ProxyHttp for LoricaProxy {
             return Ok(());
         }
 
+        // Refused, it goes to the backend like any unknown method: what it
+        // answers must not be stored as the page.
+        if req.method.as_str() == "PURGE" && !self.is_purge(session, ctx) {
+            return Ok(());
+        }
+
         // Skip caching for authenticated or session-bearing requests
-        if req.headers.contains_key("authorization") || req.headers.contains_key("cookie") {
+        let names_its_sender = ["authorization", "proxy-authorization", "cookie"]
+            .iter()
+            .any(|name| req.headers.contains_key(*name))
+            || !ctx.forward_auth_inject.is_empty();
+        if names_its_sender {
             return Ok(());
         }
 
@@ -1792,12 +1859,14 @@ impl ProxyHttp for LoricaProxy {
         // marked uncacheable by the origin skip the cache state machine on
         // the next request, avoiding cache-lock contention on known-bypass
         // traffic.
+        let mut options = CacheOptionOverrides::default();
+        options.wait_timeout = Some(CACHE_LOCK_TIMEOUT);
         session.cache.enable(
             &*CACHE_BACKEND,
             Some(&*CACHE_EVICTION),
             Some(*CACHE_PREDICTOR),
             Some(*CACHE_LOCK),
-            None, // no option overrides
+            Some(options),
         );
 
         // Set max cacheable response size from route config
@@ -1812,24 +1881,36 @@ impl ProxyHttp for LoricaProxy {
 
     /// Generate the cache key from the request.
     ///
-    /// Key = namespace (empty) + primary (host + path + query).
-    /// This is intentionally simple; Vary-based variance is not yet supported.
-    fn cache_key_callback(&self, session: &Session, _ctx: &mut Self::CTX) -> Result<CacheKey> {
-        let req = session.req_header();
-
-        let host = extract_host(req);
-
-        let path_and_query = req
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or("/");
-
-        Ok(CacheKey::new(
-            String::new(),
-            format!("{host}{path_and_query}"),
-            String::new(),
+    /// It holds all that selects the response beside the headers of
+    /// [`Self::cache_vary_filter`]: see [`response_cache_key`].
+    fn cache_key_callback(&self, session: &Session, ctx: &mut Self::CTX) -> Result<CacheKey> {
+        Ok(response_cache_key(
+            session,
+            ctx,
+            request_scheme(session, ctx),
+            ctx.matched_backends.as_deref(),
         ))
+    }
+
+    /// A `PURGE` names a URL, not the scheme or the group of backends its
+    /// sender happens to select: it covers the entries of them all.
+    fn also_purged(&self, session: &Session, ctx: &mut Self::CTX) -> Vec<CacheKey> {
+        let mut groups = vec![None, ctx.matched_backends.as_deref()];
+        if let Some(entry) = ctx.matched_route_entry.as_ref() {
+            groups.extend(
+                entry
+                    .header_rule_backends
+                    .iter()
+                    .chain(&entry.traffic_split_backends)
+                    .map(|group| group.as_deref()),
+            );
+        }
+        groups
+            .into_iter()
+            .flat_map(|group| {
+                ["http", "https"].map(|scheme| response_cache_key(session, ctx, scheme, group))
+            })
+            .collect()
     }
 
     /// Partition the cache by request header values so responses that differ
@@ -1840,9 +1921,8 @@ impl ProxyHttp for LoricaProxy {
     ///   1. The route's `cache_vary_headers` - operator-controlled, set
     ///      regardless of what the origin advertises.
     ///   2. The origin response's `Vary` header captured in the cached
-    ///      [`CacheMeta`] - respected as required by RFC 7234. `Vary: *`
-    ///      forces a URI-anchored variance so each URL keeps its own slot
-    ///      without sharing a variant across unrelated requests.
+    ///      [`CacheMeta`] - respected as required by RFC 7234. A response
+    ///      with `Vary: *` is never stored ([`cache_admission`]).
     ///
     /// Returning `None` (no headers contribute, or all target headers are
     /// absent) means "no variance" and the asset is cached under its
@@ -1895,26 +1975,35 @@ impl ProxyHttp for LoricaProxy {
     /// and returns a 200 (purged) or 404 (not found) response.
     ///
     /// PURGE is restricted to loopback addresses and trusted proxy CIDRs
-    /// to prevent external cache invalidation attacks.
+    /// to prevent external cache invalidation attacks. A peer that forwards
+    /// the request of another does not lend it its standing: every address
+    /// of `X-Forwarded-For` is held to the same rule, and a `Forwarded`
+    /// header, which Lorica does not read, refuses it.
     fn is_purge(&self, session: &Session, _ctx: &Self::CTX) -> bool {
-        if session.req_header().method.as_str() != "PURGE" {
+        let req = session.req_header();
+        if req.method.as_str() != "PURGE" {
             return false;
         }
+        let config = self.config.load();
+        let may_purge = |ip: std::net::IpAddr| {
+            let ip = ip.to_canonical();
+            ip.is_loopback() || config.trusted_proxies.iter().any(|net| net.contains(&ip))
+        };
         let client_ip = session
             .downstream_session
             .client_addr()
             .and_then(|a| a.as_inet())
             .map(|addr| addr.ip());
-        let allowed = match client_ip {
-            Some(ip) if ip.is_loopback() => true,
-            Some(ip) => {
-                let config = self.config.load();
-                config.trusted_proxies.iter().any(|net| net.contains(&ip))
-            }
-            None => false,
-        };
+        let allowed = client_ip.is_some_and(may_purge)
+            && !req.headers.contains_key("forwarded")
+            && req.headers.get_all("x-forwarded-for").iter().all(|line| {
+                line.to_str().is_ok_and(|line| {
+                    line.split(',')
+                        .all(|ip| ip.trim().parse().is_ok_and(may_purge))
+                })
+            });
         if !allowed {
-            warn!("PURGE request denied: client IP not in trusted proxies or loopback");
+            debug!("PURGE request denied: client IP not in trusted proxies or loopback");
         }
         allowed
     }
@@ -2326,17 +2415,7 @@ impl ProxyHttp for LoricaProxy {
         let real_ip = ctx.client_ip.as_deref().unwrap_or(&peer_ip).to_string();
         let xff = upstream_forwarded_for(req, &peer_ip);
 
-        // Detect TLS via session digest (same as force_https), then fall back to
-        // the X-Forwarded-Proto a trusted proxy reported.
-        let is_tls = session
-            .digest()
-            .and_then(|d| d.ssl_digest.as_ref())
-            .is_some();
-        let proto = if is_tls {
-            "https"
-        } else {
-            ctx.forwarded_proto.unwrap_or("http")
-        };
+        let proto = request_scheme(session, ctx);
 
         let host_val = extract_host(req).to_string();
 
@@ -2344,6 +2423,28 @@ impl ProxyHttp for LoricaProxy {
         let _ = upstream_request.insert_header("X-Forwarded-For", xff);
         let _ = upstream_request.insert_header("X-Forwarded-Proto", proto);
         let _ = upstream_request.insert_header("Host", &host_val);
+
+        // What the backend answers here may be stored, and served to the
+        // others: it must not depend on a forwarding header only this client
+        // sent, which the cache key does not hold.
+        let through_the_cache = session.cache.enabled() || session.cache.bypassing();
+        if through_the_cache && !filters::forwarded_for_is_trusted(session, &self.config.load()) {
+            let unkeyed: Vec<http::HeaderName> = upstream_request
+                .headers
+                .keys()
+                .filter(|name| {
+                    is_unkeyed_forwarding_header(name.as_str())
+                        && !route
+                            .cache_vary_headers
+                            .iter()
+                            .any(|varied| varied.trim().eq_ignore_ascii_case(name.as_str()))
+                })
+                .cloned()
+                .collect();
+            for name in unkeyed {
+                upstream_request.remove_header(&name);
+            }
+        }
 
         // Custom proxy headers from route config (override defaults)
         // Clone to avoid borrow checker issues with the route snapshot lifetime
@@ -2404,9 +2505,10 @@ impl ProxyHttp for LoricaProxy {
         // bot's value also replaces rather than augments any client value.
         upstream_request.remove_header("X-Lorica-Verified-Bot");
         upstream_request.remove_header("X-Lorica-Bot-Verification");
+        // Neither goes with a request the cache handles, for the reason above.
         // As bytes: a custom crawler's name may hold UTF-8, which
         // `http`'s string conversions refuse since 1.6.
-        for (name, value) in &ctx.ai_bot_inject {
+        for (name, value) in ctx.ai_bot_inject.iter().filter(|_| !through_the_cache) {
             let _ = upstream_request.insert_header(name.clone(), value.as_bytes());
         }
 
@@ -2749,8 +2851,12 @@ impl ProxyHttp for LoricaProxy {
     ///
     /// Compressing drops `Content-Length`, which is what the cache reads
     /// next to refuse a response over the route's `cache_max_bytes`
-    /// before it starts storing it. Left to find out on the way, it fails
-    /// the request at the cap, so the refusal is made here.
+    /// before it starts storing it, so the refusal is made here.
+    ///
+    /// The cache admits a response again on a URL it bypassed so far, after
+    /// this hook has held the compression back for the rewrite it then
+    /// skips. Such a response is left to the rewrite, and the cache takes
+    /// the next one.
     fn response_compression(
         &self,
         session: &mut Session,
@@ -2763,25 +2869,36 @@ impl ProxyHttp for LoricaProxy {
         }
         let compression =
             route_response_compression(route, session.req_header(), upstream_response);
-        if session.cache.enabled()
-            && over_cache_cap(session.cache.max_file_size_bytes(), upstream_response)
-        {
-            session
-                .cache
-                .response_became_uncacheable(NoCacheReason::ResponseTooLarge);
-            session.cache.disable(NoCacheReason::ResponseTooLarge);
-            // The cache had the backend asked for the whole body, so a
-            // client that asked for a range gets it whole.
-            session.ignore_downstream_range = true;
+        let admitted = (session.cache.enabled() || session.cache.bypassing())
+            && matches!(
+                cache_admission(Some(route), upstream_response),
+                RespCacheable::Cacheable(_)
+            );
+        if admitted {
+            let cap = session.cache.max_file_size_bytes();
+            let length_known = upstream_response
+                .headers
+                .contains_key(http::header::CONTENT_LENGTH);
+            if over_cache_cap(cap, upstream_response) {
+                if session.cache.enabled() {
+                    session
+                        .cache
+                        .response_became_uncacheable(NoCacheReason::ResponseTooLarge);
+                    // The cache had the backend asked for the whole body, so
+                    // a client that asked for a range gets it whole.
+                    session.ignore_downstream_range = true;
+                }
+                session.cache.disable(NoCacheReason::ResponseTooLarge);
+            } else if session.cache.bypassing()
+                && route.response_rewrite.is_some()
+                && (length_known || cap.is_none())
+            {
+                session.cache.response_became_cacheable();
+                session.cache.disable(NoCacheReason::Deferred);
+            }
         }
-        let cache_stores = || {
-            session.cache.enabled()
-                && matches!(
-                    cache_admission(Some(route), upstream_response),
-                    RespCacheable::Cacheable(_)
-                )
-        };
-        if route.response_rewrite.is_some() && !cache_stores() {
+        let cache_stores = admitted && session.cache.enabled();
+        if route.response_rewrite.is_some() && !cache_stores {
             let config = self.config.load();
             let preset = config
                 .security_presets
@@ -3291,6 +3408,8 @@ fn rewrite_response_chunk(
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod cache_isolation_tests;
 #[cfg(test)]
 mod cert_reload_commit_tests;
 

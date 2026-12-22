@@ -894,14 +894,6 @@ impl HttpCache {
                 inner_enabled.miss_handler = Some(miss_handler);
 
                 if inner_enabled.storage.support_streaming_partial_write() {
-                    // If a reader can access partial write, the cache lock can be released here
-                    // to let readers start reading the body.
-                    if let Some(lock_ctx) = inner_enabled.lock_ctx.as_mut() {
-                        let lock = lock_ctx.lock.take();
-                        if let Some(Locked::Write(permit)) = lock {
-                            lock_ctx.cache_lock.release(key, permit, LockStatus::Done);
-                        }
-                    }
                     // Downstream read and upstream write can be decoupled
                     let body_reader = inner_enabled
                         .storage
@@ -916,11 +908,22 @@ impl HttpCache {
                         )
                         .await?;
 
-                    if let Some((_meta, body_reader)) = body_reader {
-                        inner_enabled.body_reader = Some(body_reader);
-                    } else {
-                        // body_reader should exist now because streaming_partial_write is to support it
-                        panic!("unable to get body_reader for {:?}", meta);
+                    // Lorica: the storage may keep this one write to itself until it is
+                    // complete. Then this request sends the upstream response as it comes,
+                    // and the others wait on the lock, as with a storage that never
+                    // streams partial writes. Cleared in that case too, since an expired
+                    // asset leaves its own reader here.
+                    inner_enabled.body_reader = body_reader.map(|(_meta, reader)| reader);
+
+                    // If a reader can access partial write, the cache lock can be released here
+                    // to let readers start reading the body.
+                    if inner_enabled.body_reader.is_some() {
+                        if let Some(lock_ctx) = inner_enabled.lock_ctx.as_mut() {
+                            let lock = lock_ctx.lock.take();
+                            if let Some(Locked::Write(permit)) = lock {
+                                lock_ctx.cache_lock.release(key, permit, LockStatus::Done);
+                            }
+                        }
                     }
                 }
                 Ok(())
