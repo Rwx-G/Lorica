@@ -14,6 +14,8 @@
 //!  - "noisy": realistic API request with many headers, still clean
 //!  - "matches": payload that hits a SQLi rule (worst case path)
 //!
+//! and `evaluate_body` on bodies as large as the default scan window.
+//!
 //! Baselines (rough, wall-clock varies by host):
 //!  - clean: ~5-15 us
 //!  - noisy: ~30-80 us
@@ -122,6 +124,59 @@ fn bench_evaluate(c: &mut Criterion) {
         });
     });
 
+    group.finish();
+
+    // A body at the default scan window: what one request can make the
+    // proxy's thread do.
+    let ascii = "The onload of the page, and some text. ".repeat(27_000);
+    let accented = "L'été, onload de la page à côté. ".repeat(27_000);
+    let escaped = format!("{{\"t\":\"{}\"}}", "onload \\u00e9 texte ".repeat(50_000));
+    // Openings of the rules in no order, none complete: a body made to
+    // cost the most.
+    let openings = [
+        "union/*",
+        "' or ",
+        "<svg ",
+        "${${",
+        "; ",
+        "<!ENTITY ",
+        "or 1=",
+        "#{",
+        "&#x",
+        "é",
+        "{ __",
+    ];
+    let mut state = 1u64;
+    let hostile: String = std::iter::repeat_with(|| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        openings[(state >> 33) as usize % openings.len()]
+    })
+    .take(200_000)
+    .collect();
+    let hostile = format!("<{hostile}");
+    let mut group = c.benchmark_group("waf_evaluate_body");
+    group.sample_size(10);
+    for (name, body) in [
+        ("ascii", ascii),
+        ("accented", accented),
+        ("json_escapes", escaped),
+        ("hostile", hostile),
+        ("ampersands", format!("<{}", "&".repeat(1_048_576))),
+    ] {
+        group.throughput(Throughput::Bytes(body.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                black_box(engine.evaluate_body(
+                    black_box(WafMode::Detection),
+                    black_box(body.as_bytes()),
+                    "api.example.com",
+                    "10.0.0.1",
+                ))
+            });
+        });
+    }
     group.finish();
 }
 

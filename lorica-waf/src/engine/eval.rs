@@ -15,14 +15,22 @@
 //! Request and body evaluation - the WAF's hot path.
 //!
 //! Keeps [`WafEngine::evaluate`] and [`WafEngine::evaluate_body`]
-//! together with the private [`WafEngine::scan_field`] helper so the
-//! two-phase prefilter + regex scan logic (PERF-9) lives in one place.
+//! together with the private helpers that scan one field.
 
 use std::time::Instant;
 
 use tracing::{info, warn};
 
 use super::{CustomRule, WafEngine, WafEvent, WafMode, WafVerdict};
+use crate::body_text::{body_text, unescaped};
+use crate::rules::UNREADABLE_ENCODING_RULE;
+
+/// The part of a client's `text` that an event keeps: a rule may match a
+/// whole header or body, and events are stored by number.
+fn as_recorded(text: &str) -> String {
+    const RECORDED_MAX: usize = 1024;
+    text[..text.floor_char_boundary(RECORDED_MAX)].to_string()
+}
 
 impl WafEngine {
     /// Evaluate a request against the WAF ruleset.
@@ -51,17 +59,9 @@ impl WafEngine {
         // events end up non-empty.
         let now = "";
 
-        // PERF-9 + v1.5.1 audit M-4 : two-phase eval. Per-field,
-        // run the cheap Aho-Corasick prefilter first ; only fall
-        // through to the built-in regex pass when the prefilter
-        // hits. Custom user rules are outside the prefilter
-        // coverage contract (their patterns are unknown at build
-        // time) so they run unconditionally when any custom rule
-        // is loaded. Pre-fix, the presence of a single custom rule
-        // bypassed the prefilter for the 49 built-in rules on
-        // every field, turning every clean request into an
-        // O(rules x fields) regex scan and amplifying admin
-        // misconfiguration into a DoS vector.
+        // Per field, one pass finds the built-in rules that match, and
+        // only their patterns run. Custom rules run one by one, when any
+        // is loaded.
         //
         // Backlog #41-d : the read guard is taken ONCE here and
         // threaded through every `scan_custom_rules` call instead
@@ -76,9 +76,7 @@ impl WafEngine {
         // is recursive to defeat double / triple-encoded traversal
         // attacks.
         let decoded_path = Self::url_decode_uri(path);
-        if self.prefilter.matches(&decoded_path) {
-            self.scan_builtin_rules("path", &decoded_path, now, &mut events);
-        }
+        self.scan_builtin_rules("path", &decoded_path, now, &mut events);
         if has_custom_rules {
             Self::scan_custom_rules("path", &decoded_path, now, &custom_rules, &mut events);
         }
@@ -86,9 +84,7 @@ impl WafEngine {
         // Check query string (form-style decoding ; `+` -> space).
         if let Some(q) = query {
             let decoded = Self::url_decode_form(q);
-            if self.prefilter.matches(&decoded) {
-                self.scan_builtin_rules("query", &decoded, now, &mut events);
-            }
+            self.scan_builtin_rules("query", &decoded, now, &mut events);
             if has_custom_rules {
                 Self::scan_custom_rules("query", &decoded, now, &custom_rules, &mut events);
             }
@@ -102,19 +98,10 @@ impl WafEngine {
         // like ` or 1=`).
         for (name, value) in headers {
             let decoded = Self::url_decode_uri(value);
-            // Audit M-14 : defer the `format!("header:{name}")`
-            // allocation until either the prefilter actually hits
-            // OR a custom rule is loaded. Clean traffic through
-            // headers (the common case) skips the format entirely.
-            let prefilter_hit = self.prefilter.matches(&decoded);
-            if prefilter_hit || has_custom_rules {
+            self.scan_builtin_rules_as(|| format!("header:{name}"), &decoded, now, &mut events);
+            if has_custom_rules {
                 let field = format!("header:{name}");
-                if prefilter_hit {
-                    self.scan_builtin_rules(&field, &decoded, now, &mut events);
-                }
-                if has_custom_rules {
-                    Self::scan_custom_rules(&field, &decoded, now, &custom_rules, &mut events);
-                }
+                Self::scan_custom_rules(&field, &decoded, now, &custom_rules, &mut events);
             }
         }
         // Last custom-rule scan is done ; release the read guard
@@ -127,9 +114,7 @@ impl WafEngine {
         // the header name inside the value (`(?i)transfer-encoding\s*:.*chunked.*chunked`)
         // which never matched after Pingora's parser pre-split
         // headers into `(name, value)` tuples - they were inert.
-        // Scoped rules bypass the prefilter (the prefilter is
-        // content-shape based and adds no signal here) and are
-        // still subject to the per-rule disable list.
+        // They are subject to the per-rule disable list like any other.
         {
             let disabled = self.disabled_rules.read();
             for scoped in self.ruleset.header_scoped() {
@@ -145,14 +130,14 @@ impl WafEngine {
                         continue;
                     }
                     let decoded = Self::url_decode_uri(value);
-                    if let Some(m) = scoped.pattern.find(&decoded) {
+                    if let Some(found) = scoped.violation(&decoded) {
                         events.push(WafEvent {
                             rule_id: scoped.id,
                             description: scoped.description.to_string(),
                             category: scoped.category.clone(),
                             severity: scoped.severity,
                             matched_field: format!("header:{name}"),
-                            matched_value: m.as_str().to_string(),
+                            matched_value: as_recorded(found),
                             // Stamped post-scan in the !events.is_empty()
                             // branch (audit L-20 - chrono call deferred).
                             timestamp: String::new(),
@@ -229,11 +214,13 @@ impl WafEngine {
     /// Scans the body content using the same rules as
     /// [`Self::evaluate`], but skips rules whose category does not
     /// apply to bodies (path traversal, protocol violations) to avoid
-    /// false positives on CMS articles or JSON payloads. A byte that
-    /// is not valid UTF-8 is read as U+FFFD and the rest of the body is
-    /// scanned as usual. Intended to be called from
-    /// `request_body_filter` once the full body is buffered; which
-    /// bodies reach it at all is decided on the declared type by
+    /// false positives on CMS articles or JSON payloads. The body is read
+    /// in the Unicode encoding it is in, a byte that is not valid in it
+    /// as U+FFFD, and scanned a second time with its escapes resolved
+    /// when it is a JSON or an XML document that holds some. One whose
+    /// encoding cannot be read is an event of its own. Intended to be
+    /// called from `request_body_filter` once the full body is buffered;
+    /// which bodies reach it at all is decided on the declared type by
     /// [`crate::body_is_inspectable`].
     pub fn evaluate_body(
         &self,
@@ -242,13 +229,6 @@ impl WafEngine {
         host: &str,
         client_ip: &str,
     ) -> WafVerdict {
-        // Lossy rather than refusing the body: a single stray byte in
-        // a form or JSON body used to return Pass for the whole body,
-        // payload included, while the backend still parsed it.
-        // U+FFFD is also what the percent-decoding below makes of an
-        // escaped invalid byte, so both spellings scan the same.
-        let text = String::from_utf8_lossy(body);
-
         let start = Instant::now();
         let mut events = Vec::new();
         // v1.5.2 audit L-20 : defer chrono::Utc::now until events
@@ -260,20 +240,18 @@ impl WafEngine {
         // `application/x-www-form-urlencoded` is the most common
         // shape on the routes WAF is enabled for, and the rewrite
         // is harmless for JSON / XML / multipart bodies (regex
-        // patterns rarely anchor on a literal `+`). PERF-9 + audit
-        // M-4 : built-in body rules only run when the prefilter
-        // hits ; custom rules run unconditionally when present.
-        let decoded = Self::url_decode_form(&text);
-        if self.prefilter.matches(&decoded) {
-            self.scan_builtin_rules("body", &decoded, now, &mut events);
-        }
-        // Backlog #41-d : single read acquisition, guard released as
-        // soon as the scan is done.
-        {
-            let custom_rules = self.custom_rules.read();
-            if !custom_rules.is_empty() {
-                Self::scan_custom_rules("body", &decoded, now, &custom_rules, &mut events);
+        // patterns rarely anchor on a literal `+`).
+        match body_text(body) {
+            Some(text) => {
+                self.scan_body(&Self::url_decode_form(&text), now, &mut events);
+                if let Some(unescaped) = unescaped(&text) {
+                    let mut more = Vec::new();
+                    self.scan_body(&Self::url_decode_form(&unescaped), now, &mut more);
+                    more.retain(|new| events.iter().all(|old| old.rule_id != new.rule_id));
+                    events.append(&mut more);
+                }
             }
+            None => self.note_unreadable_body(&mut events),
         }
 
         let elapsed = start.elapsed();
@@ -332,10 +310,6 @@ impl WafEngine {
 
     /// Scan a single field against the built-in rules only.
     ///
-    /// Call sites gate this on the Aho-Corasick prefilter so a clean
-    /// field skips the regex pass entirely (PERF-9). Custom user
-    /// rules are scanned separately by [`Self::scan_custom_rules`]
-    /// because they are outside the prefilter coverage contract.
     /// When `field` is "body", rules that don't apply to body
     /// content (e.g. path traversal, protocol violations) are
     /// skipped.
@@ -346,25 +320,40 @@ impl WafEngine {
         timestamp: &str,
         events: &mut Vec<WafEvent>,
     ) {
+        self.scan_builtin_rules_as(|| field.to_string(), value, timestamp, events);
+    }
+
+    /// [`Self::scan_builtin_rules`] for a field whose name is built only
+    /// when a rule matches, which on clean traffic is never.
+    fn scan_builtin_rules_as(
+        &self,
+        field: impl Fn() -> String,
+        value: &str,
+        timestamp: &str,
+        events: &mut Vec<WafEvent>,
+    ) {
+        let matching = self.prefilter.matching(value);
+        if !matching.matched_any() {
+            return;
+        }
+        let field = field();
         let is_body = field == "body";
         let disabled = self.disabled_rules.read();
-        for rule in self.ruleset.rules() {
-            if disabled.contains(&rule.id) {
-                continue;
-            }
-            if is_body && !rule.applies_to_body() {
+        for rule in matching
+            .iter()
+            .filter_map(|index| self.ruleset.rules().get(index))
+        {
+            if disabled.contains(&rule.id) || (is_body && !rule.applies_to_body()) {
                 continue;
             }
             if let Some(m) = rule.pattern.find(value) {
-                let matched_value = m.as_str().to_string();
-
                 events.push(WafEvent {
                     rule_id: rule.id,
                     description: rule.description.to_string(),
                     category: rule.category.clone(),
                     severity: rule.severity,
-                    matched_field: field.to_string(),
-                    matched_value,
+                    matched_field: as_recorded(&field),
+                    matched_value: as_recorded(m.as_str()),
                     timestamp: timestamp.to_string(),
                     client_ip: String::new(),
                     route_hostname: String::new(),
@@ -374,17 +363,50 @@ impl WafEngine {
         }
     }
 
+    /// Scan one reading of a body against the built-in and the custom
+    /// rules.
+    fn scan_body(&self, text: &str, timestamp: &str, events: &mut Vec<WafEvent>) {
+        self.scan_builtin_rules("body", text, timestamp, events);
+        let custom_rules = self.custom_rules.read();
+        if !custom_rules.is_empty() {
+            Self::scan_custom_rules("body", text, timestamp, &custom_rules, events);
+        }
+    }
+
+    /// Record that a body is in an encoding the rules cannot read,
+    /// unless the rule on it is disabled.
+    fn note_unreadable_body(&self, events: &mut Vec<WafEvent>) {
+        if self
+            .disabled_rules
+            .read()
+            .contains(&UNREADABLE_ENCODING_RULE)
+        {
+            return;
+        }
+        events.extend(
+            self.ruleset
+                .header_scoped()
+                .iter()
+                .filter(|rule| rule.id == UNREADABLE_ENCODING_RULE)
+                .map(|rule| WafEvent {
+                    rule_id: rule.id,
+                    description: rule.description.to_string(),
+                    category: rule.category.clone(),
+                    severity: rule.severity,
+                    matched_field: "body".to_string(),
+                    matched_value: String::new(),
+                    timestamp: String::new(),
+                    client_ip: String::new(),
+                    route_hostname: String::new(),
+                    action: String::new(),
+                }),
+        );
+    }
+
     /// Scan a single field against the operator-supplied custom
     /// rules.
     ///
-    /// Custom rules are NOT covered by the Aho-Corasick prefilter
-    /// (their patterns are unknown at build time), so call sites
-    /// invoke this unconditionally whenever any custom rule is
-    /// loaded. Disabled rules are skipped. v1.5.1 audit M-4 split
-    /// this off from the previous monolithic `scan_field` so the
-    /// presence of a single (possibly broad) custom rule no longer
-    /// disables the prefilter shortcut for the 49 built-in rules
-    /// on every field of every request.
+    /// Disabled rules are skipped.
     ///
     /// Takes the already-locked rule slice instead of re-acquiring
     /// the `custom_rules` read lock internally (backlog #41-d) :
@@ -402,13 +424,13 @@ impl WafEngine {
                 continue;
             }
             if let Some(m) = regex.find(value) {
-                let matched_value = m.as_str().to_string();
+                let matched_value = as_recorded(m.as_str());
                 events.push(WafEvent {
                     rule_id: rule.id,
                     description: rule.description.clone(),
                     category: rule.category.clone(),
                     severity: rule.severity,
-                    matched_field: field.to_string(),
+                    matched_field: as_recorded(field),
                     matched_value,
                     timestamp: timestamp.to_string(),
                     client_ip: String::new(),

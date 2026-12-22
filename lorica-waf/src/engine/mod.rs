@@ -89,22 +89,18 @@ pub struct WafEngine {
     event_window: Mutex<window::EventWindow>,
     /// IP address blocklist (e.g. Data-Shield IPv4 Blocklist).
     pub(super) ip_blocklist: IpBlocklist,
-    /// Two-phase prefilter (PERF-9): an Aho-Corasick automaton over a
-    /// curated list of attack literals that covers every default rule.
-    /// Per-field, if the prefilter does not match, the regex pass is
-    /// skipped (clean traffic short-circuits to Pass without ever
-    /// touching the regex engine). Custom user rules always run -
-    /// they're outside the prefilter's coverage contract. See
-    /// `prefilter.rs` for the literal list and the
-    /// `prefilter_covers_*` regression tests.
+    /// Which built-in rules match a value, so that only their patterns
+    /// run on it. Custom rules are scanned on their own.
     pub(super) prefilter: crate::prefilter::Prefilter,
 }
 
 impl WafEngine {
     /// Create a new WAF engine with the default CRS ruleset.
     pub fn new() -> Self {
+        let ruleset = RuleSet::default_crs();
+        let prefilter = crate::prefilter::Prefilter::new(ruleset.rules());
         Self {
-            ruleset: RuleSet::default_crs(),
+            ruleset,
             disabled_rules: RwLock::new(HashSet::new()),
             custom_rules: RwLock::new(Vec::new()),
             event_buffer: Arc::new(Mutex::new(VecDeque::with_capacity(500))),
@@ -112,7 +108,7 @@ impl WafEngine {
             forward_outbox: OnceLock::new(),
             event_window: Mutex::new(window::EventWindow::new()),
             ip_blocklist: IpBlocklist::new(),
-            prefilter: crate::prefilter::Prefilter::build(),
+            prefilter,
         }
     }
 
