@@ -81,6 +81,27 @@ describe('NginxImportWizard: includes in stream blocks', () => {
   });
 });
 
+describe('NginxImportWizard: what the analysis counts', () => {
+  it('counts the blocks of http and stream together', async () => {
+    mockApi([]);
+    const { container } = wizard();
+    await parse(
+      container,
+      `stream {
+    upstream db { server 192.0.2.10:5432; }
+    server { listen 15432; proxy_pass db; }
+}
+http {
+    upstream web { server 192.0.2.11:8080; }
+    server { listen 80; server_name www.example.com; location / { proxy_pass http://web; } }
+}
+`,
+    );
+    const counted = [...container.querySelectorAll('.summary-row span')].map((s) => s.textContent);
+    expect(counted).toEqual(['2 server block(s)', '2 upstream block(s)', '1 route(s) to import', '1 stream(s) to import']);
+  });
+});
+
 describe('NginxImportWizard: stored lists the API did not answer', () => {
   const BACKEND = { id: '<BACKEND_ID>', address: '10.0.0.5:5432', weight: 100, health_check_enabled: false, health_check: { kind: 'tcp_connect' } } as BackendResponse;
   const PG = 'stream {\n    server {\n        listen 5432;\n        proxy_pass 10.0.0.5:5432;\n    }\n}\n';
