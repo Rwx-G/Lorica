@@ -48,6 +48,10 @@ use tracing::warn;
 /// forwarded as such, see [`WafForwardCursor::take_batch`].
 pub(crate) const FORWARD_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The longest rate-limit auto-ban a route may ask for.
+const RATE_LIMIT_BAN_MAX_S: u64 =
+    lorica_config::validation::route::AUTO_BAN_DURATION_S_MAX.unsigned_abs() as u64;
+
 /// One line of the stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -194,8 +198,8 @@ impl SupervisorWafIngest {
     ///
     /// No store and no lock beyond the engine's: the line rate is the
     /// attack rate.
-    pub(crate) fn handle_line(&self, line: &str) {
-        match serde_json::from_str::<ForwardedLine>(line) {
+    pub(crate) fn handle_line(&self, line: &[u8]) {
+        match serde_json::from_slice::<ForwardedLine>(line) {
             Ok(ForwardedLine::Event(event)) => self.handle_event(event),
             Ok(ForwardedLine::Lost { lost }) => self.handle_lost(lost),
             Ok(ForwardedLine::RateLimitBan { rate_limit_ban }) => {
@@ -210,7 +214,15 @@ impl SupervisorWafIngest {
     /// threshold) and request each crossing once, through the shared
     /// count, so the supervisor relays without counting again: one
     /// line, one broadcast, one alert.
-    fn handle_rate_limit_ban(&self, ban: RateLimitBan) {
+    ///
+    /// Only an address is banned, and for no longer than a route may be
+    /// set to.
+    fn handle_rate_limit_ban(&self, mut ban: RateLimitBan) {
+        if ban.client_ip.parse::<std::net::IpAddr>().is_err() {
+            warn!("rate-limit auto-ban of something that is not an address ignored");
+            return;
+        }
+        ban.duration_s = ban.duration_s.min(RATE_LIMIT_BAN_MAX_S);
         warn!(
             ip = %ban.client_ip,
             violations = %ban.violations_per_s,
@@ -252,7 +264,8 @@ impl SupervisorWafIngest {
     /// Global WAF auto-ban: compare the cross-worker shmem counter the
     /// workers bump in their hot path against the threshold and, on the
     /// first crossing, broadcast BanIp and reset the slot so the next
-    /// round starts at zero.
+    /// round starts at zero. An IPv6 client is counted and banned as its
+    /// /64 network.
     ///
     /// Two lines for the same address can race: both read the counter
     /// at or above the threshold before either resets it, and both
@@ -266,9 +279,12 @@ impl SupervisorWafIngest {
         if policy.threshold == 0 {
             return;
         }
-        let tagged = self
-            .shmem
-            .tagged(lorica::proxy_wiring::ip_to_shmem_key(client_ip));
+        let Some(client) = lorica::proxy_wiring::shared_count_subject(self.shmem, client_ip) else {
+            return;
+        };
+        let tagged = self.shmem.tagged(client);
+        // What the workers counted under that subject, and look up.
+        let client_ip = &*lorica::proxy_wiring::counted_address_text(client_ip);
         let count = self.shmem.waf_auto_ban.read(tagged).unwrap_or(0);
         if count < policy.threshold {
             return;
@@ -358,9 +374,9 @@ mod tests {
     }
 
     fn violations(ingest: &SupervisorWafIngest, ip: &str, count: u64) {
-        let tagged = ingest
-            .shmem
-            .tagged(lorica::proxy_wiring::ip_to_shmem_key(ip));
+        let client =
+            lorica::proxy_wiring::shared_count_subject(ingest.shmem, ip).expect("an address");
+        let tagged = ingest.shmem.tagged(client);
         ingest
             .shmem
             .waf_auto_ban
@@ -371,8 +387,8 @@ mod tests {
         std::iter::from_fn(|| rx.try_recv().ok()).collect()
     }
 
-    fn line(forwarded: &ForwardedLine) -> String {
-        serde_json::to_string(forwarded).expect("a line encodes") + "\n"
+    fn line(forwarded: &ForwardedLine) -> Vec<u8> {
+        serde_json::to_vec(forwarded).expect("a line encodes")
     }
 
     const NO_BAN: WafBanPolicy = WafBanPolicy {
@@ -428,13 +444,13 @@ mod tests {
         for rule_id in 1..=one_by_one {
             worker.record_events(vec![event(rule_id)]);
             for line in cursor.take_batch(&worker).into_lines() {
-                h.ingest.handle_line(&line);
+                h.ingest.handle_line(line.as_bytes());
             }
         }
         let burst = lorica_waf::FORWARD_OUTBOX_CAPACITY as u32 * 2;
         worker.record_events((1..=burst).map(event).collect());
         for line in cursor.take_batch(&worker).into_lines() {
-            h.ingest.handle_line(&line);
+            h.ingest.handle_line(line.as_bytes());
         }
 
         let hour = h.ingest.engine.event_counts_within(HOUR);
@@ -531,10 +547,30 @@ mod tests {
     }
 
     #[test]
+    fn the_addresses_of_one_ipv6_network_are_counted_and_banned_as_one() {
+        let mut h = harness(WafBanPolicy {
+            threshold: 3,
+            duration_s: 600,
+        });
+        for host in ["2001:db8:1:2::1", "2001:db8:1:2:a::", "2001:db8:1:2::ffff"] {
+            violations(&h.ingest, host, 1);
+        }
+        let hit = WafEvent {
+            client_ip: "2001:db8:1:2::ffff".into(),
+            ..event(1)
+        };
+        h.ingest.handle_line(&line(&ForwardedLine::Event(hit)));
+        let bans = drain(&mut h.bans);
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].0, "2001:db8:1:2::");
+        assert!(bans[0].0.parse::<std::net::IpAddr>().is_ok());
+    }
+
+    #[test]
     fn a_line_that_is_neither_shape_is_ignored() {
         let h = harness(NO_BAN);
-        h.ingest.handle_line("not json\n");
-        h.ingest.handle_line("{\"lost\":{\"client_ip\":\"x\"}}\n");
+        h.ingest.handle_line(b"not json\n");
+        h.ingest.handle_line(b"{\"lost\":{\"client_ip\":\"x\"}}\n");
         assert_eq!(h.ingest.engine.event_count(), 0);
         assert_eq!(h.ingest.engine.event_counts_within(HOUR).total, 0);
     }
@@ -641,7 +677,7 @@ mod tests {
             ..ForwardBatch::default()
         };
         for line in batch.into_lines() {
-            h.ingest.handle_line(&line);
+            h.ingest.handle_line(line.as_bytes());
         }
 
         // Every worker's channel task receives the one broadcast.
@@ -668,6 +704,26 @@ mod tests {
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert_eq!(alerts[0].alert_type, AlertType::IpBanned);
         assert_eq!(alerts[0].details.get("ip").map(String::as_str), Some(ip));
+    }
+
+    #[test]
+    fn a_forwarded_ban_is_of_an_address_and_no_longer_than_a_route_may_ask() {
+        let mut h = harness(NO_BAN);
+        for (client_ip, duration_s) in [("everyone", 600), ("192.0.2.42", u64::MAX)] {
+            h.ingest.handle_line(&line(&ForwardedLine::RateLimitBan {
+                rate_limit_ban: RateLimitBan {
+                    client_ip: client_ip.into(),
+                    duration_s,
+                    violations_per_s: 1.0,
+                },
+            }));
+        }
+        let reason = lorica_api::ban::BanReason::RateLimit.as_i32();
+        assert_eq!(
+            drain(&mut h.bans),
+            [("192.0.2.42".to_string(), RATE_LIMIT_BAN_MAX_S, reason)]
+        );
+        assert_eq!(drain(&mut h.alerts).len(), 1);
     }
 
     #[test]

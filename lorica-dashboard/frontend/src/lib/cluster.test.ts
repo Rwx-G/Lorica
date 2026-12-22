@@ -36,6 +36,7 @@ function status(over: Partial<ClusterStatus> = {}): ClusterStatus {
   return {
     role: 'control_plane',
     build_version: '1.7.0',
+    schema_version: 90,
     node_id: null,
     node_name: null,
     control_plane: null,

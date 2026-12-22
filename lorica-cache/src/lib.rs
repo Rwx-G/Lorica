@@ -20,7 +20,7 @@ use http::{method::Method, request::Parts as ReqHeader, response::Parts as RespH
 use key::{CacheHashKey, CompactCacheKey, HashBinary};
 use lock::WritePermit;
 use log::warn;
-use lorica_error::Result;
+use lorica_error::{Error, ErrorType, Result};
 use lorica_http::ResponseHeader;
 use lorica_timeout::timeout;
 use std::time::{Duration, Instant, SystemTime};
@@ -128,6 +128,12 @@ pub enum NoCacheReason {
     PredictedResponseTooLarge,
     /// Due to internal caching storage error
     StorageError,
+    /// Lorica: the storage has no room for this response now. Whoever waits for it fetches it
+    /// from the origin: waiting in turn to be refused as well would only queue them.
+    StorageFull,
+    /// Lorica: the client the response is fetched for takes it so slowly that the copy was given
+    /// up. Whoever waits for it fetches it from the origin.
+    ClientTooSlow,
     /// Due to other types of internal issues
     InternalError,
     /// will be cacheable but skip cache admission now
@@ -149,7 +155,19 @@ pub enum NoCacheReason {
     Custom(&'static str),
 }
 
+/// Lorica: the error of a write to a storage that has no room for it.
+pub const ERR_STORAGE_FULL: ErrorType = ErrorType::Custom("cache storage full");
+
 impl NoCacheReason {
+    /// Lorica: the reason to give for a response whose write to the cache failed with `error`.
+    pub fn for_write_error(error: &Error) -> Self {
+        if *error.etype() == ERR_STORAGE_FULL {
+            Self::StorageFull
+        } else {
+            Self::StorageError
+        }
+    }
+
     /// Convert [NoCacheReason] as `str`, for logging and debugging.
     pub fn as_str(&self) -> &'static str {
         use NoCacheReason::*;
@@ -159,6 +177,8 @@ impl NoCacheReason {
             ResponseTooLarge => "ResponseTooLarge",
             PredictedResponseTooLarge => "PredictedResponseTooLarge",
             StorageError => "StorageError",
+            StorageFull => "StorageFull",
+            ClientTooSlow => "ClientTooSlow",
             InternalError => "InternalError",
             Deferred => "Deferred",
             DeclinedToUpstream => "DeclinedToUpstream",
@@ -395,9 +415,11 @@ impl HttpCache {
                         // for now still allow next request try to acquire to avoid thundering herd
                         DeclinedToUpstream => LockStatus::TransientError,
                         // no need for the lock anymore
-                        OriginNotCache | ResponseTooLarge | PredictedResponseTooLarge => {
-                            LockStatus::GiveUp
-                        }
+                        OriginNotCache
+                        | ResponseTooLarge
+                        | PredictedResponseTooLarge
+                        | StorageFull
+                        | ClientTooSlow => LockStatus::GiveUp,
                         Custom(reason) => lock_ctx.cache_lock.custom_lock_status(reason),
                         // should never happen, NeverEnabled shouldn't hold a lock
                         NeverEnabled => panic!("NeverEnabled holds a write lock"),
@@ -894,14 +916,6 @@ impl HttpCache {
                 inner_enabled.miss_handler = Some(miss_handler);
 
                 if inner_enabled.storage.support_streaming_partial_write() {
-                    // If a reader can access partial write, the cache lock can be released here
-                    // to let readers start reading the body.
-                    if let Some(lock_ctx) = inner_enabled.lock_ctx.as_mut() {
-                        let lock = lock_ctx.lock.take();
-                        if let Some(Locked::Write(permit)) = lock {
-                            lock_ctx.cache_lock.release(key, permit, LockStatus::Done);
-                        }
-                    }
                     // Downstream read and upstream write can be decoupled
                     let body_reader = inner_enabled
                         .storage
@@ -916,11 +930,22 @@ impl HttpCache {
                         )
                         .await?;
 
-                    if let Some((_meta, body_reader)) = body_reader {
-                        inner_enabled.body_reader = Some(body_reader);
-                    } else {
-                        // body_reader should exist now because streaming_partial_write is to support it
-                        panic!("unable to get body_reader for {:?}", meta);
+                    // Lorica: the storage may keep this one write to itself until it is
+                    // complete. Then this request sends the upstream response as it comes,
+                    // and the others wait on the lock, as with a storage that never
+                    // streams partial writes. Cleared in that case too, since an expired
+                    // asset leaves its own reader here.
+                    inner_enabled.body_reader = body_reader.map(|(_meta, reader)| reader);
+
+                    // If a reader can access partial write, the cache lock can be released here
+                    // to let readers start reading the body.
+                    if inner_enabled.body_reader.is_some() {
+                        if let Some(lock_ctx) = inner_enabled.lock_ctx.as_mut() {
+                            let lock = lock_ctx.lock.take();
+                            if let Some(Locked::Write(permit)) = lock {
+                                lock_ctx.cache_lock.release(key, permit, LockStatus::Done);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -939,6 +964,12 @@ impl HttpCache {
             }
             _ => panic!("wrong phase {:?}", self.phase),
         }
+    }
+
+    /// Lorica: whether a response body is being written to the cache.
+    pub fn is_writing(&self) -> bool {
+        matches!(self.phase, CachePhase::Miss | CachePhase::Expired)
+            && self.inner_enabled().miss_handler.is_some()
     }
 
     /// Finish cache admission

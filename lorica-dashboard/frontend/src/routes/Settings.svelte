@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import {
     api,
     type GlobalSettingsResponse,
@@ -130,6 +130,8 @@
   // does not have, or a section this role does not see, does nothing.
   let page = $state<HTMLDivElement>();
   let pendingReveal = $state<SettingsSection | null>(null);
+  let releaseReveal: (() => void) | null = null;
+  onDestroy(() => releaseReveal?.());
   $effect(() => {
     const linked = settingsSectionOf($currentQuery);
     if (linked === null) return;
@@ -142,7 +144,9 @@
     pendingReveal = null;
     void tick().then(() => {
       const anchor = page?.querySelector<HTMLElement>(`[data-settings-section="${section}"]`);
-      if (anchor) revealSettingsSection(anchor, window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+      if (!page || !anchor) return;
+      releaseReveal?.();
+      releaseReveal = revealSettingsSection(page, anchor, window.matchMedia('(prefers-reduced-motion: reduce)').matches);
     });
   });
 

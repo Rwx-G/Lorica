@@ -37,6 +37,7 @@
 use std::collections::HashMap;
 
 use http::HeaderValue;
+use lorica_cache::cache_control::CacheControl;
 use lorica_config::models::{CompressionEncoding, Route};
 use lorica_core::protocols::http::compression::Algorithm;
 use lorica_http::{RequestHeader, ResponseHeader};
@@ -74,6 +75,11 @@ const COMPRESSED_SUFFIXES: &[&str] = &["+json", "+xml"];
 /// least 20 bytes.
 pub(crate) fn compresses_response(upstream_response: &ResponseHeader) -> bool {
     if !COMPRESSED_STATUSES.contains(&upstream_response.status.as_u16()) {
+        return false;
+    }
+    if CacheControl::from_resp_headers(upstream_response)
+        .is_some_and(|cache_control| cache_control.has_key("no-transform"))
+    {
         return false;
     }
     upstream_response
@@ -141,10 +147,10 @@ pub(crate) fn route_response_compression(
 /// is not in play. Here is the header as the backend sent it, so the
 /// answer leans to yes: whenever the route's own headers or its security
 /// preset (`preset_headers`) set or remove `Content-Type` or
-/// `Content-Encoding`, the two headers the rewrite reads, and whatever
-/// the cache will do. A wrong yes costs the compression of that one
-/// response; a wrong no would compress a body the rewrite then refuses,
-/// and the rewrite would not happen.
+/// `Content-Encoding`, the two headers the rewrite reads. The caller has
+/// already set aside a response the cache stores. A wrong yes costs the
+/// compression of that one response; a wrong no would compress a body the
+/// rewrite then refuses, and the rewrite would not happen.
 pub(crate) fn rewrite_may_apply(
     route: &Route,
     preset_headers: Option<&HashMap<String, String>>,
@@ -213,43 +219,93 @@ pub(crate) fn negotiate_encoding<'a>(
     accept_encoding: impl Iterator<Item = &'a HeaderValue>,
     preferred: &[CompressionEncoding],
 ) -> Option<CompressionEncoding> {
-    let mut named: [Option<u16>; CompressionEncoding::ALL.len()] =
-        [None; CompressionEncoding::ALL.len()];
-    let mut any: Option<u16> = None;
-    for value in accept_encoding {
-        let Ok(value) = value.to_str() else {
-            continue;
-        };
-        for member in value.split(',') {
-            let mut parts = member.split(';');
-            let coding = parts.next().unwrap_or("").trim();
-            if coding.is_empty() {
-                continue;
-            }
-            let Some(quality) = quality_of(parts) else {
-                continue;
-            };
-            let slot = if coding == "*" {
-                &mut any
-            } else if coding.eq_ignore_ascii_case("x-gzip") {
-                &mut named[index_of(CompressionEncoding::Gzip)]
-            } else if let Some(encoding) = CompressionEncoding::ALL
-                .into_iter()
-                .find(|e| coding.eq_ignore_ascii_case(e.token()))
-            {
-                &mut named[index_of(encoding)]
-            } else {
-                continue;
-            };
-            if slot.is_none() {
-                *slot = Some(quality);
-            }
-        }
-    }
+    let accepted = AcceptedCodings::parse(accept_encoding);
     preferred
         .iter()
         .copied()
-        .find(|encoding| named[index_of(*encoding)].or(any).is_some_and(|q| q > 0))
+        .find(|encoding| accepted.accepts(accepted.named[index_of(*encoding)]))
+}
+
+/// The qualities, in thousandths, a client's `Accept-Encoding` gives.
+#[derive(Default)]
+struct AcceptedCodings {
+    named: [Option<u16>; CompressionEncoding::ALL.len()],
+    /// Which Lorica does not encode, and some backends do.
+    deflate: Option<u16>,
+    any: Option<u16>,
+}
+
+impl AcceptedCodings {
+    fn parse<'a>(accept_encoding: impl Iterator<Item = &'a HeaderValue>) -> Self {
+        let mut accepted = Self::default();
+        for value in accept_encoding {
+            let Ok(value) = value.to_str() else {
+                continue;
+            };
+            for member in value.split(',') {
+                let mut parts = member.split(';');
+                let coding = parts.next().unwrap_or("").trim();
+                if coding.is_empty() {
+                    continue;
+                }
+                let Some(quality) = quality_of(parts) else {
+                    continue;
+                };
+                let slot = if coding == "*" {
+                    &mut accepted.any
+                } else if coding.eq_ignore_ascii_case("x-gzip") {
+                    &mut accepted.named[index_of(CompressionEncoding::Gzip)]
+                } else if coding.eq_ignore_ascii_case("deflate") {
+                    &mut accepted.deflate
+                } else if let Some(encoding) = CompressionEncoding::ALL
+                    .into_iter()
+                    .find(|e| coding.eq_ignore_ascii_case(e.token()))
+                {
+                    &mut accepted.named[index_of(encoding)]
+                } else {
+                    continue;
+                };
+                if slot.is_none() {
+                    *slot = Some(quality);
+                }
+            }
+        }
+        accepted
+    }
+
+    /// Whether a coding given `named`, by name, is accepted.
+    fn accepts(&self, named: Option<u16>) -> bool {
+        named.or(self.any).is_some_and(|quality| quality > 0)
+    }
+}
+
+/// The `Accept-Encoding` the cache reads in `request`, and the backend is
+/// sent when it fills the cache: the codings the client accepts, without
+/// what it wrote around them. `None` when it sent no such header.
+///
+/// A client may write the same choice in as many ways as it likes. Told
+/// apart by their text, one URL would take as many entries as a client has
+/// spellings. The backend is sent the same words, so it cannot answer to a
+/// difference the cache does not see.
+pub(crate) fn cached_accept_encoding(request: &http::HeaderMap) -> Option<String> {
+    let mut lines = request
+        .get_all(http::header::ACCEPT_ENCODING)
+        .iter()
+        .peekable();
+    lines.peek()?;
+    let accepted = AcceptedCodings::parse(lines);
+    let mut codings: Vec<&str> = CompressionEncoding::ALL
+        .into_iter()
+        .filter(|encoding| accepted.accepts(accepted.named[index_of(*encoding)]))
+        .map(|encoding| encoding.token())
+        .collect();
+    if accepted.accepts(accepted.deflate) {
+        codings.push("deflate");
+    }
+    if codings.is_empty() {
+        codings.push("identity");
+    }
+    Some(codings.join(", "))
 }
 
 /// The slot of `encoding` in a per-encoding array.
@@ -319,6 +375,20 @@ mod tests {
         let mut chunked = response(200, Some("application/json"));
         chunked.remove_header(&http::header::CONTENT_LENGTH);
         assert!(compresses_response(&chunked));
+    }
+
+    #[test]
+    fn a_response_the_backend_forbids_transforming_is_not_compressed() {
+        for (cache_control, compressed) in [
+            ("no-transform", false),
+            ("public, No-Transform", false),
+            ("public, max-age=60", true),
+        ] {
+            let mut resp = response(200, Some("text/html"));
+            resp.insert_header(http::header::CACHE_CONTROL, cache_control)
+                .unwrap();
+            assert_eq!(compresses_response(&resp), compressed, "{cache_control}");
+        }
     }
 
     #[test]

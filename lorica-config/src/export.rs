@@ -51,7 +51,9 @@ pub struct ExportData {
     pub user_preferences: Vec<UserPreference>,
     /// All rows of `users` (password hashes redacted). Named
     /// `[[users]]` in the TOML since v1.6.0; pre-RBAC exports used
-    /// `[[admin_users]]`, which import still accepts via alias.
+    /// `[[admin_users]]`, which import still accepts via alias. Left out
+    /// of the file when empty, as [`export_to_toml_without_users`] has it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<User>,
 }
 
@@ -66,7 +68,20 @@ pub fn export_to_toml(store: &ConfigStore) -> Result<String> {
             u
         })
         .collect();
+    export_with_users(store, users)
+}
 
+/// [`export_to_toml`] without the accounts, for a reader who may not
+/// list them. An import of the file leaves the accounts as they are.
+///
+/// # Errors
+///
+/// The database error of a read, or a value TOML cannot hold.
+pub fn export_to_toml_without_users(store: &ConfigStore) -> Result<String> {
+    export_with_users(store, Vec::new())
+}
+
+fn export_with_users(store: &ConfigStore, users: Vec<User>) -> Result<String> {
     let notification_configs: Vec<NotificationConfig> = store
         .list_notification_configs()?
         .into_iter()

@@ -328,10 +328,9 @@ fn probe_url(backend: &lorica_config::models::Backend, path: &str) -> String {
 /// outcome label.
 ///
 /// `success == true` -> `ok`. Otherwise the failure is classified from
-/// `ProbeResult::error`: [`execute_probe`] stores the transport error's
-/// `to_string()` there, and reqwest renders an elapsed request timeout
-/// as "operation timed out", so a case-insensitive `timed out` / `timeout`
-/// match buckets the failure as `timeout`. Every other failure
+/// `ProbeResult::error`, where [`transport_error`] writes "timed out" for
+/// an elapsed timeout: a case-insensitive `timed out` / `timeout` match
+/// buckets the failure as `timeout`. Every other failure
 /// (unexpected status, connection refused, DNS, no backend) -> `fail`.
 fn probe_outcome(result: &ProbeResult) -> &'static str {
     if result.success {
@@ -415,8 +414,28 @@ async fn execute_probe(
             status_code: 0,
             latency_ms,
             success: false,
-            error: Some(e.to_string()),
+            error: Some(transport_error(e)),
         },
+    }
+}
+
+/// What a probe that got no answer stores: how it failed and why.
+///
+/// Without its URL, whose path may hold a credential: the text is read by
+/// every role and sent in alerts.
+fn transport_error(e: reqwest::Error) -> String {
+    use std::error::Error as _;
+    if e.is_timeout() {
+        return "request timed out".to_string();
+    }
+    let e = e.without_url();
+    let mut cause = e.source();
+    while let Some(deeper) = cause.and_then(|c| c.source()) {
+        cause = Some(deeper);
+    }
+    match cause {
+        Some(cause) => format!("{e}: {cause}"),
+        None => e.to_string(),
     }
 }
 
@@ -590,6 +609,59 @@ mod tests {
         );
     }
 
+    /// Run `probe` once against `backend`, the one backend of route `r1`.
+    async fn run_probe(
+        probe: &ProbeConfig,
+        backend: &lorica_config::models::Backend,
+        timeout_ms: u64,
+    ) -> ProbeResult {
+        let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
+        store
+            .create_route(&route("r1"))
+            .expect("test setup: create route");
+        store
+            .create_backend(backend)
+            .expect("test setup: create backend");
+        store
+            .link_route_backend("r1", "b1")
+            .expect("test setup: link backend");
+        let store = Arc::new(TokioMutex::new(store));
+        let scheduler = ProbeScheduler::new(Arc::clone(&store), None);
+        execute_probe(
+            &scheduler.http_client,
+            probe,
+            Duration::from_millis(timeout_ms),
+            &store,
+        )
+        .await
+    }
+
+    /// The stored error says how the probe failed, and never quotes its
+    /// path, which may hold a token.
+    #[tokio::test]
+    async fn a_probe_without_an_answer_says_why_and_not_where() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: bind");
+        let address = listener.local_addr().expect("test setup: address");
+        let mut probe = make_probe_config("p1", "r1");
+        probe.path = "/health?token=s3cr3t".to_string();
+        let backend = backend(&address.to_string(), false);
+
+        // Accepted by the kernel, answered by nobody.
+        let silent = run_probe(&probe, &backend, 200).await;
+        assert_eq!(probe_outcome(&silent), "timeout", "{silent:?}");
+        drop(listener);
+        let refused = run_probe(&probe, &backend, 2_000).await;
+        assert_eq!(probe_outcome(&refused), "fail", "{refused:?}");
+        let why = refused.error.as_deref().unwrap_or_default();
+        assert!(why.to_ascii_lowercase().contains("refused"), "{why}");
+        for result in [silent, refused] {
+            let error = result.error.unwrap_or_default();
+            assert!(!error.contains("s3cr3t"), "{error}");
+        }
+    }
+
     /// The first bytes a probe of a `tls_upstream` backend sends: a TLS
     /// handshake record (content type 0x16), where the probe used to send
     /// a plain `GET` and fail on every run.
@@ -607,31 +679,8 @@ mod tests {
             byte[0]
         });
 
-        let store = ConfigStore::open_in_memory().expect("test setup: open in-memory store");
-        store
-            .create_route(&route("r1"))
-            .expect("test setup: create route");
-        store
-            .create_backend(&backend(&address.to_string(), true))
-            .expect("test setup: create backend");
-        store
-            .link_route_backend("r1", "b1")
-            .expect("test setup: link backend");
-        let store = TokioMutex::new(store);
-        let scheduler = ProbeScheduler::new(
-            Arc::new(TokioMutex::new(
-                ConfigStore::open_in_memory().expect("test setup: open in-memory store"),
-            )),
-            None,
-        );
-
-        let result = execute_probe(
-            &scheduler.http_client,
-            &make_probe_config("p1", "r1"),
-            Duration::from_secs(2),
-            &store,
-        )
-        .await;
+        let probe = make_probe_config("p1", "r1");
+        let result = run_probe(&probe, &backend(&address.to_string(), true), 2_000).await;
         assert!(!result.success, "the listener answers no handshake");
         assert_eq!(
             first_byte.await.expect("the listener task ends"),

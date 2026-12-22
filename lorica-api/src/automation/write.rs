@@ -71,10 +71,11 @@
 //! route or a backend an environment owns is reachable only when the
 //! environment resource's own rules, its ownership rule and the
 //! `environment_protected` binding, would let this token reach that
-//! environment. Every backend a route write links anew, at
-//! the top level or inside `path_rules`, `header_rules` or
-//! `traffic_splits`, must point inside the CIDR grant and belong to no
-//! other principal's environment. A refusal names the row by its id
+//! environment. Every backend a route write sends new requests to, at
+//! the top level or inside `path_rules`, `header_rules`,
+//! `traffic_splits` or the mirror an operator set, must point inside the
+//! CIDR grant and belong to no other principal's environment
+//! ([`ensure_new_links_granted`]). A refusal names the row by its id
 //! and echoes none of its values, so a token probing ids outside its
 //! grant reads no production hostname off the answer, and a preview is
 //! refused exactly where the apply would be.
@@ -200,7 +201,7 @@
 //! keys reads back exactly those keys and needs no read scope beside
 //! it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::Extension;
 use axum::http::{HeaderMap, StatusCode};
@@ -558,56 +559,110 @@ fn ensure_backend_row_granted(
     Ok(())
 }
 
-/// Every backend id a route row names below the top level: path
-/// rules, header rules, traffic splits and the mirror.
-fn backend_ids_named(route: &Route) -> BTreeSet<String> {
-    route
-        .path_rules
-        .iter()
-        .flat_map(|rule| rule.backend_ids.iter().flatten())
-        .chain(
-            route
-                .header_rules
-                .iter()
-                .flat_map(|rule| rule.backend_ids.iter()),
-        )
-        .chain(
-            route
-                .traffic_splits
-                .iter()
-                .flat_map(|split| split.backend_ids.iter()),
-        )
-        .chain(
-            route
-                .mirror
-                .iter()
-                .flat_map(|mirror| mirror.backend_ids.iter()),
-        )
-        .map(|id| id.trim().to_string())
-        .collect()
+/// Where in a route a backend is linked, with what a request must match
+/// for the link to serve it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum LinkPosition {
+    /// The route's own backends.
+    Default,
+    /// A path rule, by its match type and path.
+    Path(&'static str, String),
+    /// A header rule, by its header, match type and value.
+    Header(String, &'static str, String),
+    /// A traffic split.
+    Split,
+    /// The mirror.
+    Mirror,
 }
 
-/// The backends a route write links that the route did not carry, each
-/// resolved to its row and held to [`ensure_backend_row_granted`].
+/// Every link of `route`, whose own backends are `defaults`: the
+/// position and the backend id, with the share of the matching requests
+/// the link takes, in percent. The shares of one position's links to one
+/// backend add up.
+fn links_of(route: &Route, defaults: &[String]) -> BTreeMap<(LinkPosition, String), u32> {
+    let mut links: BTreeMap<(LinkPosition, String), u32> = BTreeMap::new();
+    let mut link = |position: LinkPosition, ids: &[String], share: u32| {
+        for id in ids {
+            *links
+                .entry((position.clone(), id.trim().to_string()))
+                .or_default() += share;
+        }
+    };
+    link(LinkPosition::Default, defaults, 100);
+    for rule in &route.path_rules {
+        let position = LinkPosition::Path((&rule.match_type).into(), rule.path.clone());
+        link(
+            position,
+            rule.backend_ids.as_deref().unwrap_or_default(),
+            100,
+        );
+    }
+    for rule in &route.header_rules {
+        let position = LinkPosition::Header(
+            rule.header_name.to_ascii_lowercase(),
+            (&rule.match_type).into(),
+            rule.value.clone(),
+        );
+        link(position, &rule.backend_ids, 100);
+    }
+    for split in &route.traffic_splits {
+        let share = u32::from(split.weight_percent);
+        link(LinkPosition::Split, &split.backend_ids, share);
+    }
+    if let Some(mirror) = &route.mirror {
+        let share = u32::from(mirror.sample_percent);
+        link(LinkPosition::Mirror, &mirror.backend_ids, share);
+    }
+    links
+}
+
+/// Whether `before` already served every request `after` serves: each of
+/// its names, on every path of its prefix, in every case it accepts. A
+/// disabled route serves none.
+fn serves_no_new_request(before: &Route, after: &Route) -> bool {
+    std::iter::once(&after.hostname)
+        .chain(&after.hostname_aliases)
+        .all(|name| lorica_config::route_selection::serves_all_of(before, name, &after.path_prefix))
+        && (before.case_insensitive_paths || !after.case_insensitive_paths)
+        && (before.enabled || !after.enabled)
+}
+
+/// The backends a route write sends requests to that they did not get
+/// before, each resolved to its row and held to
+/// [`ensure_backend_row_granted`].
 ///
-/// A backend the route already carries is not re-weighed: the grant
-/// bounds what a write reaches anew, and a patch that leaves the links
-/// alone reaches nothing. An id naming no row reaches nothing either;
-/// the store refuses it on apply, as it always has.
+/// A link is compared by what it reaches, never by its backend alone: an
+/// operator may mirror a route onto a backend outside the token's grant,
+/// or send it one header's requests, and the token may not promote that
+/// backend to the route's own, move its selector, raise its share, or
+/// bring the route a new name or path to serve through it. A patch that
+/// leaves all of these alone reaches nothing anew and is not weighed:
+/// nor is one that drops other backends of a position, whose requests
+/// already reached the ones left. An
+/// id naming no row reaches nothing either; the store refuses it on
+/// apply, as it always has.
 fn ensure_new_links_granted(
     store: &ConfigStore,
     principal: &AutomationPrincipal,
     target: RouteTarget<'_>,
 ) -> Result<(), ApiError> {
-    let mut named = target.after.map(backend_ids_named).unwrap_or_default();
-    if let Some(ids) = target.backend_ids {
-        named.extend(ids.iter().map(|id| id.trim().to_string()));
-    }
-    let mut carried = target.before.map(backend_ids_named).unwrap_or_default();
-    if let (Some(before), Some(_)) = (target.before, target.backend_ids) {
-        carried.extend(store.list_backends_for_route(&before.id)?);
-    }
-    for id in named.difference(&carried) {
+    let Some(after) = target.after else {
+        return Ok(());
+    };
+    let stored: Vec<String> = match target.before {
+        Some(before) => store.list_backends_for_route(&before.id)?,
+        None => Vec::new(),
+    };
+    let carried = match target.before {
+        Some(before) if serves_no_new_request(before, after) => links_of(before, &stored),
+        _ => BTreeMap::new(),
+    };
+    let new: BTreeSet<String> = links_of(after, target.backend_ids.unwrap_or(&stored))
+        .into_iter()
+        .filter(|(link, share)| carried.get(link).is_none_or(|kept| kept < share))
+        .map(|((_, id), _)| id)
+        .collect();
+    for id in &new {
         if let Some(backend) = store.get_backend(id)? {
             ensure_backend_row_granted(store, principal, &backend)?;
         }

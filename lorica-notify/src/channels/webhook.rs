@@ -48,7 +48,7 @@ pub(crate) async fn deliver(config: &WebhookConfig, event: &AlertEvent) -> Resul
             return Err(Undelivered::counted(
                 "webhook",
                 crate::metrics::classify_reqwest_error(&e),
-                NotifyError::Webhook(format!("HTTP request failed: {e}")),
+                NotifyError::Webhook(format!("HTTP request failed: {}", e.without_url())),
             ));
         }
     };
@@ -56,10 +56,7 @@ pub(crate) async fn deliver(config: &WebhookConfig, event: &AlertEvent) -> Resul
     let status = response.status();
     if !status.is_success() {
         let class = crate::metrics::classify_response_status(status);
-        let body = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "<no body>".to_string());
+        let body = super::refusal_text(response).await;
         return Err(Undelivered::counted(
             "webhook",
             class,

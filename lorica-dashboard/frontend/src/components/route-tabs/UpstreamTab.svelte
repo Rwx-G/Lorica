@@ -97,7 +97,7 @@
           {#if isImported('send_timeout_s')}<span class="imported-badge">imported</span>{/if}
           <input id="send-timeout" type="number" min={sendBound.min} max={sendBound.max} bind:value={form.send_timeout_s} onblur={checkSend} oninput={checkSend} />
           {#if sendErr}<span class="field-error" role="alert">{sendErr}</span>{/if}
-          <span class="hint">Max time between bytes sent to the backend.</span>
+          <span class="hint">Max time between bytes sent to the backend, or taken by the client.</span>
         </div>
       </div>
     </div>
@@ -150,8 +150,8 @@
         backend while streaming the response. Should cover your
         backend's 99th-percentile service time.</li>
       <li><strong>Send</strong> - Gap between bytes sent to the
-        backend for large uploads. Lift this for routes handling
-        file uploads.</li>
+        backend for large uploads, or taken by the client from the
+        response. Lift this for routes handling file uploads.</li>
     </ul>
     <p>
       Per-route tuning matters: a slow internal API may legitimately
@@ -223,7 +223,13 @@
       out and return 504.
     </p>
     <p>
-      Equivalent: <code>proxy_send_timeout</code> (Nginx).
+      It bounds the client's side of the response too: a client that
+      takes nothing for this long is disconnected. One that keeps
+      reading, however slowly, is not.
+    </p>
+    <p>
+      Equivalent: <code>proxy_send_timeout</code> and
+      <code>send_timeout</code> (Nginx).
     </p>
     <p>
       Raise this for routes that handle large file uploads over slow

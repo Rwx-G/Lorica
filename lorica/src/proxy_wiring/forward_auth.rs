@@ -16,15 +16,18 @@
 //!   - the per-process Allow-only verdict cache
 //!     (`FORWARD_AUTH_VERDICT_CACHE` + `FORWARD_AUTH_VERDICT_ORDER`)
 //!     with its bounded-FIFO eviction policy
-//!   - `run_forward_auth` / `run_forward_auth_keyed` (the hot path)
+//!   - `run_forward_auth_on_both_paths` / `run_forward_auth_keyed` (the
+//!     hot path)
 //!   - `build_forward_auth_headers`
 //!   - `ForwardAuthOutcome` (pub(crate) outcome enum)
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use lorica_config::route_selection::normalised_request_path;
 use once_cell::sync::Lazy;
 
+use super::helpers::{extract_host, merged_cookie_field};
 use super::VerdictCacheEngine;
 
 /// The headers an allow copies from the auth service's answer onto the
@@ -166,7 +169,7 @@ fn verdict_cache_insert(key: String, value: CachedVerdict) {
 /// user's cached identity headers to another, and 2^128 work is out of
 /// reach where 2^32 is not. It also keeps a cache entry at a fixed size
 /// whatever the size of the cookies and tokens it stands for.
-pub(crate) fn verdict_identity(headers_out: &[(String, String)]) -> Option<String> {
+pub(crate) fn verdict_identity(headers_out: &[(String, Vec<u8>)]) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
 
@@ -181,7 +184,7 @@ pub(crate) fn verdict_identity(headers_out: &[(String, String)]) -> Option<Strin
         hasher.update((name.len() as u64).to_be_bytes());
         hasher.update(name.as_bytes());
         hasher.update((value.len() as u64).to_be_bytes());
-        hasher.update(value.as_bytes());
+        hasher.update(value);
     }
     let mut identity = String::with_capacity(64);
     for byte in hasher.finalize().iter() {
@@ -232,28 +235,36 @@ pub(crate) enum ForwardAuthOutcome {
 /// identifying headers the client originally sent (Cookie, Authorization,
 /// User-Agent) so stateful auth can see the session.
 ///
+/// The host and the cookies are read as the backend is given them: the
+/// host from the request authority when there is no `Host` field, as
+/// HTTP/2 allows, and the `Cookie` fields merged into one. The auth
+/// service must not decide on less than the backend acts on.
+///
+/// Values are bytes: a cookie may hold obs-text, which `to_str` refuses.
+///
 /// Extracted as a pure function so the header-wiring contract is
 /// unit-testable without a live auth backend.
 pub(crate) fn build_forward_auth_headers(
     req: &lorica_http::RequestHeader,
     client_ip: Option<&str>,
     scheme: &str,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::with_capacity(8);
+) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = Vec::with_capacity(8);
 
     // X-Forwarded-Method: original HTTP method so auth can distinguish a
     // GET from a POST to the same path (Authelia's access control lists
     // can match on method).
-    out.push(("X-Forwarded-Method".into(), req.method.as_str().to_string()));
+    out.push(("X-Forwarded-Method".into(), req.method.as_str().into()));
 
     // X-Forwarded-Proto: http vs https so auth can enforce TLS-only
     // policies and generate correct login URLs.
-    out.push(("X-Forwarded-Proto".into(), scheme.to_string()));
+    out.push(("X-Forwarded-Proto".into(), scheme.into()));
 
     // X-Forwarded-Host: the Host the client was trying to reach. Auth
     // redirects the user back here after login.
-    if let Some(host) = req.headers.get("host").and_then(|v| v.to_str().ok()) {
-        out.push(("X-Forwarded-Host".into(), host.to_string()));
+    let host = extract_host(req);
+    if !host.is_empty() {
+        out.push(("X-Forwarded-Host".into(), host.into()));
     }
 
     // X-Forwarded-Uri: the full original path+query so auth can enforce
@@ -263,33 +274,31 @@ pub(crate) fn build_forward_auth_headers(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    out.push(("X-Forwarded-Uri".into(), uri.to_string()));
+    out.push(("X-Forwarded-Uri".into(), uri.into()));
 
     // X-Forwarded-For: true client IP (already resolved upstream - may
     // include XFF chain if trusted proxies are configured).
     if let Some(ip) = client_ip {
-        out.push(("X-Forwarded-For".into(), ip.to_string()));
+        out.push(("X-Forwarded-For".into(), ip.into()));
     }
 
     // Cookie: session cookies are how Authelia/Authentik identify users.
     // Without this, every request looks unauthenticated.
-    if let Some(cookie) = req.headers.get("cookie").and_then(|v| v.to_str().ok()) {
-        out.push(("Cookie".into(), cookie.to_string()));
+    let cookies = merged_cookie_field(req)
+        .or_else(|| req.headers.get("cookie").map(|v| v.as_bytes().to_vec()));
+    if let Some(cookies) = cookies {
+        out.push(("Cookie".into(), cookies));
     }
 
     // Authorization: Bearer tokens (OAuth, API keys). Required for
     // header-based auth flows.
-    if let Some(auth) = req
-        .headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-    {
-        out.push(("Authorization".into(), auth.to_string()));
+    if let Some(auth) = req.headers.get("authorization") {
+        out.push(("Authorization".into(), auth.as_bytes().to_vec()));
     }
 
     // User-Agent: some auth services log or rate-limit by UA.
-    if let Some(ua) = req.headers.get("user-agent").and_then(|v| v.to_str().ok()) {
-        out.push(("User-Agent".into(), ua.to_string()));
+    if let Some(ua) = req.headers.get("user-agent") {
+        out.push(("User-Agent".into(), ua.as_bytes().to_vec()));
     }
 
     out
@@ -311,6 +320,67 @@ pub(crate) async fn run_forward_auth(
     scheme: &str,
 ) -> ForwardAuthOutcome {
     run_forward_auth_keyed(cfg, req, client_ip, scheme, "", &VerdictCacheEngine::Local).await
+}
+
+/// The auth service's decision on `req`, asked about each path a backend
+/// may read in it: the one the client sent, then, when the two differ,
+/// the one a backend that normalises paths serves
+/// ([`normalised_request_path`]). The request is allowed when both are.
+///
+/// Asked about the path as sent alone, a service with a policy per path
+/// grants `/public/../admin` or `/%61dmin` under the policy of the path
+/// it is given, and the backend then serves `/admin`. Lorica cannot tell
+/// which reading either of them applies.
+///
+/// The second question is the first with the path replaced, asked
+/// through [`run_forward_auth_keyed`], so the verdict cache holds each
+/// under its own identity. The headers injected are those of the answer
+/// on the path as sent, and the refusal returned is the first one met.
+pub(crate) async fn run_forward_auth_on_both_paths(
+    cfg: &lorica_config::models::ForwardAuthConfig,
+    req: &lorica_http::RequestHeader,
+    client_ip: Option<&str>,
+    scheme: &str,
+    route_id: &str,
+    cache_engine: &VerdictCacheEngine,
+) -> ForwardAuthOutcome {
+    let as_sent = run_forward_auth_keyed(cfg, req, client_ip, scheme, route_id, cache_engine).await;
+    if !matches!(as_sent, ForwardAuthOutcome::Allow { .. }) {
+        return as_sent;
+    }
+    let Some(path) = normalised_request_path(req.uri.path()) else {
+        return as_sent;
+    };
+    let normalised = match with_path(req, &path) {
+        Ok(normalised) => normalised,
+        Err(e) => {
+            return ForwardAuthOutcome::FailClosed {
+                reason: format!("normalised request path is not a request path: {e}"),
+            };
+        }
+    };
+    match run_forward_auth_keyed(cfg, &normalised, client_ip, scheme, route_id, cache_engine).await
+    {
+        ForwardAuthOutcome::Allow { .. } => as_sent,
+        refused => refused,
+    }
+}
+
+/// `req` with its path replaced by `path`, the query and the authority
+/// kept.
+fn with_path(
+    req: &lorica_http::RequestHeader,
+    path: &str,
+) -> Result<lorica_http::RequestHeader, http::Error> {
+    let target = match req.uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    let mut parts = req.uri.clone().into_parts();
+    parts.path_and_query = Some(target.parse()?);
+    let mut replaced = req.clone();
+    replaced.set_uri(http::Uri::from_parts(parts)?);
+    Ok(replaced)
 }
 
 /// Internal variant that takes a `route_id` so the verdict cache can
@@ -442,7 +512,7 @@ pub(crate) async fn run_forward_auth_keyed(
     // hold UTF-8, and `http` refuses that in a value built from a string
     // since 1.6, which failed the sub-request and so the request.
     for (name, value) in &headers_out {
-        builder = builder.header(name, value.as_bytes());
+        builder = builder.header(name, value.as_slice());
     }
 
     let resp = match builder.send().await {

@@ -151,11 +151,15 @@ impl SharedRegion {
         // `MFD_CLOEXEC`: the supervisor never exec()s, but this is the
         // defensive default. We explicitly dup / pass the fd to workers
         // via SCM_RIGHTS so CLOEXEC on the supervisor side is harmless.
-        let fd: OwnedFd = memfd_create(c"lorica-shmem", MFdFlags::MFD_CLOEXEC)
-            .map_err(SharedRegionError::Memfd)?;
+        let fd: OwnedFd = memfd_create(
+            c"lorica-shmem",
+            MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+        )
+        .map_err(SharedRegionError::Memfd)?;
 
         // Size the region.
         nix::unistd::ftruncate(&fd, REGION_SIZE as i64).map_err(SharedRegionError::Ftruncate)?;
+        crate::seal_size(&fd).map_err(SharedRegionError::Memfd)?;
 
         let region = unsafe { map_region(&fd)? };
 
@@ -292,6 +296,19 @@ mod tests {
         region.waf_auto_ban.increment(h, 1, 2);
         assert_eq!(region.waf_auto_ban.read(h), Some(1));
         assert_eq!(region.rate_counters.read(h), Some(10));
+    }
+
+    /// A worker that could shorten the region would kill the supervisor
+    /// and every other worker on their next access past the new end.
+    #[test]
+    fn whoever_holds_the_descriptor_cannot_resize_the_region() {
+        let (_, fd) = SharedRegion::create_supervisor().expect("create");
+        let (_, caps) = crate::StreamCapsRegion::create(16, 1, 1).expect("create");
+        for fd in [fd, caps] {
+            for size in [0, 1 << 40] {
+                assert_eq!(nix::unistd::ftruncate(&fd, size), Err(Errno::EPERM));
+            }
+        }
     }
 
     #[test]

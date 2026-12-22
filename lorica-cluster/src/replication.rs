@@ -351,6 +351,17 @@ enum PrepareOutcome {
     Evicted(String),
 }
 
+/// How often the rounds a rejecting node sits out may double: 32 at most.
+const MAX_SIT_OUT_DOUBLINGS: u32 = 5;
+
+/// A node's consecutive semantic rejections.
+#[derive(Default)]
+struct Rejections {
+    streak: u32,
+    /// The generation it rejected last.
+    last_generation: u64,
+}
+
 /// The control plane's replication coordinator (AC #4/#5/#6).
 ///
 /// One round at a time: [`Replicator::replicate`] holds an internal
@@ -361,13 +372,13 @@ pub struct Replicator {
     /// Prepare.
     evictions: Mutex<HashMap<String, u32>>,
     /// Consecutive SEMANTIC rejections per node; reset by a successful
-    /// Prepare. A rejection aborts the round fleet-wide, so a node that
+    /// Prepare, and by nothing else. A rejection aborts the round fleet-wide, so a node that
     /// rejects every generation would otherwise veto the fleet forever
     /// at no cost to itself: it answers well inside the deadline, so
     /// the transport eviction streak never moves.
-    rejections: Mutex<HashMap<String, u32>>,
-    /// Nodes excluded from every round until they converge by pull or
-    /// an operator releases them.
+    rejections: Mutex<HashMap<String, Rejections>>,
+    /// Nodes excluded from every round until they converge by pull
+    /// ([`Replicator::release_converged`]).
     quarantined: Mutex<HashSet<String>>,
     /// When each node was first seen asserting break-glass, so the
     /// claim can be capped. `break_glass` is a bit the PEER sets: a
@@ -480,15 +491,31 @@ impl Replicator {
         out
     }
 
-    /// Clear a node's quarantine and its eviction streak: an operator
-    /// lever, and what the pull path calls once the node converges on
-    /// its own. `true` iff the node was quarantined.
-    pub fn release(&self, node_id: &str) -> bool {
-        self.evictions
+    /// Put a quarantined node back in the rounds: the pull path calls
+    /// this when the node reports `generation`, the one the fleet is on.
+    /// `true` iff the node was quarantined and no longer is.
+    ///
+    /// A node quarantined for rejections sits out one generation after
+    /// the one it rejected last, and twice as many each time it rejects
+    /// again without having taken a Prepare in between. What it reports
+    /// is its own claim, and every node is on the fleet's generation
+    /// after an aborted round: releasing it on that alone let one node
+    /// abort every round.
+    pub fn release_converged(&self, node_id: &str, generation: u64) -> bool {
+        let sits_out_until = self
+            .rejections
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(node_id);
-        self.rejections
+            .get(node_id)
+            .and_then(|rejections| {
+                let repeats = rejections.streak.checked_sub(self.quarantine_threshold)?;
+                let rounds = 1u64 << repeats.min(MAX_SIT_OUT_DOUBLINGS);
+                Some(rejections.last_generation.saturating_add(rounds))
+            });
+        if sits_out_until.is_some_and(|until| generation < until) {
+            return false;
+        }
+        self.evictions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(node_id);
@@ -586,7 +613,7 @@ impl Replicator {
                     report.prepared.push(node_id);
                 }
                 PrepareOutcome::Rejected(reason) => {
-                    if self.note_rejection(&node_id) {
+                    if self.note_rejection(&node_id, payloads.generation()) {
                         tracing::warn!(
                             node_id = %node_id,
                             threshold = self.quarantine_threshold,
@@ -601,7 +628,7 @@ impl Replicator {
                             node_id = %node_id,
                             threshold = self.quarantine_threshold,
                             "node quarantined from configuration replication after consecutive \
-                             transport failures; it converges by pull or an operator releases it"
+                             transport failures; it is addressed again once it converges by pull"
                         );
                     }
                     report.evicted.push((node_id, reason));
@@ -755,12 +782,13 @@ impl Replicator {
     /// threshold is the same one transport failures use, so "three
     /// strikes and you converge by pull" reads the same way whatever
     /// the node did.
-    fn note_rejection(&self, node_id: &str) -> bool {
+    fn note_rejection(&self, node_id: &str, generation: u64) -> bool {
         let streak = {
             let mut rejections = self.rejections.lock().unwrap_or_else(|p| p.into_inner());
-            let entry = rejections.entry(node_id.to_string()).or_insert(0);
-            *entry = entry.saturating_add(1);
-            *entry
+            let entry = rejections.entry(node_id.to_string()).or_default();
+            entry.streak = entry.streak.saturating_add(1);
+            entry.last_generation = generation;
+            entry.streak
         };
         if streak < self.quarantine_threshold {
             return false;
@@ -1214,6 +1242,41 @@ mod tests {
         drop((good, bad));
     }
 
+    /// Reporting the generation the fleet is on costs a rejecting node
+    /// nothing: every node is on it after an abort.
+    #[tokio::test]
+    async fn a_node_that_rejects_and_reports_itself_converged_is_quarantined_all_the_same() {
+        let registry = SessionRegistry::new();
+        let good = spawn_follower(
+            &registry,
+            "node-a",
+            Behaviour::Accept,
+            AppliedConfig::default(),
+        );
+        let bad = spawn_follower(
+            &registry,
+            "node-b",
+            Behaviour::Reject,
+            AppliedConfig::default(),
+        );
+        let mut replicator = Replicator::new();
+        fast(&mut replicator);
+        let accepted = AcceptedConfig::new();
+        let mut aborted = Vec::new();
+        for generation in 1..=13 {
+            let report = replicator
+                .replicate(&registry, &accepted, Arc::new(payload(generation)))
+                .await;
+            if report.aborted {
+                aborted.push(generation);
+            }
+            replicator.release_converged("node-b", accepted.version().generation);
+        }
+        // Three rejections, then one after sitting out 1, 2 and 4 rounds.
+        assert_eq!(aborted, vec![1, 2, 3, 5, 8, 13]);
+        drop((good, bad));
+    }
+
     #[tokio::test]
     async fn a_commit_acknowledging_another_generation_is_a_commit_failure() {
         let registry = SessionRegistry::new();
@@ -1291,8 +1354,11 @@ mod tests {
         assert_eq!(report.skipped_quarantined, vec!["node-b"]);
         assert!(report.evicted.is_empty());
 
-        assert!(replicator.release("node-b"));
-        assert!(!replicator.release("node-b"), "already released");
+        assert!(replicator.release_converged("node-b", 4));
+        assert!(
+            !replicator.release_converged("node-b", 4),
+            "already released"
+        );
         let report = replicator
             .replicate(&registry, &accepted, Arc::new(payload(5)))
             .await;

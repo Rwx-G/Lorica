@@ -24,20 +24,66 @@ use axum::Json;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use lorica_bench::load_test;
-use lorica_config::models::LoadTestConfig;
+use lorica_config::models::{LoadTestConfig, Role};
 use lorica_config::store::new_id;
 use serde::Deserialize;
 use std::time::Duration;
 
+use crate::automation::redact;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
-/// GET /api/v1/loadtest/configs - list every saved load test configuration.
+/// `config` as a session of `role` may read it: below Operator, the
+/// value of every request header, the request body, and the target URL's
+/// userinfo and query values withheld, since a load test of a protected
+/// route carries what the route asks for.
+fn as_read_by(mut config: LoadTestConfig, role: Role) -> LoadTestConfig {
+    if role < Role::Operator {
+        for value in config.headers.values_mut() {
+            *value = redact::REDACTED.to_string();
+        }
+        if let Some(body) = &mut config.body {
+            *body = redact::REDACTED.to_string();
+        }
+        config.target_url = redact::url_secrets(&config.target_url);
+    }
+    config
+}
+
+/// Refuse a configuration that sends back the mask [`as_read_by`]
+/// answers a Viewer with. A value `before` already stores as is passes.
+fn refuse_masked_values(
+    before: Option<&LoadTestConfig>,
+    after: &LoadTestConfig,
+) -> Result<(), ApiError> {
+    for (name, value) in &after.headers {
+        let stored = before.and_then(|config| config.headers.get(name));
+        if value == redact::REDACTED && stored != Some(value) {
+            return Err(redact::mask_refused(&format!("headers.{name}")));
+        }
+    }
+    if after.body.as_deref() == Some(redact::REDACTED)
+        && before.is_none_or(|config| config.body != after.body)
+    {
+        return Err(redact::mask_refused("body"));
+    }
+    if after.target_url.contains(redact::REDACTED)
+        && before.is_none_or(|config| config.target_url != after.target_url)
+    {
+        return Err(redact::mask_refused("target_url"));
+    }
+    Ok(())
+}
+
+/// GET /api/v1/loadtest/configs - list every saved load test
+/// configuration. A Viewer session reads the request headers, the body
+/// and the URL's query values masked.
 pub async fn list_configs(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let configs = db_blocking(&state.store, move |store| {
         store
@@ -45,6 +91,10 @@ pub async fn list_configs(
             .map_err(|e| ApiError::Internal(e.to_string()))
     })
     .await?;
+    let configs: Vec<LoadTestConfig> = configs
+        .into_iter()
+        .map(|config| as_read_by(config, session.role))
+        .collect();
     Ok(json_data(configs))
 }
 
@@ -236,6 +286,7 @@ pub async fn create_config(
         created_at: now,
         updated_at: now,
     };
+    refuse_masked_values(None, &config)?;
     check_config(&config)?;
 
     let config = db_blocking(&state.store, move |store| {
@@ -349,6 +400,7 @@ pub async fn update_config(
             config.enabled = v;
         }
         config.updated_at = Utc::now();
+        refuse_masked_values(Some(&before_config), &config)?;
         check_config(&config)?;
 
         store.update_load_test_config(&config)?;

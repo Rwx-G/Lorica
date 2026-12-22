@@ -914,7 +914,8 @@ export interface HealthCheckExpectation {
 /// `HealthCheck` in `lorica-config`). A later release adds a kind as a
 /// new member of this union.
 export type HealthCheck =
-  /// An HTTP GET of `path`; a 2xx answer is healthy. HTTP routes only.
+  /// An HTTP GET of `path`; a 2xx answer is healthy. A route's or a TCP
+  /// stream's backend; a UDP stream's backend refuses it.
   | { kind: 'http'; path: string }
   /// A TCP connection that completes is healthy.
   | { kind: 'tcp_connect' }

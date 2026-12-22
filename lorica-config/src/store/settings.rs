@@ -513,8 +513,20 @@ impl ConfigStore {
         Ok(settings)
     }
 
-    /// Write all global settings to the key-value table (upsert).
+    /// Write all global settings to the key-value table (upsert), every
+    /// key or none.
+    ///
+    /// # Errors
+    ///
+    /// The database error of a write; the stored settings are then what
+    /// they were.
     pub fn update_global_settings(&self, settings: &GlobalSettings) -> Result<()> {
+        self.within_savepoint(|| self.write_global_settings(settings))
+    }
+
+    /// The writes of [`ConfigStore::update_global_settings`], one row a
+    /// key.
+    fn write_global_settings(&self, settings: &GlobalSettings) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('management_port', ?1)",
             params![settings.management_port.to_string()],

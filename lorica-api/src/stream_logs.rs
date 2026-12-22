@@ -798,13 +798,14 @@ impl LogStore {
     }
 
     /// Up to `max` rows `filter` selects, oldest first, for an export.
-    /// The filter's page fields are ignored.
+    /// The filter's page fields are ignored. Read through
+    /// [`LogStore::own_reader`].
     pub fn export_stream_logs(
         &self,
         filter: &StreamLogFilter,
         max: usize,
     ) -> Result<Vec<StreamLogEntry>, String> {
-        let conn = self.stream_conn();
+        let conn = self.own_reader()?;
         let (clause, mut binds) = StreamLogFilter {
             after_id: None,
             before_id: None,
@@ -1208,22 +1209,28 @@ pub async fn export_stream_logs(
         params.from,
         params.to,
     )?;
-    let entries = match state.log_store.as_ref() {
+    let json = format == "json";
+    let render = move |entries: &[StreamLogEntry]| {
+        if json {
+            serde_json::to_string(entries).map_err(|e| format!("JSON serialization failed: {e}"))
+        } else {
+            Ok(to_csv(entries))
+        }
+    };
+    let body = match state.log_store.as_ref() {
         Some(store) => {
-            log_db_blocking(store, move |s| {
-                s.export_stream_logs(&filter, EXPORT_MAX_ENTRIES)
+            crate::logs::export_blocking(store, move |s| {
+                render(&s.export_stream_logs(&filter, EXPORT_MAX_ENTRIES)?)
             })
             .await?
         }
-        None => Vec::new(),
+        None => render(&[]).map_err(ApiError::Internal)?,
     };
     let today = Utc::now().format("%Y-%m-%d");
-    let (content_type, body) = if format == "json" {
-        let body = serde_json::to_string(&entries)
-            .map_err(|e| ApiError::Internal(format!("JSON serialization failed: {e}")))?;
-        ("application/json", body)
+    let content_type = if json {
+        "application/json"
     } else {
-        ("text/csv; charset=utf-8", to_csv(&entries))
+        "text/csv; charset=utf-8"
     };
     Ok((
         [

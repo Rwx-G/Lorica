@@ -103,10 +103,9 @@
         <div class="warn-banner" role="note">
           <strong>Caching and response body rewrite apply to different requests.</strong>
           This route has response-rewrite rules configured (Transform &rarr; Response body rewrite).
-          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules,
-          and with compression on, the responses a rewrite would have edited go out uncompressed.
+          A response the cache handles is not rewritten, so cached bytes do not drift from the active rules.
           A request the cache bypasses is still rewritten: a method other than GET or HEAD, a request
-          carrying <code>Authorization</code> or <code>Cookie</code>, or one sending
+          carrying <code>Authorization</code>, <code>Proxy-Authorization</code> or <code>Cookie</code>, or one sending
           <code>Cache-Control: no-cache</code> or <code>no-store</code>.
           Turn caching off or clear the rewrite rules for one behaviour on every request.
         </div>
@@ -140,7 +139,7 @@
           {#if isImported('cache_max_mb')}<span class="imported-badge">imported</span>{/if}
           <input id="cache-max-mb" type="number" min="0" max={CACHE_MAX_MB_MAX} step="any" bind:value={form.cache_max_mb} placeholder={String(ROUTE_DEFAULTS.cache_max_mb)} onblur={checkMaxMb} oninput={checkMaxMb} />
           {#if maxMbError}<span class="field-error" role="alert">{maxMbError}</span>{/if}
-          <span class="hint">Largest single response cached; a bigger one is passed through uncached. 0 = no per-response cap.</span>
+          <span class="hint">Largest single response cached; a bigger one is passed through uncached. 0 = no cap but the size of the cache.</span>
         </div>
       </div>
 
@@ -202,7 +201,7 @@
             {purging ? 'Purging...' : 'Purge cache'}
           </button>
           <span class="hint">
-            Cache entries are keyed by host, path and query, not by route, so this
+            Cache entries cannot be listed by route, so this
             empties the whole response cache: every route's entries, not only this
             one's. Not available when Lorica runs with <code>--workers</code>, where
             each worker holds its own cache.
@@ -329,8 +328,8 @@
     <p>
       Raise it for routes serving large assets you want cached; keep it
       low so one big download cannot push many small useful entries out.
-      Setting <code>0</code> removes the per-response cap: responses of
-      any size are admitted.
+      Setting <code>0</code> removes the cap of the route: a response up
+      to the size of the whole cache is admitted.
     </p>
   </HelpModal>
 {:else if activeHelp === 'stale_while_revalidate_s'}

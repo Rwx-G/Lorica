@@ -524,7 +524,7 @@ mod tests {
                 Arc::new(SlaCollector::new()),
             );
             proxy.circuit_breaker_engine = engine;
-            let refused = Error::new(ErrorType::ConnectRefused);
+            let refused = Error::new(ErrorType::ConnectRefused).into_up();
 
             // A failed request, then a successful one, on the same circuit.
             for error in [Some(&*refused), None] {

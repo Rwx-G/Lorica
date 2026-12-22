@@ -50,11 +50,41 @@ pub fn sla_outcome(status: u16, refused_by_proxy: bool, error: Option<&Error>) -
     }
 }
 
+/// What the circuit breaker makes of a request that reached a backend:
+/// whether the backend served it, or `None` when its end says nothing
+/// about the backend. The client may have gone away, or the proxy failed
+/// on its own: counted as failures, a burst of either would open the
+/// breaker of a healthy backend.
+pub fn breaker_outcome(status: u16, error: Option<&Error>) -> Option<bool> {
+    match error.map(|e| e.esource()) {
+        None => Some(status < 500),
+        Some(ErrorSource::Upstream) => Some(false),
+        Some(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lorica_error::{Error, ErrorType};
 
-    use super::{sla_outcome, SlaOutcome};
+    use super::{breaker_outcome, sla_outcome, SlaOutcome};
+
+    #[test]
+    fn only_what_the_backend_did_reaches_its_breaker() {
+        for (status, served) in [(200, true), (404, true), (101, true), (500, false)] {
+            assert_eq!(breaker_outcome(status, None), Some(served), "{status}");
+        }
+        let broke_off = upstream(ErrorType::ReadTimedout);
+        assert_eq!(breaker_outcome(200, Some(&*broke_off)), Some(false));
+        let client_gone = Error::new(ErrorType::ConnectionClosed).into_down();
+        assert_eq!(breaker_outcome(0, Some(&*client_gone)), None);
+        for own in [
+            Error::new(ErrorType::InternalError),
+            Error::new(ErrorType::InternalError).into_in(),
+        ] {
+            assert_eq!(breaker_outcome(500, Some(&*own)), None, "{own}");
+        }
+    }
 
     /// An error as the proxy hands it to `logging` once the upstream
     /// leg failed: `proxy_to_upstream` marks a connect error, and every

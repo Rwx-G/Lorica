@@ -162,7 +162,10 @@ upstream request before forwarding :
 - `X-Lorica-Bot-Verification: rdns | ip_ranges | ua_only`.
 
 Backends consume these for rate-limit differential, audit-log
-enrichment, bot-only response caches. The injection uses
+enrichment, bot-only response caches. A request that Lorica's own cache
+handles goes without them (since v1.12.1): the answer may be stored and
+served to everyone, so it must not depend on who asked first. The
+injection uses
 `insert_header` (overwrite, not append) so a client-supplied
 `X-Lorica-Verified-Bot: GPTBot` cannot launder its way upstream
 (trust-laundering defense).

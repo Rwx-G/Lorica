@@ -2,13 +2,14 @@
 //! notification history. Used as the source of truth when present, with
 //! [`crate::logs::LogBuffer`] as a transient fallback in tests.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 
+use crate::granted_names::GrantedNames;
 use crate::logs::{LogEntry, LogsQuery};
 
 /// Capacity of the audit write queue that fronts
@@ -470,6 +471,206 @@ pub struct LogStore {
     /// Moved by every write that empties `waf_events`, so a computation
     /// that raced one is not cached over the emptied table.
     waf_stats_generation: std::sync::atomic::AtomicU64,
+    /// [`LogStore::waf_stats_cache`] for the counters narrowed to a
+    /// grant, one entry per distinct grant asking. An entry is dropped
+    /// by the next computation once it is too old to be answered, so the
+    /// list is bounded by the credentials reading at the same time.
+    granted_waf_stats_cache: Mutex<Vec<(GrantedNames, std::time::Instant, WafEventStats)>>,
+    /// The database file, for the readers that take a connection of
+    /// their own ([`LogStore::own_reader`]).
+    db_path: PathBuf,
+    /// Held by the one export in progress ([`crate::logs::export_blocking`]).
+    export_turn: Arc<tokio::sync::Semaphore>,
+}
+
+/// The `WHERE` clause of an access-log read, empty without a filter, and
+/// the values it binds.
+fn access_filter(params: &LogsQuery) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
+    let mut conditions = Vec::new();
+    let mut bind_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+
+    if let Some(ref route) = params.route {
+        conditions.push(format!("host LIKE ? {LIKE_ESCAPE}"));
+        bind_values.push(Box::new(format!("%{}%", like_operand(route))));
+    }
+    if let Some(status) = params.status {
+        conditions.push("status = ?".to_string());
+        bind_values.push(Box::new(status as i64));
+    }
+    if let Some(min) = params.status_min {
+        conditions.push("status >= ?".to_string());
+        bind_values.push(Box::new(min as i64));
+    }
+    if let Some(max) = params.status_max {
+        conditions.push("status <= ?".to_string());
+        bind_values.push(Box::new(max as i64));
+    }
+    if let Some(ref time_from) = params.time_from {
+        conditions.push("timestamp >= ?".to_string());
+        bind_values.push(Box::new(time_from.clone()));
+    }
+    if let Some(ref time_to) = params.time_to {
+        conditions.push("timestamp <= ?".to_string());
+        bind_values.push(Box::new(time_to.clone()));
+    }
+    if let Some(after_id) = params.after_id {
+        conditions.push("id > ?".to_string());
+        bind_values.push(Box::new(after_id as i64));
+    }
+    if let Some(before_id) = params.before_id {
+        conditions.push("id < ?".to_string());
+        bind_values.push(Box::new(i64::try_from(before_id).unwrap_or(i64::MAX)));
+    }
+    if let Some(ref ip) = params.client_ip {
+        conditions.push(format!("client_ip LIKE ? {LIKE_ESCAPE}"));
+        bind_values.push(Box::new(format!("{}%", like_operand(ip))));
+    }
+    if let Some(ref search) = params.search {
+        let pattern = format!("%{}%", like_operand(search));
+        conditions.push(format!(
+            "(method LIKE ? {LIKE_ESCAPE} OR path LIKE ? {LIKE_ESCAPE} \
+             OR host LIKE ? {LIKE_ESCAPE} OR backend LIKE ? {LIKE_ESCAPE} \
+             OR error LIKE ? {LIKE_ESCAPE})"
+        ));
+        bind_values.push(Box::new(pattern.clone()));
+        bind_values.push(Box::new(pattern.clone()));
+        bind_values.push(Box::new(pattern.clone()));
+        bind_values.push(Box::new(pattern.clone()));
+        bind_values.push(Box::new(pattern));
+    }
+
+    let where_clause = if conditions.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", conditions.join(" AND "))
+    };
+    (where_clause, bind_values)
+}
+
+/// The columns [`access_entry_of`] reads, in its order.
+const ACCESS_COLUMNS: &str = "id, timestamp, method, path, host, status, latency_ms, backend, \
+     error, client_ip, is_xff, xff_proxy_ip, source, request_id";
+
+/// Where [`ACCESS_COLUMNS`] holds the host.
+const ACCESS_HOST_COLUMN: usize = 4;
+
+/// The access-log row an [`ACCESS_COLUMNS`] select answers.
+fn access_entry_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<LogEntry> {
+    Ok(LogEntry {
+        id: row.get::<_, i64>(0)? as u64,
+        timestamp: row.get(1)?,
+        method: row.get(2)?,
+        path: row.get(3)?,
+        host: row.get(ACCESS_HOST_COLUMN)?,
+        status: row.get::<_, i64>(5)? as u16,
+        latency_ms: row.get::<_, i64>(6)? as u64,
+        backend: row.get(7)?,
+        error: row.get(8)?,
+        client_ip: row.get(9)?,
+        is_xff: row.get::<_, i64>(10)? != 0,
+        xff_proxy_ip: row.get::<_, String>(11).unwrap_or_default(),
+        source: row.get::<_, String>(12).unwrap_or_default(),
+        request_id: row.get::<_, String>(13).unwrap_or_default(),
+    })
+}
+
+/// The rows, and the count of the rows `params` matches when
+/// `with_total`. The count knows nothing of `names`, and no caller
+/// asks for both.
+fn query_counting(
+    conn: &Connection,
+    params: &LogsQuery,
+    names: Option<&GrantedNames>,
+    with_total: bool,
+) -> Result<(Vec<LogEntry>, Option<usize>), String> {
+    let (where_clause, bind_values) = access_filter(params);
+
+    let limit = params
+        .limit
+        .unwrap_or(200)
+        .min(crate::logs::LOGS_QUERY_MAX_ROWS);
+
+    let total = if with_total {
+        let count_sql = format!("SELECT COUNT(*) FROM access_logs {where_clause}");
+        let refs: Vec<&dyn rusqlite::types::ToSql> =
+            bind_values.iter().map(|b| b.as_ref()).collect();
+        Some(
+            conn.query_row(&count_sql, refs.as_slice(), |row| row.get::<_, i64>(0))
+                .map_err(|e| format!("failed to count access logs: {e}"))? as usize,
+        )
+    } else {
+        None
+    };
+
+    let binds: Vec<&dyn rusqlite::types::ToSql> = bind_values.iter().map(|b| b.as_ref()).collect();
+    let mut entries = rows_within(
+        conn,
+        &format!("SELECT {ACCESS_COLUMNS} FROM access_logs {where_clause} ORDER BY id DESC"),
+        &binds,
+        limit,
+        names.map(|names| (names, ACCESS_HOST_COLUMN)),
+        access_entry_of,
+    )
+    .map_err(|e| format!("failed to query access logs: {e}"))?;
+    entries.reverse();
+
+    Ok((entries, total))
+}
+
+/// The columns [`waf_event_of`] reads, in its order.
+const WAF_EVENT_COLUMNS: &str = "rule_id, description, category, severity, matched_field, \
+     matched_value, timestamp, client_ip, route_hostname, action";
+
+/// The WAF event a [`WAF_EVENT_COLUMNS`] select answers.
+fn waf_event_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<lorica_waf::WafEvent> {
+    let category: String = row.get(2)?;
+    Ok(lorica_waf::WafEvent {
+        rule_id: row.get::<_, i64>(0)? as u32,
+        description: row.get(1)?,
+        category: category
+            .parse::<lorica_waf::RuleCategory>()
+            .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation),
+        severity: row.get::<_, i64>(3)? as u8,
+        matched_field: row.get(4)?,
+        matched_value: row.get(5)?,
+        timestamp: row.get(6)?,
+        client_ip: row.get::<_, String>(7).unwrap_or_default(),
+        route_hostname: row.get::<_, String>(WAF_HOST_COLUMN).unwrap_or_default(),
+        action: row.get::<_, String>(9).unwrap_or_default(),
+    })
+}
+
+/// Where [`WAF_EVENT_COLUMNS`] holds the host.
+const WAF_HOST_COLUMN: usize = 8;
+
+/// Up to `limit` rows of `sql`, read as `read` does, leaving out the ones
+/// whose `host_column` is outside `names`.
+///
+/// The names are weighed on each row as it is read and the read stops at
+/// `limit` kept rows, so a page is full of covered rows wherever they lie
+/// in the table; weighing them after a SQL `LIMIT` would answer an empty
+/// page over a table whose newest rows belong to someone else.
+fn rows_within<T>(
+    conn: &Connection,
+    sql: &str,
+    binds: &[&dyn rusqlite::types::ToSql],
+    limit: usize,
+    names: Option<(&GrantedNames, usize)>,
+    read: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(binds)?;
+    let mut kept = Vec::new();
+    while kept.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        if let Some((names, host_column)) = names {
+            if !names.covers(&row.get::<_, String>(host_column)?) {
+                continue;
+            }
+        }
+        kept.push(read(row)?);
+    }
+    Ok(kept)
 }
 
 impl LogStore {
@@ -697,6 +898,9 @@ impl LogStore {
             audit_tx,
             waf_stats_cache: Mutex::new(None),
             waf_stats_generation: std::sync::atomic::AtomicU64::new(0),
+            granted_waf_stats_cache: Mutex::new(Vec::new()),
+            db_path,
+            export_turn: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -928,7 +1132,7 @@ impl LogStore {
     /// Query log entries with pagination and filters; returns
     /// `(rows, total_match_count)`, the rows oldest first.
     pub fn query(&self, params: &LogsQuery) -> Result<(Vec<LogEntry>, usize), String> {
-        let (entries, total) = self.query_counting(params, true)?;
+        let (entries, total) = query_counting(&self.conn.lock(), params, None, true)?;
         Ok((entries, total.unwrap_or_default()))
     }
 
@@ -939,228 +1143,65 @@ impl LogStore {
     /// the connection mutex the access-log writer and the audit drain
     /// need. A caller that answers no total (the automation plane's
     /// `/logs`, which pages with `has_more`) has no reason to pay it.
-    pub fn query_rows(&self, params: &LogsQuery) -> Result<Vec<LogEntry>, String> {
-        Ok(self.query_counting(params, false)?.0)
-    }
-
-    /// The rows, and the match count when `with_total`.
-    fn query_counting(
+    ///
+    /// With `names`, only the rows whose host they cover, `limit` counting
+    /// those. Such a read walks past every other row, the whole table for
+    /// names no row bears, so it goes through [`LogStore::own_reader`].
+    pub fn query_rows(
         &self,
         params: &LogsQuery,
-        with_total: bool,
-    ) -> Result<(Vec<LogEntry>, Option<usize>), String> {
-        let conn = self.conn.lock();
-
-        let mut conditions = Vec::new();
-        let mut bind_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        if let Some(ref route) = params.route {
-            conditions.push(format!("host LIKE ? {LIKE_ESCAPE}"));
-            bind_values.push(Box::new(format!("%{}%", like_operand(route))));
-        }
-        if let Some(status) = params.status {
-            conditions.push("status = ?".to_string());
-            bind_values.push(Box::new(status as i64));
-        }
-        if let Some(min) = params.status_min {
-            conditions.push("status >= ?".to_string());
-            bind_values.push(Box::new(min as i64));
-        }
-        if let Some(max) = params.status_max {
-            conditions.push("status <= ?".to_string());
-            bind_values.push(Box::new(max as i64));
-        }
-        if let Some(ref time_from) = params.time_from {
-            conditions.push("timestamp >= ?".to_string());
-            bind_values.push(Box::new(time_from.clone()));
-        }
-        if let Some(ref time_to) = params.time_to {
-            conditions.push("timestamp <= ?".to_string());
-            bind_values.push(Box::new(time_to.clone()));
-        }
-        if let Some(after_id) = params.after_id {
-            conditions.push("id > ?".to_string());
-            bind_values.push(Box::new(after_id as i64));
-        }
-        if let Some(before_id) = params.before_id {
-            conditions.push("id < ?".to_string());
-            bind_values.push(Box::new(i64::try_from(before_id).unwrap_or(i64::MAX)));
-        }
-        if let Some(ref ip) = params.client_ip {
-            conditions.push(format!("client_ip LIKE ? {LIKE_ESCAPE}"));
-            bind_values.push(Box::new(format!("{}%", like_operand(ip))));
-        }
-        if let Some(ref search) = params.search {
-            let pattern = format!("%{}%", like_operand(search));
-            conditions.push(format!(
-                "(method LIKE ? {LIKE_ESCAPE} OR path LIKE ? {LIKE_ESCAPE} \
-                 OR host LIKE ? {LIKE_ESCAPE} OR backend LIKE ? {LIKE_ESCAPE} \
-                 OR error LIKE ? {LIKE_ESCAPE})"
-            ));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern));
-        }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
-        };
-
-        let limit = params
-            .limit
-            .unwrap_or(200)
-            .min(crate::logs::LOGS_QUERY_MAX_ROWS);
-
-        let total = if with_total {
-            let count_sql = format!("SELECT COUNT(*) FROM access_logs {where_clause}");
-            let refs: Vec<&dyn rusqlite::types::ToSql> =
-                bind_values.iter().map(|b| b.as_ref()).collect();
-            Some(
-                conn.query_row(&count_sql, refs.as_slice(), |row| row.get::<_, i64>(0))
-                    .map_err(|e| format!("failed to count access logs: {e}"))?
-                    as usize,
-            )
-        } else {
-            None
-        };
-
-        let query_sql = format!(
-            "SELECT id, timestamp, method, path, host, status, latency_ms, backend, error, client_ip, is_xff, xff_proxy_ip, source, request_id \
-             FROM access_logs {where_clause} ORDER BY id DESC LIMIT ?",
-        );
-        let limit_bind = limit as i64;
-        let query_refs: Vec<&dyn rusqlite::types::ToSql> = bind_values
-            .iter()
-            .map(|b| b.as_ref())
-            .chain(std::iter::once(&limit_bind as &dyn rusqlite::types::ToSql))
-            .collect();
-
-        let mut stmt = conn
-            .prepare(&query_sql)
-            .map_err(|e| format!("failed to prepare access log query: {e}"))?;
-        let rows = stmt
-            .query_map(query_refs.as_slice(), |row| {
-                Ok(LogEntry {
-                    id: row.get::<_, i64>(0)? as u64,
-                    timestamp: row.get(1)?,
-                    method: row.get(2)?,
-                    path: row.get(3)?,
-                    host: row.get(4)?,
-                    status: row.get::<_, i64>(5)? as u16,
-                    latency_ms: row.get::<_, i64>(6)? as u64,
-                    backend: row.get(7)?,
-                    error: row.get(8)?,
-                    client_ip: row.get(9)?,
-                    is_xff: row.get::<_, i64>(10)? != 0,
-                    xff_proxy_ip: row.get::<_, String>(11).unwrap_or_default(),
-                    source: row.get::<_, String>(12).unwrap_or_default(),
-                    request_id: row.get::<_, String>(13).unwrap_or_default(),
-                })
-            })
-            .map_err(|e| format!("failed to query access logs: {e}"))?;
-
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row.map_err(|e| format!("failed to read access log row: {e}"))?);
-        }
-        entries.reverse();
-
-        Ok((entries, total))
+        names: Option<&GrantedNames>,
+    ) -> Result<Vec<LogEntry>, String> {
+        let (entries, _) = match names {
+            Some(_) => query_counting(&self.own_reader()?, params, names, false),
+            None => query_counting(&self.conn.lock(), params, None, false),
+        }?;
+        Ok(entries)
     }
 
-    /// Query entries for export (up to `max` rows, no pagination). Returns oldest first.
-    /// Stream up to `max` matching entries for export (CSV / JSON).
-    pub fn query_export(&self, params: &LogsQuery, max: usize) -> Result<Vec<LogEntry>, String> {
-        let conn = self.conn.lock();
-
-        let mut conditions = Vec::new();
-        let mut bind_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        if let Some(ref route) = params.route {
-            conditions.push(format!("host LIKE ? {LIKE_ESCAPE}"));
-            bind_values.push(Box::new(format!("%{}%", like_operand(route))));
-        }
-        if let Some(status) = params.status {
-            conditions.push("status = ?".to_string());
-            bind_values.push(Box::new(status as i64));
-        }
-        if let Some(min) = params.status_min {
-            conditions.push("status >= ?".to_string());
-            bind_values.push(Box::new(min as i64));
-        }
-        if let Some(max_s) = params.status_max {
-            conditions.push("status <= ?".to_string());
-            bind_values.push(Box::new(max_s as i64));
-        }
-        if let Some(ref time_from) = params.time_from {
-            conditions.push("timestamp >= ?".to_string());
-            bind_values.push(Box::new(time_from.clone()));
-        }
-        if let Some(ref time_to) = params.time_to {
-            conditions.push("timestamp <= ?".to_string());
-            bind_values.push(Box::new(time_to.clone()));
-        }
-        if let Some(ref search) = params.search {
-            let pattern = format!("%{}%", like_operand(search));
-            conditions.push(format!(
-                "(method LIKE ? {LIKE_ESCAPE} OR path LIKE ? {LIKE_ESCAPE} \
-                 OR host LIKE ? {LIKE_ESCAPE} OR backend LIKE ? {LIKE_ESCAPE} \
-                 OR error LIKE ? {LIKE_ESCAPE})"
-            ));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern.clone()));
-            bind_values.push(Box::new(pattern));
-        }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", conditions.join(" AND "))
+    /// A read-only connection of its own to the log database, for a read
+    /// too long to hold the shared one: the audit writer commits each row
+    /// through that one, and the audit event follows the commit. The
+    /// journal is a WAL, so this reader and the writers do not wait for
+    /// each other.
+    ///
+    /// # Errors
+    ///
+    /// The SQLite error text when the file cannot be opened.
+    pub(crate) fn own_reader(&self) -> Result<Connection, String> {
+        let open = || {
+            let conn = Connection::open_with_flags(
+                &self.db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+            Ok(conn)
         };
+        open().map_err(|e: rusqlite::Error| format!("failed to open the log reader: {e}"))
+    }
 
-        let query_sql = format!(
-            "SELECT id, timestamp, method, path, host, status, latency_ms, backend, error, client_ip, is_xff, xff_proxy_ip, source, request_id \
-             FROM access_logs {where_clause} ORDER BY id ASC LIMIT ?",
-        );
-        bind_values.push(Box::new(max as i64));
-        let refs: Vec<&dyn rusqlite::types::ToSql> =
+    /// The turn an export takes before it reads, one at a time.
+    pub(crate) fn export_turn(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.export_turn
+    }
+
+    /// Up to `max` entries matching `params`, oldest first, for an export
+    /// (CSV / JSON), read through [`LogStore::own_reader`]. The page
+    /// size of `params` is ignored.
+    pub fn query_export(&self, params: &LogsQuery, max: usize) -> Result<Vec<LogEntry>, String> {
+        let conn = self.own_reader()?;
+        let (where_clause, bind_values) = access_filter(params);
+        let binds: Vec<&dyn rusqlite::types::ToSql> =
             bind_values.iter().map(|b| b.as_ref()).collect();
-
-        let mut stmt = conn
-            .prepare(&query_sql)
-            .map_err(|e| format!("failed to prepare export query: {e}"))?;
-        let rows = stmt
-            .query_map(refs.as_slice(), |row| {
-                Ok(LogEntry {
-                    id: row.get::<_, i64>(0)? as u64,
-                    timestamp: row.get(1)?,
-                    method: row.get(2)?,
-                    path: row.get(3)?,
-                    host: row.get(4)?,
-                    status: row.get::<_, i64>(5)? as u16,
-                    latency_ms: row.get::<_, i64>(6)? as u64,
-                    backend: row.get(7)?,
-                    error: row.get(8)?,
-                    client_ip: row.get(9)?,
-                    is_xff: row.get::<_, i64>(10)? != 0,
-                    xff_proxy_ip: row.get::<_, String>(11).unwrap_or_default(),
-                    source: row.get::<_, String>(12).unwrap_or_default(),
-                    request_id: row.get::<_, String>(13).unwrap_or_default(),
-                })
-            })
-            .map_err(|e| format!("failed to query export logs: {e}"))?;
-
-        let mut entries = Vec::new();
-        for row in rows {
-            entries.push(row.map_err(|e| format!("failed to read export log row: {e}"))?);
-        }
-        Ok(entries)
+        rows_within(
+            &conn,
+            &format!("SELECT {ACCESS_COLUMNS} FROM access_logs {where_clause} ORDER BY id ASC"),
+            &binds,
+            max,
+            None,
+            access_entry_of,
+        )
+        .map_err(|e| format!("failed to query export logs: {e}"))
     }
 
     /// Trim the access log table to its most recent `max_entries` rows,
@@ -1371,61 +1412,33 @@ impl LogStore {
         Ok(())
     }
 
-    /// Query WAF events, newest first. When `category` is provided, only
-    /// events matching that category are returned (filtered at the SQL level
-    /// so that `limit` applies to the filtered set, not the full table).
-    /// Return up to `limit` recent WAF events, optionally filtered by category.
+    /// Up to `limit` WAF events, newest first: only those of `category`
+    /// when one is given, and only those whose host `names` cover when
+    /// some are, read as [`LogStore::query_rows`] does then. `limit` counts
+    /// the events answered.
     pub fn list_waf_events(
         &self,
         limit: usize,
         category: Option<&str>,
+        names: Option<&GrantedNames>,
     ) -> Result<Vec<lorica_waf::WafEvent>, String> {
-        let conn = self.conn.lock();
-        let (sql, params_vec): (String, Vec<Box<dyn rusqlite::types::ToSql>>) = if let Some(cat) =
-            category
-        {
-            (
-                "SELECT rule_id, description, category, severity, matched_field, matched_value, timestamp, client_ip, route_hostname, action
-                 FROM waf_events WHERE category = ?2 ORDER BY id DESC LIMIT ?1".to_string(),
-                vec![Box::new(limit as i64), Box::new(cat.to_string())],
-            )
-        } else {
-            (
-                "SELECT rule_id, description, category, severity, matched_field, matched_value, timestamp, client_ip, route_hostname, action
-                 FROM waf_events ORDER BY id DESC LIMIT ?1".to_string(),
-                vec![Box::new(limit as i64)],
-            )
+        let (clause, binds): (&str, Vec<&dyn rusqlite::types::ToSql>) = match &category {
+            Some(category) => ("WHERE category = ?1", vec![category]),
+            None => ("", Vec::new()),
         };
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| format!("failed to prepare WAF events query: {e}"))?;
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
-        let rows = stmt
-            .query_map(param_refs.as_slice(), |row| {
-                let cat_str: String = row.get(2)?;
-                let category = cat_str
-                    .parse::<lorica_waf::RuleCategory>()
-                    .unwrap_or(lorica_waf::RuleCategory::ProtocolViolation);
-                Ok(lorica_waf::WafEvent {
-                    rule_id: row.get::<_, i64>(0)? as u32,
-                    description: row.get(1)?,
-                    category,
-                    severity: row.get::<_, i64>(3)? as u8,
-                    matched_field: row.get(4)?,
-                    matched_value: row.get(5)?,
-                    timestamp: row.get(6)?,
-                    client_ip: row.get::<_, String>(7).unwrap_or_default(),
-                    route_hostname: row.get::<_, String>(8).unwrap_or_default(),
-                    action: row.get::<_, String>(9).unwrap_or_default(),
-                })
-            })
-            .map_err(|e| format!("failed to query WAF events: {e}"))?;
-        let mut events = Vec::new();
-        for r in rows {
-            events.push(r.map_err(|e| format!("failed to read WAF event row: {e}"))?);
+        let sql = format!("SELECT {WAF_EVENT_COLUMNS} FROM waf_events {clause} ORDER BY id DESC");
+        match names {
+            Some(names) => rows_within(
+                &self.own_reader()?,
+                &sql,
+                &binds,
+                limit,
+                Some((names, WAF_HOST_COLUMN)),
+                waf_event_of,
+            ),
+            None => rows_within(&self.conn.lock(), &sql, &binds, limit, None, waf_event_of),
         }
-        Ok(events)
+        .map_err(|e| format!("failed to query WAF events: {e}"))
     }
 
     /// Rows stamped at or after `?1`. RFC 3339 TEXT compares
@@ -1541,6 +1554,89 @@ impl LogStore {
         Ok(stats)
     }
 
+    /// The counters of [`LogStore::waf_event_stats`] over the events whose
+    /// host `names` cover, up to `max_age` old as
+    /// [`LogStore::waf_event_stats_within`] answers them.
+    ///
+    /// # Errors
+    ///
+    /// The SQLite error text.
+    pub fn granted_waf_event_stats_within(
+        &self,
+        names: &GrantedNames,
+        max_age: std::time::Duration,
+    ) -> Result<WafEventStats, String> {
+        use std::sync::atomic::Ordering;
+        let cached = self
+            .granted_waf_stats_cache
+            .lock()
+            .iter()
+            .find(|(held, computed_at, _)| held == names && computed_at.elapsed() < max_age)
+            .map(|(_, _, stats)| stats.clone());
+        if let Some(stats) = cached {
+            return Ok(stats);
+        }
+        let generation = self.waf_stats_generation.load(Ordering::Acquire);
+        let computed_at = std::time::Instant::now();
+        let stats = self.granted_waf_event_stats(names)?;
+        let mut cache = self.granted_waf_stats_cache.lock();
+        cache.retain(|(held, at, _)| held != names && at.elapsed() < max_age);
+        if self.waf_stats_generation.load(Ordering::Acquire) == generation {
+            cache.push((names.clone(), computed_at, stats.clone()));
+        }
+        Ok(stats)
+    }
+
+    /// One pass over the table grouped by host, each group weighed once.
+    fn granted_waf_event_stats(&self, names: &GrantedNames) -> Result<WafEventStats, String> {
+        let now = chrono::Utc::now();
+        let cutoff_24h: String = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let cutoff_1h: String = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let groups = {
+            let conn = self.own_reader()?;
+            rows_within(
+                &conn,
+                "SELECT route_hostname, category, COUNT(*), SUM(timestamp >= ?1), \
+                        SUM(timestamp >= ?2) \
+                 FROM waf_events GROUP BY route_hostname, category",
+                &[&cutoff_24h, &cutoff_1h],
+                usize::MAX,
+                Some((names, 0)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get::<_, i64>(3)? as u64,
+                        row.get::<_, i64>(4)? as u64,
+                    ))
+                },
+            )
+            .map_err(|e| format!("failed to query WAF stats: {e}"))?
+        };
+        let mut stats = WafEventStats::default();
+        let mut categories = std::collections::BTreeMap::<String, (u64, u64)>::new();
+        for (category, all, day, hour) in groups {
+            stats.total += all;
+            stats.total_24h += day;
+            stats.total_1h += hour;
+            let counts = categories.entry(category).or_default();
+            counts.0 += all;
+            counts.1 += hour;
+        }
+        let ranked = |count: fn(&(u64, u64)) -> u64| {
+            let mut ranked: Vec<(String, u64)> = categories
+                .iter()
+                .map(|(category, counts)| (category.clone(), count(counts)))
+                .filter(|(_, count)| *count > 0)
+                .collect();
+            ranked.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+            ranked
+        };
+        stats.by_category = ranked(|counts| counts.0);
+        stats.by_category_1h = ranked(|counts| counts.1);
+        Ok(stats)
+    }
+
     /// Remove every persisted WAF event row.
     pub fn clear_waf_events(&self) -> Result<(), String> {
         let conn = self.conn.lock();
@@ -1550,6 +1646,7 @@ impl LogStore {
         self.waf_stats_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *self.waf_stats_cache.lock() = None;
+        self.granted_waf_stats_cache.lock().clear();
         Ok(())
     }
 
@@ -5894,6 +5991,67 @@ mod retention_loss_tests {
     }
 
     #[test]
+    fn an_export_and_a_granted_read_go_on_while_the_shared_connection_is_held() {
+        // Every audit row waits for that connection, so a long read that
+        // took it held the audit trail for as long as it scanned.
+        let (store, _dir) = tmp_store();
+        let store = Arc::new(store);
+        for n in 0..3 {
+            let mut entry = access_entry(n);
+            entry.client_ip = format!("192.0.2.{n}");
+            store.insert(&entry).expect("insert access row");
+        }
+        let query = crate::logs::LogsQuery {
+            route: None,
+            status: None,
+            status_min: None,
+            status_max: None,
+            time_from: None,
+            time_to: None,
+            client_ip: Some("192.0.2.1".into()),
+            search: None,
+            limit: None,
+            after_id: None,
+            before_id: None,
+        };
+        let held = store.conn().lock();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let exporter = Arc::clone(&store);
+        let export = std::thread::spawn(move || {
+            let rows = exporter.query_export(&query, 10).expect("export");
+            let streams = exporter
+                .export_stream_logs(&crate::stream_logs::StreamLogFilter::default(), 10)
+                .expect("stream export");
+            let names = GrantedNames::new(&["none.example.org".to_string()]);
+            let granted = exporter.query_rows(&query, Some(&names)).expect("rows");
+            let events = exporter
+                .list_waf_events(10, None, Some(&names))
+                .expect("events");
+            let stats = exporter
+                .granted_waf_event_stats_within(&names, std::time::Duration::ZERO)
+                .expect("stats");
+            let none = granted.is_empty() && events.is_empty() && stats.total == 0;
+            let _ = answer.send((rows, streams.len(), none));
+        });
+        let answer = answered.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        export.join().expect("the export thread");
+        let (rows, streams, none) = answer.expect("no read waited for the connection");
+        assert!(none, "no row bears a name of the grant");
+        let clients: Vec<&str> = rows.iter().map(|row| row.client_ip.as_str()).collect();
+        assert_eq!(clients, ["192.0.2.1"], "every filter of the list applies");
+        assert_eq!(streams, 0);
+        assert!(
+            store
+                .own_reader()
+                .expect("reader")
+                .execute("DELETE FROM access_logs", [])
+                .is_err(),
+            "the reader writes nothing"
+        );
+    }
+
+    #[test]
     fn the_rows_without_the_count_are_the_rows_with_it() {
         // `/automation/v1/logs` answers no total, so it reads the rows
         // alone; they must be the same rows the counted query answers,
@@ -5928,7 +6086,7 @@ mod retention_loss_tests {
             query(Some("absent"), None, 10),
         ] {
             let (counted, _total) = store.query(&params).expect("counted");
-            let rows = store.query_rows(&params).expect("rows alone");
+            let rows = store.query_rows(&params, None).expect("rows alone");
             let ids = |entries: &[crate::logs::LogEntry]| {
                 entries.iter().map(|e| e.id).collect::<Vec<_>>()
             };

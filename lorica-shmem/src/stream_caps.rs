@@ -743,10 +743,14 @@ impl StreamCapsRegion {
     ) -> Result<(StreamCapsRegion, OwnedFd), StreamCapsError> {
         use nix::sys::memfd::{memfd_create, MFdFlags};
         let layout = layout_with_links(max_admitted, workers, links)?;
-        let fd = memfd_create(c"lorica-stream-caps", MFdFlags::MFD_CLOEXEC)
-            .map_err(StreamCapsError::Memfd)?;
+        let fd = memfd_create(
+            c"lorica-stream-caps",
+            MFdFlags::MFD_CLOEXEC | MFdFlags::MFD_ALLOW_SEALING,
+        )
+        .map_err(StreamCapsError::Memfd)?;
         let length = i64::try_from(layout.size).map_err(|_| StreamCapsError::TooLarge)?;
         nix::unistd::ftruncate(&fd, length).map_err(StreamCapsError::Ftruncate)?;
+        crate::seal_size(&fd).map_err(StreamCapsError::Memfd)?;
         let base = map(&fd, layout.size)?;
         let hash_key = random_key();
         // SAFETY: the mapping is at least one header long, page-aligned,

@@ -32,6 +32,7 @@
 //!   `Content-Type` is one the engine can parse, so a caller can skip
 //!   buffering a body the scan would pass on anyway.
 
+mod body_text;
 pub mod body_types;
 pub mod engine;
 pub mod ip_blocklist;
@@ -45,5 +46,6 @@ pub use engine::{
 };
 pub use ip_blocklist::IpBlocklist;
 pub use rules::{
-    HeaderScopedRule, RuleCategory, RuleSet, WafRule, DEFAULT_CUSTOM_RULE_SEVERITY, SEVERITY_SCALE,
+    HeaderScopedRule, RuleCategory, RuleSet, WafRule, DEFAULT_CUSTOM_RULE_SEVERITY, METHOD_FIELD,
+    SEVERITY_SCALE,
 };

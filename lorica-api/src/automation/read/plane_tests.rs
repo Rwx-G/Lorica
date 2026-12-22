@@ -229,6 +229,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "rule_count",
     "rule_id",
     "san_domains",
+    "schema_version",
     "security_headers",
     "send_timeout_s",
     "serve_robots_txt",
@@ -1306,7 +1307,7 @@ async fn the_sla_overview_window_is_the_slice_of_the_whole_overview() {
         let view = serde_json::to_value(summary).expect("a summary serialises");
         (view["route_id"].clone(), view["window"].clone())
     };
-    let whole: Vec<_> = crate::sla::local_sla_overview(&f.state, None)
+    let whole: Vec<_> = crate::sla::local_sla_overview(&f.state, None, |_| true)
         .await
         .expect("the whole overview")
         .iter()
@@ -1318,6 +1319,7 @@ async fn the_sla_overview_window_is_the_slice_of_the_whole_overview() {
             let window: Vec<_> = crate::sla::local_sla_overview(
                 &f.state,
                 Some(crate::sla::SlaWindow { skip, take }),
+                |_| true,
             )
             .await
             .expect("a window")
@@ -2259,4 +2261,229 @@ async fn the_stream_log_pages_newest_first_by_the_cursor_and_validates_its_filte
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---- telemetry narrowed to a grant ----
+
+/// An access-log row for `host`, its request id `id`.
+fn a_request_to(host: &str, id: &str) -> crate::logs::LogEntry {
+    crate::logs::LogEntry {
+        id: 0,
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        method: "GET".to_string(),
+        path: format!("/{id}"),
+        host: host.to_string(),
+        status: 200,
+        latency_ms: 1,
+        backend: "10.0.0.10:8080".to_string(),
+        error: None,
+        client_ip: "192.0.2.10".to_string(),
+        is_xff: false,
+        xff_proxy_ip: String::new(),
+        source: String::new(),
+        request_id: id.to_string(),
+    }
+}
+
+/// A WAF event against `host`.
+fn an_attack_on(host: &str, category: lorica_waf::RuleCategory) -> lorica_waf::WafEvent {
+    lorica_waf::WafEvent {
+        rule_id: 942_100,
+        description: "matched".to_string(),
+        category,
+        severity: 5,
+        matched_field: "query".to_string(),
+        matched_value: format!("payload for {host}"),
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        client_ip: "192.0.2.10".to_string(),
+        route_hostname: host.to_string(),
+        action: "blocked".to_string(),
+    }
+}
+
+#[tokio::test]
+async fn a_principal_carrying_grants_reads_the_traffic_of_its_names_only() {
+    use lorica_config::models::AutomationScope;
+    use lorica_waf::RuleCategory;
+
+    for persistent in [true, false] {
+        let (mut state, reader, _route_id) = a_node_with_something_to_read().await;
+        // The covered rows are the oldest: a window taken before the
+        // names are weighed holds none of them.
+        let requests: Vec<_> = std::iter::once(a_request_to("App.read.example.com:8443", "mine"))
+            .chain((0..30).map(|n| a_request_to("read.example.com", &format!("other-{n}"))))
+            .collect();
+        let attacks: Vec<_> =
+            std::iter::once(an_attack_on("app.read.example.com", RuleCategory::Xss))
+                .chain(
+                    (0..30).map(|_| {
+                        an_attack_on("deep.app.read.example.com", RuleCategory::SqlInjection)
+                    }),
+                )
+                .collect();
+        let data_dir = tempfile::tempdir().expect("test setup: dir");
+        if persistent {
+            let store = crate::log_store::LogStore::open(data_dir.path()).expect("a log store");
+            store.insert_batch(&requests).expect("rows land");
+            store
+                .insert_waf_events_batch(&attacks)
+                .expect("events land");
+            state.log_store = Some(Arc::new(store));
+        } else {
+            state.log_buffer.clear();
+            requests
+                .into_iter()
+                .for_each(|row| state.log_buffer.push(row));
+            let ring = state.waf_event_buffer.as_ref().expect("the ring");
+            *ring.lock() = attacks.into();
+        }
+        let reader = format!("Bearer {reader}");
+        let scopes = vec![AutomationScope::LogsRead, AutomationScope::WafRead];
+        let unbounded = bearer_carrying(&state, "telemetry", scopes.clone()).await;
+        let granted = bearer_carrying(
+            &state,
+            "granted-telemetry",
+            [
+                scopes,
+                vec![AutomationScope::RoutesRead, AutomationScope::RoutesWrite],
+            ]
+            .concat(),
+        )
+        .await;
+
+        assert_eq!(
+            log_request_ids(&state, &granted, "?limit=1").await,
+            ["mine"],
+            "persistent={persistent}"
+        );
+        // The other tenant's rows cannot be asked for by name either.
+        assert!(
+            log_request_ids(&state, &granted, "?route=other&search=other-1")
+                .await
+                .is_empty(),
+            "persistent={persistent}"
+        );
+        for bearer in [&reader, &unbounded] {
+            assert_eq!(
+                log_request_ids(&state, bearer, "?limit=200").await.len(),
+                31,
+                "persistent={persistent}"
+            );
+        }
+
+        let events = listed(&state, "/automation/v1/waf/events?limit=1", &granted).await;
+        assert_eq!(
+            fields_of(&events, "route_hostname"),
+            ["app.read.example.com"]
+        );
+        assert!(
+            listed(
+                &state,
+                "/automation/v1/waf/events?category=sql_injection",
+                &granted
+            )
+            .await
+            .is_empty(),
+            "persistent={persistent}"
+        );
+        // Asked in this order on purpose: counters kept from the
+        // unbounded read must not answer the granted one, nor the reverse.
+        for (bearer, total, categories) in [
+            (&unbounded, 31, 2),
+            (&granted, 1, 1),
+            (&unbounded, 31, 2),
+            (&granted, 1, 1),
+        ] {
+            let (status, stats) = read_with(&state, "/automation/v1/waf/stats", bearer).await;
+            assert_eq!(status, StatusCode::OK);
+            let stats = &stats["data"];
+            assert_eq!(
+                stats["total_events"], total,
+                "persistent={persistent} {stats}"
+            );
+            assert_eq!(
+                stats["by_category"].as_array().map(Vec::len),
+                Some(categories),
+                "persistent={persistent} {stats}"
+            );
+            if bearer == &granted {
+                assert_eq!(stats["total_24h"], 1, "persistent={persistent} {stats}");
+                assert_eq!(stats["total_1h"], 1, "persistent={persistent} {stats}");
+                assert_eq!(
+                    stats["by_category_1h"],
+                    serde_json::json!([{ "category": "xss", "count": 1 }]),
+                    "persistent={persistent}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_principal_carrying_grants_reads_the_sla_of_its_routes_only() {
+    use lorica_config::models::AutomationScope;
+
+    let (state, reader, outside) = a_node_with_something_to_read().await;
+    let stream_id = the_seeded_stream_id(&state).await;
+    {
+        let store = state.store.lock().await;
+        let mut route = store
+            .get_route(&outside)
+            .expect("store")
+            .expect("the seeded route");
+        route.id = "granted-route".to_string();
+        route.hostname = "app.read.example.com".to_string();
+        store.create_route(&route).expect("test setup: route");
+        // One name inside, one outside: outside, as the listing has it.
+        route.id = "straddling-route".to_string();
+        route.hostname = "two.read.example.com".to_string();
+        route.hostname_aliases = vec!["elsewhere.example.com".to_string()];
+        store.create_route(&route).expect("test setup: route");
+    }
+    let reader = format!("Bearer {reader}");
+    let granted = bearer_carrying(
+        &state,
+        "granted-sla",
+        vec![AutomationScope::SlaRead, AutomationScope::RoutesWrite],
+    )
+    .await;
+
+    let overview = "/automation/v1/sla/overview?limit=2";
+    let response = automation_send(&state, overview, Some(&granted), None).await;
+    let page = body_json(response).await["data"].clone();
+    let rows = page["items"].as_array().expect("items").clone();
+    assert_eq!(fields_of(&rows, "route_id"), ["granted-route"; 2]);
+    assert_eq!(page["page"]["has_more"], false);
+    assert_eq!(
+        listed(&state, "/automation/v1/sla/overview", &reader)
+            .await
+            .len(),
+        6
+    );
+
+    let of_route = |id: &str| format!("/automation/v1/sla/routes/{id}");
+    let (status, _) = read_with(&state, &of_route("granted-route"), &granted).await;
+    assert_eq!(status, StatusCode::OK);
+    let (absent_status, absent) = read_with(&state, &of_route("no-such-route"), &granted).await;
+    assert_eq!(absent_status, StatusCode::NOT_FOUND);
+    for hidden in [outside.as_str(), "straddling-route"] {
+        let (status, body) = read_with(&state, &of_route(hidden), &granted).await;
+        assert_eq!((status, &body), (absent_status, &absent), "{hidden}");
+        let (status, _) = read_with(&state, &of_route(hidden), &reader).await;
+        assert_eq!(status, StatusCode::OK, "{hidden}");
+    }
+
+    // A stream has no name to weigh.
+    let of_stream = format!("/automation/v1/sla/streams/{stream_id}");
+    assert!(listed(&state, "/automation/v1/sla/streams", &granted)
+        .await
+        .is_empty());
+    assert_eq!(
+        read_with(&state, &of_stream, &granted).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        read_with(&state, &of_stream, &reader).await.0,
+        StatusCode::OK
+    );
 }

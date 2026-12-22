@@ -691,11 +691,20 @@ async fn renew_now_of_an_adcs_certificate_spends_the_issuance_bucket() {
         .as_str()
         .expect("id")
         .to_string();
+    let admin = f
+        .state
+        .store
+        .lock()
+        .await
+        .get_user_by_username("admin")
+        .expect("store read")
+        .expect("the admin account");
+    let key = format!("user:{}", admin.id);
     let spend = |bucket: &'static str| {
-        let limiter = f.rate_limiter.clone();
+        let (limiter, key) = (f.rate_limiter.clone(), key.clone());
         async move {
             let _ = limiter
-                .check_bucket(bucket, "127.0.0.1", RL_ACME_PROVISION, RL_WINDOW_S)
+                .check_bucket(bucket, &key, RL_ACME_PROVISION, RL_WINDOW_S)
                 .await;
         }
     };

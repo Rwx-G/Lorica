@@ -38,6 +38,7 @@ use once_cell::sync::Lazy;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use super::compression::cached_accept_encoding;
 #[cfg(test)]
 use super::Backend;
 use super::MtlsEnforcer;
@@ -155,7 +156,8 @@ pub(crate) struct MalformedHost;
 /// and a port from 1 to 65535 in decimal digits (`app.example.com:junk`,
 /// `192.0.2.10:443junk`, `host:`, `host:0`, `host:+80`), when a port
 /// follows no host (`:443`; an empty value still names no host and
-/// falls to the catch-all), or when the host starts with `[` and is not
+/// falls to the catch-all), when the host holds a byte that starts another
+/// part of a URL (`app.example.com/reports`), or when it starts with `[` and is not
 /// an IPv6 address in brackets (`[2001:db8::1]junk`,
 /// `[fe80::1%25eth0]`). The value is the `Host`
 /// header, or on HTTP/2 the `:authority` it must equal, as
@@ -173,13 +175,16 @@ pub(crate) fn request_host(
                 && port.parse::<u16>().is_ok_and(|port| port != 0)
         }),
     };
+    let host_is_only_a_host = !host
+        .bytes()
+        .any(|b| b.is_ascii_control() || b" /\\?#@".contains(&b));
     let bracket_is_an_address = !host.starts_with('[')
         || host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
             .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
     let host_is_named = !host.is_empty() || authority.is_empty();
-    if !port_is_valid || !bracket_is_an_address || !host_is_named {
+    if !port_is_valid || !bracket_is_an_address || !host_is_named || !host_is_only_a_host {
         return Err(MalformedHost);
     }
     Ok(lorica_config::route_selection::canonical_hostname(host))
@@ -845,15 +850,12 @@ pub(crate) fn cache_vary_for_request(
         .unwrap_or(&[]);
     let response_vary = meta
         .headers()
-        .get("vary")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let request_uri = req
-        .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
-    compute_cache_variance(route_headers, response_vary, &req.headers, request_uri)
+        .get_all("vary")
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    compute_cache_variance(route_headers, &response_vary, &req.headers)
 }
 
 /// Compute a cache variance hash from a union of operator-configured vary
@@ -861,14 +863,13 @@ pub(crate) fn cache_vary_for_request(
 ///
 /// Returns `None` when there is no variance to apply - the caller then
 /// caches the asset under its primary key. Extracted from
-/// `cache_vary_filter` as a pure helper so the merging, `Vary: *` handling,
-/// and case-insensitive deduplication are unit-testable without a full
+/// `cache_vary_filter` as a pure helper so the merging and the
+/// case-insensitive deduplication are unit-testable without a full
 /// proxy session.
 pub(crate) fn compute_cache_variance(
     route_headers: &[String],
     response_vary: &str,
     request_headers: &http::HeaderMap,
-    request_uri: &str,
 ) -> Option<HashBinary> {
     // Lower-case and deduplicate header names across both sources.
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -882,16 +883,6 @@ pub(crate) fn compute_cache_variance(
 
     for part in response_vary.split(',') {
         let t = part.trim();
-        if t == "*" {
-            // Per RFC 7234, `Vary: *` means every request is a unique
-            // variant. Anchor the variance on the request URI so repeat
-            // requests to the same URL still hit a stable slot - prevents
-            // unbounded cardinality growth while respecting the contract
-            // that two different URLs must not share a variant.
-            let mut vb = VarianceBuilder::new();
-            vb.add_value("*uri", request_uri);
-            return vb.finalize();
-        }
         if !t.is_empty() {
             names.insert(t.to_ascii_lowercase());
         }
@@ -903,12 +894,20 @@ pub(crate) fn compute_cache_variance(
 
     let mut vb = VarianceBuilder::new();
     for name in names {
+        if name == http::header::ACCEPT_ENCODING.as_str() {
+            let accepted = cached_accept_encoding(request_headers).unwrap_or_default();
+            vb.add_owned_name_value(name, accepted.into_bytes());
+            continue;
+        }
         // Bytes (not only valid UTF-8) so request headers carrying
         // binary-encoded values still partition the cache deterministically.
+        // Every line: the compression and the backend read them all.
         let value = request_headers
-            .get(name.as_str())
-            .map(|v| v.as_bytes().to_vec())
-            .unwrap_or_default();
+            .get_all(name.as_str())
+            .iter()
+            .map(|line| line.as_bytes())
+            .collect::<Vec<_>>()
+            .join(&b","[..]);
         vb.add_owned_name_value(name, value);
     }
     vb.finalize()

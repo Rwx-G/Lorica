@@ -172,9 +172,9 @@ Compose project `lorica-e2e-perf` (`tests-e2e-docker/docker-compose.perf.yml`):
 
 - **Three proxies on one cpuset**: Lorica as built from the tree, a
   released binary, the version `NFR1_BASELINE` names in `perf/analyse.py`
-  (1.10.10 for 1.11.0, 1.11.2 for 1.12.0; the signed `.deb`, verified
-  with `gpgv` against the published key when the image is built by the
-  `perf-lorica-baseline` service), and nginx with its
+  (1.10.10 for 1.11.0, 1.11.2 for 1.12.0, 1.12.0 for 1.12.1; the signed
+  `.deb`, verified with `gpgv` against the published key when the image
+  is built by the `perf-lorica-baseline` service), and nginx with its
   `stream` module. Each runs as many workers as the proxy cpuset has cores, and
   Lorica runs in worker mode, since its stream runtime has one thread
   per process. All three stay up; the load alternates between them, so

@@ -339,6 +339,53 @@ async fn cloudflare_create_txt_surfaces_4xx_with_body() {
     );
 }
 
+/// A provider's API that redirects is not followed: the request carries
+/// the credential, and the target is not the provider the operator named.
+/// A refusal is quoted up to a bound, whatever its length.
+#[tokio::test]
+async fn a_dns_provider_client_follows_no_redirect_and_quotes_a_bounded_refusal() {
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&elsewhere)
+        .await;
+    let refusal = "x".repeat(1_000_000);
+    for answer in [
+        ResponseTemplate::new(307).insert_header("Location", elsewhere.uri()),
+        ResponseTemplate::new(500).set_body_string(refusal),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth/time"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("1700000000"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .mount(&server)
+            .await;
+        let cloudflare =
+            CloudflareDnsChallenger::with_base_url("zone".into(), "token".into(), server.uri())
+                .expect("test setup: challenger");
+        let ovh = OvhDnsChallenger::with_base_url(
+            server.uri(),
+            "app-key".into(),
+            "app-secret".into(),
+            "consumer-key".into(),
+        )
+        .expect("test setup: challenger");
+        for client in [&cloudflare as &dyn DnsChallenger, &ovh] {
+            let err = client
+                .create_txt_record("example.com", "value")
+                .await
+                .expect_err("refused");
+            assert!(err.contains("307") || err.contains("500"), "{err}");
+            assert!(err.len() < 5_000, "{} bytes quoted", err.len());
+        }
+    }
+}
+
 /// Cleanup deletes the records it created, both for a name and its
 /// wildcard, by id: a lookup by name could return another ACME client's
 /// record (the mock answers one, and expects no request for it).

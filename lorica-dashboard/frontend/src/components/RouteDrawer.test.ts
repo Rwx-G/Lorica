@@ -164,6 +164,7 @@ describe('RouteDrawer read-only view', () => {
     const follower: ClusterStatus = {
       role: 'follower',
       build_version: '1.11.2',
+      schema_version: 90,
       node_id: 'n2',
       node_name: 'edge-02',
       control_plane: 'cp.example.com:8444',

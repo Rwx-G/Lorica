@@ -29,6 +29,7 @@ use lorica_shmem::{
     AdmitRefusal, BackendKey, OpenLimits, OpenVerdict, RateLimits, RateVerdict, SourceKey,
     StreamCapsError, StreamCapsRegion, StreamPermit, WorkerCaps, STREAM_CAPS_LAYOUT_VERSION,
 };
+use nix::sys::memfd::{memfd_create, MFdFlags};
 use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{fork, ForkResult};
 
@@ -206,24 +207,29 @@ fn a_region_with_another_layout_version_is_refused() {
 #[test]
 fn a_region_whose_size_disagrees_with_its_header_is_refused() {
     let (region, fd) = StreamCapsRegion::create(16, 2, 1).expect("create");
-    let size = region.layout().size as i64;
-    for wrong in [size + 4096, size - 64] {
-        nix::unistd::ftruncate(&fd, wrong).unwrap();
+    let size = region.layout().size;
+    let mut bytes = vec![0; size];
+    std::fs::File::from(fd)
+        .read_exact_at(&mut bytes, 0)
+        .unwrap();
+    // The region itself is sealed at its size: copies of other sizes.
+    let copy_of = |len: usize| {
+        let copy = memfd_create(c"stream-caps-copy", MFdFlags::MFD_CLOEXEC).expect("memfd");
+        let file = std::fs::File::from(copy);
+        file.write_all_at(&bytes[..len.min(size)], 0).unwrap();
+        file.set_len(len as u64).unwrap();
+        OwnedFd::from(file)
+    };
+    for wrong in [size + 4096, size - 64, 16] {
         assert!(
             matches!(
-                StreamCapsRegion::open(dup(&fd)),
+                StreamCapsRegion::open(copy_of(wrong)),
                 Err(StreamCapsError::BadSize { .. })
             ),
             "{wrong} bytes accepted"
         );
     }
-    nix::unistd::ftruncate(&fd, size).unwrap();
-    assert!(StreamCapsRegion::open(dup(&fd)).is_ok());
-    nix::unistd::ftruncate(&fd, 16).unwrap();
-    assert!(matches!(
-        StreamCapsRegion::open(fd),
-        Err(StreamCapsError::BadSize { .. })
-    ));
+    assert!(StreamCapsRegion::open(copy_of(size)).is_ok());
 }
 
 #[test]

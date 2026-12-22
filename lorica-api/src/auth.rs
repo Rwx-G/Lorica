@@ -15,7 +15,7 @@ use crate::error::{json_data, ApiError};
 use crate::extract::JsonBody;
 use crate::middleware::auth::{
     clear_pre_1_11_1_session_cookie, clear_session_cookie, session_cookie, session_cookie_value,
-    Session, SessionStore,
+    Replaces, Session, SessionStore,
 };
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::AppState;
@@ -121,8 +121,9 @@ pub struct PasswordChangedResponse {
 
 /// POST /api/v1/auth/login - verify credentials and issue a session cookie.
 ///
-/// Rate limited per source IP. On success returns a `Set-Cookie` header
-/// with the new session cookie and updates `last_login`.
+/// Rate limited per source IP and username, under a ceiling per source
+/// IP ([`RateLimiter::check_login`]). On success returns a `Set-Cookie`
+/// header with the new session cookie and updates `last_login`.
 pub async fn login(
     connect_info: crate::audit::ClientConnectInfo,
     Extension(state): Extension<AppState>,
@@ -135,27 +136,24 @@ pub async fn login(
         .0
         .map(|ci| ci.0.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
-    // Legacy fixed 5/60 s login bucket. Retained via
-    // `RateLimiter::check` (wrapper around the new
-    // `check_bucket("login", ...)`). The Retry-After on the 429
-    // response is computed from the same fixed window so clients
-    // polite enough to honour it back off correctly.
-    if !rate_limiter.check(client_ip.as_str()).await {
-        // 60 s fixed window ceiling is good enough for the legacy
-        // path ; the named-bucket version computes the exact
-        // remaining time.
-        return Err(ApiError::RateLimited(60));
-    }
+    // Legacy `{password}` body shim: route to the migrated single-admin
+    // account (Story 8.3 AC #3).
+    let username = body.username.unwrap_or_else(|| "admin".to_string());
+    let password = body.password;
+    rate_limiter
+        .check_login(&client_ip, &username)
+        .await
+        .map_err(ApiError::RateLimited)?;
 
-    // Credential check + last_login update run on the blocking pool ;
-    // the Argon2 verification previously executed under the store
-    // guard, so it stays inside the closure.
-    let user = db_blocking(&state.store, move |store| {
-        // Legacy `{password}` body shim: route to the migrated
-        // single-admin account (Story 8.3 AC #3).
-        let username = body.username.as_deref().unwrap_or("admin");
+    // The credential check, the last_login update and the session row are
+    // one closure on the blocking pool: the session is written under the
+    // store guard that read the account, so no demotion or disable lands
+    // between the two. An account that owes a password change gets a
+    // session good for that change and nothing else (enforced by the
+    // authorize layer).
+    let authenticate = move |store: &lorica_config::ConfigStore| {
         let user = match store
-            .get_user_by_username(username)
+            .get_user_by_username(&username)
             .map_err(|e| ApiError::Internal(e.to_string()))?
         {
             Some(u) => u,
@@ -164,12 +162,12 @@ pub async fn login(
                 // latency does not reveal whether the username exists
                 // (username enumeration timing oracle). The dummy verify
                 // runs the same Argon2id work and always fails.
-                let _ = verify_password(&body.password, DUMMY_PASSWORD_HASH.as_str());
+                let _ = verify_password(&password, DUMMY_PASSWORD_HASH.as_str());
                 return Err(ApiError::Unauthorized("invalid credentials".into()));
             }
         };
 
-        verify_password(&body.password, &user.password_hash)?;
+        verify_password(&password, &user.password_hash)?;
 
         // A disabled account fails AFTER the hash verification with
         // the same generic message as a wrong password: timing and
@@ -178,37 +176,20 @@ pub async fn login(
             return Err(ApiError::Unauthorized("invalid credentials".into()));
         }
 
-        // Update last_login_at
-        let mut updated_user = user.clone();
-        updated_user.last_login_at = Some(Utc::now());
-        store
-            .update_user(&updated_user)
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
-        Ok::<_, ApiError>(user)
-    })
-    .await?;
-
-    // An account that owes a password change gets a session good for
-    // that change and nothing else (enforced by the authorize layer).
-    let session_id = if user.must_change_password {
-        session_store
-            .create_requiring_password_change(user.id.clone(), user.username.clone(), user.role)
-            .await
-    } else {
-        session_store
-            .create(user.id.clone(), user.username.clone(), user.role)
-            .await
+        Ok(lorica_config::models::User {
+            last_login_at: Some(Utc::now()),
+            ..user
+        })
     };
-    let expires_at = session_store
-        .expires_at(&session_id)
-        .await
-        .unwrap_or_else(Utc::now);
+    let (session_id, session, user) = session_store
+        .open_for(&state.store, Replaces::Nothing, authenticate)
+        .await?;
 
     let response = LoginResponse {
         username: user.username.clone(),
         role: user.role,
         must_change_password: user.must_change_password,
-        session_expires_at: expires_at.to_rfc3339(),
+        session_expires_at: session.expires_at.to_rfc3339(),
     };
 
     // Pre-session context: the Session extension does not exist yet,
@@ -330,6 +311,11 @@ pub async fn me(
 /// `Set-Cookie` header with the new session id so the legitimate
 /// user stays logged in while any attacker holding the previous
 /// cookie gets a 401 on the next call (v1.5.0 audit LOW-13).
+///
+/// The account is read again: one disabled since the session was opened
+/// answers 401, and the new session carries the role the account has
+/// now. The new hash, the end of the old sessions and the new session
+/// commit together or not at all.
 pub async fn change_password(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -338,26 +324,24 @@ pub async fn change_password(
     Extension(session): Extension<Session>,
     JsonBody(body): JsonBody<ChangePasswordRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Verify current password + persist new hash. The ConfigStore
-    // Mutex guard lives inside `db_blocking` and drops BEFORE calling
-    // `session_store.create(...)` below : `SessionStore::create`
-    // re-acquires the same `ConfigStore` Mutex to persist the new
-    // session row, and holding both would deadlock. The Argon2
-    // verify + re-hash previously ran under the guard, so they stay
-    // inside the closure (on the blocking pool). The policy check
-    // needs `GlobalSettings`, so it also runs inside the closure
-    // (single store acquisition, current-password check first).
+    // The Argon2 verify + re-hash and the policy check, which needs
+    // `GlobalSettings`, run inside the closure on the blocking pool.
     //
     // A wrong current password is a 400, not a 401: the session is
     // valid, the request is not, and a client that reads 401 as "the
     // session ended" (the dashboard does) would sign the user out for
     // a typo.
     let user_id = session.user_id.clone();
-    db_blocking(&state.store, move |store| {
+    let rotate = move |store: &lorica_config::ConfigStore| {
         let user = store
             .get_user(&user_id)
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .ok_or_else(|| ApiError::NotFound("user not found".into()))?;
+        // A disable ends the account's sessions after it commits: a
+        // change that arrives between the two must not open a new one.
+        if user.disabled_at.is_some() {
+            return Err(ApiError::Unauthorized("invalid or expired session".into()));
+        }
 
         verify_password(&body.current_password, &user.password_hash)
             .map_err(|_| ApiError::BadRequest("current password is incorrect".into()))?;
@@ -377,27 +361,15 @@ pub async fn change_password(
         crate::password_policy::validate_password(&body.new_password, &settings)?;
 
         let new_hash = hash_password(&body.new_password)?;
-        let mut updated_user = user;
-        updated_user.password_hash = new_hash;
-        updated_user.must_change_password = false;
-        store
-            .update_user(&updated_user)
-            .map_err(|e| ApiError::Internal(e.to_string()))
-    })
-    .await?;
-
-    // Invalidate EVERY session for this user (including the
-    // currently active one) so a stolen cookie cannot outlive a
-    // password rotation. Then mint a fresh session for the
-    // legitimate user and ship it back via Set-Cookie. Both
-    // session_store calls take `self.db.lock()` internally ; doing
-    // this AFTER dropping the store guard above avoids the
-    // classic lock-ordering deadlock.
-    //
-    // The new hash has committed whatever the revocation answers, so the
-    // audit row is written first; a failed revocation is then reported,
-    // and no session is minted beside the ones that survived it.
-    let revoked = session_store.remove_all_for_user(&session.user_id).await;
+        Ok(lorica_config::models::User {
+            password_hash: new_hash,
+            must_change_password: false,
+            ..user
+        })
+    };
+    let (new_session_id, _, _) = session_store
+        .open_for(&state.store, Replaces::EverySessionOfTheUser, rotate)
+        .await?;
 
     // Passwords never reach the audit payloads, not even as a hash:
     // before/after stay explicitly None.
@@ -411,14 +383,6 @@ pub async fn change_password(
         None,
     )
     .await;
-    revoked?;
-    let new_session_id = session_store
-        .create(
-            session.user_id.clone(),
-            session.username.clone(),
-            session.role,
-        )
-        .await;
 
     Ok((
         [(http::header::SET_COOKIE, session_cookie(&new_session_id))],

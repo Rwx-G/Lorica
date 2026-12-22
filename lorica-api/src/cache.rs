@@ -165,20 +165,30 @@ pub async fn delete_ban(
     Extension(session): Extension<Session>,
     PathParams(ip): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let removed = if let Some(bl) = state.ban_list() {
-        bl.remove(&ip).is_some()
+    // The map is keyed by text, the canonical spelling for every ban a
+    // node sets itself. A ban an older control plane pushed may sit under
+    // the operator's own, so the one asked for is tried as well.
+    let canonical =
+        lorica_cluster::messages::canonical_ban_target(&ip).filter(|canonical| *canonical != ip);
+    let spellings: Vec<String> = std::iter::once(ip.clone()).chain(canonical).collect();
+    let mut removed = false;
+    if let Some(bl) = state.ban_list() {
+        for spelling in &spellings {
+            removed |= bl.remove(spelling).is_some();
+        }
     } else if let (Some(agg), Some(directives)) =
         (state.aggregated_metrics(), state.worker_directives())
     {
-        let reported = agg.forget_ban(&ip).await;
-        // Sent whether or not a report carried it, so a ban a worker
-        // set after its last report is lifted too. A send error means
-        // no worker is running, and then no worker holds a ban.
-        let _ = directives.send(crate::workers::WorkerDirective::Unban(ip.clone()));
-        reported
+        for spelling in spellings {
+            removed |= agg.forget_ban(&spelling).await;
+            // Sent whether or not a report carried it, so a ban a worker
+            // set after its last report is lifted too. A send error means
+            // no worker is running, and then no worker holds a ban.
+            let _ = directives.send(crate::workers::WorkerDirective::Unban(spelling));
+        }
     } else {
         return Err(ApiError::NotFound("ban list not available".to_string()));
-    };
+    }
     if !removed {
         return Err(ApiError::NotFound(format!("IP {ip} not in ban list")));
     }

@@ -319,6 +319,10 @@ impl ProxyHarness {
                 ..Default::default()
             });
             let mut proxy_service = lorica_proxy::http_proxy_service(&server_conf, proxy);
+            // HTTP/2 without TLS for the clients that open with it.
+            let mut options = lorica_core::apps::HttpServerOptions::default();
+            options.h2c = true;
+            proxy_service.app_logic_mut().unwrap().server_options = Some(options);
             proxy_service.add_tcp(&proxy_addr);
             let mut server = Server::new(None).unwrap();
             server.add_service(proxy_service);
@@ -737,4 +741,162 @@ async fn swr_window_expiry_falls_back_to_synchronous_fetch() {
         "past SWR window, stale must be revalidated synchronously"
     );
     assert_eq!(state.hits.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------
+// A client that takes the header alone, while the backend sends the body it
+// was asked for to fill the cache.
+// ---------------------------------------------------------------------------
+
+/// Far more than what is on its way between the backend and the client.
+const LARGE_BODY: usize = 8 * 1024 * 1024;
+
+/// Answers `/ok` with a short page. Any other path gets a response the cache
+/// does not take, whose large body comes some time after its header.
+async fn spawn_large_origin(h2: bool) -> SocketAddr {
+    use lorica_core::protocols::http::v2::server::{handshake, H2Accept, HttpSession};
+    use lorica_core::protocols::http::HttpTask;
+    use lorica_core::protocols::l4::stream::Stream;
+
+    fn answer(path: &str) -> (lorica_http::ResponseHeader, usize) {
+        let mut header = lorica_http::ResponseHeader::build(200, None).unwrap();
+        let length = if path == "/ok" { 2 } else { LARGE_BODY };
+        header.insert_header("content-length", length).unwrap();
+        header.insert_header("cache-control", "no-store").unwrap();
+        header
+            .insert_header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+            .unwrap();
+        (header, length)
+    }
+    const BEFORE_THE_BODY: Duration = Duration::from_millis(30);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let stream = Box::new(Stream::from(stream));
+            if !h2 {
+                tokio::spawn(async move {
+                    let mut session =
+                        lorica_core::protocols::http::ServerSession::new_http1(stream);
+                    if !session.read_request().await.unwrap_or(false) {
+                        return;
+                    }
+                    // Closing with a body unread would reset the connection.
+                    let _ = session.drain_request_body().await;
+                    let (header, length) = answer(session.req_header().uri.path());
+                    let _ = session.write_response_header(Box::new(header)).await;
+                    tokio::time::sleep(BEFORE_THE_BODY).await;
+                    let body = HttpTask::Body(Some(vec![b'x'; length].into()), true);
+                    let _ = session.response_duplex_vec(vec![body]).await;
+                });
+                continue;
+            }
+            tokio::spawn(async move {
+                let Ok(mut connection) = handshake(stream, None).await else {
+                    return;
+                };
+                let digest = Arc::new(lorica_core::protocols::Digest::default());
+                while let Ok(Some(accepted)) =
+                    HttpSession::from_h2_conn(&mut connection, Arc::clone(&digest)).await
+                {
+                    let H2Accept::Session(mut session) = accepted else {
+                        continue;
+                    };
+                    tokio::spawn(async move {
+                        let (header, length) = answer(session.req_header().uri.path());
+                        let _ = session.write_response_header(Box::new(header), false);
+                        tokio::time::sleep(BEFORE_THE_BODY).await;
+                        let _ = session.write_body(vec![b'x'; length].into(), true).await;
+                    });
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Status and body length of the answer to `method path`, over HTTP/1.1 or
+/// HTTP/2.
+async fn answer(
+    harness: &ProxyHarness,
+    h2: bool,
+    method: &str,
+    path: &str,
+    extra: Option<(&'static str, &'static str)>,
+) -> (u16, usize) {
+    let mut peer = lorica_core::upstreams::peer::HttpPeer::new(
+        ("127.0.0.1", harness.port),
+        false,
+        String::new(),
+    )
+    .unwrap();
+    if h2 {
+        peer.options.set_http_version(2, 2);
+    }
+    let connector = lorica_core::connectors::http::Connector::new(None);
+    let (mut session, _) = connector.get_http_session(&peer).await.unwrap();
+    let mut request = lorica_http::RequestHeader::build(method, path.as_bytes(), None).unwrap();
+    request.insert_header("host", "example.com").unwrap();
+    if let Some((name, value)) = extra {
+        request.insert_header(name, value).unwrap();
+    }
+    session
+        .write_request_header(Box::new(request))
+        .await
+        .unwrap();
+    session.finish_request_body().await.unwrap();
+    session.read_response_header().await.unwrap();
+    let status = session.response_header().unwrap().status.as_u16();
+    let mut length = 0;
+    while let Some(chunk) = session
+        .read_response_body()
+        .await
+        .unwrap_or_else(|e| panic!("{method} {path}: {status}, {length} bytes, then {e}"))
+    {
+        length += chunk.len();
+    }
+    (status, length)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_served_before_the_backend_is_done_does_not_count_as_a_failure() {
+    let cases = [
+        ("HEAD", None, (200, 0)),
+        (
+            "GET",
+            Some(("if-modified-since", "Thu, 02 Jan 2025 00:00:00 GMT")),
+            (304, 0),
+        ),
+        ("GET", Some(("range", "bytes=0-9")), (206, 10)),
+    ];
+    for h2_origin in [false, true] {
+        let origin = spawn_large_origin(h2_origin).await;
+        for h2_client in [false, true] {
+            let mut backend = test_backend("b-origin", origin);
+            backend.h2_upstream = h2_origin;
+            let config = ProxyConfig::from_store(
+                vec![cacheable_route(60, 0, 0)],
+                vec![backend],
+                vec![],
+                vec![("r-swr".into(), "b-origin".into())],
+                ProxyConfigGlobals::default(),
+            );
+            let harness = ProxyHarness::start(Arc::new(ArcSwap::from_pointee(config))).await;
+            for (method, extra, expected) in cases {
+                let case = format!("{method} {extra:?}, h2 {h2_origin} to h2 {h2_client}");
+                for request in 0..=CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+                    // A path of its own: the cache, one for the whole process, remembers
+                    // what it refused.
+                    let path = format!("/{}-{h2_origin}-{h2_client}-{request}", expected.0);
+                    let got = answer(&harness, h2_client, method, &path, extra).await;
+                    assert_eq!(got, expected, "{case}, request {request}");
+                }
+                // The proxy counts a request once the backend's side is over.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let got = answer(&harness, h2_client, "GET", "/ok", None).await;
+                assert_eq!(got, (200, 2), "{case}: the breaker opened");
+            }
+        }
+    }
 }

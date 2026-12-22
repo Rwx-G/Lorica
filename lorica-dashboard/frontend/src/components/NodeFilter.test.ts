@@ -10,6 +10,7 @@ function status(role: ClusterStatus['role']): ClusterStatus {
   return {
     role,
     build_version: '1.7.0',
+    schema_version: 90,
     node_id: 'node-a',
     node_name: 'edge-01',
     control_plane: role === 'follower' ? 'cp.example.com:9444' : null,

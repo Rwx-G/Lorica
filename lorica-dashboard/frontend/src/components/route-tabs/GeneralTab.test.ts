@@ -16,6 +16,7 @@ function status(role: ClusterStatus['role']): ClusterStatus {
   return {
     role,
     build_version: '1.11.0',
+    schema_version: 90,
     node_id: 'n0',
     node_name: 'cp',
     control_plane: null,

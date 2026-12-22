@@ -18,6 +18,7 @@ use futures::StreamExt;
 use super::*;
 use crate::proxy_cache::{range_filter::RangeBodyFilter, ServeFromCache};
 use crate::proxy_common::*;
+use crate::read_ahead::ReadAhead;
 use http::{header::CONTENT_LENGTH, Method, StatusCode};
 use lorica_cache::CachePhase;
 use lorica_core::protocols::http::custom::CUSTOM_MESSAGE_QUEUE_SIZE;
@@ -295,7 +296,7 @@ where
     }
 
     // returns whether server (downstream) session can be reused
-    async fn bidirection_down_to_up(
+    pub(crate) async fn bidirection_down_to_up(
         &self,
         session: &mut Session,
         client_body: &mut h2::SendStream<bytes::Bytes>,
@@ -373,6 +374,7 @@ where
         // use cache when upstream revalidates (or TODO: error)
         let mut serve_from_cache = ServeFromCache::new();
         let mut range_body_filter = proxy_cache::range_filter::RangeBodyFilter::new();
+        let mut read_ahead = ReadAhead::default();
 
         /* duplex mode
          * see the Same function for h1 for more comments
@@ -461,7 +463,7 @@ where
                     };
                 },
 
-                task = rx.recv(), if !response_state.upstream_done() => {
+                task = read_ahead.next(&mut rx), if !response_state.upstream_done() => {
                     if let Some(t) = task {
                         debug!("upstream event: {:?}", t);
                         if serve_from_cache.should_discard_upstream() {
@@ -472,7 +474,7 @@ where
                         let mut tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
                         tasks.push(t);
                         // tokio::task::unconstrained because now_or_never may yield None when the future is ready
-                        while let Some(maybe_task) = tokio::task::unconstrained(rx.recv()).now_or_never() {
+                        while let Some(maybe_task) = tokio::task::unconstrained(read_ahead.next(&mut rx)).now_or_never() {
                             if let Some(t) = maybe_task {
                                 tasks.push(t);
                             } else {
@@ -482,7 +484,16 @@ where
 
                         /* run filters before sending to downstream */
                         let mut filtered_tasks = Vec::with_capacity(TASK_BUFFER_SIZE);
-                        for mut t in tasks {
+                        for (mut t, cached) in tasks {
+                            if cached {
+                                if serve_from_cache.should_send_to_downstream() {
+                                    filtered_tasks.push(
+                                        self.h2_response_filter(session, t, ctx,
+                                            &mut serve_from_cache,
+                                            &mut range_body_filter, true).await?);
+                                }
+                                continue;
+                            }
                             if self.revalidate_or_stale(session, &mut t, ctx).await {
                                 serve_from_cache.enable();
                                 response_state.enable_cached_response();
@@ -512,7 +523,9 @@ where
                             continue;
                         }
 
-                        let response_done = session.write_response_tasks(filtered_tasks).await?;
+                        let response_done = read_ahead
+                            .write_response(session, filtered_tasks, &mut rx)
+                            .await?;
                         if session.was_upgraded() {
                             // it is very weird if the downstream session decides to upgrade
                             // since the client h2 session cannot, return an error on this case
@@ -532,7 +545,7 @@ where
                         &mut range_body_filter, true).await?;
                     debug!("serve_from_cache task {task:?}");
 
-                    match session.write_response_tasks(vec![task]).await {
+                    match read_ahead.write_response(session, vec![task], &mut rx).await {
                         Ok(b) => response_state.maybe_set_cache_done(b),
                         Err(e) => if serve_from_cache.is_miss() {
                             // give up writing to downstream but wait for upstream cache write to finish
@@ -551,7 +564,8 @@ where
                             return Err(e);
                         }
                     }
-                    if response_state.cached_done() {
+                    // Lorica: over the size cap, the cache is off by now
+                    if response_state.cached_done() && session.cache.enabled() {
                         if let Err(e) = session.cache.finish_hit_handler().await {
                             warn!("Error during finish_hit_handler: {}", e);
                         }
@@ -649,7 +663,7 @@ where
                     .cache_http_task(session, &task, ctx, serve_from_cache)
                     .await
                 {
-                    session.cache.disable(NoCacheReason::StorageError);
+                    session.cache.disable(NoCacheReason::for_write_error(&e));
                     if serve_from_cache.is_miss_body() {
                         // if the response stream cache body during miss but write fails, it has to
                         // give up the entire request
@@ -911,9 +925,13 @@ pub(crate) async fn pipe_up_to_down_response(
                     .await;
                 return Ok(());
             }
-            tx.send(HttpTask::Header(resp_header, eos))
-                .await
-                .or_err(InternalError, "sending h2 headers to pipe")?;
+            // Lorica: here and below, a send fails only when the downstream half finished and
+            // the client has its whole answer (a HEAD or a 304 whose body is still coming). A
+            // downstream half that failed ends `try_join!` before this one runs again. Upstream
+            // Pingora fails the request, which counts against the backend.
+            if tx.send(HttpTask::Header(resp_header, eos)).await.is_err() {
+                return Ok(());
+            }
         }
         Err(e) => {
             // If upstream errored, then push error to downstream and then quit
@@ -962,19 +980,9 @@ pub(crate) async fn pipe_up_to_down_response(
                      * misread as the terminating chunk */
                     continue;
                 }
-                let sent = tx
-                    .send(HttpTask::Body(Some(data), eos))
-                    .await
-                    .or_err(InternalError, "sending h2 body to pipe");
-                // If the response with content-length is sent to an HTTP1 downstream,
-                // bidirection_down_to_up() could decide that the body has finished and exit without
-                // waiting for this function to signal the eos. In this case tx being closed is not
-                // a sign of error. It should happen if the only thing left for the h2 to send is
-                // an empty data frame with eos set.
-                if sent.is_err() && eos && empty {
+                if tx.send(HttpTask::Body(Some(data), eos)).await.is_err() {
                     return Ok(());
                 }
-                sent?;
             }
             Err(e) => {
                 // Similar to above, push the error to downstream and then quit
@@ -1010,10 +1018,8 @@ pub(crate) async fn pipe_up_to_down_response(
 
     let trailers = trailers.map(Box::new);
 
-    if trailers.is_some() {
-        tx.send(HttpTask::Trailer(trailers))
-            .await
-            .or_err(InternalError, "sending h2 trailer to pipe")?;
+    if trailers.is_some() && tx.send(HttpTask::Trailer(trailers)).await.is_err() {
+        return Ok(());
     }
 
     tx.send(HttpTask::Done)
@@ -1580,6 +1586,49 @@ mod tests {
         .expect("the attempt is still waiting for a response 3 s after a 200 ms write timeout");
         let e = result.expect_err("a timed-out upload must fail the attempt");
         assert_eq!(e.etype(), &WriteTimedout, "{e}");
+    }
+
+    /// Lorica: as `a_client_that_has_its_whole_answer_is_no_upstream_error` of `proxy_h1.rs`, for
+    /// an HTTP/2 backend. The receiver goes after the header or before it.
+    #[tokio::test]
+    async fn a_client_that_has_its_whole_answer_is_no_h2_upstream_error() {
+        for takes_the_header in [true, false] {
+            let (io, server_io) = tokio::io::duplex(1 << 16);
+            let answering = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server_io).await.unwrap();
+                let (_request, mut respond) = connection.accept().await.unwrap().unwrap();
+                let mut body = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                body.send_data(Bytes::from(vec![b'x'; 1 << 20]), true)
+                    .unwrap();
+                while connection.accept().await.is_some() {}
+            });
+            let connection = lorica_core::connectors::http::v2::handshake(Box::new(io), 1, None)
+                .await
+                .unwrap();
+            let mut client = connection.spawn_stream().await.unwrap().unwrap();
+            let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+            request.insert_header("host", "example.com").unwrap();
+            client
+                .write_request_header(Box::new(request), true)
+                .unwrap();
+
+            let (tx, mut rx) = mpsc::channel(TASK_BUFFER_SIZE);
+            let downstream_half = async move {
+                if takes_the_header {
+                    let header = rx.recv().await.unwrap();
+                    assert!(matches!(header, HttpTask::Header(..)), "{header:?}");
+                }
+            };
+            let (piped, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(pipe_up_to_down_response(&mut client, tx), downstream_half)
+            })
+            .await
+            .expect("still reading a response nobody takes");
+            piped.expect("a client that has its answer is no error");
+            answering.abort();
+        }
     }
 
     /// What [`run_h2_client_upload_stop`] saw.

@@ -20,15 +20,15 @@
 //! 3. Sends listening FDs to each worker via SCM_RIGHTS
 //! 4. Monitors workers and restarts any that crash
 
-use std::ffi::CString;
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{execv, fork, ForkResult, Pid};
+use nix::unistd::{fork, ForkResult, Pid};
 use tracing::{info, warn};
 
+use crate::exec_image::{self, ExecImage};
 use crate::fd_passing::{self, FdEntry, FdKind};
 use crate::stream_ctl;
 use crate::WorkerError;
@@ -315,7 +315,11 @@ impl WorkerManager {
         let (supervisor_cmd, worker_cmd) = fd_passing::create_socketpair()?;
         let (supervisor_rpc, worker_rpc) = fd_passing::create_socketpair()?;
         let (supervisor_stream_ctl, worker_stream_ctl) = stream_ctl::create_seqpacket_pair()?;
+        let worker_cmd_fd = worker_cmd.as_raw_fd();
+        let image = self.worker_image(id, worker_cmd_fd)?;
 
+        // SAFETY: the image is built, so the child makes only
+        // async-signal-safe calls, and it never returns from its branch.
         match unsafe { fork() }.map_err(WorkerError::Fork)? {
             ForkResult::Parent { child } => {
                 // Parent: close worker ends, send FDs (listeners, the
@@ -377,65 +381,51 @@ impl WorkerManager {
                 Ok(())
             }
             ForkResult::Child => {
-                // Child: close supervisor ends, prepare for exec. The worker's
-                // RPC and stream control FDs are received via SCM_RIGHTS
-                // (inside `recv_worker_fds`), so the direct handles here are
-                // redundant - drop them so the child's fd table stays clean.
-                drop(supervisor_cmd);
-                drop(supervisor_rpc);
-                drop(supervisor_stream_ctl);
-                drop(worker_rpc);
-                drop(worker_stream_ctl);
-
-                // Clear CLOEXEC on the worker socketpair FD so it survives exec
-                let cmd_fd_raw = worker_cmd.into_raw_fd();
-                fd_passing::clear_cloexec(cmd_fd_raw)?;
-
-                // Build exec arguments
-                let exe = std::env::current_exe().map_err(WorkerError::CurrentExe)?;
-                let exe_str = exe.to_string_lossy().to_string();
-
-                let mut args_strings = vec![
-                    exe_str.clone(),
-                    "worker".to_string(),
-                    "--id".to_string(),
-                    id.to_string(),
-                    "--cmd-fd".to_string(),
-                    cmd_fd_raw.to_string(),
-                    "--data-dir".to_string(),
-                    self.config.data_dir.clone(),
-                    "--https-port".to_string(),
-                    self.config.https_port.to_string(),
-                    "--log-level".to_string(),
-                    self.config.log_level.clone(),
-                    "--log-format".to_string(),
-                    self.config.log_format.clone(),
-                ];
-                if let Some(ref log_file) = self.config.log_file {
-                    args_strings.push("--log-file".to_string());
-                    args_strings.push(log_file.clone());
+                // The command channel is the one descriptor that crosses
+                // the exec; every other one is CLOEXEC, and the worker
+                // receives its own copies over that channel.
+                if fd_passing::clear_cloexec(worker_cmd_fd).is_err() {
+                    exec_image::exit_child();
                 }
-                if let Some(ref crl) = self.config.upstream_crl_file {
-                    args_strings.push("--upstream-crl-file".to_string());
-                    args_strings.push(crl.clone());
-                }
-                if let Some(ref reserved) = self.config.reserved_ports {
-                    args_strings.push("--reserved-ports".to_string());
-                    args_strings.push(reserved.clone());
-                }
-
-                let c_args: Vec<CString> = args_strings
-                    .iter()
-                    .map(|s| CString::new(s.as_str()).expect("CString conversion failed"))
-                    .collect();
-                let c_arg_refs: Vec<&std::ffi::CStr> = c_args.iter().map(AsRef::as_ref).collect();
-
-                let exe_cstr = CString::new(exe_str).expect("CString conversion failed");
-                // execv returns only on failure: its Ok type is uninhabited.
-                let Err(errno) = execv(&exe_cstr, &c_arg_refs);
-                Err(WorkerError::Exec(errno))
+                image.exec_or_exit()
             }
         }
+    }
+
+    /// The program worker `id` runs, reading its command channel from
+    /// `cmd_fd`.
+    fn worker_image(&self, id: u32, cmd_fd: RawFd) -> Result<ExecImage, WorkerError> {
+        let exe = std::env::current_exe()
+            .map_err(WorkerError::CurrentExe)?
+            .to_string_lossy()
+            .to_string();
+        let mut args = vec![
+            exe.clone(),
+            "worker".to_string(),
+            "--id".to_string(),
+            id.to_string(),
+            "--cmd-fd".to_string(),
+            cmd_fd.to_string(),
+            "--data-dir".to_string(),
+            self.config.data_dir.clone(),
+            "--https-port".to_string(),
+            self.config.https_port.to_string(),
+            "--log-level".to_string(),
+            self.config.log_level.clone(),
+            "--log-format".to_string(),
+            self.config.log_format.clone(),
+        ];
+        for (flag, value) in [
+            ("--log-file", &self.config.log_file),
+            ("--upstream-crl-file", &self.config.upstream_crl_file),
+            ("--reserved-ports", &self.config.reserved_ports),
+        ] {
+            if let Some(value) = value {
+                args.push(flag.to_string());
+                args.push(value.clone());
+            }
+        }
+        ExecImage::new(&exe, &args)
     }
 
     /// Non-blocking check for worker process status changes.
@@ -736,6 +726,29 @@ mod tests {
         let mgr = WorkerManager::new(config);
         assert_eq!(mgr.worker_count(), 0);
         assert!(mgr.listen_fds.is_empty());
+    }
+
+    /// Whatever can fail fails in the supervisor, before a child exists.
+    #[test]
+    fn a_worker_whose_command_line_cannot_be_built_is_never_forked() {
+        let config = WorkerConfig {
+            worker_count: 1,
+            data_dir: "/tmp\0".to_string(),
+            log_level: "info".to_string(),
+            log_format: "json".to_string(),
+            log_file: None,
+            http_addr: "127.0.0.1:0".to_string(),
+            https_addr: None,
+            https_port: 0,
+            upstream_crl_file: None,
+            reserved_ports: None,
+        };
+        let mut mgr = WorkerManager::new(config);
+        assert!(matches!(
+            mgr.spawn_worker(0, 0),
+            Err(WorkerError::InvalidExecArg)
+        ));
+        assert_eq!(mgr.worker_count(), 0);
     }
 
     #[test]

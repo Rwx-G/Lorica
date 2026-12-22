@@ -69,11 +69,17 @@
 //! answers such a row: the read listings, and every write answer and
 //! preview. A preview's list of changed fields is computed on the
 //! masked views, so it names no field whose only change is a withheld
-//! value. The dashboard
-//! and the log sinks are unchanged: they sit behind a session or an
-//! operator's own export, not behind a model. The one exception is the
-//! health-check payload, which the management plane withholds from a
-//! Viewer session as well.
+//! value. The log sinks are unchanged: they are an operator's own
+//! export, not a model's input.
+//!
+//! The management plane withholds the same values from a session below
+//! Operator (since 1.12.1): a Viewer reads routes, backends, probes,
+//! load test configurations and the notification history through
+//! [`route_row`], [`query_values`], [`url_secrets`], [`urls_in`] and
+//! [`health_check_payload_withheld`]. An Operator edits those values and
+//! reads them whole. A management write that sends the mask back as a
+//! route's value is refused ([`refuse_masked_route_values`]) rather than
+//! restored: its caller may read the value, so the mask is a mistake.
 //!
 //! # A masked header-rule value may be sent back
 //!
@@ -177,7 +183,7 @@ pub fn query_values(target: &str) -> String {
 ///
 /// The authority is what sits between `://` and the first `/`, `?` or
 /// `#`; a `@` inside it separates a userinfo, which is replaced whole.
-fn url_secrets(url: &str) -> String {
+pub fn url_secrets(url: &str) -> String {
     let (scheme, rest) = match url.split_once("://") {
         Some((scheme, rest)) => (Some(scheme), rest),
         None => (None, url),
@@ -193,6 +199,30 @@ fn url_secrets(url: &str) -> String {
         Some(scheme) => format!("{scheme}://{rest}"),
         None => rest,
     }
+}
+
+/// `text` with [`url_secrets`] applied to every URL in it: an HTTP
+/// client's error quotes the URL it called, credentials included.
+///
+/// ```
+/// use lorica_api::automation::redact::urls_in;
+/// assert_eq!(
+///     urls_in("timed out for url (http://10.0.0.10/health?key=abc)"),
+///     "timed out for url (http://10.0.0.10/health?key=[redacted]"
+/// );
+/// assert_eq!(urls_in("expected status 200, got 503"), "expected status 200, got 503");
+/// ```
+pub fn urls_in(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            if word.contains("://") {
+                url_secrets(word)
+            } else {
+                word.to_string()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
 }
 
 /// Replace the string at `row[field]` with `mask` of it, when it is a
@@ -220,6 +250,56 @@ pub fn route_row(row: &mut Value) {
     if let Some(forward_auth) = row.get_mut("forward_auth") {
         mask_string(forward_auth, "address", url_secrets);
     }
+}
+
+/// The refusal of a write that sends [`REDACTED`] as the value of
+/// `field`, on the management plane.
+pub(crate) fn mask_refused(field: &str) -> crate::error::ApiError {
+    crate::error::ApiError::BadRequest(format!(
+        "{field}: `{REDACTED}` stands for a value withheld from its reader and is never stored; \
+         send the value itself, or leave the field out of an update to keep the stored one"
+    ))
+}
+
+/// Refuse a route whose proxy header, header rule value or forward-auth
+/// address is, or carries, the mask [`route_row`] answers with. A value
+/// `before` already stores as is passes, so such a row still takes every
+/// other edit.
+///
+/// # Errors
+///
+/// `BadRequest` naming the field; nothing the caller sent is echoed but
+/// a header's name.
+pub fn refuse_masked_route_values(
+    before: Option<&lorica_config::models::Route>,
+    after: &mut lorica_config::models::Route,
+) -> Result<(), crate::error::ApiError> {
+    for (name, value) in &after.proxy_headers {
+        let stored = before.and_then(|route| route.proxy_headers.get(name));
+        if value == REDACTED && stored != Some(value) {
+            return Err(mask_refused(&format!("proxy_headers.{name}")));
+        }
+    }
+    for (position, rule) in after.header_rules.iter().enumerate() {
+        let stored = before.is_some_and(|route| {
+            route
+                .header_rules
+                .iter()
+                .any(|kept| kept.header_name == rule.header_name && kept.value == rule.value)
+        });
+        if rule.value == REDACTED && !stored {
+            return Err(mask_refused(&format!("header_rules[{position}].value")));
+        }
+    }
+    if let Some(forward_auth) = &after.forward_auth {
+        let stored = before
+            .and_then(|route| route.forward_auth.as_ref())
+            .is_some_and(|kept| kept.address == forward_auth.address);
+        if forward_auth.address.contains(REDACTED) && !stored {
+            return Err(mask_refused("forward_auth.address"));
+        }
+    }
+    Ok(())
 }
 
 /// `after`'s header rules with every [`REDACTED`] value replaced by the
@@ -320,9 +400,9 @@ fn withheld_payload() -> Payload {
 /// (Story 12.7, D-8): a custom check's `send` replaced whole by
 /// `{"text": "[redacted]"}`, everything else as stored.
 ///
-/// The one statement of the mask: [`backend_row`] applies it to the
-/// automation plane's and the MCP server's answers, and the management
-/// plane to a Viewer session's reads.
+/// The one statement of the payload's mask: [`backend_row`] applies it
+/// to the automation plane's and the MCP server's answers, and the
+/// management plane to a Viewer session's reads.
 pub fn health_check_payload_withheld(check: &HealthCheck) -> HealthCheck {
     match check {
         HealthCheck::TcpSendExpect {

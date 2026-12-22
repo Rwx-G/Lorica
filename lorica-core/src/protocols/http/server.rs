@@ -19,6 +19,7 @@ use super::error_resp;
 use super::subrequest::server::HttpSession as SessionSubrequest;
 use super::v1::server::HttpSession as SessionV1;
 use super::v2::server::HttpSession as SessionV2;
+use super::write_progress::WriteProgress;
 use super::HttpTask;
 use crate::custom_session;
 use crate::protocols::{Digest, SocketAddr, Stream};
@@ -28,6 +29,7 @@ use http::{header::AsHeaderName, HeaderMap};
 use lorica_error::{Error, Result};
 use lorica_http::{RequestHeader, ResponseHeader};
 use std::any::Any;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// HTTP server session object for both HTTP/1.x and HTTP/2
@@ -406,9 +408,13 @@ impl Session {
         }
     }
 
-    /// Sets the downstream write timeout. This will trigger if we're unable
-    /// to write to the stream after `timeout`. If a `min_send_rate` is
-    /// configured then the `min_send_rate` calculated timeout has higher priority.
+    /// Sets the downstream write timeout: how long a write may go without
+    /// the client taking anything. It does not bound a write as a whole. If a
+    /// `min_send_rate` is configured then the `min_send_rate` calculated
+    /// timeout has higher priority for the body.
+    ///
+    /// Lorica: HTTP/1 and HTTP/2 sessions start with
+    /// [`DEFAULT_DOWNSTREAM_WRITE_TIMEOUT`](super::write_progress::DEFAULT_DOWNSTREAM_WRITE_TIMEOUT).
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         match self {
             Self::H1(s) => s.set_write_timeout(timeout),
@@ -425,6 +431,16 @@ impl Session {
             Self::H2(s) => s.get_write_timeout(),
             Self::Subrequest(s) => s.get_write_timeout(),
             Self::Custom(s) => s.get_write_timeout(),
+        }
+    }
+
+    /// Lorica: how far the writes to the client have come, to tell a slow one from one that reads
+    /// nothing. `None` for a session that has no client connection of its own.
+    pub fn write_progress(&self) -> Option<Arc<WriteProgress>> {
+        match self {
+            Self::H1(s) => Some(s.write_progress()),
+            Self::H2(s) => Some(s.write_progress()),
+            Self::Subrequest(_) | Self::Custom(_) => None,
         }
     }
 

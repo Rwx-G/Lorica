@@ -38,6 +38,7 @@ use crate::protocols::http::v1::client::{
     http_req_header_to_wire, request_target_has_forbidden_byte,
 };
 use crate::protocols::http::v1::common::validate_content_length_without_transfer_encoding;
+use crate::protocols::http::write_progress::{WriteProgress, DEFAULT_DOWNSTREAM_WRITE_TIMEOUT};
 use crate::protocols::http::HttpTask;
 use crate::protocols::{Digest, SocketAddr, Stream};
 use crate::server::ShutdownWatch;
@@ -305,7 +306,12 @@ pub struct HttpSession {
     /// The write timeout which will be applied to writing response body.
     /// The timeout is reset on every write. This is not a timeout on the overall duration of the
     /// response.
+    ///
+    /// Lorica: nor on a whole write. It is reset whenever the client makes room for more. It
+    /// starts at [`DEFAULT_DOWNSTREAM_WRITE_TIMEOUT`], where upstream has none.
     pub write_timeout: Option<Duration>,
+    // Lorica: how far the writes to the client have come.
+    write_progress: Arc<WriteProgress>,
     // How long to wait when draining (discarding) request body
     total_drain_timeout: Option<Duration>,
     // Lorica: how long each request body read may wait, reset on every read.
@@ -504,7 +510,9 @@ impl HttpSession {
             body_sent: 0,
             retry_buffer: None,
             digest,
-            write_timeout: None,
+            write_timeout: Some(DEFAULT_DOWNSTREAM_WRITE_TIMEOUT),
+            // Without the socket: what it takes may be another stream's.
+            write_progress: Arc::new(WriteProgress::default()),
             total_drain_timeout: None,
             read_timeout: None,
         }))))
@@ -621,8 +629,8 @@ impl HttpSession {
         self.read_timeout
     }
 
-    /// Sets the downstream write timeout. This will trigger if we're unable
-    /// to write to the stream after `timeout`.
+    /// Sets the downstream write timeout: how long a body write may wait for
+    /// the client to make room for more. It does not bound a write as a whole.
     pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
         self.write_timeout = timeout;
     }
@@ -630,6 +638,11 @@ impl HttpSession {
     /// Get the write timeout.
     pub fn get_write_timeout(&self) -> Option<Duration> {
         self.write_timeout
+    }
+
+    /// Lorica: how far the writes to the client have come.
+    pub fn write_progress(&self) -> Arc<WriteProgress> {
+        self.write_progress.clone()
     }
 
     /// Sets the total drain timeout. This `timeout` will be used while draining
@@ -683,6 +696,14 @@ impl HttpSession {
         header.remove_header(&HeaderName::from_static("keep-alive"));
         header.remove_header(&HeaderName::from_static("proxy-connection"));
 
+        // Lorica: these end with their header whatever the caller means to write next, as on
+        // HTTP/1. A HEAD the cache had sent upstream as a GET comes back with a body.
+        let end = end
+            || self.request_header.method == http::Method::HEAD
+            || matches!(
+                header.status,
+                http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+            );
         let resp = Response::from_parts(header.as_owned_parts(), ());
 
         let body_writer = self.send_response.send_response(resp, end).or_err(
@@ -697,24 +718,13 @@ impl HttpSession {
     }
 
     /// Write response body to the client. See [Self::write_response_header] for how to use `end`.
+    // Lorica: the write timeout is applied to each wait for capacity below, and no longer to the
+    // whole of `data` as well, which cut a slow client that kept reading.
     pub async fn write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
-        match self.write_timeout {
-            Some(t) => match timeout(t, self.do_write_body(data, end)).await {
-                Ok(res) => res,
-                Err(_) => Error::e_explain(
-                    ErrorType::WriteTimedout,
-                    format!("writing body, timeout: {t:?}"),
-                ),
-            },
-            None => self.do_write_body(data, end).await,
-        }
-    }
-
-    async fn do_write_body(&mut self, data: Bytes, end: bool) -> Result<()> {
         if self.ended {
             // NOTE: in h1, we also track to see if content-length matches the data
             // We have not tracked that in h2
-            warn!("Try to write body after end of stream, dropping the extra data");
+            debug!("Try to write body after end of stream, dropping the extra data");
             return Ok(());
         }
         let Some(writer) = self.send_response_body.as_mut() else {
@@ -724,9 +734,12 @@ impl HttpSession {
             ));
         };
         let data_len = data.len();
-        super::write_body(writer, data, end, self.write_timeout)
-            .await
-            .map_err(|e| e.into_down())?;
+        let progress = &self.write_progress;
+        super::write_body_noting_progress(writer, data, end, self.write_timeout, |sent| {
+            progress.advance(sent)
+        })
+        .await
+        .map_err(|e| e.into_down())?;
         self.body_sent += data_len;
         self.ended = self.ended || end;
         Ok(())
@@ -791,7 +804,7 @@ impl HttpSession {
                 HttpTask::Header(header, end) => {
                     self.write_response_header(header, end)
                         .map_err(|e| e.into_down())?;
-                    end
+                    self.ended
                 }
                 HttpTask::Body(data, end) => match data {
                     Some(d) => {

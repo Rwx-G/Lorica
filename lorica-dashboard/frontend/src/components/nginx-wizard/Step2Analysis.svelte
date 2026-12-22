@@ -262,8 +262,8 @@
   <div class="section">
     <h4>Parsed</h4>
     <div class="summary-row">
-      <span>{parseResult?.servers.length ?? 0} server block(s)</span>
-      <span>{parseResult?.upstreams.length ?? 0} upstream block(s)</span>
+      <span>{(parseResult?.servers.length ?? 0) + (parseResult?.streamServers.length ?? 0)} server block(s)</span>
+      <span>{(parseResult?.upstreams.length ?? 0) + (parseResult?.streamUpstreams.length ?? 0)} upstream block(s)</span>
       <span>{importRoutes.length} route(s) to import</span>
       <span>{streamCount} stream(s) to import</span>
     </div>

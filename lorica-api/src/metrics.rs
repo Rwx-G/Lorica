@@ -1386,6 +1386,65 @@ pub fn inc_cache_predictor_bypass(route_id: &str) {
         .inc();
 }
 
+/// Bytes held by the bodies of the response cache. A share each process
+/// has of its own, so the node's value is the sum.
+static CACHE_BODY_BYTES: Lazy<lorica_metrics::AggregatedGauge> = Lazy::new(|| {
+    lorica_metrics::AggregatedGauge::register(
+        "cache_body_bytes",
+        "Bytes held by the bodies of the response cache, those being written or read included",
+        &[],
+        lorica_metrics::GaugeAggregation::Sum,
+    )
+});
+
+/// Responses served and not stored because the cached bodies held all
+/// the memory they may. Label-less: which response meets the limit says
+/// nothing about what filled it.
+static CACHE_STORAGE_FULL_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    lorica_metrics::register_int_counter(
+        "cache_storage_full_total",
+        "Responses not stored because the cached bodies held all the memory they may",
+    )
+});
+
+/// What the response cache of a process says of its memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStorageUse {
+    /// Bytes its bodies hold now.
+    pub body_bytes: usize,
+    /// Responses it refused for lack of room since the process started.
+    pub refusals: u64,
+}
+
+/// Reads the [`CacheStorageUse`] of this process.
+pub type CacheStorageProbe = Box<dyn Fn() -> CacheStorageUse + Send + Sync>;
+
+static CACHE_STORAGE_PROBE: std::sync::OnceLock<CacheStorageProbe> = std::sync::OnceLock::new();
+
+/// Register how this process reads the memory of its response cache. A
+/// process that serves no request has none. A second call keeps the
+/// first.
+pub fn register_cache_storage_probe(probe: CacheStorageProbe) {
+    let _ = CACHE_STORAGE_PROBE.set(probe);
+}
+
+/// Bring the cache metrics of this process up to date, for a scrape or
+/// for a worker's report.
+fn refresh_cache_storage() {
+    if let Some(probe) = CACHE_STORAGE_PROBE.get() {
+        record_cache_storage(probe());
+    }
+}
+
+fn record_cache_storage(now: CacheStorageUse) {
+    CACHE_BODY_BYTES.set_local(&[], i64::try_from(now.body_bytes).unwrap_or(i64::MAX));
+    // One at a time: two that read the same count would add it twice.
+    static RECORDED: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+    let mut recorded = RECORDED.lock();
+    CACHE_STORAGE_FULL_TOTAL.inc_by(now.refusals.saturating_sub(*recorded));
+    *recorded = now.refusals.max(*recorded);
+}
+
 /// Header-routing rule match counter. Increments each time a header
 /// rule selected a backend override. A separate label "fallthrough"
 /// is recorded when no rule matched, so operators can compare
@@ -1681,6 +1740,8 @@ pub const PER_WORKER_COUNTERS: &[&str] = &[
     "lorica_waf_auto_ban_uncounted_total",
     // Same for the shared rate-limit violation counts.
     "lorica_rate_limit_auto_ban_uncounted_total",
+    // Each worker holds a cache of its own.
+    "lorica_cache_storage_full_total",
     // The automation plane's counters (`lorica_automation_*`, Story
     // 10.3 / 10.4) are absent on purpose, not forgotten: the listener,
     // the environment handlers and the reaper all run on the supervisor
@@ -1789,6 +1850,9 @@ fn resolve_per_worker_counter(
             &[],
             CounterTarget::Scalar(&RATE_LIMIT_AUTO_BAN_UNCOUNTED_TOTAL),
         )),
+        "lorica_cache_storage_full_total" => {
+            Some((&[], CounterTarget::Scalar(&CACHE_STORAGE_FULL_TOTAL)))
+        }
         _ => None,
     }
 }
@@ -1799,6 +1863,7 @@ fn resolve_per_worker_counter(
 /// [`lorica_metrics::snapshot_per_worker_counters`] with this crate's
 /// [`PER_WORKER_COUNTERS`] name list.
 pub fn snapshot_per_worker_counters() -> Vec<GenericCounterTuple> {
+    refresh_cache_storage();
     lorica_metrics::snapshot_per_worker_counters(PER_WORKER_COUNTERS)
 }
 
@@ -1828,7 +1893,19 @@ pub fn apply_worker_generic_counters(worker_id: u32, entries: &[GenericCounterTu
     for gauge in PER_WORKER_GAUGES {
         gauge.apply_worker(worker_id, entries);
     }
-    lorica_metrics::apply_worker_generic_counters(worker_id, entries, resolve_per_worker_counter);
+    let refused = lorica_metrics::apply_worker_generic_counters(
+        worker_id,
+        entries,
+        resolve_per_worker_counter,
+    );
+    if refused > 0 {
+        tracing::warn!(
+            worker_id,
+            refused,
+            cap = lorica_metrics::MAX_LABEL_SETS,
+            "worker counters not aggregated: too many distinct label sets for one metric"
+        );
+    }
 }
 
 /// Drop a worker's snapshot on the supervisor side. Called when the
@@ -1868,12 +1945,14 @@ pub fn forget_worker_generic_counters(worker_id: u32) {
 ///
 /// `lorica_log_store_up` is not one of them: it keeps one series per
 /// process (see [`set_log_store_up`]).
-pub static PER_WORKER_GAUGES: &[&Lazy<lorica_metrics::AggregatedGauge>] = &[&LOG_SINK_UP];
+pub static PER_WORKER_GAUGES: &[&Lazy<lorica_metrics::AggregatedGauge>] =
+    &[&LOG_SINK_UP, &CACHE_BODY_BYTES];
 
 /// This process's [`PER_WORKER_GAUGES`] values, for its metrics report.
 /// Unlike the counters' snapshot it carries zeros: for a state, 0 is the
 /// news.
 pub fn snapshot_per_worker_gauges() -> Vec<GenericCounterTuple> {
+    refresh_cache_storage();
     PER_WORKER_GAUGES
         .iter()
         .flat_map(|gauge| gauge.snapshot_local())
@@ -1983,7 +2062,8 @@ static LOG_WRITE_DROPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     )
 });
 
-/// Bump the dropped-log-write counter for `kind` (`"access"` or `"waf"`).
+/// Bump the dropped-log-write counter for `kind`, the queue the entry
+/// was meant for (the help text of `LOG_WRITE_DROPPED_TOTAL` names them).
 pub fn inc_log_write_dropped(kind: &str) {
     LOG_WRITE_DROPPED_TOTAL.with_label_values(&[kind]).inc();
 }
@@ -3363,6 +3443,8 @@ pub async fn get_metrics(Extension(state): Extension<AppState>) -> impl IntoResp
     };
     set_active_connections(active_conns);
 
+    refresh_cache_storage();
+
     // Refresh the traffic-capture gauges from workers. The capture
     // feature runs in the worker processes, so without this the
     // supervisor would report its own two zeros and a dashboard would
@@ -4484,6 +4566,24 @@ mod tests {
         apply_worker_generic_counters(9_201, &[]);
         apply_worker_generic_counters(9_202, &[]);
         assert_eq!(rendered_log_sink_up(SINK), None, "no process configures it");
+    }
+
+    #[test]
+    fn the_cache_memory_of_a_process_reaches_its_report() {
+        let refused = CACHE_STORAGE_FULL_TOTAL.get();
+        // A total, read again and again.
+        for refusals in [2, 2, 5] {
+            record_cache_storage(CacheStorageUse {
+                body_bytes: 4096,
+                refusals,
+            });
+        }
+        assert_eq!(CACHE_STORAGE_FULL_TOTAL.get(), refused + 5);
+        let held = ("lorica_cache_body_bytes".to_string(), vec![], 4096);
+        assert!(snapshot_per_worker_gauges().contains(&held));
+        assert!(snapshot_per_worker_counters()
+            .iter()
+            .any(|(name, _, value)| name == "lorica_cache_storage_full_total" && *value >= 5));
     }
 
     #[test]

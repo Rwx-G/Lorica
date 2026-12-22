@@ -461,7 +461,9 @@ fn assert_upgrades(release: &Released) {
     let ids: Vec<String> = newest_first.iter().map(|e| e.request_id.clone()).collect();
     assert_eq!(ids, expected_ids, "{tag}: request ids");
 
-    let waf = store.list_waf_events(10, None).expect("WAF events read");
+    let waf = store
+        .list_waf_events(10, None, None)
+        .expect("WAF events read");
     assert_eq!(waf.len(), 1, "{tag}: WAF events kept");
     assert_eq!(waf[0].rule_id, 942100);
     assert_eq!(waf[0].category, lorica_waf::RuleCategory::SqlInjection);
@@ -554,7 +556,13 @@ fn assert_upgrades(release: &Released) {
             action: "detected".into(),
         })
         .expect("WAF insert");
-    assert_eq!(store.list_waf_events(10, None).expect("WAF read").len(), 2);
+    assert_eq!(
+        store
+            .list_waf_events(10, None, None)
+            .expect("WAF read")
+            .len(),
+        2
+    );
     store
         .insert_notification_event(&lorica_notify::AlertEvent::new(
             lorica_notify::events::AlertType::ConfigChanged,

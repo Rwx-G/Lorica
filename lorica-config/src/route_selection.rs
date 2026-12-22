@@ -722,6 +722,76 @@ pub fn normalised_path(path: &str) -> Cow<'_, str> {
     }
 }
 
+/// The second path a per-path policy outside the proxy has to be asked
+/// about: [`normalised_path`] of `path`, written as a request path
+/// again. `None` when it is `path` itself, the case of the hex digits
+/// aside, which is every path a browser sends, encoded spaces and
+/// accents included.
+///
+/// The octets a request path cannot carry as they are, `%` among them,
+/// are percent-encoded. A service that decodes what it is given then
+/// reads the path a normalising backend serves, not the result of a
+/// second decoding.
+///
+/// ```
+/// use lorica_config::route_selection::normalised_request_path;
+/// let second = |path| normalised_request_path(path);
+/// assert_eq!(second("/public/../admin").as_deref(), Some("/admin"));
+/// assert_eq!(second("/a/%2e%2e/b%3fc").as_deref(), Some("/b%3Fc"));
+/// assert_eq!(second("/caf%c3%a9/a%20b"), None);
+/// ```
+pub fn normalised_request_path(path: &str) -> Option<String> {
+    let Cow::Owned(normalised) = normalised_path(path) else {
+        return None;
+    };
+    let mut written = String::with_capacity(normalised.len());
+    for &octet in normalised.as_bytes() {
+        if carried_as_is(octet) {
+            written.push(char::from(octet));
+        } else {
+            push_percent_encoded(&mut written, octet);
+        }
+    }
+    (written != with_upper_case_hex(path)).then_some(written)
+}
+
+/// Whether a request path carries `octet` unencoded: every visible ASCII
+/// character but the `%` that starts an encoding, the `?` and `#` that
+/// end a path, and those RFC 3986 leaves out of its grammar.
+fn carried_as_is(octet: u8) -> bool {
+    octet.is_ascii_graphic()
+        && !matches!(
+            octet,
+            b'%' | b'?' | b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+        )
+}
+
+fn push_percent_encoded(text: &mut String, octet: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    text.push('%');
+    text.push(char::from(HEX[usize::from(octet >> 4)]));
+    text.push(char::from(HEX[usize::from(octet & 0x0f)]));
+}
+
+/// `path` with the two hex digits of each `%XX` in upper case, the
+/// spelling RFC 3986 section 6.2.2.1 compares paths in.
+fn with_upper_case_hex(path: &str) -> String {
+    let mut digits_left = 0u8;
+    path.chars()
+        .map(|c| {
+            if c == '%' {
+                digits_left = 2;
+                return c;
+            }
+            if digits_left == 0 {
+                return c;
+            }
+            digits_left -= 1;
+            c.to_ascii_uppercase()
+        })
+        .collect()
+}
+
 /// [`normalised_path`] without its shortcut: every step run on `path`.
 fn read_in_full(path: &str) -> String {
     let decoded = percent_decoded_once(&separators_and_parameters_read(path));
@@ -1200,6 +1270,44 @@ mod tests {
                     assert_ne!(read, *path, "{path:?} allocated to read as itself");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_path_two_services_may_read_apart_has_a_second_request_path() {
+        for (sent, second) in [
+            ("/public/../admin", "/admin"),
+            ("/public/%2e%2e/admin/", "/admin/"),
+            ("/%61dmin", "/admin"),
+            ("/a%2Fb", "/a/b"),
+            ("//admin", "/admin"),
+            ("/x;v=1/admin", "/x/admin"),
+            // Written again as a request path: a second decoding by the
+            // service that receives it must not change it once more.
+            ("/x/../a%3Fb%23c%20d%25e", "/a%3Fb%23c%20d%25e"),
+            ("/./caf\u{e9}", "/caf%C3%A9"),
+            ("/x/../%0a%7f", "/%0A%7F"),
+        ] {
+            assert_eq!(
+                normalised_request_path(sent).as_deref(),
+                Some(second),
+                "{sent}"
+            );
+            assert_eq!(normalised_request_path(second), None, "{second}");
+        }
+        for same in [
+            "/",
+            "/a/b?c",
+            "*",
+            "",
+            "/a%20b",
+            "/caf%c3%a9",
+            "/caf%C3%A9",
+            "/caf\u{e9}",
+            "/%2561dmin",
+            "/%3f%23%22%7b%7D",
+        ] {
+            assert_eq!(normalised_request_path(same), None, "{same}");
         }
     }
 

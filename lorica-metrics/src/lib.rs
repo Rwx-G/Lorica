@@ -310,6 +310,11 @@ static SUPERVISOR_GENERIC_SNAPSHOT: Lazy<
     parking_lot::RwLock<std::collections::HashMap<u32, PerWorkerCounterSnapshot>>,
 > = Lazy::new(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
 
+/// Label sets the supervisor keeps for one metric of one worker. One
+/// report fits in one message of the worker's channel, a mebibyte, so a
+/// worker telling its own counters stays under this.
+pub const MAX_LABEL_SETS: usize = 16_384;
+
 /// Apply a worker's generic-counter snapshot to the process-global
 /// [`REGISTRY`] via the supervisor-side counter statics.
 ///
@@ -322,11 +327,16 @@ static SUPERVISOR_GENERIC_SNAPSHOT: Lazy<
 /// dropped or restarted worker's state stays at the last scrape until
 /// another report arrives or [`forget_worker_generic_counters`]
 /// removes it.
+///
+/// Label values are the worker's own, and each new set of them is a
+/// series the registry keeps for the supervisor's life. Past
+/// [`MAX_LABEL_SETS`] for one metric of one worker, a set not seen before
+/// is not counted. Returns how many entries were refused that way.
 pub fn apply_worker_generic_counters(
     worker_id: u32,
     entries: &[GenericCounterTuple],
     resolve: impl Fn(&str) -> Option<(&'static [&'static str], CounterTarget)>,
-) {
+) -> usize {
     fn key_from_positional(values: &[String]) -> String {
         values.join("\0")
     }
@@ -383,12 +393,18 @@ pub fn apply_worker_generic_counters(
     // later report carrying it again does not re-apply the full count
     // as a fresh delta.
     let mut to_apply: Vec<(CounterTarget, Vec<String>, u64)> = Vec::with_capacity(prepared.len());
+    let mut refused = 0;
     {
         let mut map = SUPERVISOR_GENERIC_SNAPSHOT.write();
         let worker_state = map.entry(worker_id).or_default();
         for entry in prepared {
             let metric_state = worker_state.entry(entry.metric_name).or_default();
-            let prev: u64 = metric_state.get(&entry.label_key).copied().unwrap_or(0);
+            let known: Option<u64> = metric_state.get(&entry.label_key).copied();
+            if known.is_none() && metric_state.len() >= MAX_LABEL_SETS {
+                refused += 1;
+                continue;
+            }
+            let prev: u64 = known.unwrap_or(0);
             if entry.value <= prev {
                 continue;
             }
@@ -412,6 +428,7 @@ pub fn apply_worker_generic_counters(
             CounterTarget::Scalar(counter) => counter.inc_by(delta),
         }
     }
+    refused
 }
 
 /// Drop a worker's supervisor-side snapshot. Called when the
@@ -684,6 +701,46 @@ mod tests {
             found,
             "registered counter must appear with lorica namespace"
         );
+    }
+
+    #[test]
+    fn a_worker_cannot_grow_the_registry_past_the_label_set_cap() {
+        let _guard = SNAPSHOT_TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        reset_generic_counter_snapshot_for_test();
+
+        const NAME: &str = "lorica_metrics_unit_capped_total";
+        static TEST_VEC: Lazy<IntCounterVec> = Lazy::new(|| {
+            register_int_counter_vec(
+                "metrics_unit_capped_total",
+                "label set cap unit test",
+                &["route_id"],
+            )
+        });
+        let resolve = |name: &str| -> Option<(&'static [&'static str], CounterTarget)> {
+            (name == NAME).then_some((&["route_id"], CounterTarget::Vec(&TEST_VEC)))
+        };
+        let entry = |route: String, value: u64| -> GenericCounterTuple {
+            (
+                NAME.to_string(),
+                vec![("route_id".to_string(), route)],
+                value,
+            )
+        };
+
+        let flood: Vec<GenericCounterTuple> = (0..MAX_LABEL_SETS + 3)
+            .map(|i| entry(format!("r{i}"), 1))
+            .collect();
+        assert_eq!(apply_worker_generic_counters(1, &flood, resolve), 3);
+
+        // The sets it already holds still count, and so do another
+        // worker's.
+        let known = [entry("r0".to_string(), 5)];
+        assert_eq!(apply_worker_generic_counters(1, &known, resolve), 0);
+        assert_eq!(apply_worker_generic_counters(2, &known, resolve), 0);
+        assert_eq!(TEST_VEC.with_label_values(&["r0"]).get(), 10);
+        reset_generic_counter_snapshot_for_test();
     }
 
     #[test]

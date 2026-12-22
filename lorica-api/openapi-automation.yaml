@@ -40,7 +40,7 @@ info:
     parameter, or a query key the operation does not know where it
     refuses unknown keys, is 400 `bad_request` naming it; so is an
     upload that is not `multipart/form-data`.
-  version: "1.12.0"
+  version: "1.12.1"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -494,6 +494,11 @@ paths:
         names kept.
 
 
+        A credential carrying a scope its grants bound reads the rows
+        whose host is inside `allowed_hostnames`, and no other; the page
+        and the cursor walk those rows alone.
+
+
         Required scope: `logs:read`.
       operationId: automationListLogs
       x-required-scope: logs:read
@@ -597,6 +602,10 @@ paths:
         node does not summarise it, quote it or interpret it.
 
 
+        A credential carrying a scope its grants bound reads the events
+        whose host is inside `allowed_hostnames`, and no other.
+
+
         Required scope: `waf:read`.
       operationId: automationListWafEvents
       x-required-scope: waf:read
@@ -645,6 +654,11 @@ paths:
         rule families rather than something that grows with traffic.
 
 
+        For a credential carrying a scope its grants bound, every
+        counter, totals included, is over the events whose host is
+        inside `allowed_hostnames`; the rule count is the node's.
+
+
         Required scope: `waf:read`.
       operationId: automationWafStats
       x-required-scope: waf:read
@@ -683,6 +697,11 @@ paths:
         credential has scopes and no role to weigh against it.
 
 
+        A credential carrying a scope its grants bound gets the rows of
+        the routes whose hostname and every alias are inside
+        `allowed_hostnames`, and no other.
+
+
         Required scope: `sla:read`.
       operationId: automationSlaOverview
       x-required-scope: sla:read
@@ -709,7 +728,9 @@ paths:
       summary: Passive SLA for one route
       description: >-
         One route's passive summaries over every standard window (1h,
-        24h, 7d, 30d).
+        24h, 7d, 30d). A route outside the grants of a credential whose
+        scopes they bound answers the 404 of a route this node does not
+        hold.
 
 
         Required scope: `sla:read`.
@@ -751,7 +772,8 @@ paths:
         its stream by id and carries nothing else of it, which is why
         `sla:read` alone reaches it. For TCP the connect latency to a
         backend; a UDP stream has no connect and its latency fields are
-        null.
+        null. Empty for a credential carrying a scope its grants bound:
+        a stream has no hostname to weigh.
 
 
         Required scope: `sla:read`.
@@ -784,7 +806,9 @@ paths:
         that met the target, and for TCP the connect latency to a
         backend. A UDP stream has no connect, so its latency fields are
         null. The answer names the stream by its id and carries nothing
-        else of it, which is why `sla:read` alone reaches it.
+        else of it, which is why `sla:read` alone reaches it. A
+        credential carrying a scope its grants bound gets a 404: a
+        stream has no hostname to weigh.
 
 
         Required scope: `sla:read`.
@@ -2397,7 +2421,8 @@ components:
       type: object
       description: >-
         An HTTP GET of `path` on the backend; a 2xx answer is healthy.
-        HTTP routes only.
+        On a backend of a route or of a TCP stream; a backend of a UDP
+        stream refuses it (422).
       required: [kind, path]
       additionalProperties: false
       properties:

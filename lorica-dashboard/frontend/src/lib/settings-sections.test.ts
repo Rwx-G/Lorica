@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 
 import { splitHash } from './router';
 import {
@@ -62,6 +62,23 @@ describe('section states', () => {
 });
 
 describe('revealSettingsSection', () => {
+  /** What the page's observer was given, called as the browser calls it. */
+  let resized: (() => void) | null = null;
+  class FakeResizeObserver {
+    constructor(callback: () => void) {
+      resized = callback;
+    }
+    observe() {}
+    disconnect() {
+      resized = null;
+    }
+  }
+
+  /** Lay `document.body` out `height` pixels tall, and say so if watched. */
+  function grow(height: number) {
+    Object.defineProperty(document.body, 'offsetHeight', { value: height, configurable: true });
+    resized?.();
+  }
   function anchor(): { anchor: HTMLElement; header: HTMLButtonElement; scrolled: Mock<(arg?: boolean | ScrollIntoViewOptions) => void> } {
     const element = document.createElement('div');
     element.innerHTML = '<section><button class="settings-collapsible-header">History</button><input /></section>';
@@ -75,11 +92,51 @@ describe('revealSettingsSection', () => {
 
   beforeEach(() => {
     document.body.innerHTML = '';
+    vi.useFakeTimers();
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    grow(1000);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('comes back to the section each time the page changes height', () => {
+    const { anchor: section, scrolled } = anchor();
+    revealSettingsSection(document.body, section, false);
+    // The observer's first call reports the height it started from.
+    grow(1000);
+    expect(scrolled).toHaveBeenCalledTimes(1);
+    grow(1400);
+    grow(1900);
+    expect(scrolled).toHaveBeenCalledTimes(3);
+    expect(scrolled).toHaveBeenLastCalledWith({ behavior: 'smooth', block: 'start' });
+  });
+
+  it.each(['wheel', 'touchstart', 'pointerdown', 'keydown'])('leaves the page to the operator from the first %s', (event) => {
+    const { anchor: section, scrolled } = anchor();
+    revealSettingsSection(document.body, section, false);
+    window.dispatchEvent(new Event(event));
+    grow(1400);
+    expect(scrolled).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops holding the section after a while, and when told to', () => {
+    const { anchor: section, scrolled } = anchor();
+    revealSettingsSection(document.body, section, false);
+    vi.advanceTimersByTime(60_000);
+    grow(1400);
+    expect(scrolled).toHaveBeenCalledTimes(1);
+
+    revealSettingsSection(document.body, section, false)();
+    grow(1900);
+    expect(scrolled).toHaveBeenCalledTimes(2);
   });
 
   it('scrolls to the section, focuses its header and flashes it', () => {
     const { anchor: section, header, scrolled } = anchor();
-    revealSettingsSection(section, false);
+    revealSettingsSection(document.body, section, false);
     expect(scrolled).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' });
     expect(document.activeElement).toBe(header);
     expect(section.classList.contains('field-flash')).toBe(true);
@@ -87,14 +144,14 @@ describe('revealSettingsSection', () => {
 
   it('jumps instead of scrolling under reduced motion', () => {
     const { anchor: section, scrolled } = anchor();
-    revealSettingsSection(section, true);
+    revealSettingsSection(document.body, section, true);
     expect(scrolled).toHaveBeenCalledWith({ behavior: 'auto', block: 'start' });
     expect(section.classList.contains('field-flash')).toBe(true);
   });
 
   it('stops flashing once focus moves on', () => {
     const { anchor: section, header } = anchor();
-    revealSettingsSection(section, true);
+    revealSettingsSection(document.body, section, true);
     header.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
     expect(section.classList.contains('field-flash')).toBe(false);
   });

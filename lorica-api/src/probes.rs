@@ -17,10 +17,11 @@
 use axum::Extension;
 use axum::Json;
 use chrono::Utc;
-use lorica_config::models::{ProbeConfig, ProbeResultRow};
+use lorica_config::models::{ProbeConfig, ProbeResultRow, Role};
 use lorica_config::store::new_id;
 use serde::{Deserialize, Serialize};
 
+use crate::automation::redact;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
 use crate::extract::{JsonBody, PathParams, QueryParams};
@@ -59,18 +60,29 @@ impl From<ProbeResultRow> for ProbeLastResult {
 /// `max_active_probes`; see `lorica_bench::active_probes::running_probe_ids`),
 /// and `last_result`, its newest stored run on this node or `null`,
 /// read for the listed probes only.
+///
+/// Below Operator the query values of the path are withheld, and those of
+/// the URL the last error quotes: a probe of a protected route carries
+/// its key there.
 fn probe_views(
     store: &lorica_config::ConfigStore,
     probes: Vec<ProbeConfig>,
+    reader: Role,
 ) -> Result<Vec<serde_json::Value>, ApiError> {
     let running = lorica_bench::active_probes::running_probe_ids(store)?;
     let probe_ids: Vec<&str> = probes.iter().map(|probe| probe.id.as_str()).collect();
     let mut latest = store.latest_probe_results(&probe_ids)?;
     probes
         .into_iter()
-        .map(|probe| {
+        .map(|mut probe| {
             let is_running = running.contains(&probe.id);
-            let last_result = latest.remove(&probe.id).map(ProbeLastResult::from);
+            let mut last_result = latest.remove(&probe.id).map(ProbeLastResult::from);
+            if reader < Role::Operator {
+                probe.path = redact::query_values(&probe.path);
+                if let Some(result) = &mut last_result {
+                    result.error = result.error.as_deref().map(redact::urls_in);
+                }
+            }
             let mut view = serde_json::to_value(probe)
                 .map_err(|e| ApiError::Internal(format!("probe encode: {e}")))?;
             view["running"] = serde_json::Value::Bool(is_running);
@@ -81,8 +93,13 @@ fn probe_views(
         .collect()
 }
 
-/// Refuse a probe [`ProbeConfig::validate`] refuses.
-fn check_probe(probe: &ProbeConfig) -> Result<(), ApiError> {
+/// Refuse a probe [`ProbeConfig::validate`] refuses, or whose path
+/// carries the mask a Viewer reads ([`probe_views`]) where `before` does
+/// not already store it.
+fn check_probe(before: Option<&ProbeConfig>, probe: &ProbeConfig) -> Result<(), ApiError> {
+    if probe.path.contains(redact::REDACTED) && before.is_none_or(|kept| kept.path != probe.path) {
+        return Err(redact::mask_refused("path"));
+    }
     probe.validate().map_err(ApiError::BadRequest)
 }
 
@@ -96,10 +113,11 @@ fn stored_method(method: &str) -> String {
 /// (see [`probe_views`]).
 pub async fn list_probes(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let probes = db_blocking(&state.store, move |store| {
         let probes = store.list_probe_configs()?;
-        probe_views(store, probes)
+        probe_views(store, probes, session.role)
     })
     .await?;
     Ok(json_data(probes))
@@ -109,6 +127,7 @@ pub async fn list_probes(
 /// List probes for a specific route.
 pub async fn list_probes_for_route(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
     PathParams(route_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let probes = db_blocking(&state.store, move |store| {
@@ -116,7 +135,7 @@ pub async fn list_probes_for_route(
             .get_route(&route_id)?
             .ok_or_else(|| ApiError::NotFound(format!("route {route_id}")))?;
         let probes = store.list_probes_for_route(&route_id)?;
-        probe_views(store, probes)
+        probe_views(store, probes, session.role)
     })
     .await?;
     Ok(json_data(probes))
@@ -183,7 +202,7 @@ pub async fn create_probe(
             updated_at: now,
         };
 
-        check_probe(&probe)?;
+        check_probe(None, &probe)?;
 
         store.create_probe_config(&probe)?;
 
@@ -265,7 +284,7 @@ pub async fn update_probe(
             probe.enabled = enabled;
         }
         probe.updated_at = Utc::now();
-        check_probe(&probe)?;
+        check_probe(Some(&before_probe), &probe)?;
 
         store.update_probe_config(&probe)?;
 
@@ -334,14 +353,17 @@ pub struct ProbeHistoryQuery {
     pub limit: Option<usize>,
 }
 
-/// GET /api/v1/probes/:id/history - return up to `limit` recent probe execution results.
+/// GET /api/v1/probes/:id/history - return up to `limit` recent probe
+/// execution results, the query values of a URL an error quotes withheld
+/// from a Viewer session.
 pub async fn probe_history(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
     QueryParams(params): QueryParams<ProbeHistoryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(100).min(1000);
-    let results = db_blocking(&state.store, move |store| {
+    let mut results = db_blocking(&state.store, move |store| {
         store
             .get_probe_config(&id)
             .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -353,6 +375,11 @@ pub async fn probe_history(
     })
     .await?;
 
+    if session.role < Role::Operator {
+        for result in &mut results {
+            result.error = result.error.as_deref().map(redact::urls_in);
+        }
+    }
     let total = results.len();
     Ok(json_data(serde_json::json!({
         "results": results,

@@ -154,6 +154,30 @@ async fn a_crl_reload_keeps_the_client_certificate() {
     );
 }
 
+/// A session a backend was given with verification off says nothing of
+/// its certificate: a peer that verifies does not resume it.
+#[tokio::test]
+async fn a_verifying_peer_does_not_resume_an_unverified_session() {
+    let ca = Authority::new("Test CA");
+    let other = Authority::new("Another CA");
+    let files = Files::new("unverified-session");
+    let connector = connector(Some(files.write("ca.pem", &other.pem)), None);
+    let mut backend = Backend::start(&ca.leaf(7), None).await;
+    let verified = peer(&backend, BACKEND_NAME);
+    let mut unverified = peer(&backend, BACKEND_NAME);
+    unverified.options.verify_cert = false;
+    unverified.options.verify_hostname = false;
+
+    for handshake in [HandshakeKind::Full, HandshakeKind::Resumed] {
+        assert_eq!(
+            exchange(&mut backend, &connector, &unverified).await,
+            Ok(handshake)
+        );
+    }
+    let outcome = exchange(&mut backend, &connector, &verified).await;
+    assert!(outcome.is_err(), "an unknown authority: {outcome:?}");
+}
+
 /// A backend with certificate verification off (`tls_skip_verify`)
 /// resumes its sessions. Upstream built that path's verifier per
 /// connection, and rustls resumes a session only under the verifier

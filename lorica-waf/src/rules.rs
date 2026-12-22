@@ -196,6 +196,24 @@ pub struct HeaderScopedRule {
     /// `x-forwarded-host` / `x-original-url` / `x-rewrite-url`
     /// for proxy-header-injection detection).
     pub target_headers: &'static [&'static str],
+    /// Given what the first group of `pattern` captured, whether the
+    /// match is no violation after all: what a pattern cannot say, such
+    /// as a name outside a list.
+    pub spares: Option<fn(&str) -> bool>,
+}
+
+impl HeaderScopedRule {
+    /// What of `value` breaks this rule, if anything does.
+    pub fn violation<'v>(&self, value: &'v str) -> Option<&'v str> {
+        let Some(spares) = self.spares else {
+            return self.pattern.find(value).map(|found| found.as_str());
+        };
+        self.pattern
+            .captures_iter(value)
+            .filter(|captures| !captures.get(1).is_some_and(|name| spares(name.as_str())))
+            .find_map(|captures| captures.get(0))
+            .map(|found| found.as_str())
+    }
 }
 
 impl std::fmt::Debug for HeaderScopedRule {
@@ -208,6 +226,25 @@ impl std::fmt::Debug for HeaderScopedRule {
             .field("target_headers", &self.target_headers)
             .finish()
     }
+}
+
+/// The name a caller passes the request method under, among the headers
+/// it hands [`crate::engine::WafEngine::evaluate`], for the rules on it.
+pub const METHOD_FIELD: &str = ":method";
+
+/// The rule on a body whose encoding hides it from the other rules,
+/// declared in its `Content-Type` or in the body itself.
+pub(crate) const UNREADABLE_ENCODING_RULE: u32 = 920160;
+
+/// A built-in pattern, compiled with ASCII word boundaries, digits and
+/// word characters. What the rules look for is ASCII, and a Unicode `\b`
+/// takes the engine off its fast path on any value that is not.
+fn rule_regex(pattern: &str) -> Regex {
+    let ascii = pattern
+        .replace(r"\b", r"(?-u:\b)")
+        .replace(r"\d", "[0-9]")
+        .replace(r"\w", "[0-9A-Za-z_]");
+    Regex::new(&ascii).expect("a built-in WAF pattern is a constant and compiles")
 }
 
 /// A compiled set of WAF rules ready for evaluation.
@@ -238,46 +275,46 @@ impl RuleSet {
                 id: 942100,
                 description: "SQL injection via UNION keyword",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(r"(?i)\bunion\b[\s/\*]+\b(select|all)\b").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)\bunion\b[\s/\*]+\b(select|all)\b"),
                 severity: 5,
             },
             WafRule {
                 id: 942110,
                 description: "SQL injection via comment sequence",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(r"(?i)('|%27)\s*(--|#|/\*)").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)('|%27)\s*(--|#|/\*)"),
                 severity: 4,
             },
             WafRule {
                 id: 942120,
                 description: "SQL injection via OR/AND with comparison",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(r"(?i)\b(or|and)\b\s+\d+\s*=\s*\d+").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)\b(or|and)\b\s+\d+\s*=\s*\d+"),
                 severity: 5,
             },
             WafRule {
                 id: 942130,
                 description: "SQL injection via common functions",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\b(sleep|benchmark|waitfor|delay|load_file|into\s+outfile|into\s+dumpfile)\b\s*\(",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 942140,
                 description: "SQL injection via DROP/ALTER/TRUNCATE",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\b(drop|alter|truncate|create)\b\s+\b(table|database|index|view)\b",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 942150,
                 description: "SQL injection via stacked queries",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(r"(?i);\s*\b(select|insert|update|delete|drop|alter)\b").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i);\s*\b(select|insert|update|delete|drop|alter)\b"),
                 severity: 4,
             },
             // --- XSS (CRS 941xxx) ---
@@ -285,44 +322,44 @@ impl RuleSet {
                 id: 941100,
                 description: "XSS via script tag",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(r"(?i)<\s*script[\s>]").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)<\s*script[\s>]"),
                 severity: 5,
             },
             WafRule {
                 id: 941110,
                 description: "XSS via event handler attribute",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\bon(error|load|click|mouse\w+|focus|blur|submit|change|key\w+)\s*=",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 4,
             },
             WafRule {
                 id: 941120,
                 description: "XSS via javascript: URI scheme",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(r"(?i)javascript\s*:").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)javascript\s*:"),
                 severity: 5,
             },
             WafRule {
                 id: 941130,
                 description: "XSS via data: URI with script content",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(r"(?i)data\s*:\s*text/html").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)data\s*:\s*text/html"),
                 severity: 4,
             },
             WafRule {
                 id: 941140,
                 description: "XSS via iframe/object/embed tag",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(r"(?i)<\s*(iframe|object|embed|applet)[\s>]").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)<\s*(iframe|object|embed|applet)[\s>]"),
                 severity: 4,
             },
             WafRule {
                 id: 941150,
                 description: "XSS via SVG onload",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(r"(?i)<\s*svg[^>]*\bonload\s*=").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(?i)<\s*svg[^>]*\bonload\s*="),
                 severity: 4,
             },
             // --- Path Traversal (CRS 930xxx) ---
@@ -330,23 +367,23 @@ impl RuleSet {
                 id: 930100,
                 description: "Path traversal via dot-dot-slash",
                 category: RuleCategory::PathTraversal,
-                pattern: Regex::new(r"(\.\./|\.\.\\|%2e%2e[/\\%]|%252e%252e)").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(\.\./|\.\.\\|%2e%2e[/\\%]|%252e%252e)"),
                 severity: 5,
             },
             WafRule {
                 id: 930110,
                 description: "Path traversal via sensitive file access",
                 category: RuleCategory::PathTraversal,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)/(etc/(passwd|shadow|hosts)|proc/self|\.env|\.git/config|wp-config\.php)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 930120,
                 description: "Path traversal via null byte injection",
                 category: RuleCategory::PathTraversal,
-                pattern: Regex::new(r"(%00|\\x00|\x00)").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(%00|\\x00|\x00)"),
                 severity: 5,
             },
             // --- Command Injection (CRS 932xxx) ---
@@ -354,14 +391,18 @@ impl RuleSet {
                 id: 932100,
                 description: "OS command injection via shell operators",
                 category: RuleCategory::CommandInjection,
-                pattern: Regex::new(r"[;&|`]\s*(cat|ls|id|whoami|wget|curl|nc|bash|sh|python|perl|ruby|php)\b").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(
+                    // Not followed by `=`: `&id=5` and a cookie named
+                    // `id` are ordinary, `x&id` and `; id -u` are not.
+                    r#"[;&|`]\s*(cat|ls|id|whoami|wget|curl|nc|bash|sh|python|perl|ruby|php)(\s*$|\s+[^\s=|&;,]|[;&|`<>()'"$])"#,
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 932110,
                 description: "OS command injection via backtick/subshell",
                 category: RuleCategory::CommandInjection,
-                pattern: Regex::new(r"(`[^`]+`|\$\([^)]+\))").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(`[^`]+`|\$\([^)]+\))"),
                 severity: 4,
             },
             // --- Protocol Violations (CRS 920xxx) ---
@@ -373,7 +414,7 @@ impl RuleSet {
                 id: 920110,
                 description: "CRLF injection via encoded line break",
                 category: RuleCategory::ProtocolViolation,
-                pattern: Regex::new(r"(%0d%0a|%0d|%0a|\r\n)").expect("invalid WAF regex pattern"),
+                pattern: rule_regex(r"(%0d%0a|%0d|%0a|\r\n)"),
                 severity: 4,
             },
             // --- SSRF (CRS 934xxx) ---
@@ -381,36 +422,34 @@ impl RuleSet {
                 id: 934100,
                 description: "SSRF via cloud metadata endpoint",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)(169\.254\.169\.254|metadata\.google\.internal|100\.100\.100\.200)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 934110,
                 description: "SSRF via localhost/loopback access",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)(https?://(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|0x7f))",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 934120,
                 description: "SSRF via dangerous URI scheme",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
-                    r"(?i)(file|gopher|dict|ftp|ldap|tftp)://"
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)(file|gopher|dict|ftp|ldap|tftp)://"),
                 severity: 5,
             },
             WafRule {
                 id: 934130,
                 description: "SSRF via internal network range",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)https?://(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})[:/]",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 4,
             },
             // --- Log4Shell / JNDI Injection (CRS 944xxx) ---
@@ -418,18 +457,16 @@ impl RuleSet {
                 id: 944100,
                 description: "Log4Shell JNDI injection",
                 category: RuleCategory::LogInjection,
-                pattern: Regex::new(
-                    r"(?i)\$\{(\$\{.*\}|jndi|lower|upper|env|sys|date|java).*[:/]",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)\$\{(\$\{.*\}|jndi|lower|upper|env|sys|date|java).*[:/]"),
                 severity: 5,
             },
             WafRule {
                 id: 944110,
                 description: "Log4Shell JNDI protocol lookup",
                 category: RuleCategory::LogInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)jndi\s*:\s*(ldap|ldaps|rmi|dns|iiop|corba|nds|http)s?\s*:",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             // --- XXE (CRS 936xxx) ---
@@ -437,18 +474,14 @@ impl RuleSet {
                 id: 936100,
                 description: "XXE via DOCTYPE/ENTITY declaration",
                 category: RuleCategory::XXE,
-                pattern: Regex::new(
-                    r"(?i)<!\s*(DOCTYPE|ENTITY)[^>]*(SYSTEM|PUBLIC)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)<!\s*(DOCTYPE|ENTITY)[^>]*(SYSTEM|PUBLIC)"),
                 severity: 5,
             },
             WafRule {
                 id: 936110,
                 description: "XXE via XML external entity reference",
                 category: RuleCategory::XXE,
-                pattern: Regex::new(
-                    r#"(?i)<!ENTITY\s+\S+\s+SYSTEM\s+['"]"#,
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r#"(?i)<!ENTITY\s+\S+\s+SYSTEM\s+['"]"#),
                 severity: 5,
             },
             // --- SSTI (Server-Side Template Injection, 948xxx) ---
@@ -456,18 +489,16 @@ impl RuleSet {
                 id: 948100,
                 description: "SSTI via Jinja2/Twig template syntax",
                 category: RuleCategory::SSTI,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\{\{.*?(__|config|request|self|cycler|joiner|lipsum|namespace)\b",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 948110,
                 description: "SSTI via ERB/JSP/EL expression",
                 category: RuleCategory::SSTI,
-                pattern: Regex::new(
-                    r"(?i)(#\{|<%=?|<\?=)\s*.*?(exec|system|Runtime|Process)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)(#\{|<%=?|<\?=)\s*.*?(exec|system|Runtime|Process)"),
                 severity: 4,
             },
             // --- Prototype Pollution (949xxx) ---
@@ -475,9 +506,9 @@ impl RuleSet {
                 id: 949100,
                 description: "Prototype pollution via __proto__ or constructor.prototype",
                 category: RuleCategory::PrototypePollution,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r#"(?i)(__proto__|constructor\s*\[\s*["']prototype["']\]|prototype\s*\.\s*(constructor|polluted))"#,
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 4,
             },
             // --- Additional SSRF evasion ---
@@ -485,18 +516,16 @@ impl RuleSet {
                 id: 934140,
                 description: "GraphQL introspection probe",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
-                    r"(?i)\{\s*__schema\s*\{|\bintrospectionQuery\b|\b__type\s*\(",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)\{\s*__schema\s*\{|\bintrospectionQuery\b|\b__type\s*\("),
                 severity: 3,
             },
             WafRule {
                 id: 934150,
                 description: "SSRF via octal/hex/decimal IP encoding",
                 category: RuleCategory::SSRF,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)https?://(0177\.0+\.0+\.0*1|0x7f[0-9a-f]*|2130706433|017700000001)\b",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             // --- Additional Command Injection evasion ---
@@ -504,9 +533,7 @@ impl RuleSet {
                 id: 932120,
                 description: "Command injection evasion via IFS or decode pipeline",
                 category: RuleCategory::CommandInjection,
-                pattern: Regex::new(
-                    r"(?i)\$\{IFS\}|\bIFS=|\b(printf|xxd|base64)\b\s+.*\|",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)\$\{IFS\}|\bIFS=|\b(printf|xxd|base64)\b\s+.*\|"),
                 severity: 4,
             },
             // --- Additional Protocol Violations ---
@@ -518,9 +545,9 @@ impl RuleSet {
                 id: 920130,
                 description: "Open redirect via URL-encoded external redirect",
                 category: RuleCategory::ProtocolViolation,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)(redirect|url|next|return|goto|dest)\s*=\s*https?%3a%2f%2f",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 3,
             },
             // --- Spring4Shell / Java EL (944xxx) ---
@@ -528,9 +555,9 @@ impl RuleSet {
                 id: 944120,
                 description: "Java Expression Language / Spring4Shell RCE",
                 category: RuleCategory::LogInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)(class\.module\.classLoader|springframework\.beans\.factory|java\.lang\.Runtime)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 5,
             },
             // --- Additional SQL Injection (modern DBs) ---
@@ -538,9 +565,9 @@ impl RuleSet {
                 id: 942160,
                 description: "SQL injection via XML/JSON database functions",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\b(extractvalue|updatexml|xmltype|json_keys|json_extract)\b\s*\(",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 4,
             },
             // --- SQL Injection: auth bypass & evasion ---
@@ -548,27 +575,27 @@ impl RuleSet {
                 id: 942170,
                 description: "SQL injection via authentication bypass",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
-                    r"(?i)('|%27)\s*(or|and)\s*('|%27|\d+\s*=\s*\d+|true|1\s*--|'\s*=\s*')",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // A quoted operand only when it is compared: `'a' or 'b'`
+                    // is prose.
+                    r"(?i)('|%27)\s*(or|and)\s*(('|%27)[^']{0,64}('|%27)\s*(=|<|>|like\b)|\d+\s*=\s*\d+|true\b|1\s*--)",
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 942180,
                 description: "SQL injection via information schema reconnaissance",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
+                pattern: rule_regex(
                     r"(?i)\b(information_schema|sys\.(tables|columns|objects)|pg_catalog|pg_tables|sqlite_master|mysql\.user)\b",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                ),
                 severity: 4,
             },
             WafRule {
                 id: 942190,
                 description: "SQL injection via CHAR/CONCAT/HEX encoding evasion",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
-                    r"(?i)\b(char|chr|concat|concat_ws|hex|unhex|conv)\s*\(\s*\d+",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(r"(?i)\b(char|chr|concat|concat_ws|hex|unhex|conv)\s*\(\s*\d+"),
                 severity: 4,
             },
             // --- NoSQL Injection ---
@@ -576,9 +603,10 @@ impl RuleSet {
                 id: 942200,
                 description: "NoSQL injection via MongoDB operators",
                 category: RuleCategory::SqlInjection,
-                pattern: Regex::new(
-                    r#"(?i)(\$(?:ne|eq|gt|lt|gte|lte|in|nin|regex|exists|where|or|and|not|nor)\b|\{\s*["\']?\$(?:gt|ne|regex|where))"#,
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // The operators that are words elsewhere only as a key.
+                    r#"(?i)(\$(?:ne|gt|lt|gte|lte|where)\b|(?:^|["'\[{&])\s*\$(?:eq|in|nin|regex|exists|or|and|not|nor)\b)"#,
+                ),
                 severity: 5,
             },
             // --- Additional XSS ---
@@ -586,18 +614,20 @@ impl RuleSet {
                 id: 941160,
                 description: "XSS via JavaScript eval/constructor execution",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(
-                    r"(?i)\b(eval|settimeout|setinterval|function|constructor)\s*\(",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    r#"(?i)\b(eval|settimeout|setinterval)\s*\(|\b(function|constructor)\s*\(\s*['"`]"#,
+                ),
                 severity: 5,
             },
             WafRule {
                 id: 941170,
                 description: "XSS via base64 obfuscated payload",
                 category: RuleCategory::Xss,
-                pattern: Regex::new(
-                    r"(?i)(atob|btoa)\s*\(|data\s*:\s*[^;]*;base64\s*,",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // Only the types a browser runs script from: an image
+                    // as a data URL is what an avatar upload posts.
+                    r"(?i)\b(atob|btoa)\s*\(|data\s*:\s*[a-z]+/[^;,]*(html|xml|script)[^,]{0,64};\s*base64\s*,",
+                ),
                 severity: 4,
             },
             // --- Backup/sensitive file access ---
@@ -605,9 +635,11 @@ impl RuleSet {
                 id: 930130,
                 description: "Backup or sensitive file access",
                 category: RuleCategory::PathTraversal,
-                pattern: Regex::new(
-                    r"(?i)\.(bak|backup|old|orig|save|swp|swo|tmp|temp|dist|copy|sql|tar\.gz|zip|rar|7z|log|conf|cfg|ini)\s*$",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // What an editor or a dump leaves behind. An archive, a
+                    // log or a configuration file is a download too.
+                    r"(?i)\.(bak|old|orig|swp|swo|sql)(\.(gz|bz2|xz|zst|zip|7z))?\s*$",
+                ),
                 severity: 5,
             },
             // --- Windows command injection ---
@@ -615,9 +647,11 @@ impl RuleSet {
                 id: 932130,
                 description: "Command injection via PowerShell/Windows binaries",
                 category: RuleCategory::CommandInjection,
-                pattern: Regex::new(
-                    r"(?i)\b(powershell|cmd\.exe|certutil|bitsadmin|mshta|wscript|cscript|regsvr32|rundll32)\b",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // The bare names are words, and PowerShell names itself in
+                    // its User-Agent.
+                    r"(?i)\bcmd\.exe\b|\b(powershell|pwsh|certutil|bitsadmin|mshta|wscript|cscript|regsvr32|rundll32)(\.exe\b|\s+([-/]|\S+\.(dll|js|vbs|ps1|hta)\b|(https?|javascript|vbscript):))",
+                ),
                 severity: 5,
             },
             // --- HTTP request smuggling ---
@@ -630,9 +664,10 @@ impl RuleSet {
                 id: 913100,
                 description: "Automated scanner/attack tool detected",
                 category: RuleCategory::ProtocolViolation,
-                pattern: Regex::new(
-                    r"(?i)(nikto|sqlmap|nmap|masscan|dirbuster|gobuster|feroxbuster|nuclei|wpscan|acunetix|nessus|burpsuite|zgrab|httpx|subfinder)",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // `httpx` alone is a Python HTTP client, `nuclei` a word.
+                    r"(?i)(nikto|sqlmap|nmap|masscan|dirbuster|gobuster|feroxbuster|nuclei\s+-\s+open-source|projectdiscovery/|wpscan|acunetix|nessus|burp\s?suite|zgrab|metasploit|wfuzz|havij|openvas)",
+                ),
                 severity: 3,
             },
             // --- Deserialization attacks ---
@@ -640,20 +675,12 @@ impl RuleSet {
                 id: 944130,
                 description: "PHP/Java deserialization attack",
                 category: RuleCategory::LogInjection,
-                pattern: Regex::new(
-                    r#"(?i)(O:\d+:"[^"]+"|rO0ABX|aced0005|java\.lang\.(ProcessBuilder|Runtime)|php://input|php://filter)"#,
-                ).expect("CRS pattern is a compile-time constant and compiles"),
+                pattern: rule_regex(
+                    // The marker of a serialized Java object is base64, where
+                    // case counts.
+                    r#"(?i)(O:\d+:"[^"]+"|\b(?-i:rO0ABX)|\baced0005|java\.lang\.(ProcessBuilder|Runtime)|php://input|php://filter)"#,
+                ),
                 severity: 5,
-            },
-            // --- HTTP method abuse ---
-            WafRule {
-                id: 920150,
-                description: "Dangerous HTTP method (TRACE/DEBUG/WebDAV)",
-                category: RuleCategory::ProtocolViolation,
-                pattern: Regex::new(
-                    r"(?i)^(TRACE|TRACK|CONNECT|DEBUG|PROPFIND|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK)\s",
-                ).expect("CRS pattern is a compile-time constant and compiles"),
-                severity: 3,
             },
         ];
 
@@ -676,6 +703,7 @@ impl RuleSet {
                     .expect("CRS pattern is a compile-time constant and compiles"),
                 severity: 5,
                 target_headers: &["content-length"],
+                spares: None,
             },
             HeaderScopedRule {
                 id: 920120,
@@ -689,6 +717,7 @@ impl RuleSet {
                     .expect("CRS pattern is a compile-time constant and compiles"),
                 severity: 3,
                 target_headers: &["x-forwarded-host", "x-original-url", "x-rewrite-url"],
+                spares: None,
             },
             HeaderScopedRule {
                 id: 920140,
@@ -703,6 +732,27 @@ impl RuleSet {
                     .expect("CRS pattern is a compile-time constant and compiles"),
                 severity: 5,
                 target_headers: &["transfer-encoding"],
+                spares: None,
+            },
+            HeaderScopedRule {
+                id: 920150,
+                description: "Dangerous HTTP method (TRACE, TRACK, CONNECT or DEBUG)",
+                category: RuleCategory::ProtocolViolation,
+                pattern: Regex::new(r"^(TRACE|TRACK|CONNECT|DEBUG)$")
+                    .expect("CRS pattern is a compile-time constant and compiles"),
+                severity: 3,
+                target_headers: &[METHOD_FIELD],
+                spares: None,
+            },
+            HeaderScopedRule {
+                id: UNREADABLE_ENCODING_RULE,
+                description: "Request body in an encoding the WAF cannot read",
+                category: RuleCategory::ProtocolViolation,
+                pattern: Regex::new(r#"(?i)charset\s*=\s*["']?([^"';,\s]*)"#)
+                    .expect("CRS pattern is a compile-time constant and compiles"),
+                severity: 4,
+                target_headers: &["content-type"],
+                spares: Some(crate::body_text::charset_is_readable),
             },
         ];
 
@@ -1293,8 +1343,9 @@ mod tests {
             .expect("test setup: rule 930130 must exist in CRS ruleset");
         assert!(rule.pattern.is_match("/config.bak"));
         assert!(rule.pattern.is_match("/dump.sql"));
-        assert!(rule.pattern.is_match("/site.tar.gz"));
+        assert!(rule.pattern.is_match("/dump.sql.gz"));
         assert!(!rule.pattern.is_match("/style.css"));
+        assert!(!rule.pattern.is_match("/release-1.2.tar.gz"));
     }
 
     #[test]
@@ -1395,7 +1446,10 @@ mod tests {
             .expect("test setup: rule 913100 must exist in CRS ruleset");
         assert!(rule.pattern.is_match("sqlmap/1.0"));
         assert!(rule.pattern.is_match("Nikto/2.1.6"));
-        assert!(rule.pattern.is_match("nuclei"));
+        assert!(rule
+            .pattern
+            .is_match("Nuclei - Open-source project (github.com/projectdiscovery/nuclei)"));
+        assert!(!rule.pattern.is_match("python-httpx/0.27.0"));
         assert!(!rule.pattern.is_match("Mozilla/5.0"));
     }
 
@@ -1413,9 +1467,14 @@ mod tests {
         assert!(!rule.pattern.is_match("photos of cats"));
     }
 
+    /// The disable list and the event attribution key on the id alone.
     #[test]
-    fn test_rule_count() {
+    fn every_rule_has_an_id_of_its_own() {
         let rs = RuleSet::default_crs();
-        assert_eq!(rs.len(), 49);
+        let general = rs.rules().iter().map(|r| r.id);
+        let ids: std::collections::HashSet<u32> = general
+            .chain(rs.header_scoped().iter().map(|r| r.id))
+            .collect();
+        assert_eq!(ids.len(), rs.len());
     }
 }

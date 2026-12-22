@@ -407,6 +407,10 @@ pub trait ProxyHttp {
     ///
     /// This function will be called every time a piece of response body is received. The `body` is
     /// **not the entire response body**.
+    ///
+    /// Lorica: not for the pieces of a response being cached that arrive while the client is
+    /// being written to (`read_ahead`), nor is [Self::upstream_response_trailer_filter()]. Lorica
+    /// implements neither.
     fn upstream_response_body_filter(
         &self,
         _session: &mut Session,
@@ -603,7 +607,8 @@ pub trait ProxyHttp {
                     ErrorSource::Upstream => 502,
                     ErrorSource::Downstream => {
                         match e.etype() {
-                            WriteError | ReadError | ConnectionClosed => {
+                            // Lorica: a client that stopped reading takes no error page either
+                            WriteError | WriteTimedout | ReadError | ConnectionClosed => {
                                 /* conn already dead */
                                 0
                             }
@@ -679,6 +684,12 @@ pub trait ProxyHttp {
     /// - `false`: this request is a treated as a normal request
     fn is_purge(&self, _session: &Session, _ctx: &Self::CTX) -> bool {
         false
+    }
+
+    /// Lorica: the other keys a purge accepted by [`Self::is_purge`] removes, beside the one of
+    /// [`Self::cache_key_callback`]. The asset is found when any of them is.
+    fn also_purged(&self, _session: &Session, _ctx: &mut Self::CTX) -> Vec<CacheKey> {
+        Vec::new()
     }
 
     /// This filter is called after the proxy cache generates the downstream response to the purge

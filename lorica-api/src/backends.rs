@@ -25,12 +25,14 @@
 //! check, Story 12.7 D-8, or of a `udp_send_expect` one) is shown to Operator and SuperAdmin and
 //! withheld from a Viewer session, as the automation plane withholds
 //! it from every token: a payload is where a credential would go, and
-//! the Viewer role's contract is that secrets are scrubbed. The two
-//! reads that answer a backend to a Viewer, [`list_backends`] and
-//! [`get_backend`], mask it; the writes are Operator and above, and put
-//! the stored payload back for a mask sent back unchanged
-//! (`crate::automation::redact::restore_health_check_payload`), so the
-//! mask is never stored.
+//! the Viewer role's contract is that secrets are scrubbed. The query
+//! values of an HTTP check's path are withheld the same way (since
+//! 1.12.1), a probe of an authenticated endpoint carrying its key there.
+//! The two reads that answer a backend to a Viewer, [`list_backends`] and
+//! [`get_backend`], mask both; the writes are Operator and above, and put
+//! the stored payload or path back for a mask sent back unchanged
+//! (`crate::automation::redact::restore_health_check_payload` and
+//! `restore_health_check_path`), so the mask is never stored.
 
 use std::collections::BTreeSet;
 
@@ -221,15 +223,26 @@ fn backend_to_response(
 }
 
 /// `response` as a session of `role` may read it: below Operator, a
-/// custom check's payload withheld
-/// (`crate::automation::redact::health_check_payload_withheld`, the
-/// mask the automation plane answers with).
+/// custom check's payload and the query values of an HTTP check's path
+/// withheld, the masks the automation plane answers with
+/// (`crate::automation::redact`).
 fn as_read_by(mut response: BackendResponse, role: Role) -> BackendResponse {
+    use crate::automation::redact::{health_check_payload_withheld, query_values};
     if role < Role::Operator {
-        response.health_check =
-            crate::automation::redact::health_check_payload_withheld(&response.health_check);
+        response.health_check = health_check_payload_withheld(&response.health_check);
+        if let HealthCheck::Http { path } = &mut response.health_check {
+            *path = query_values(path);
+        }
+        response.health_check_path = response.health_check_path.as_deref().map(query_values);
     }
     response
+}
+
+/// The guard the management backend writes pass: every row reachable,
+/// and a probe path sent back as a Viewer reads it kept as stored.
+fn management_guard() -> crate::target::BackendGuard {
+    crate::target::BackendGuard::unbounded()
+        .restoring_withheld(crate::automation::redact::restore_health_check_path)
 }
 
 /// The active check a create or an update asks for, from the typed
@@ -425,7 +438,7 @@ pub async fn create_backend(
         &audit_ctx,
         body,
         crate::preview::WriteMode::Apply,
-        crate::target::BackendGuard::unbounded(),
+        management_guard(),
     )
     .await
 }
@@ -578,7 +591,7 @@ pub async fn update_backend(
         id,
         body,
         crate::preview::WriteMode::Apply,
-        crate::target::BackendGuard::unbounded(),
+        management_guard(),
     )
     .await
 }
@@ -842,7 +855,7 @@ pub async fn delete_backend(
         &audit_ctx,
         id,
         crate::preview::WriteMode::Apply,
-        crate::target::BackendGuard::unbounded(),
+        management_guard(),
     )
     .await
 }
@@ -1914,6 +1927,54 @@ mod tests {
             .all(|backend| !serde_json::to_string(&backend.health_check)
                 .expect("serialises")
                 .contains(crate::automation::redact::REDACTED)));
+    }
+
+    /// 1.12.1: the query values of a probe path are masked for a Viewer
+    /// too, in both shapes, and the mask is never stored.
+    #[tokio::test]
+    async fn a_masked_probe_path_sent_back_keeps_the_stored_one_and_is_never_stored() {
+        let node = Node::new().await;
+        let (_, created) = node
+            .create(
+                json!({ "address": "192.0.2.10:8080", "health_check": http("/health?key=s3cr3t") }),
+            )
+            .await;
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        let viewer = node
+            .session_of("viewer01", lorica_config::models::Role::Viewer)
+            .await;
+        let as_read = node
+            .read_as(&viewer, &format!("/api/v1/backends/{id}"))
+            .await["data"]
+            .clone();
+        assert_eq!(as_read["health_check"], http("/health?key=[redacted]"));
+        assert_eq!(as_read["health_check_path"], "/health?key=[redacted]");
+
+        let (status, answer) = node
+            .update(
+                &id,
+                json!({ "health_check": as_read["health_check"], "weight": 70 }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["health_check"], http("/health?key=s3cr3t"));
+        for (status, answer) in [
+            node.update(
+                &id,
+                json!({ "health_check": http("/ready?key=[redacted]") }),
+            )
+            .await,
+            node.create(
+                json!({ "address": "192.0.2.12:8080", "health_check_path": "/health?key=[redacted]" }),
+            )
+            .await,
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+        }
+        assert_eq!(
+            node.stored(&id).await.health_check_path.as_deref(),
+            Some("/health?key=s3cr3t")
+        );
     }
 
     #[tokio::test]

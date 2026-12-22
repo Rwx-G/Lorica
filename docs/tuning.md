@@ -128,7 +128,7 @@ Each worker runs an independent proxy engine. SO_REUSEPORT is enabled automatica
 | `compression_gzip_level`, `compression_brotli_level`, `compression_zstd_level` | 6 | The level of each coding, each within its own range. |
 | `connect_timeout_s` | 5 | Backend connection timeout. Lower values fail-fast on dead backends. |
 | `read_timeout_s` | 60 | Backend response timeout. Also the total time a request body held for Blocking-mode WAF inspection may take to arrive (408 past it): the same time a streamed body has, since the backend answers only once the body is complete. Once a backend accepts an upgrade (`101`, a WebSocket), it bounds both sides of the tunnel: the connection is closed when nothing has crossed it in either direction for this long. Raise it for WebSocket applications that send no heartbeat of their own. |
-| `send_timeout_s` | 60 | How long one write to the backend may block; bounds uploads and other long request bodies. On an upgraded (`101`) connection it also bounds each write back to the client, so a client that stops reading is disconnected after this long. |
+| `send_timeout_s` | 60 | How long one write to the backend may block; bounds uploads and other long request bodies. It also bounds the client's side of every response: a client that takes nothing for this long is disconnected, at the latest after twice as long. It is not a limit on the whole response, so a slow client that keeps reading is not cut. Before 1.12.1 this side applied to upgraded (`101`) connections only, and a client that stopped reading any other response held it for as long as it liked. |
 
 ### Per-Backend Settings
 
@@ -144,12 +144,17 @@ The pool is shared across all routes pointing to the same backend address. Conne
 
 ## Cache Tuning
 
-The in-memory cache uses TinyUFO eviction (better than LRU for mixed workloads) with a 128 MiB cap, per process: under `--workers N` each worker holds its own cache.
+The in-memory cache evicts the least recently used entries past 128 MiB, per process: under `--workers N` each worker holds its own cache. An entry counts for its body, its headers and a fixed overhead (only the body before 1.12.1). The bodies in memory, counting those being written and those evicted that a client is still reading, take 256 MiB at most; a response that would pass that is served and not stored, and the requests waiting for it go to the backend at once.
 
 - **Best for:** static assets, API responses with known TTL
-- **Not for:** authenticated responses (bypassed automatically when Cookie/Authorization headers present)
-- Cache status is visible via `X-Cache-Status` header (HIT/MISS/BYPASS)
-- Purge via `DELETE /api/v1/cache/routes/:id`. Cache keys do not carry the route, so it clears every cached entry, not only the route's. Under `--workers` it answers `503` (since v1.11.0): the supervisor that serves the API holds no cache, and the workers' caches expire by TTL
+- **Not for:** authenticated responses. A request with `Cookie`, `Authorization` or `Proxy-Authorization`, or one the route's auth service gave headers for, bypasses the cache. Lorica does not know any other credential: a backend that identifies its clients by another header (`X-Api-Key`) must answer `Cache-Control: private` or `no-store`, or the route must name that header in `cache_vary_headers`
+- **Never stored:** a response with `Set-Cookie` or `Vary: *`, whatever its `Cache-Control` (since 1.12.1)
+- **What one entry covers:** a route, a scheme, a host with its port, a path with its query, the backends a header rule or a traffic split chose, and the headers of `Vary` and `cache_vary_headers`. The route's own backends are not part of it: after pointing a route at another application, purge the cache
+- **What the backend does not see:** its answer may be served to other clients, so on a request the cache handles it does not receive the headers by which a client that is not a trusted proxy could name another host, scheme, path or method (`Forwarded`, `X-Forwarded-Host`, `X-Original-URL`, `X-HTTP-Method-Override` and the like, `is_unkeyed_forwarding_header` in `lorica/src/proxy_wiring.rs`), nor `X-Lorica-Verified-Bot` and `X-Lorica-Bot-Verification`
+- **A slow first client** does not hold the others back (since 1.12.1): while the cache is filled, the backend is read at its own pace. One limit remains, for a response of undeclared length, compressed ones included: up to 1 MiB of it is kept for that client, and past that the copy goes at its pace. The requests waiting for the copy go to the backend after 10 seconds, or as soon as that client has read nothing for 5 seconds: the copy is then given up, and the client served on
+- Cache status is visible via the `X-Cache-Status` header: `HIT`, `MISS`, `REVALIDATED` (the backend confirmed the copy) or `STALE` (served because the backend failed). A response without it did not go through the cache
+- Purge one URL with the `PURGE` method, from loopback or a trusted proxy that sends it for itself: every scheme and group of backends of that URL, for the host and port of the request. From anyone else it is refused with `403` on a cached route (since 1.12.1); on another route it goes to the backend as any method does. Under `--workers` it reaches one worker's cache only
+- Purge via `DELETE /api/v1/cache/routes/:id`. Entries cannot be listed by route, so it clears every cached entry, not only the route's. Under `--workers` it answers `503` (since v1.11.0): the supervisor that serves the API holds no cache, and the workers' caches expire by TTL
 
 ## Response Compression
 
@@ -180,15 +185,25 @@ level, and marks the response `Vary: Accept-Encoding`.
   `Content-Length` was not compressed.
 - **On a route with a response-body rewrite**, a response the rewrite
   may rewrite is compressed after it, on the rewritten body; any other
-  response of the route is compressed as on any route. A response held
-  back for the rewrite that the rewrite then passes over (the route's
-  cache took it, or the route's header overrides moved it out of the
-  rewrite's types) goes out uncompressed. A rewritten, compressed
-  response is compressed again for every request and never cached
-  compressed, since the rewrite and the cache never both apply to one
-  response. Before 1.11.0 a route with a rewrite compressed nothing.
+  response of the route is compressed as on any route, one the route's
+  cache stores included (since 1.12.1): the cache wins over the rewrite,
+  which never runs on it. The first response of a URL without
+  `Content-Length` counts as one the cache stores until it passes
+  `cache_max_bytes`, so that one goes out without the rewrite, and the
+  next ones, which bypass the cache, with it. A response held back for
+  the rewrite that the route's header overrides then move out of the
+  rewrite's types goes out uncompressed. A rewritten, compressed response
+  is compressed again for every request and never cached compressed,
+  since the rewrite and the cache never both apply to one response.
+  Before 1.11.0 a route with a rewrite compressed nothing.
 - **With the cache on**, the compressed and plain variants of a URL are
-  cached apart, per `Accept-Encoding`.
+  cached apart, by the codings the client accepts. How it writes them
+  (order, case, quality above zero, codings Lorica does not know) makes
+  no other entry, and the backend is sent the same short form, such as
+  `Accept-Encoding: gzip, br` (since 1.12.1). A compressed response has no
+  declared length: like any such response, it can be served to other
+  requests only once its copy is complete (since 1.12.1), so those that
+  arrive during the first one wait for it, 10 seconds at most.
 - **The nginx import** maps `gzip on` and `brotli on` onto
   `compression_enabled` and the encodings (Brotli first when both are
   on, as nginx's filters run), and `gzip_comp_level` and
@@ -237,6 +252,12 @@ rather than stored in the settings:
   `lorica_rate_limit_auto_ban_uncounted_total` - violations the
   workers' shared table could not count (v1.11.0); a steadily rising
   value means more clients are counted at once than the table holds
+- `lorica_cache_body_bytes` and `lorica_cache_storage_full_total`
+  (since 1.12.1) - bytes the cached response bodies hold, and the
+  responses served without being stored because they held all they may.
+  Each worker has a cache of its own, so under `--workers` the gauge is
+  the sum. A rising counter means many large responses in flight at
+  once, or slow clients holding evicted ones
 
 ### Dashboard
 

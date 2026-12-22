@@ -148,18 +148,22 @@ impl CacheKeyLock for CacheLock {
     fn release(&self, key: &CacheKey, mut permit: WritePermit, reason: LockStatus) {
         let hash = key.combined_bin();
         let key = u128::from_be_bytes(hash); // endianness doesn't matter
-        if permit.lock.lock_status() == LockStatus::AgeTimeout {
-            // if lock age timed out, then readers are capable of
-            // replacing the lock associated with this permit from the lock table
-            // (see lock() implementation)
-            // keep the lock status as Timeout accordingly when unlocking
-            // (because we aren't removing it from the lock_table)
-            permit.unlock(LockStatus::AgeTimeout);
-        } else if let Some(_lock) = self.lock_table.write(key).remove(&key) {
-            permit.unlock(reason);
+                                             // Lorica: this permit's own entry goes in every case, so that a key nobody asks for again
+                                             // does not keep one. After an age timeout a reader may have put its lock there instead,
+                                             // which is not this permit's to remove (see lock() implementation)
+        let mut table = self.lock_table.write(key);
+        if table
+            .get(&key)
+            .is_some_and(|stub| Arc::ptr_eq(&stub.0, &permit.lock))
+        {
+            table.remove(&key);
         }
-        // these situations above should capture all possible options,
-        // else dangling cache lock may start
+        drop(table);
+        let status = match permit.lock_status() {
+            LockStatus::AgeTimeout => LockStatus::AgeTimeout,
+            _ => reason,
+        };
+        permit.unlock(status);
     }
 }
 
@@ -427,6 +431,29 @@ mod test {
         if let Locked::Write(permit) = locked3 {
             cache_lock.release(&key1, permit, LockStatus::Done);
         }
+    }
+
+    /// Lorica: a key no request comes back to must not keep an entry.
+    #[test]
+    fn a_released_lock_leaves_the_table_whatever_its_status() {
+        let cache_lock = CacheLock::new(Duration::from_secs(1000));
+        let key = CacheKey::new("", "a", "1");
+        let table = cache_lock
+            .lock_table
+            .get(u128::from_be_bytes(key.combined_bin()));
+        let Locked::Write(expired) = cache_lock.lock(&key, false) else {
+            panic!("the first request writes");
+        };
+        expired.lock.unlock(LockStatus::AgeTimeout);
+        // Another request took over: its lock is not the first one's to remove.
+        let Locked::Write(successor) = cache_lock.lock(&key, false) else {
+            panic!("an expired lock is replaced");
+        };
+        cache_lock.release(&key, expired, LockStatus::Done);
+        assert_eq!(table.read().len(), 1);
+        successor.lock.unlock(LockStatus::AgeTimeout);
+        cache_lock.release(&key, successor, LockStatus::Done);
+        assert!(table.read().is_empty());
     }
 
     #[tokio::test]

@@ -703,7 +703,7 @@ pub async fn renew_certificate(
     rate_limiter
         .check_bucket(
             bucket,
-            &client_ip,
+            &crate::middleware::rate_limit::caller_key(Some(&session), &client_ip),
             crate::server::RL_ACME_PROVISION,
             crate::server::RL_WINDOW_S,
         )

@@ -1063,7 +1063,9 @@ pub(crate) async fn update_settings_as(
         );
         apply_syslog_extra_sd(body.syslog_extra_sd, &mut settings.syslog_extra_sd)?;
         apply_plain(body.otlp_logs_enabled, &mut settings.otlp_logs_enabled);
+        let otlp_header_sent = body.otlp_logs_auth_header.as_deref().is_some_and(is_new_secret);
         apply_secret_token(body.otlp_logs_auth_header, &mut settings.otlp_logs_auth_header);
+        ensure_otlp_header_not_moved(&before, &settings, otlp_header_sent)?;
         apply_plain(
             body.otlp_logs_access_enabled,
             &mut settings.otlp_logs_access_enabled,
@@ -1379,6 +1381,14 @@ fn apply_cidr_list(
     Ok(())
 }
 
+/// Whether `value`, sent for a secret field, is a value of the caller's
+/// own rather than a mask: the one the settings answer, or the one the
+/// notification channels do, which is no secret here either.
+fn is_new_secret(value: &str) -> bool {
+    let value = value.trim();
+    value != "**REDACTED**" && value != lorica_config::models::NotificationConfig::MASKED_SECRET
+}
+
 /// Assign an optional secret string field (Story 8.8 AC #4 scrape
 /// token). `None` leaves the stored value untouched. An empty (after
 /// trim) value clears the secret to `None`. The masking sentinel the
@@ -1389,15 +1399,55 @@ fn apply_secret_token(value: Option<String>, target: &mut Option<String>) {
     let Some(v) = value else {
         return;
     };
-    let trimmed = v.trim();
-    if trimmed == "**REDACTED**" {
+    if !is_new_secret(&v) {
         return;
     }
+    let trimmed = v.trim();
     *target = if trimmed.is_empty() {
         None
     } else {
         Some(trimmed.to_string())
     };
+}
+
+/// The scheme, host and port `url` sends a request to; `None` for a text
+/// that names none.
+fn destination_of(url: &str) -> Option<(String, String, Option<u16>)> {
+    let uri: http::Uri = url.trim().parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let port = uri.port_u16().or(match scheme.as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    });
+    Some((scheme, uri.host()?.to_ascii_lowercase(), port))
+}
+
+/// Refuse a settings write that would send the stored
+/// `otlp_logs_auth_header` to a collector it was not entered for: the
+/// endpoint moves and the write neither sends the header again nor
+/// clears it. An endpoint set where there was none counts as moved, or
+/// clearing it first would step around the rule.
+fn ensure_otlp_header_not_moved(
+    before: &lorica_config::models::GlobalSettings,
+    after: &lorica_config::models::GlobalSettings,
+    header_sent: bool,
+) -> Result<(), ApiError> {
+    let Some(endpoint) = &after.otlp_endpoint else {
+        return Ok(());
+    };
+    let kept = before.otlp_logs_auth_header.is_some() && after.otlp_logs_auth_header.is_some();
+    let stored = before.otlp_endpoint.as_deref();
+    let moved =
+        stored != Some(endpoint) && stored.and_then(destination_of) != destination_of(endpoint);
+    if kept && !header_sent && moved {
+        return Err(ApiError::BadRequest(
+            "otlp_endpoint: the stored otlp_logs_auth_header would be sent to another scheme, \
+             host or port; send otlp_logs_auth_header again in the same request, or clear it"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Assign the syslog collector endpoint (Story 9.8 AC #1). `None`
@@ -1731,8 +1781,11 @@ async fn probe_otlp_endpoint(
             });
         }
     };
+    // A redirect would send the authorization header, and this process,
+    // to a host the settings do not name.
     let client = match lorica_tls::http_client::client_builder(tls)
         .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
     {
         Ok(c) => c,
@@ -1763,6 +1816,11 @@ async fn probe_otlp_endpoint(
                     "collector responded (HTTP {status}); \
                      endpoint is reachable but rejected the probe - \
                      check authentication or content-type settings"
+                )
+            } else if status >= 300 {
+                format!(
+                    "collector answered a redirect (HTTP {status}), which is not followed; \
+                     set otlp_endpoint to the address it redirects to"
                 )
             } else {
                 format!("reachable (HTTP {status})")
@@ -2077,6 +2135,24 @@ pub async fn test_notification(
     })))
 }
 
+/// `events` as a session of `role` may read them; see
+/// [`notification_history`].
+fn events_as_read_by(
+    mut events: Vec<lorica_notify::AlertEvent>,
+    role: lorica_config::models::Role,
+) -> Vec<lorica_notify::AlertEvent> {
+    use crate::automation::redact::urls_in;
+    if role < lorica_config::models::Role::Operator {
+        for event in &mut events {
+            event.summary = urls_in(&event.summary);
+            for value in event.details.values_mut() {
+                *value = urls_in(value);
+            }
+        }
+    }
+    events
+}
+
 /// GET /api/v1/notifications/history - return the recent notification dispatch history.
 ///
 /// `events` is a page (most recent 200 rows) ; `total` is the
@@ -2090,7 +2166,10 @@ pub async fn test_notification(
 /// [`crate::notification_acknowledgement`], `null` before the first or
 /// without a log store, and each event says whether the mark covers it.
 /// Below Operator the mark is read without who moved it
-/// ([`crate::notification_acknowledgement::acknowledgement_as`]).
+/// ([`crate::notification_acknowledgement::acknowledgement_as`]), and the
+/// events with the credentials of any URL they quote withheld
+/// ([`crate::automation::redact::urls_in`]): a failed probe's alert
+/// quotes the URL it called.
 pub async fn notification_history(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
@@ -2102,8 +2181,9 @@ pub async fn notification_history(
     // hit the SQLite WAL via `Mutex<Connection>` and an unrelated
     // proxy-side write would otherwise stall the reactor.
     if let Some(ref log_store) = state.log_store {
+        let role = session.role;
         let (events, total, acknowledgement) = log_db_blocking(log_store, move |store| {
-            let events = store.list_notification_history(200)?;
+            let events = events_as_read_by(store.list_notification_history(200)?, role);
             let total = store.notification_history_count()?;
             let acknowledgement = store.notification_acknowledgement()?;
             Ok((events, total, acknowledgement))
@@ -2119,7 +2199,7 @@ pub async fn notification_history(
     // is bounded so `events.len()` IS the real total here.
     let events = if let Some(ref history) = state.notification_history {
         let h = history.lock();
-        h.iter().rev().cloned().collect::<Vec<_>>()
+        events_as_read_by(h.iter().rev().cloned().collect(), session.role)
     } else {
         vec![]
     };
@@ -2229,9 +2309,47 @@ pub(crate) fn validate_notification_config(
     Ok(())
 }
 
+/// The secret of a channel that authenticates to its endpoint, and where
+/// `config` sends it: the mail server with its port and encryption, or
+/// the scheme, host and port of a webhook. The destination is `None` when
+/// `config` names none.
+fn channel_secret_destination(
+    channel: &lorica_config::models::NotificationChannel,
+    config: &str,
+) -> (&'static str, Option<serde_json::Value>) {
+    use lorica_config::models::NotificationChannel;
+    use lorica_notify::channels::{EmailConfig, WebhookConfig};
+
+    match channel {
+        NotificationChannel::Email => (
+            "smtp_password",
+            serde_json::from_str::<EmailConfig>(config)
+                .ok()
+                .map(|email| {
+                    serde_json::json!([
+                        email.smtp_host.trim().to_ascii_lowercase(),
+                        email.smtp_port,
+                        email.smtp_encryption
+                    ])
+                }),
+        ),
+        NotificationChannel::Webhook | NotificationChannel::Slack => (
+            "auth_header",
+            serde_json::from_str::<WebhookConfig>(config)
+                .ok()
+                .and_then(|webhook| destination_of(&webhook.url))
+                .map(|destination| serde_json::json!(destination)),
+        ),
+    }
+}
+
 /// PUT /api/v1/notifications/:id - update channel config; a secret sent
 /// back as [`NotificationConfig::MASKED_SECRET`](lorica_config::models::NotificationConfig::MASKED_SECRET)
 /// keeps its stored value.
+///
+/// A write that moves the channel's endpoint must send the secret it
+/// authenticates with again (400): kept, the stored one would go to a
+/// host it was not entered for.
 pub async fn update_notification(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -2263,6 +2381,7 @@ pub async fn update_notification(
     let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
     let restore_fields = channel.secret_fields();
     let mut config = body.config.clone();
+    let mut kept: Vec<&str> = Vec::new();
     if !restore_fields.is_empty() {
         if let Ok(mut new_val) = serde_json::from_str::<serde_json::Value>(&config) {
             let needs_restore = restore_fields
@@ -2291,6 +2410,9 @@ pub async fn update_notification(
                             ))
                         })?;
                         new_val[*field] = v.clone();
+                        if v.as_str().is_some_and(|secret| !secret.is_empty()) {
+                            kept.push(field);
+                        }
                     }
                 }
                 config = serde_json::to_string(&new_val).map_err(|e| {
@@ -2310,6 +2432,16 @@ pub async fn update_notification(
         &body.alert_types,
         kept_auth_header.as_deref(),
     )?;
+    let (secret, destination) = channel_secret_destination(&channel, &config);
+    let stored_destination = existing
+        .as_ref()
+        .and_then(|stored| channel_secret_destination(&stored.channel, &stored.config).1);
+    if kept.contains(&secret) && destination != stored_destination {
+        return Err(ApiError::BadRequest(format!(
+            "{secret}: the stored value would be sent to another host, port or scheme; send it \
+             again in the same request, or leave it out"
+        )));
+    }
 
     let nc = lorica_config::models::NotificationConfig {
         id,

@@ -423,6 +423,13 @@ each forwarded event, reads the client's count against
 alert (`startup/waf_forward.rs`). The supervisor is the sole issuer
 of WAF bans, so every worker holds the same ones.
 
+The client counted here and in (c) is an address, or the /64 network of
+an IPv6 one (since 1.12.1), hashed with the region's own key
+(`shared_count_subject` in `proxy_wiring/client_address.rs`), so a
+client cannot choose addresses that share a slot. `waf.sock` and
+`log.sock` are open to the account of the processes only
+(`startup/worker_lines.rs`).
+
 A per-client "WAF flood" count was planned beside it and never
 built; its table is the one (c) uses.
 

@@ -85,7 +85,7 @@ BOOTSTRAP_LEVEL = 0.95
 DEFAULT_SEED = 12012
 # NFR1's B arm, the latest released version: the `perf-lorica-baseline`
 # service builds this release's package (docker-compose.perf.yml).
-NFR1_BASELINE = "1.11.2"
+NFR1_BASELINE = "1.12.0"
 # The upgrade measurement's steady state: from STEADY_SKIP_S after the load
 # started (the connections' ramp-up) to the upload's post, at least
 # MIN_STEADY_S of it, or the run reports no throughput figure.

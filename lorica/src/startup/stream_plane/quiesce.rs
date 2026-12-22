@@ -33,6 +33,11 @@ use crate::startup::hot_upgrade::{
     DrainReport, GenerationDrainEnd, GenerationTransfer, StreamDrainCounts,
 };
 
+/// Entries kept of one worker's drain report, which carries one per
+/// stream. Those past it are dropped, and the end marker's own count then
+/// logs the gap.
+const MAX_REPORT_ENTRIES: usize = 65_536;
+
 /// What one worker's drain report said (Story 12.11 D-g).
 #[derive(Debug, Default)]
 struct WorkerReport {
@@ -55,7 +60,8 @@ impl WorkerReport {
     fn take(&mut self, worker: u32, seq: u64, msg: StreamCtlMsg) -> bool {
         match msg {
             StreamCtlMsg::Drained { seq: s, entries } if s == seq => {
-                self.entries.extend(entries);
+                let room = MAX_REPORT_ENTRIES.saturating_sub(self.entries.len());
+                self.entries.extend(entries.into_iter().take(room));
                 false
             }
             StreamCtlMsg::DrainedEnd {
@@ -645,6 +651,16 @@ mod tests {
             matches!(states.get("s1"), Some(BindState::Bound { .. })),
             "an upgrade releases nothing: the new generation holds the ports"
         );
+    }
+
+    #[test]
+    fn a_drain_report_keeps_no_more_entries_than_its_cap() {
+        let mut report = WorkerReport::default();
+        for _ in 0..2 {
+            let entries = vec![entry("db", 1, 0); MAX_REPORT_ENTRIES - 1];
+            assert!(!report.take(0, 7, StreamCtlMsg::Drained { seq: 7, entries }));
+        }
+        assert_eq!(report.entries.len(), MAX_REPORT_ENTRIES);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

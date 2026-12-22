@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use arc_swap::ArcSwap;
 use lorica_api::logs::LogBuffer;
 use lorica_api::server::AppState;
 use lorica_api::system::SystemCache;
+use lorica_config::validation::route as validation;
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -59,6 +61,13 @@ fn decode_ban_report_entry(
         lorica_api::ban::BanReason::from_i32(b.reason)
             .unwrap_or(lorica_api::ban::BanReason::WafCriticalRule),
     )
+}
+
+/// The part of a worker's message that goes in the log: it may be as
+/// long as a frame.
+fn worker_text(message: &str) -> &str {
+    const LOGGED_MAX: usize = 1024;
+    &message[..message.floor_char_boundary(LOGGED_MAX)]
 }
 
 /// Lift a worker's traffic-capture gauges out of its
@@ -135,7 +144,6 @@ pub(crate) fn run_supervisor(cli: Cli) {
     use lorica_command::CommandChannel;
     use lorica_worker::manager::{WorkerConfig, WorkerEvent, WorkerManager};
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
     use tokio::sync::broadcast;
 
@@ -539,47 +547,21 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // trigger in place and allows the spawn.
 
         // UDS log stream: workers send access logs in real-time to the supervisor
-        let log_sock_path = data_dir.join("log.sock");
-        let _ = std::fs::remove_file(&log_sock_path); // clean stale socket
-        let log_listener = tokio::net::UnixListener::bind(&log_sock_path)
+        let log_listener = super::worker_lines::bind(&data_dir.join("log.sock"))
             .expect("failed to bind log socket");
-        // Make socket writable by the lorica user (workers run as same user)
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&log_sock_path, std::fs::Permissions::from_mode(0o660));
-        }
         let log_sink = Arc::clone(&log_buffer);
-        tokio::spawn(async move {
-            loop {
-                match log_listener.accept().await {
-                    Ok((stream, _)) => {
-                        let sink = Arc::clone(&log_sink);
-                        tokio::spawn(async move {
-                            let mut reader = tokio::io::BufReader::new(stream);
-                            let mut line = String::new();
-                            loop {
-                                line.clear();
-                                match tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
-                                    Ok(0) => break, // EOF - worker disconnected
-                                    Ok(_) => {
-                                        if let Ok(entry) = serde_json::from_str::<lorica_api::logs::LogEntry>(&line) {
-                                            // Workers persist access logs directly via their own
-                                            // LogStore, so we only push to the in-memory buffer
-                                            // here (for WebSocket streaming to the dashboard).
-                                            sink.push(entry);
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "log socket accept failed");
-                    }
+        tokio::spawn(super::worker_lines::serve(
+            log_listener,
+            "log.sock",
+            move |line: &[u8]| {
+                // Workers persist access logs directly via their own
+                // LogStore, so we only push to the in-memory buffer
+                // here (for WebSocket streaming to the dashboard).
+                if let Ok(entry) = serde_json::from_slice::<lorica_api::logs::LogEntry>(line) {
+                    log_sink.push(entry);
                 }
-            }
-        });
+            },
+        ));
 
         // Shared-memory region eviction task. The supervisor is the sole
         // evictor; workers only read and increment. See
@@ -717,6 +699,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
             )
             .publishing_to(shmem_region),
         );
+        breaker_registry.follow_config(&*store.lock().await);
 
         // Shared shutdown flag. Set by the SIGTERM handler before
         // `manager.shutdown_all()` so the worker monitor short-circuits
@@ -805,14 +788,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
         let alert_sender = lorica_notify::AlertSender::new(256);
 
         // UDS WAF event stream: workers forward WAF events to the supervisor
-        let waf_sock_path = data_dir.join("waf.sock");
-        let _ = std::fs::remove_file(&waf_sock_path);
-        let waf_listener = tokio::net::UnixListener::bind(&waf_sock_path)
+        let waf_listener = super::worker_lines::bind(&data_dir.join("waf.sock"))
             .expect("failed to bind WAF socket");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&waf_sock_path, std::fs::Permissions::from_mode(0o660));
-        }
         // The auto-ban settings, read once here and again on every
         // config change, so the per-line path reads no store.
         let waf_ban_policy = {
@@ -843,29 +820,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
             policy: waf_ban_policy,
             shmem: shmem_region,
         });
-        tokio::spawn(async move {
-            loop {
-                match waf_listener.accept().await {
-                    Ok((stream, _)) => {
-                        let ingest = Arc::clone(&waf_ingest);
-                        tokio::spawn(async move {
-                            let mut reader = tokio::io::BufReader::new(stream);
-                            let mut line = String::new();
-                            loop {
-                                line.clear();
-                                match tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => ingest.handle_line(&line),
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "WAF socket accept failed");
-                    }
-                }
-            }
-        });
+        tokio::spawn(super::worker_lines::serve(
+            waf_listener,
+            "waf.sock",
+            move |line: &[u8]| waf_ingest.handle_line(line),
+        ));
 
         // Restore WAF state (IP blocklist flag and source, disabled + custom rules)
         supervisor_restore_waf_state(&store, &waf_engine).await;
@@ -1269,6 +1228,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 probe_scheduler: Arc::clone(&probe_scheduler),
                 sla_collector: Arc::clone(&sla_collector),
                 notify_dispatcher: Arc::clone(&notify_dispatcher),
+                breakers: Arc::clone(&breaker_registry),
             },
             Some(stream_plane.clone()),
         );
@@ -2208,7 +2168,7 @@ fn spawn_worker_channel_task(
                                         info!(worker_id, ip = %ip, "worker applied BanIp");
                                     }
                                     lorica_command::ResponseStatus::Error => {
-                                        error!(worker_id, message = %resp.message, "worker BanIp failed");
+                                        error!(worker_id, message = ?worker_text(&resp.message), "worker BanIp failed");
                                     }
                                     _ => {}
                                 },
@@ -2257,7 +2217,7 @@ fn spawn_worker_channel_task(
                     }
                     match channel.recv_response(seq).await {
                         Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
-                            error!(worker_id, ?directive, message = %resp.message, "worker refused a directive");
+                            error!(worker_id, ?directive, message = ?worker_text(&resp.message), "worker refused a directive");
                         }
                         Ok(_) => info!(worker_id, ?directive, "worker applied a directive"),
                         Err(e) => warn!(worker_id, ?directive, error = %e, "worker directive response failed"),
@@ -2286,7 +2246,7 @@ fn spawn_worker_channel_task(
                         }
                         match channel.recv_response(seq).await {
                             Ok(resp) if resp.typed_status() == lorica_command::ResponseStatus::Error => {
-                                error!(worker_id, message = %resp.message, "worker refused an IP blocklist part");
+                                error!(worker_id, message = ?worker_text(&resp.message), "worker refused an IP blocklist part");
                                 blocklist_resend = true;
                                 break;
                             }
@@ -2347,10 +2307,10 @@ fn spawn_worker_channel_task(
                                 info!(worker_id, reload_seq = ?reload_seq, "worker applied config reload");
                             }
                             lorica_command::ResponseStatus::Error => {
-                                error!(worker_id, message = %resp.message, "worker config reload failed");
+                                error!(worker_id, message = ?worker_text(&resp.message), "worker config reload failed");
                             }
                             lorica_command::ResponseStatus::Processing => {
-                                info!(worker_id, message = %resp.message, "worker processing config reload");
+                                info!(worker_id, message = ?worker_text(&resp.message), "worker processing config reload");
                             }
                             _ => {}
                         },
@@ -2572,6 +2532,11 @@ fn spawn_supervisor_rpc_handler(
 
 const SUPERVISOR_VERDICT_CACHE_MAX_ENTRIES: usize = 16_384;
 
+/// Most bytes one verdict may take: its key, which holds the client's
+/// cookies, and the headers it answers with. The authority is asked again
+/// for a session larger than that.
+const SUPERVISOR_VERDICT_MAX_BYTES: usize = 32 * 1024;
+
 /// Triple returned by [`SupervisorVerdictCache::lookup`]: encoded
 /// `Verdict`, response-header pairs, and remaining TTL in ms.
 type VerdictLookupResult = (i32, Vec<(String, Vec<u8>)>, u64);
@@ -2585,6 +2550,9 @@ struct SupervisorVerdictCacheEntry {
 struct SupervisorVerdictCache {
     entries: dashmap::DashMap<String, SupervisorVerdictCacheEntry>,
     order: parking_lot::Mutex<std::collections::VecDeque<String>>,
+    /// The [`lorica::bot::verdict_generation`] the bot verdicts here are
+    /// of.
+    bot_generation: AtomicU64,
 }
 
 impl SupervisorVerdictCache {
@@ -2594,7 +2562,22 @@ impl SupervisorVerdictCache {
             order: parking_lot::Mutex::new(std::collections::VecDeque::with_capacity(
                 SUPERVISOR_VERDICT_CACHE_MAX_ENTRIES,
             )),
+            bot_generation: AtomicU64::new(lorica::bot::verdict_generation()),
         }
+    }
+
+    /// Drop the bot verdicts, and only those, once the bot secret has
+    /// changed: their cookies were signed with the former one.
+    fn follow_bot_secret(&self) {
+        let current = lorica::bot::verdict_generation();
+        if self.bot_generation.load(Ordering::SeqCst) == current {
+            return;
+        }
+        let kept = |key: &String| !key.starts_with(lorica::bot::RPC_VERDICT_PREFIX);
+        let mut order = self.order.lock();
+        order.retain(kept);
+        self.entries.retain(|key, _| kept(key));
+        self.bot_generation.store(current, Ordering::SeqCst);
     }
 
     fn key(route_id: &str, cookie: &str) -> String {
@@ -2606,6 +2589,7 @@ impl SupervisorVerdictCache {
     }
 
     fn lookup(&self, route_id: &str, cookie: &str) -> Option<VerdictLookupResult> {
+        self.follow_bot_secret();
         let key = Self::key(route_id, cookie);
         // Fast path: clone out under the read guard, then drop the ref.
         let (verdict, response_headers, expires_at) = {
@@ -2630,6 +2614,8 @@ impl SupervisorVerdictCache {
         Some((verdict, response_headers, ttl_ms))
     }
 
+    /// Keep a verdict for `ttl_ms`, and for no longer than any route may
+    /// ask. One larger than [`SUPERVISOR_VERDICT_MAX_BYTES`] is not kept.
     fn insert(
         &self,
         route_id: &str,
@@ -2638,8 +2624,21 @@ impl SupervisorVerdictCache {
         response_headers: Vec<(String, Vec<u8>)>,
         ttl_ms: u64,
     ) {
+        self.follow_bot_secret();
         let key = Self::key(route_id, cookie);
-        let expires_at = Instant::now() + Duration::from_millis(ttl_ms);
+        let headers_len: usize = response_headers
+            .iter()
+            .map(|(n, v)| n.len() + v.len())
+            .sum();
+        if key.len() + headers_len > SUPERVISOR_VERDICT_MAX_BYTES {
+            return;
+        }
+        let longest = if route_id.starts_with(lorica::bot::RPC_VERDICT_PREFIX) {
+            Duration::from_secs(u64::from(validation::BOT_COOKIE_TTL_MAX))
+        } else {
+            Duration::from_millis(u64::from(validation::FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX))
+        };
+        let expires_at = Instant::now() + Duration::from_millis(ttl_ms).min(longest);
         let prior = self.entries.insert(
             key.clone(),
             SupervisorVerdictCacheEntry {
@@ -2733,6 +2732,11 @@ async fn handle_verdict_push(inc: lorica_command::IncomingCommand, cache: &Super
     // cannot poison the supervisor's cache.
     if push.ttl_ms > 0
         && lorica_command::Verdict::from_i32(push.verdict) == lorica_command::Verdict::Allow
+        && lorica::bot::is_shareable_verdict(
+            &push.route_id,
+            &push.cookie,
+            chrono::Utc::now().timestamp(),
+        )
     {
         let headers = push
             .response_headers
@@ -2796,6 +2800,39 @@ struct SupervisorBreakerRegistry {
     /// shared region they map. `None` publishes nothing, and every
     /// admission keeps asking.
     published: Option<&'static lorica_shmem::SharedRegion>,
+    /// What a circuit may be of. `None` until [`Self::follow_config`]
+    /// has read it: every circuit is kept.
+    configured: arc_swap::ArcSwapOption<ConfiguredCircuits>,
+}
+
+/// The two halves of a circuit's key the configuration knows.
+struct ConfiguredCircuits {
+    /// Route ids, and the breaker keys of the streams.
+    owners: std::collections::HashSet<String>,
+    /// Backend addresses.
+    backends: std::collections::HashSet<String>,
+}
+
+impl ConfiguredCircuits {
+    fn load(store: &ConfigStore) -> lorica_config::Result<Self> {
+        let routes = store.list_routes()?.into_iter().map(|route| route.id);
+        let streams = store
+            .list_streams()?
+            .into_iter()
+            .map(|stream| lorica::stream_engine::stream_breaker_key(&stream.id));
+        Ok(Self {
+            owners: routes.chain(streams).collect(),
+            backends: store
+                .list_backends()?
+                .into_iter()
+                .map(|backend| backend.address)
+                .collect(),
+        })
+    }
+
+    fn have(&self, route_id: &str, backend: &str) -> bool {
+        self.owners.contains(route_id) && self.backends.contains(backend)
+    }
 }
 
 impl SupervisorBreakerRegistry {
@@ -2806,7 +2843,41 @@ impl SupervisorBreakerRegistry {
             cooldown,
             stream_alerts: std::sync::OnceLock::new(),
             published: None,
+            configured: arc_swap::ArcSwapOption::empty(),
         }
+    }
+
+    /// Keep circuits of the routes, streams and backends in `store`, and
+    /// of nothing else, from now on.
+    fn follow_config(&self, store: &ConfigStore) {
+        let configured = match ConfiguredCircuits::load(store) {
+            Ok(configured) => Arc::new(configured),
+            Err(e) => {
+                warn!(error = %e, "circuit breakers not matched against the configuration");
+                return;
+            }
+        };
+        self.configured.store(Some(Arc::clone(&configured)));
+        self.entries.retain(|key, entry| {
+            let Some((route_id, backend)) = key.split_once('|') else {
+                return false;
+            };
+            let kept = configured.have(route_id, backend);
+            // A stream that comes back under the same id starts closed,
+            // here and where the workers read it.
+            if !kept && entry.get_mut().state != SupervisorBreakerState::Closed {
+                self.publish(route_id, backend, SupervisorBreakerState::Closed);
+            }
+            kept
+        });
+    }
+
+    /// Whether this registry keeps a circuit for `(route, backend)`.
+    fn keeps(&self, route_id: &str, backend: &str) -> bool {
+        self.configured
+            .load()
+            .as_ref()
+            .is_none_or(|configured| configured.have(route_id, backend))
     }
 
     /// Publish every state change of a stream circuit into `region`'s
@@ -2889,7 +2960,13 @@ impl SupervisorBreakerRegistry {
     /// The stale-probe path closes audit H-1: a worker that crashes
     /// between admit and report no longer pins the breaker in
     /// HalfOpen forever.
+    ///
+    /// What the configuration does not have is admitted and has no
+    /// circuit: a worker may still serve the one it replaced.
     fn query(&self, route_id: &str, backend: &str) -> lorica_command::BreakerDecision {
+        if !self.keeps(route_id, backend) {
+            return lorica_command::BreakerDecision::Allow;
+        }
         let key = Self::key(route_id, backend);
         let entry = self.entries.entry(key).or_insert_with(|| {
             parking_lot::Mutex::new(SupervisorBreakerEntry {
@@ -2953,6 +3030,9 @@ impl SupervisorBreakerRegistry {
     /// whether the report opened a closed circuit: the start of an
     /// incident. A failed probe re-opens within the same incident.
     fn report(&self, route_id: &str, backend: &str, success: bool, was_probe: bool) -> bool {
+        if !self.keeps(route_id, backend) {
+            return false;
+        }
         let key = Self::key(route_id, backend);
         let entry = self.entries.entry(key).or_insert_with(|| {
             parking_lot::Mutex::new(SupervisorBreakerEntry {
@@ -3049,6 +3129,7 @@ struct SupervisorReloadTargets {
     probe_scheduler: Arc<lorica_bench::ProbeScheduler>,
     sla_collector: Arc<lorica_bench::SlaCollector>,
     notify_dispatcher: Arc<Mutex<lorica_notify::NotifyDispatcher>>,
+    breakers: Arc<SupervisorBreakerRegistry>,
 }
 
 impl SupervisorReloadTargets {
@@ -3112,6 +3193,10 @@ impl ConfigReloadBridge {
     /// here, once, and every worker reloads onto that one.
     async fn apply_config_change(&self) {
         apply_members_before_workers(&self.supervisor_state.store).await;
+        // Before the workers ask about a backend they just learnt of.
+        self.supervisor_state
+            .breakers
+            .follow_config(&*self.supervisor_state.store.lock().await);
         if let Some(plane) = &self.stream_plane {
             plane.before_commit().await;
         }
@@ -3233,7 +3318,7 @@ async fn coordinate_config_reload(
             }
             Ok(resp) => {
                 lorica_api::metrics::inc_supervisor_rpc_outcome("config_reload_prepare", "error");
-                prepare_failed.push((wid, resp.message));
+                prepare_failed.push((wid, worker_text(&resp.message).to_string()));
             }
             Err(e) => {
                 let outcome = if matches!(e, lorica_command::ChannelError::Timeout) {
@@ -3321,7 +3406,7 @@ async fn coordinate_config_reload(
             }
             Ok(resp) => {
                 lorica_api::metrics::inc_supervisor_rpc_outcome("config_reload_commit", "error");
-                commit_failed.push((wid, resp.message));
+                commit_failed.push((wid, worker_text(&resp.message).to_string()));
             }
             Err(e) => {
                 let outcome = if matches!(e, lorica_command::ChannelError::Timeout) {
@@ -3682,6 +3767,45 @@ mod supervisor_tests {
     }
 
     #[test]
+    fn a_changed_bot_secret_drops_the_bot_verdicts_and_only_those() {
+        let c = SupervisorVerdictCache::new();
+        let allow = lorica_command::Verdict::Allow as i32;
+        let bot_route = format!("{}r1\0c00002", lorica::bot::RPC_VERDICT_PREFIX);
+        c.insert("r1", "session", allow, Vec::new(), 30_000);
+        c.insert(&bot_route, "cookie", allow, Vec::new(), 30_000);
+        assert!(c.lookup(&bot_route, "cookie").is_some());
+
+        lorica::bot::forget_verdicts();
+        assert!(c.lookup(&bot_route, "cookie").is_none());
+        assert!(c.lookup("r1", "session").is_some());
+        assert_eq!(c.order.lock().len(), 1);
+    }
+
+    /// A worker that has not applied the changed secret yet pushes a
+    /// verdict of the former one.
+    #[test]
+    fn a_bot_verdict_the_installed_secret_did_not_sign_is_not_shared() {
+        use lorica_challenge::cookie::{sign, Payload};
+        let now = chrono::Utc::now().timestamp();
+        let cookie = sign(
+            &Payload {
+                route_id: lorica::bot::route_id_bytes("r1"),
+                ip_prefix: lorica_challenge::IpPrefix::from_ip(
+                    "192.0.2.10".parse().expect("literal"),
+                ),
+                expires_at: now + 3600,
+                mode: lorica_challenge::Mode::Javascript,
+            },
+            &[0x11; 32],
+        )
+        .expect("a cookie");
+        let bot_route = format!("{}r1\0c00002", lorica::bot::RPC_VERDICT_PREFIX);
+        // No test of this binary installs that secret.
+        assert!(!lorica::bot::is_shareable_verdict(&bot_route, &cookie, now));
+        assert!(lorica::bot::is_shareable_verdict("r1", "session", now));
+    }
+
+    #[test]
     fn verdict_cache_partitions_by_route() {
         let c = SupervisorVerdictCache::new();
         c.insert(
@@ -3693,6 +3817,85 @@ mod supervisor_tests {
         );
         assert!(c.lookup("route-a", "c").is_some());
         assert!(c.lookup("route-b", "c").is_none());
+    }
+
+    #[test]
+    fn a_pushed_verdict_is_bounded_in_time_and_in_size() {
+        let c = SupervisorVerdictCache::new();
+        let allow = lorica_command::Verdict::Allow as i32;
+        c.insert("r1", "session", allow, Vec::new(), u64::MAX);
+        let (_, _, ttl_ms) = c.lookup("r1", "session").expect("kept");
+        assert!(ttl_ms <= u64::from(validation::FORWARD_AUTH_VERDICT_CACHE_TTL_MS_MAX));
+
+        let bot_route = format!("{}r1\0c00002", lorica::bot::RPC_VERDICT_PREFIX);
+        c.insert(&bot_route, "cookie", allow, Vec::new(), u64::MAX);
+        let (_, _, ttl_ms) = c.lookup(&bot_route, "cookie").expect("kept");
+        assert!(ttl_ms <= u64::from(validation::BOT_COOKIE_TTL_MAX) * 1000);
+
+        let long = "c".repeat(SUPERVISOR_VERDICT_MAX_BYTES);
+        c.insert("r1", &long, allow, Vec::new(), 30_000);
+        assert!(c.lookup("r1", &long).is_none());
+        let header = vec![("Remote-User".to_string(), long.into_bytes())];
+        c.insert("r1", "other", allow, header, 30_000);
+        assert!(c.lookup("r1", "other").is_none());
+    }
+
+    #[test]
+    fn a_workers_message_is_cut_for_the_log() {
+        assert_eq!(worker_text("no such ban"), "no such ban");
+        let long = "é".repeat(5_000);
+        let logged = worker_text(&long);
+        assert!(!logged.is_empty() && logged.len() < 2_000);
+    }
+
+    /// The registry keeps circuits of what the configuration has: one
+    /// that leaves it is dropped, and none is made for the rest.
+    #[test]
+    fn breaker_registry_keeps_circuits_of_the_configuration_alone() {
+        use lorica_command::BreakerDecision::{Allow, Deny};
+        let store = ConfigStore::open_in_memory().expect("test setup: config store");
+        let backend = stream_backend();
+        store.create_backend(&backend).expect("test setup: backend");
+        let stream = lorica_config::models::Stream::new(
+            PUBLISHED_STREAM_ID.into(),
+            "db".into(),
+            lorica_config::models::StreamProtocol::Tcp,
+            "127.0.0.1".parse().expect("literal"),
+            5432,
+            5432,
+            chrono::Utc::now(),
+        );
+        store.create_stream(&stream).expect("test setup: stream");
+        let owner = lorica::stream_engine::stream_breaker_key(&stream.id);
+
+        let (region, _fd) =
+            lorica_shmem::SharedRegion::create_supervisor().expect("test setup: region");
+        let r = SupervisorBreakerRegistry::new(1, Duration::from_secs(60)).publishing_to(region);
+        r.follow_config(&store);
+        for (owner, address) in [
+            (&*owner, &*backend.address),
+            (&*owner, "192.0.2.99:80"),
+            ("gone", &*backend.address),
+        ] {
+            r.report(owner, address, false, false);
+        }
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.query(&owner, &backend.address), Deny);
+        assert_eq!(r.query("gone", &backend.address), Allow);
+        assert_eq!(r.entries.len(), 1);
+
+        store
+            .delete_stream(&stream.id)
+            .expect("test setup: deletion");
+        r.follow_config(&store);
+        assert!(r.entries.is_empty());
+        assert_eq!(r.query(&owner, &backend.address), Allow);
+        assert_eq!(
+            region
+                .stream_breakers
+                .lookup(region.breaker_key(&owner, &backend.address)),
+            Some(lorica_shmem::BreakerState::Closed)
+        );
     }
 
     #[test]
@@ -4735,6 +4938,7 @@ mod supervisor_tests {
                 )),
                 sla_collector: Arc::new(lorica_bench::SlaCollector::new()),
                 notify_dispatcher: Arc::clone(&dispatcher),
+                breakers: Arc::new(SupervisorBreakerRegistry::new(1, Duration::from_secs(60))),
             },
             None,
         );
@@ -4866,7 +5070,6 @@ mod supervisor_tests {
         use lorica::proxy_wiring::worker_rpc::WorkerMetricsCtx;
         use lorica::proxy_wiring::BackendConnections;
         use lorica_command::{response, CommandType, Response, RpcEndpoint};
-        use std::sync::atomic::AtomicU64;
 
         let route = "worker-reported-latency";
         lorica_api::metrics::record_request(route, 200, 0.02);

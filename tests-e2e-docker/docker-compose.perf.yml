@@ -79,8 +79,8 @@ services:
       additional_contexts:
         signing-key: ../docs
       args:
-        LORICA_BASELINE_VERSION: "1.11.2"
-    image: lorica-e2e/baseline:1.11.2
+        LORICA_BASELINE_VERSION: "1.12.0"
+    image: lorica-e2e/baseline:1.12.0
 
   perf-nginx:
     <<: *proxy

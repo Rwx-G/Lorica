@@ -102,7 +102,8 @@ impl ChargedBatch {
 /// What the handler measured before deciding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngestStats {
-    /// The fan-in database's size on disk, WAL included.
+    /// What the fan-in database holds
+    /// ([`crate::telemetry_store::ClusterTelemetryStore::used_bytes`]).
     pub storage_used_bytes: u64,
     /// The size at which telemetry is shed fleet-wide.
     pub storage_cap_bytes: u64,

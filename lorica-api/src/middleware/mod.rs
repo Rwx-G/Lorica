@@ -1,5 +1,5 @@
 //! Tower / axum middleware: session cookie authentication,
-//! role-based authorization, and per-IP rate limiting.
+//! role-based authorization, and per-account rate limiting.
 
 pub mod auth;
 pub mod authorize;

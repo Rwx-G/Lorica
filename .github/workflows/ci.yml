@@ -617,7 +617,7 @@ jobs:
   # there. These are the oldest distributions the packages support.
   run-on-oldest:
     name: Run on ${{ matrix.image }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     needs: build-binaries
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
@@ -636,8 +636,20 @@ jobs:
         with:
           name: lorica-linux-x86_64
           path: bin/
+      # A mirror that stalls holds one attempt, not the job: left to the
+      # job's timeout, it cancels the job, and a cancelled job here skips
+      # the release (the v1.12.0 tag run).
       - name: Install the runtime library the packages require
-        run: ${{ matrix.install }}
+        env:
+          INSTALL: ${{ matrix.install }}
+        run: |
+          for attempt in 1 2 3; do
+            if timeout 150 sh -c "$INSTALL"; then
+              exit 0
+            fi
+            echo "attempt $attempt did not finish"
+          done
+          exit 1
       - name: Both binaries start
         run: |
           chmod +x bin/lorica bin/lorica-mcp

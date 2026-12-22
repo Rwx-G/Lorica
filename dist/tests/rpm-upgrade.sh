@@ -21,7 +21,8 @@
 # can leave the service in, that state must survive: stopped and
 # disabled, stopped and enabled, running and disabled. No reinstall may
 # change the owner of what the node's account owns below its data
-# directory. Erased, it must be stopped. Last, an old node the operator
+# directory, or follow a link that account put there. Erased, it must be
+# stopped. Last, an old node the operator
 # stopped and disabled is upgraded: it must stay stopped and disabled,
 # although the old preun disables it on the way out whatever its state.
 #
@@ -48,6 +49,8 @@ fail() {
 . "$(dirname "$0")/persistence.sh"
 # shellcheck source=transparent-drop-in.sh
 . "$(dirname "$0")/transparent-drop-in.sh"
+# shellcheck source=export-directory.sh
+. "$(dirname "$0")/export-directory.sh"
 
 wait_active() {
     for _ in $(seq 1 60); do
@@ -160,6 +163,11 @@ upgrade() {
     keeps_state enabled inactive "$new"
     keeps_state disabled active "$new"
 
+    echo "=== a link in place of the export directory is not followed"
+    plant_export_link
+    dnf_new reinstall "$new"
+    assert_export_link_not_followed
+
     echo "=== erase"
     rpm -e lorica > /tmp/lorica-rpm.out 2>&1 || { cat /tmp/lorica-rpm.out; fail "erase"; }
     [ "$(systemctl is-active lorica.service)" != active ] || fail "still active after erase"
@@ -187,6 +195,7 @@ clean() {
     wait_active || fail "not active, or no served certificate"
     [ "$(systemctl is-enabled lorica.service)" = enabled ] || fail "not enabled"
     echo "active and enabled, $SERVED_CERT written"
+    assert_export_directory
     transparent_drop_in
 }
 

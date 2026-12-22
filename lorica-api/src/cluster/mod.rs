@@ -1163,6 +1163,9 @@ pub struct ClusterStatusResponse {
     pub role: &'static str,
     /// This process's build version.
     pub build_version: String,
+    /// The schema version this node offers at the cluster handshake, what
+    /// the roster's `schema_version` is for an enrolled node.
+    pub schema_version: i64,
     /// This node's id (follower).
     pub node_id: Option<String>,
     /// This node's name (follower).
@@ -1201,6 +1204,12 @@ pub async fn get_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let build_version = env!("CARGO_PKG_VERSION").to_string();
+    let schema_version = db_blocking(&state.store, |store| {
+        store
+            .handshake_schema_version()
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
     // A control plane reports the version it OWNS, generation and
     // hash from the same object; a follower and a standalone node
     // report what they last applied. The previous shape read both and
@@ -1228,6 +1237,7 @@ pub async fn get_status(
         ClusterRuntime::Standalone => ClusterStatusResponse {
             role: "standalone",
             build_version,
+            schema_version,
             node_id: None,
             node_name: None,
             control_plane: None,
@@ -1281,6 +1291,7 @@ pub async fn get_status(
             ClusterStatusResponse {
                 role: "control_plane",
                 build_version,
+                schema_version,
                 node_id: None,
                 node_name: None,
                 control_plane: join.as_ref().map(|j| j.control_plane.clone()),
@@ -1298,6 +1309,7 @@ pub async fn get_status(
             ClusterStatusResponse {
                 role: "follower",
                 build_version,
+                schema_version,
                 node_id: Some(follower.node_id.clone()),
                 node_name: Some(follower.node_name.clone()),
                 control_plane: Some(follower.control_plane.clone()),
@@ -1688,7 +1700,8 @@ pub async fn fleet_bans(
 /// Body of `POST /api/v1/cluster/bans`.
 #[derive(Debug, Deserialize)]
 pub struct FleetBanRequest {
-    /// The client address to ban across the fleet.
+    /// The client address to ban across the fleet, in any spelling: the
+    /// nodes are sent its canonical one, which requests are matched by.
     pub client_ip: String,
     /// How long the ban lasts, in seconds.
     pub duration_s: u64,
@@ -1732,13 +1745,10 @@ pub async fn fleet_ban(
     let control = control_plane(&state)?;
     // The address becomes a key in every node's data-plane ban map,
     // which the request path consults on every request. A ban on
-    // something that is not an address could never match a client and
-    // would sit there until it expired.
-    if body.client_ip.parse::<std::net::IpAddr>().is_err() {
-        return Err(ApiError::BadRequest(
-            "client_ip must be an IP address".into(),
-        ));
-    }
+    // something that is not an address, or on another spelling of one,
+    // could never match a client and would sit there until it expired.
+    let client_ip = lorica_cluster::messages::canonical_ban_target(&body.client_ip)
+        .ok_or_else(|| ApiError::BadRequest("client_ip must be an IP address".into()))?;
     if body.duration_s == 0 || body.duration_s > MAX_FLEET_BAN_DURATION_S {
         return Err(ApiError::BadRequest(format!(
             "duration_s must be between 1 and {MAX_FLEET_BAN_DURATION_S}"
@@ -1753,17 +1763,17 @@ pub async fn fleet_ban(
         &state,
         &audit_ctx,
         ACTION,
-        ("cluster_ban", body.client_ip.clone()),
+        ("cluster_ban", client_ip.clone()),
     );
     let (applied, unreachable) = boundary::detached_audited("fleet ban", owed, async move {
         let (applied, unreachable) = control
-            .push_ban(&body.client_ip, body.duration_s, "manual")
+            .push_ban(&client_ip, body.duration_s, "manual")
             .await;
         crate::audit::record(
             &state,
             &audit_ctx,
             ACTION,
-            ("cluster_ban", &body.client_ip),
+            ("cluster_ban", &client_ip),
             None,
             Some(&serde_json::json!({
                 "duration_s": body.duration_s,
@@ -1773,7 +1783,7 @@ pub async fn fleet_ban(
         )
         .await;
         tracing::warn!(
-            client_ip = %body.client_ip,
+            client_ip = %client_ip,
             duration_s = body.duration_s,
             applied = applied.len(),
             unreachable = unreachable.len(),

@@ -269,6 +269,10 @@ pub struct ProxyConfig {
     /// `X-Lorica-Bot-Verification` headers upstream when verification
     /// confirms.
     pub ai_bot_inject_headers: bool,
+    /// Whether a route of this snapshot has bot protection. Without one
+    /// Lorica issues no challenge, and the paths that answer one are
+    /// ordinary paths.
+    pub uses_bot_protection: bool,
     /// Story 8.9 AC #6 - global cap on pending bot challenges;
     /// over-cap issuance answers 503 Retry-After instead of evicting
     /// legitimate pending entries.
@@ -632,6 +636,11 @@ impl ProxyConfig {
             entries.push(entry);
         }
 
+        // Only enabled routes made it here.
+        let uses_bot_protection = entries
+            .iter()
+            .any(|entry| entry.route.bot_protection.is_some());
+
         // Indexed under the hostname and every alias, wildcards apart,
         // by the selection the automation plane also weighs a token's
         // route against.
@@ -708,6 +717,7 @@ impl ProxyConfig {
             waf_whitelist,
             ai_bot_treat_spoofed_as,
             ai_bot_inject_headers,
+            uses_bot_protection,
             bot_stash_max_entries,
             bot_stash_per_prefix_max,
             mirror_max_concurrent_per_route,
