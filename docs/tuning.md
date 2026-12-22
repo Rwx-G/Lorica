@@ -144,12 +144,17 @@ The pool is shared across all routes pointing to the same backend address. Conne
 
 ## Cache Tuning
 
-The in-memory cache uses TinyUFO eviction (better than LRU for mixed workloads) with a 128 MiB cap, per process: under `--workers N` each worker holds its own cache.
+The in-memory cache evicts the least recently used entries past 128 MiB, per process: under `--workers N` each worker holds its own cache. An entry counts for its body, its headers and a fixed overhead (only the body before 1.12.1). The responses being written hold up to 128 MiB more; one that would pass that is served and not stored.
 
 - **Best for:** static assets, API responses with known TTL
-- **Not for:** authenticated responses (bypassed automatically when Cookie/Authorization headers present)
-- Cache status is visible via `X-Cache-Status` header (HIT/MISS/BYPASS)
-- Purge via `DELETE /api/v1/cache/routes/:id`. Cache keys do not carry the route, so it clears every cached entry, not only the route's. Under `--workers` it answers `503` (since v1.11.0): the supervisor that serves the API holds no cache, and the workers' caches expire by TTL
+- **Not for:** authenticated responses. A request with `Cookie`, `Authorization` or `Proxy-Authorization`, or one the route's auth service gave headers for, bypasses the cache. Lorica does not know any other credential: a backend that identifies its clients by another header (`X-Api-Key`) must answer `Cache-Control: private` or `no-store`, or the route must name that header in `cache_vary_headers`
+- **Never stored:** a response with `Set-Cookie` or `Vary: *`, whatever its `Cache-Control` (since 1.12.1)
+- **What one entry covers:** a route, a scheme, a host with its port, a path with its query, the backends a header rule or a traffic split chose, and the headers of `Vary` and `cache_vary_headers`. The route's own backends are not part of it: after pointing a route at another application, purge the cache
+- **What the backend does not see:** its answer may be served to other clients, so on a request the cache handles it does not receive the `Forwarded`, `X-Forwarded-Host`, `X-Original-URL` and similar headers of a client that is not a trusted proxy, nor `X-Lorica-Verified-Bot` and `X-Lorica-Bot-Verification`
+- **A slow first client:** the backend is read at the pace of the client whose request fills the cache. The requests served from that copy meanwhile go no faster, and those that wait for a copy of undeclared length go to the backend after 10 seconds
+- Cache status is visible via the `X-Cache-Status` header: `HIT`, `MISS`, `REVALIDATED` (the backend confirmed the copy) or `STALE` (served because the backend failed). A response without it did not go through the cache
+- Purge one URL with the `PURGE` method, from loopback or a trusted proxy that sends it for itself: every scheme and group of backends of that URL, for the host and port of the request. Under `--workers` it reaches one worker's cache only
+- Purge via `DELETE /api/v1/cache/routes/:id`. Entries cannot be listed by route, so it clears every cached entry, not only the route's. Under `--workers` it answers `503` (since v1.11.0): the supervisor that serves the API holds no cache, and the workers' caches expire by TTL
 
 ## Response Compression
 
@@ -182,13 +187,20 @@ level, and marks the response `Vary: Accept-Encoding`.
   may rewrite is compressed after it, on the rewritten body; any other
   response of the route is compressed as on any route, one the route's
   cache stores included (since 1.12.1): the cache wins over the rewrite,
-  which never runs on it. A response held back for the rewrite that the
-  route's header overrides then move out of the rewrite's types goes out
-  uncompressed. A rewritten, compressed response is compressed again for
-  every request and never cached compressed, since the rewrite and the
-  cache never both apply to one response. Before 1.11.0 a route with a rewrite compressed nothing.
+  which never runs on it. The first response of a URL without
+  `Content-Length` counts as one the cache stores until it passes
+  `cache_max_bytes`, so that one goes out without the rewrite, and the
+  next ones, which bypass the cache, with it. A response held back for
+  the rewrite that the route's header overrides then move out of the
+  rewrite's types goes out uncompressed. A rewritten, compressed response
+  is compressed again for every request and never cached compressed,
+  since the rewrite and the cache never both apply to one response.
+  Before 1.11.0 a route with a rewrite compressed nothing.
 - **With the cache on**, the compressed and plain variants of a URL are
-  cached apart, per `Accept-Encoding`.
+  cached apart, per `Accept-Encoding`. A compressed response has no
+  declared length: like any such response, it can be served to other
+  requests only once its copy is complete (since 1.12.1), so those that
+  arrive during the first one wait for it, 10 seconds at most.
 - **The nginx import** maps `gzip on` and `brotli on` onto
   `compression_enabled` and the encodings (Brotli first when both are
   on, as nginx's filters run), and `gzip_comp_level` and

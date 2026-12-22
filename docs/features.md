@@ -73,8 +73,8 @@ and OTLP log export: see [observability.md](observability.md).
 ## Performance
 
 - **Pingora engine** - forked from Cloudflare's production proxy framework
-- **HTTP cache** - in-memory response caching with LRU eviction (128 MiB cap), TinyUFO algorithm, cache lock (thundering herd protection), stale-while-revalidate **with background refresh** (serves stale immediately, fetches fresh in parallel) and stale-if-error, HTTP PURGE method support
-- **Cache Vary** - per-route `cache_vary_headers` partitions the cache by request-header values (e.g. `Accept-Encoding`) merged with the origin's `Vary` response; `Vary: *` anchors on URI to bound cardinality
+- **HTTP cache** - in-memory response caching with LRU eviction (128 MiB cap), cache lock (thundering herd protection), stale-while-revalidate **with background refresh** (serves stale immediately, fetches fresh in parallel) and stale-if-error, HTTP PURGE method support
+- **Cache Vary** - per-route `cache_vary_headers` partitions the cache by request-header values (e.g. `Accept-Encoding`) merged with the origin's `Vary` response; a response with `Vary: *` is not stored
 - **Cache predictor** - 16-shard LRU (32K keys) remembers deterministically-uncacheable responses and short-circuits the cache state machine on subsequent hits, avoiding cache-lock contention on known-bypass traffic
 - **Load balancing** - the strategies of `LoadBalancing` (`lorica-config/src/models/enums.rs`), on routes and streams alike. `peak_ewma` is latency-aware: a moving average of response latency (connect latency on a TCP stream; a UDP stream refuses it), lowest wins; despite its name the score does not rise toward latency peaks or with in-flight load. Since v1.12.0 `p2c`, weighted power of two choices: two backends drawn in proportion to their weight, the one with fewer open connections wins
 - **DashMap** - lock-free concurrent reads for ban list and route connections in the hot path

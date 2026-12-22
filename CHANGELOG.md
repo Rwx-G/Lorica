@@ -13,17 +13,38 @@ Author: Rwx-G
 
 ### Changed
 
+- **The Cluster page lists the control plane.** The roster showed only the nodes enrolled with it. The control plane now comes first, as "This node" with the address joining nodes dial, its version, schema, fleet generation and stream bindings, also before any node has enrolled. `GET /api/v1/cluster/status` gains `schema_version`, on both APIs.
+- **A request waits 10 seconds in all for another one to fill the cache.** Past 10 seconds one of the waiting requests took over and the others waited for it in turn, 10 seconds each time. A request that has waited 10 seconds now goes to the backend, uncached unless it is the one that takes over.
+- **Cache entries weigh what they take, and hits no longer copy the body.** The 128 MiB limit counted response bodies only; it now counts the headers, the URL and the bookkeeping of each entry, so fewer small responses fit. Responses being written have a limit of their own, 128 MiB together; past it a response is served and not stored.
+- **An `HTTP PURGE` covers every variant of its URL**, http and https, and the backends of every header rule and traffic split.
 - **Dependencies refreshed.** The dashboard builds with vite 8.4.5.
 
 ### Fixed
 
 - **A compressed response larger than the route caches no longer fails.** On a route with both the cache and compression, a text response whose declared length exceeds `cache_max_bytes` failed on the first request for its URL: a `500`, or a transfer cut off once the response had started. Compression drops the `Content-Length` the cache decides on, so the cache found out only on reaching the cap. The response is now served whole and not stored, as `cache_max_bytes` documents; a response that only compression would have brought under the cap is no longer stored either.
+- **An Overview link to Settings stays on its section.** The page scrolled to the section once, while the sections above it were still loading and growing, so it ended up short of it. It now follows the section until the page has settled or the operator scrolls, clicks or types.
+- **The nginx import counts the blocks of `stream {}`.** Its analysis reported "0 upstream block(s)" for a configuration whose only `upstream` is in `stream {}`; server blocks likewise.
+- **A response of undeclared length larger than the route caches is no longer cut off.** On a route with the cache, a response the backend sends without `Content-Length` (chunked) reached the client through the object the cache was writing, so the first request for its URL was cut off when that object reached `cache_max_bytes`, as was any other request being served from it, and again each time Lorica had forgotten the URL, a restart included. Such a response now goes to the client as the backend sends it, whatever becomes of the copy: over the cap the copy is dropped and nothing is stored. Requests for the same URL that arrive meanwhile wait for the complete copy, up to the 10 seconds of the cache lock, instead of reading it as it is written, and go to the backend if there is none. If the client leaves before the end, the response may not be stored. Nothing changes for a response that declares its length and is not compressed.
+- **A cache purge no longer breaks the requests being stored.** Purging the cache, or the eviction of an expired object while its replacement was being fetched, made the request that was storing a response fail at the end of the transfer. It now completes, and the response fetched before the purge is not stored. The cache also no longer keeps an empty entry in memory for each URL it did not store in the end.
 - **A cached response is compressed on a route with a body rewrite.** The rewrite does not run on a response the cache stores, but compression still waited for it, so a response of a type the rewrite targets went out uncompressed. What the cache refuses is rewritten, then compressed, as before.
+- **`HEAD` over HTTP/2 no longer fails on a cached route.** When the cache refused the response (too large, or `no-store`), the body fetched for it was sent to a client that asked for none, and the stream ended in a protocol error.
+- **A response cut short by the backend is no longer passed off as complete.** A request served from a copy still being written ended normally when the backend broke off. It now fails, as the first one does.
+- **A `no-cache` response is not served stale, and the route's stale windows apply.** A response with `Cache-Control: no-cache` was served for up to 10 seconds without asking the backend. With any other `Cache-Control`, the route's `stale_while_revalidate_s` and `stale_if_error_s` were ignored for 10 and 60 seconds; the backend's own directives still win.
+- **A `no-transform` response is not compressed.**
 - **The API documents state two stream rules as the API applies them.** An `http` health check was documented as "HTTP routes only"; a backend of a TCP stream takes one too and is probed by it, and only a backend of a UDP stream refuses it (`422`). The stream requests' `backend_ids`, `backup_backend_ids` and `backend_max_active` were documented as empty "on a TLS stream"; they are empty on any stream whose `tls_mode` is not `none`, `detect` included. No behaviour changes.
 
 ### Removed
 
 ### Security
+
+These concern routes with `cache_enabled`, off by default, and come from an audit of the response cache.
+
+- **A cache entry belongs to one route.** The key was the `Host` as sent followed by the path, so a `Host` holding part of a path (`app.example.com/reports`) could read or replace the entry of another route, past that route's access controls. A host with anything but a host and a port is now refused (`400`), on every route, and the key holds the route, the scheme and the backends a header rule or a traffic split chose.
+- **A response that sets a cookie is not stored.** One client's `Set-Cookie` was served to the others. A response with `Vary: *` is not stored either.
+- **A client can no longer choose what the cache stores.** The backend received its `X-Forwarded-Host`, `Forwarded`, `X-Original-URL` and similar headers, which the key does not hold. On a request the cache handles, they are now dropped unless a trusted proxy sent them, as are the two headers naming a verified crawler. A header sent on several lines counts whole when a response varies on it.
+- **The memory of the cache is bounded.** Entries with an empty body counted for nothing, responses being written were not counted, and each reader held a copy of the whole body.
+- **Requests carrying `Proxy-Authorization`, or headers from the route's auth service, bypass the cache.** The response made for one user could be served to another.
+- **A `PURGE` forwarded by a trusted proxy or a local tunnel is judged on the client it names.** Anyone behind one could purge. A refused `PURGE` no longer touches the cache.
 
 ## [1.12.0] - 2026-12-22
 

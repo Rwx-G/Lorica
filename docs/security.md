@@ -393,7 +393,8 @@ A `Host` (or HTTP/2 `:authority`) must be a host optionally followed by
 `:` and a port of decimal digits from 1 to 65535, and a bracketed host
 must be an IPv6 address (v1.10.5). Anything else (`app.example.com:junk`,
 `192.0.2.10:443junk`, `host:`, `host:0`, `[2001:db8::1]junk`, a zone id,
-bracketed text that is not an address) is answered 400, like the other
+bracketed text that is not an address, and since v1.12.1 a name holding
+a space, a control character or one of `/ \ ? # @`) is answered 400, like the other
 malformed hosts above: routed by its host alone, it would reach that
 route's backend, and its forward-auth service as `X-Forwarded-Host`,
 carrying what followed.
@@ -419,6 +420,17 @@ exact names. A route already stored under another spelling of an address is left
 is; it never matched a browser request, and it still does not. The rule
 is `lorica_config::host_shape`; the dashboard replays its vector set
 (`ip-literal.generated.ts`).
+
+### What the response cache keeps apart (v1.12.1)
+
+On a route with `cache_enabled`, one client's request decides what others
+receive, so the cache holds only what does not depend on that client. The
+rules are under "Cache Tuning" in [tuning.md](tuning.md#cache-tuning): which
+requests bypass it, which responses are never stored, what selects an entry
+and which headers the backend does not receive. A route's access controls
+(IP lists, Basic auth, forward auth, mTLS, WAF) run before the cache is
+read, on a hit too. One case is left to the operator: a credential Lorica
+does not know, such as an `X-Api-Key` header.
 
 ### Request path validation (v1.10.3)
 
