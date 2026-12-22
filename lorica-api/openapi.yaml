@@ -8200,6 +8200,13 @@ components:
           type: string
           enum: [standalone, control_plane, follower]
         build_version:
+        schema_version:
+          type: integer
+          format: int64
+          description: >-
+            The schema version this node offers at the cluster handshake
+            (since 1.12.1): what `schema_version` is in the roster for an
+            enrolled node.
           type: string
         node_id:
           type: string

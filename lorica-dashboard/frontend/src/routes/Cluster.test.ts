@@ -3,7 +3,7 @@ import { get } from 'svelte/store';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
-import { api, type StreamPortsEntry } from '../lib/api';
+import { api, type StreamPortsEntry, type StreamStatus } from '../lib/api';
 import {
   clusterStatus,
   type ClusterNodeResponse,
@@ -17,6 +17,7 @@ function status(role: ClusterStatus['role']): ClusterStatus {
   return {
     role,
     build_version: '1.7.0',
+    schema_version: 90,
     node_id: 'cp',
     node_name: 'control',
     // A follower names the control plane it dials; a control plane, the
@@ -120,6 +121,7 @@ beforeEach(() => {
   vi.spyOn(api, 'getFleetBans').mockResolvedValue({ data: [] });
   vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
   vi.spyOn(api, 'listClusterTokens').mockResolvedValue({ data: [] });
+  vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
   vi.spyOn(api, 'getClusterReplication').mockResolvedValue({
     data: {
       current_generation: 4,
@@ -137,6 +139,59 @@ beforeEach(() => {
 afterEach(() => {
   clusterStatus.set(null);
   auth.set({ status: 'unauthenticated' });
+});
+
+describe('Cluster page, the control plane in the roster', () => {
+  function stream(id: string, bind: StreamStatus['bind']): StreamStatus {
+    return { id, name: id, protocol: 'tcp', bind, nodes: [], counters: null };
+  }
+
+  /** The cells of the control plane's row, once the roster is on screen. */
+  async function ownRow(): Promise<(string | undefined)[]> {
+    const link = await screen.findByRole('link', { name: 'This node' });
+    const row = link.closest('tr') as HTMLElement;
+    return within(row)
+      .getAllByRole('cell')
+      .map((cell) => cell.textContent?.replace(/\s+/g, ' ').trim());
+  }
+
+  it('comes first, with its own version, schema, generation and streams', async () => {
+    clusterStatus.set(status('control_plane'));
+    vi.spyOn(api, 'listClusterNodes').mockResolvedValue({ data: [node('id-a', 'edge-a')] });
+    vi.mocked(api.getStreamStatus).mockResolvedValue({
+      data: {
+        streams: [
+          stream('s1', { state: 'bound' }),
+          stream('s2', { state: 'bound' }),
+          stream('s3', { state: 'failed' }),
+          // Targeted at a follower only.
+          stream('s4', null),
+        ],
+      },
+    });
+    render(Cluster);
+    expect(await ownRow()).toEqual([
+      'This node cp.example.com:9444',
+      'control plane',
+      '-',
+      '1.7.0',
+      '90',
+      '4',
+      '2 bound 1 failed',
+      '-',
+    ]);
+    const names = screen.getAllByRole('row').map((row) => row.textContent ?? '');
+    expect(names.findIndex((n) => n.includes('This node'))).toBeLessThan(names.findIndex((n) => n.includes('edge-a')));
+  });
+
+  it('is listed before any node enrolled, and says nothing of streams it could not read', async () => {
+    clusterStatus.set(status('control_plane'));
+    vi.spyOn(api, 'listClusterNodes').mockResolvedValue({ data: [] });
+    vi.mocked(api.getStreamStatus).mockResolvedValue({ error: { code: 'internal', message: 'boom' } });
+    render(Cluster);
+    expect((await ownRow())[6]).toBe('-');
+    expect(screen.getByText(/No node has enrolled yet/)).toBeInTheDocument();
+  });
 });
 
 describe('Cluster page, node drawer', () => {

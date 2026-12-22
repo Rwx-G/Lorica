@@ -5,7 +5,7 @@
   import ClusterFleetHealth from '../components/ClusterFleetHealth.svelte';
   import ClusterTokens from '../components/ClusterTokens.svelte';
   import { api } from '../lib/api';
-  import type { CertificateResponse, MintedTokenResponse, NodeStreamPlane } from '../lib/api';
+  import type { CertificateResponse, MintedTokenResponse, NodeStreamPlane, StreamStatus } from '../lib/api';
   import { canWriteRole, isSuperAdmin, isSuperAdminRole } from '../lib/auth';
   import {
     BREAK_GLASS_MAX_S,
@@ -22,7 +22,7 @@
     type FleetWafRow,
     type RevokeNodeResponse,
   } from '../lib/cluster';
-  import { BIND_STATE_BADGE, nodeStreamRows, streamEndpoint, unboundCounts } from '../lib/streams';
+  import { BIND_STATE_BADGE, localBindCounts, nodeStreamRows, streamEndpoint, unboundCounts } from '../lib/streams';
   import { showToast } from '../lib/toast';
   import Icon from '../components/Icon.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
@@ -32,6 +32,8 @@
   const REFRESH_MS = 10_000;
 
   let nodes = $state<ClusterNodeResponse[]>([]);
+  /** This control plane's own streams; `null` while they could not be read. */
+  let ownStreams = $state<StreamStatus[] | null>(null);
   let loading = $state(true);
   let lastRefresh: Date | null = $state(null);
   let loadError = $state<string | null>(null);
@@ -257,7 +259,8 @@
       return;
     }
     if (!certificatesLoaded) void loadCertificates();
-    const nodesRes = await api.listClusterNodes();
+    const [nodesRes, streamsRes] = await Promise.all([api.listClusterNodes(), api.getStreamStatus()]);
+    ownStreams = streamsRes.data?.streams ?? null;
     if (nodesRes.error) {
       loadError = nodesRes.error.message;
     } else {
@@ -411,6 +414,19 @@
   const nodeNames = $derived(Object.fromEntries(nodes.map((n) => [n.node_id, n.name])));
 </script>
 
+{#snippet streamCounts(bound: number, counts: ReturnType<typeof unboundCounts>)}
+  {bound} bound
+  {#if counts.failed > 0}
+    <span class="badge {BIND_STATE_BADGE.failed}">{counts.failed} failed</span>
+  {/if}
+  {#if counts.pending > 0}
+    <span class="badge {BIND_STATE_BADGE.pending}">{counts.pending} pending</span>
+  {/if}
+  {#if counts.unknown > 0}
+    <span class="badge {BIND_STATE_BADGE.unknown}">{counts.unknown} unknown</span>
+  {/if}
+{/snippet}
+
 <div>
   <header class="page-header">
     <div>
@@ -476,11 +492,6 @@
     <p class="loading">Loading the fleet...</p>
   {:else if loadError}
     <p class="error-text">{loadError}</p>
-  {:else if nodes.length === 0}
-    <p class="muted">
-      No node has enrolled yet. Use <strong>Add node</strong> to mint a join
-      token, then run <code>lorica cluster join</code> on the new machine.
-    </p>
   {:else}
     <table class="data-table">
       <thead>
@@ -496,6 +507,35 @@
         </tr>
       </thead>
       <tbody>
+        <!--
+          The control plane is not in the roster, which lists what
+          enrolled with it, but it is a node of the fleet all the same: it
+          serves traffic, and every other row is read against it.
+        -->
+        {#if status}
+          <tr>
+            <td>
+              <a href="#/system">This node</a>
+              {#if status.control_plane}
+                <span class="muted-inline" title="The address joining nodes dial">{status.control_plane}</span>
+              {/if}
+            </td>
+            <td><span class="badge badge-blue">control plane</span></td>
+            <td>-</td>
+            <td>{status.build_version}</td>
+            <td>{status.schema_version}</td>
+            <td>{status.applied_config_generation}</td>
+            <td>
+              {#if ownStreams}
+                {@const counts = localBindCounts(ownStreams)}
+                {@render streamCounts(counts.bound, counts)}
+              {:else}
+                -
+              {/if}
+            </td>
+            <td>-</td>
+          </tr>
+        {/if}
         {#each nodes as n (n.node_id)}
           <tr class="row" onclick={() => (selected = n)}>
             <td>
@@ -536,17 +576,7 @@
             </td>
             <td>
               {#if n.stream_plane}
-                {@const counts = unboundCounts(n.stream_plane)}
-                {n.stream_plane.bound_count} bound
-                {#if counts.failed > 0}
-                  <span class="badge {BIND_STATE_BADGE.failed}">{counts.failed} failed</span>
-                {/if}
-                {#if counts.pending > 0}
-                  <span class="badge {BIND_STATE_BADGE.pending}">{counts.pending} pending</span>
-                {/if}
-                {#if counts.unknown > 0}
-                  <span class="badge {BIND_STATE_BADGE.unknown}">{counts.unknown} unknown</span>
-                {/if}
+                {@render streamCounts(n.stream_plane.bound_count, unboundCounts(n.stream_plane))}
               {:else}
                 -
               {/if}
@@ -556,6 +586,12 @@
         {/each}
       </tbody>
     </table>
+    {#if nodes.length === 0}
+      <p class="muted empty-fleet">
+        No node has enrolled yet. Use <strong>Add node</strong> to mint a join
+        token, then run <code>lorica cluster join</code> on the new machine.
+      </p>
+    {/if}
   {/if}
 
   {#if readsRoster}
@@ -1110,6 +1146,9 @@
     padding-bottom: 0.4rem;
     color: var(--color-red-text);
     overflow-wrap: anywhere;
+  }
+  .empty-fleet {
+    margin-top: var(--space-4);
   }
   .muted-inline {
     color: var(--color-text-muted);

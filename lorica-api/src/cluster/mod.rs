@@ -1163,6 +1163,9 @@ pub struct ClusterStatusResponse {
     pub role: &'static str,
     /// This process's build version.
     pub build_version: String,
+    /// The schema version this node offers at the cluster handshake, what
+    /// the roster's `schema_version` is for an enrolled node.
+    pub schema_version: i64,
     /// This node's id (follower).
     pub node_id: Option<String>,
     /// This node's name (follower).
@@ -1201,6 +1204,12 @@ pub async fn get_status(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let build_version = env!("CARGO_PKG_VERSION").to_string();
+    let schema_version = db_blocking(&state.store, |store| {
+        store
+            .handshake_schema_version()
+            .map_err(|e| ApiError::Internal(e.to_string()))
+    })
+    .await?;
     // A control plane reports the version it OWNS, generation and
     // hash from the same object; a follower and a standalone node
     // report what they last applied. The previous shape read both and
@@ -1228,6 +1237,7 @@ pub async fn get_status(
         ClusterRuntime::Standalone => ClusterStatusResponse {
             role: "standalone",
             build_version,
+            schema_version,
             node_id: None,
             node_name: None,
             control_plane: None,
@@ -1281,6 +1291,7 @@ pub async fn get_status(
             ClusterStatusResponse {
                 role: "control_plane",
                 build_version,
+                schema_version,
                 node_id: None,
                 node_name: None,
                 control_plane: join.as_ref().map(|j| j.control_plane.clone()),
@@ -1298,6 +1309,7 @@ pub async fn get_status(
             ClusterStatusResponse {
                 role: "follower",
                 build_version,
+                schema_version,
                 node_id: Some(follower.node_id.clone()),
                 node_name: Some(follower.node_name.clone()),
                 control_plane: Some(follower.control_plane.clone()),

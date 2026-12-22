@@ -130,6 +130,7 @@ function controlPlane(overrides: Partial<ClusterStatus> = {}): ClusterStatus {
   return {
     role: 'control_plane',
     build_version: '1.11.0',
+    schema_version: 90,
     node_id: 'cp',
     node_name: 'edge-01',
     control_plane: null,

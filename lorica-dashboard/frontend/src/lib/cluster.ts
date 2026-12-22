@@ -26,6 +26,8 @@ export interface FleetEntry {
 export interface ClusterStatus {
   role: ClusterRole;
   build_version: string;
+  /** The schema this node offers the fleet, as `ClusterNodeResponse.schema_version`. */
+  schema_version: number;
   node_id: string | null;
   node_name: string | null;
   /**

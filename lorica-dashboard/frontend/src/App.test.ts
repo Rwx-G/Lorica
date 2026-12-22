@@ -95,6 +95,7 @@ describe('the shell', () => {
     clusterStatus.set({
       role: 'follower',
       build_version: '1.11.0',
+      schema_version: 90,
       node_id: 'n1',
       node_name: 'edge-01',
       control_plane: 'cp.internal:9444',

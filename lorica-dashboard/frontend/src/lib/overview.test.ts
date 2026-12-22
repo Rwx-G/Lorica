@@ -139,6 +139,7 @@ function cluster(overrides: Partial<ClusterStatus> = {}): ClusterStatus {
   return {
     role: 'control_plane',
     build_version: '1.11.2',
+    schema_version: 90,
     node_id: 'cp',
     node_name: 'cp',
     control_plane: 'cp.example.com:8444',

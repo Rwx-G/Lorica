@@ -107,6 +107,13 @@ export function unboundCounts(
   return counts;
 }
 
+/** How many of the streams this node binds are in each state. */
+export function localBindCounts(streams: readonly StreamStatus[]): Record<StreamBindStateKind, number> {
+  const counts = { bound: 0, pending: 0, failed: 0, unknown: 0 };
+  for (const { bind } of streams) if (bind) counts[bind.state] += 1;
+  return counts;
+}
+
 /**
  * The badges a stream can carry, each derived from fields the API
  * returns (Story 12.10 D-c). A kind added here is refused by

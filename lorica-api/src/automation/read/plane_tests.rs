@@ -229,6 +229,7 @@ const AUTOMATION_READ_FIELD_NAMES: &[&str] = &[
     "rule_count",
     "rule_id",
     "san_domains",
+    "schema_version",
     "security_headers",
     "send_timeout_s",
     "serve_robots_txt",

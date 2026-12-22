@@ -273,6 +273,7 @@ function controlPlane(): ClusterStatus {
   return {
     role: 'control_plane',
     build_version: '1.12.0',
+    schema_version: 90,
     node_id: 'cp',
     node_name: 'control',
     control_plane: null,
