@@ -197,11 +197,9 @@ grep -E '^\s+run: cargo test' .github/workflows/ci.yml | sed -E 's/^\s+run: //'
 # "Tests"). A package named in a step is case-sensitive: `-p TinyUFO`,
 # not `-p tinyufo`.
 
-# WAF rule count (code = 49 today : 46 general in `RuleSet::rules` +
-# 3 header-scoped in `RuleSet::header_scoped` since v1.5.2 H-3).
-# Authoritative source is `lorica-waf/src/rules.rs` ; one
-# `description: "..."` per rule struct (both vecs).
-grep -c 'description: "' lorica-waf/src/rules.rs
+# WAF rule count: no document quotes it. `RuleSet::len` in
+# `lorica-waf/src/rules.rs` is the authority; expect no number of rules
+# in what these return.
 grep -rn 'OWASP-inspired\|OWASP CRS' README.md COMPARISON.md docs/
 # The dashboard tour no longer quotes the count (since 1.12.0); expect
 # no hit here:

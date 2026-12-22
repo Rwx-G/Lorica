@@ -74,17 +74,13 @@ fi
 # whatever it planted there (a hard link to a root-owned file would
 # change hands). The node creates what it writes with its own owner,
 # and a recursive pass also reset, on every upgrade, the owner an
-# operator gave exported certificates.
+# operator gave exported certificates. The default cert-export zone
+# (v1.4.1), exported-certs, is a direct child under the same control: rpm
+# creates it from its files entry, and nothing here touches it, since a
+# chown would follow a symbolic link put in its place.
 %post
 chown lorica:lorica /var/lib/lorica
 chmod 750 /var/lib/lorica
-# Default cert-export zone (v1.4.1). Empty until the operator
-# turns the feature on via the dashboard.
-if [ ! -d /var/lib/lorica/exported-certs ]; then
-    mkdir -p /var/lib/lorica/exported-certs
-fi
-chown lorica:lorica /var/lib/lorica/exported-certs
-chmod 750 /var/lib/lorica/exported-certs
 echo ""
 echo "  ================================================"
 echo "  Lorica installed successfully!"

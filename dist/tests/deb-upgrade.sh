@@ -35,7 +35,7 @@
 # an operator can leave the service in, which must survive: stopped and
 # disabled, stopped and enabled, running and disabled. No reinstall may
 # change the owner of what the node's account owns below its data
-# directory. Removed, stopped. On the way, the new CLI must pin the
+# directory, or follow a link that account put there. Removed, stopped. On the way, the new CLI must pin the
 # certificate the running old node serves, which writes no
 # served-certificate record. `upgrade` last installs the old version
 # again, stops and disables it, and upgrades again: enabled and started,
@@ -68,6 +68,8 @@ fail() {
 . "$(dirname "$0")/persistence.sh"
 # shellcheck source=transparent-drop-in.sh
 . "$(dirname "$0")/transparent-drop-in.sh"
+# shellcheck source=export-directory.sh
+. "$(dirname "$0")/export-directory.sh"
 
 APT_LISTS_FRESH=false
 
@@ -227,6 +229,11 @@ healthy_host() {
     keeps_state enabled inactive "$new"
     keeps_state disabled active "$new"
 
+    echo "=== a link in place of the export directory is not followed"
+    plant_export_link
+    install_new "$new" /tmp/lorica-link.out || { cat /tmp/lorica-link.out; fail "reinstall over a planted link"; }
+    assert_export_link_not_followed
+
     echo "=== remove"
     dpkg -r lorica > /dev/null 2>&1 || fail "remove"
     [ "$(systemctl is-active lorica.service)" != active ] || fail "still active after remove"
@@ -328,6 +335,7 @@ clean() {
     bad=$(not_root_owned)
     [ -z "$bad" ] || fail "not owned by root: $bad"
     echo "active, enabled, $SERVED_CERT written, every shipped path 0:0"
+    assert_export_directory
     transparent_drop_in
 }
 

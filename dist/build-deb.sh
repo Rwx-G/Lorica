@@ -218,11 +218,12 @@ chmod 750 /var/lib/lorica
 # Keeping the dir pre-created lets the ReadWritePaths in the
 # systemd unit take effect even before the first export, and
 # makes it obvious to operators where exported bundles will land.
-if [ ! -d /var/lib/lorica/exported-certs ]; then
-    mkdir -p /var/lib/lorica/exported-certs
+# Created by the account that owns the parent, never by root: a chown or
+# chmod here would follow a symbolic link that account put in its place.
+exported_certs=/var/lib/lorica/exported-certs
+if [ ! -e "$exported_certs" ] && [ ! -L "$exported_certs" ]; then
+    runuser -u lorica -- mkdir -m 750 "$exported_certs"
 fi
-chown lorica:lorica /var/lib/lorica/exported-certs
-chmod 750 /var/lib/lorica/exported-certs
 
 # A host where someone could have written the repaired paths is left
 # stopped. They could change those paths or plant entries beside them
