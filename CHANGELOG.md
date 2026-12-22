@@ -33,6 +33,10 @@ Author: Rwx-G
 
 - **The request latency histogram has more buckets.** `lorica_http_request_duration_seconds` gains the bounds 2.5, 10 and 30 seconds, where a slow backend's requests all fell between 1 and 5 seconds or past the last bound. A query on `le` finds the bounds it had.
 
+### Fixed
+
+- **The node filter looks like the filters beside it** on the Logs, Security and SLA pages, where it kept the browser's own style.
+
 ## [1.12.1] - 2026-12-22
 
 An audit of the whole product and what it found, fixed. There is no schema migration and the configuration format does not change. Before upgrading a node with a WAF route in blocking mode, read the first entry of Security.

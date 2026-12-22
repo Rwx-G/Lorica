@@ -1534,7 +1534,7 @@
   }
 
   .filter-bar select {
-    padding: var(--space-1) var(--space-3);
+    padding: var(--space-2) var(--space-3);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
     background: var(--color-bg-input);
