@@ -38,8 +38,10 @@ const PRESENCE: &str = "";
 /// The most bytes a route id may take: a UUID, with room to spare.
 const ROUTE_ID_MAX: usize = 64;
 
-/// How far ahead of this node's clock a follower's row may start.
-const CLOCK_SKEW_S: i64 = 300;
+/// How far ahead of this node's clock a follower's row may start. A day:
+/// a clock set wrong by hours, or to local time, still gets its figures
+/// here, at the times it gave them.
+const CLOCK_SKEW_S: i64 = DAY;
 
 /// The largest count kept from a follower. Past any traffic one route
 /// can carry in an hour, and small enough that adding rows stays exact.
@@ -288,9 +290,9 @@ impl TrafficHistoryStore {
     /// Store a follower's rows, each in place of the copy held.
     ///
     /// `node_id` is the one the session proved. A row that no span
-    /// holds, that starts in the future, or that is past retention is
-    /// left out: sending it again would change nothing, so the caller
-    /// answers for the whole batch.
+    /// holds, that starts more than a day ahead, or that is past
+    /// retention is left out: held back, it would hold back every row
+    /// behind it, so the caller answers for the whole batch.
     ///
     /// # Errors
     ///
@@ -332,7 +334,9 @@ impl TrafficHistoryStore {
 
     /// The bytes the file holds in use, 0 when they cannot be read.
     pub fn used_bytes(&self) -> u64 {
-        self.reader
+        // The writer's connection: a chart being read holds the other,
+        // and this is asked before each of the followers' writes.
+        self.writer
             .lock()
             .query_row(
                 "SELECT (page_count - freelist_count) * page_size
@@ -501,9 +505,10 @@ impl TrafficHistoryStore {
         rows.collect::<rusqlite::Result<_>>().map_err(failed)
     }
 
-    /// The first and last instants `node_id` recorded, `None` when it
-    /// never did.
-    pub(crate) fn recorded(&self, node_id: &str) -> Result<Option<Recorded>, String> {
+    /// The first and last instants `node_id` recorded before `now`,
+    /// `None` when it never did. A clock that ran ahead leaves minutes
+    /// that have not come yet.
+    pub(crate) fn recorded(&self, node_id: &str, now: i64) -> Result<Option<Recorded>, String> {
         let failed = |e: rusqlite::Error| format!("failed to read the traffic history: {e}");
         let conn = self.reader.lock();
         let edges = |order: &str| {
@@ -513,10 +518,10 @@ impl TrafficHistoryStore {
                 let row = conn
                     .prepare_cached(&format!(
                         "SELECT bucket, minutes FROM traffic
-                         WHERE node_id = ?1 AND span = ?2 AND route_id = ''
+                         WHERE node_id = ?1 AND span = ?2 AND route_id = '' AND bucket < ?3
                          ORDER BY bucket {order} LIMIT 1"
                     ))?
-                    .query_row(params![node_id, span.seconds], |row| {
+                    .query_row(params![node_id, span.seconds, now], |row| {
                         Ok((row.get(0)?, row.get(1)?))
                     })
                     .optional()?;
@@ -543,7 +548,8 @@ impl TrafficHistoryStore {
             .map(|(_, bucket, _)| bucket);
         let until = lasts
             .first()
-            .map(|(_, bucket, minutes)| bucket + minutes * 60);
+            // A process that exits marks the minute under way.
+            .map(|(_, bucket, minutes)| (bucket + minutes * 60).min(floor_to(now, 60)));
         Ok(from
             .zip(until)
             .map(|(from, until)| Recorded { from, until }))
@@ -965,7 +971,8 @@ mod tests {
     #[test]
     fn the_recorded_bounds_are_exact_to_the_minute() {
         let (_dir, store) = open();
-        assert_eq!(store.recorded(LOCAL_NODE).expect("read"), None);
+        let read = |now: i64| store.recorded(LOCAL_NODE, now).expect("read");
+        assert_eq!(read(T0 + 3600), None);
         let first = T0 + 7 * 60;
         store
             .add_local(&[], &[first, first + 60, first + 120])
@@ -974,7 +981,12 @@ mod tests {
             from: first,
             until: first + 180,
         };
-        assert_eq!(store.recorded(LOCAL_NODE).expect("read"), Some(bounds));
+        assert_eq!(read(T0 + 3600), Some(bounds));
+        let earlier = Recorded {
+            until: first + 60,
+            ..bounds
+        };
+        assert_eq!(read(first + 60), Some(earlier), "the rest has not come");
         assert_eq!(store.nodes().expect("read"), [LOCAL_NODE]);
 
         // Ten days on the first minutes are gone, and what the longer
@@ -986,7 +998,7 @@ mod tests {
             from: T0,
             until: later + 60,
         };
-        assert_eq!(store.recorded(LOCAL_NODE).expect("read"), Some(bounds));
+        assert_eq!(read(later + 60), Some(bounds));
     }
 
     #[test]

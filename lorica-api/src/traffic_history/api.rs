@@ -73,12 +73,27 @@ struct Request {
     edges: Vec<i64>,
     until: i64,
     span: i64,
+    /// Where `until` cuts an interval short: the part before it, and the
+    /// span that part is read by.
+    cut: Option<Cut>,
     route_id: Option<String>,
     node: NodeFilter,
     members: Vec<Member>,
 }
 
+/// The start of an interval that `until` cuts, up to `until`.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    from: i64,
+    span: i64,
+}
+
 impl Request {
+    /// Where the totals stop taking whole intervals.
+    fn whole_until(&self) -> i64 {
+        self.cut.map_or(self.until, |cut| cut.from)
+    }
+
     fn includes(&self, node_id: &str) -> bool {
         match &self.node {
             NodeFilter::All => true,
@@ -305,21 +320,33 @@ fn check(params: HistoryParams, members: Vec<Member>, now: i64) -> Result<Reques
             "until: it must fall within the edges".into(),
         ));
     }
-    let divides = |seconds: i64| {
-        edges
-            .iter()
-            .chain([&until])
-            .all(|edge| edge.rem_euclid(seconds) == 0)
+    // The longest span that divides all of `times`: the fewest rows.
+    let span_of = |name: &str, times: &[i64]| {
+        let divides = |seconds: i64| times.iter().all(|at| at.rem_euclid(seconds) == 0);
+        let refused = |why: String| ApiError::BadRequest(format!("{name}: {why}"));
+        let Some(span) = SPANS.iter().rev().find(|span| divides(span.seconds)) else {
+            return Err(refused("a whole minute is expected".into()));
+        };
+        if span.seconds == MINUTE && times[0] < now - span.kept {
+            return Err(refused(format!(
+                "past {} days, a quarter of an hour is expected",
+                SPANS[0].kept / DAY
+            )));
+        }
+        Ok(span.seconds)
     };
-    let Some(span) = SPANS.iter().rev().find(|span| divides(span.seconds)) else {
-        return Err(refused("each must fall on a whole minute"));
+    let span = span_of("edges", &edges)?;
+    // The one interval `until` falls inside is read by a finer span, not
+    // the whole period.
+    let from = edges[edges.partition_point(|edge| *edge <= until) - 1];
+    let cut = if until.rem_euclid(span) == 0 {
+        None
+    } else {
+        Some(Cut {
+            from,
+            span: span_of("until", &[from, until])?,
+        })
     };
-    if first < now - span.kept && divides(MINUTE) && !divides(SPANS[1].seconds) {
-        return Err(refused(&format!(
-            "past {} days, each must fall on a quarter of an hour",
-            SPANS[0].kept / DAY
-        )));
-    }
     let single = !members.iter().any(|member| member.node_id != LOCAL_NODE);
     let node = match params.node.as_deref() {
         // A node that is not a control plane may hold rows from a time
@@ -330,7 +357,8 @@ fn check(params: HistoryParams, members: Vec<Member>, now: i64) -> Result<Reques
     };
     Ok(Request {
         until,
-        span: span.seconds,
+        span,
+        cut,
         edges,
         route_id: params.route.filter(|route| !route.is_empty()),
         node,
@@ -354,17 +382,18 @@ fn read(store: &TrafficHistoryStore, request: &Request, now: i64) -> Result<Hist
     let mut intervals: Vec<Gathered<'_>> = edges.windows(2).map(|_| Gathered::default()).collect();
     let mut total = Counts::default();
     let mut by_node: BTreeMap<&str, Counts> = BTreeMap::new();
-    for row in &rows {
-        let counted = row.bucket < request.until;
-        if counted {
-            by_node.entry(&row.node_id).or_default().add(&row.counts);
-        }
-        if !request.includes(&row.node_id) {
-            continue;
-        }
-        if counted {
+    let cut_rows = match request.cut {
+        Some(cut) => store.node_buckets(cut.span, cut.from, request.until, route_id)?,
+        None => Vec::new(),
+    };
+    let whole = rows.iter().filter(|row| row.bucket < request.whole_until());
+    for row in whole.chain(&cut_rows) {
+        by_node.entry(&row.node_id).or_default().add(&row.counts);
+        if request.includes(&row.node_id) {
             total.add(&row.counts);
         }
+    }
+    for row in rows.iter().filter(|row| request.includes(&row.node_id)) {
         let index = edges.partition_point(|edge| *edge <= row.bucket) - 1;
         let interval = &mut intervals[index];
         interval.counts.add(&row.counts);
@@ -373,7 +402,7 @@ fn read(store: &TrafficHistoryStore, request: &Request, now: i64) -> Result<Hist
 
     let mut recorded: BTreeMap<String, Recorded> = BTreeMap::new();
     for node_id in store.nodes()? {
-        if let Some(bounds) = store.recorded(&node_id)? {
+        if let Some(bounds) = store.recorded(&node_id, now)? {
             recorded.insert(node_id, bounds);
         }
     }
@@ -384,8 +413,17 @@ fn read(store: &TrafficHistoryStore, request: &Request, now: i64) -> Result<Hist
         .collect();
     let (recent, pace) = latest(store, &chosen, route_id, now)?;
 
-    let routes = store
-        .route_totals(request.span, first, request.until, &request.node)?
+    let mut by_route: BTreeMap<String, Counts> = BTreeMap::new();
+    let cut = request.cut.map(|cut| (cut.span, cut.from, request.until));
+    for (span, from, until) in [(request.span, first, request.whole_until())]
+        .into_iter()
+        .chain(cut)
+    {
+        for (route_id, counts) in store.route_totals(span, from, until, &request.node)? {
+            by_route.entry(route_id).or_default().add(&counts);
+        }
+    }
+    let routes = by_route
         .into_iter()
         .map(|(route_id, counts)| RouteView {
             route_id,
@@ -638,6 +676,12 @@ mod tests {
             ..params(&[T0, T0 + 60])
         };
         assert!(check(outside, cluster(), now).is_err());
+        // By the minute, where only quarters are left.
+        let gone = HistoryParams {
+            until: Some(T0 - 4 * DAY + 60),
+            ..params(&[T0 - 4 * DAY, T0])
+        };
+        assert!(check(gone, cluster(), now).is_err());
     }
 
     #[test]
@@ -650,7 +694,9 @@ mod tests {
             until: Some(T0 + 60),
             ..params(&[T0, T0 + 7200])
         };
-        assert_eq!(checked(cut, now).span, 60);
+        let cut = checked(cut, now);
+        assert_eq!(cut.span, 3600, "one interval alone is read by the minute");
+        assert_eq!(cut.cut.map(|cut| (cut.from, cut.span)), Some((T0, 60)));
         // Midnight in a zone 5 h 45 min east of UTC.
         let quarter = T0 - 40 * DAY + 900;
         assert_eq!(checked(params(&[quarter, quarter + DAY]), now).span, 900);
@@ -692,6 +738,35 @@ mod tests {
         assert_eq!(answer.routes[0].counts.requests, 4);
         assert_eq!(answer.nodes[0].counts.requests, 4);
         assert_eq!(answer.intervals[1].counts.requests, 5);
+    }
+
+    /// Wherever `until` falls, on any span, the totals are the minutes
+    /// before it.
+    #[test]
+    fn until_counts_the_same_minutes_on_every_span() {
+        let (_dir, store) = open();
+        let now = T0 + 4 * 3600;
+        local(&store, T0, now, 1);
+        follower(&store, NODE, T0, now, 2);
+        for step in [60 * 60, 15 * 60, 5 * 60] {
+            let edges: Vec<i64> = (T0..=now).step_by(step).collect();
+            for minutes in [0, 1, 15, 60, 61, 75, 179, 180, 240] {
+                let cut = HistoryParams {
+                    until: Some(T0 + minutes * 60),
+                    ..params(&edges)
+                };
+                let answer = read(&store, &checked(cut, now), now).expect("read");
+                let expected = 3 * minutes as u64;
+                assert_eq!(answer.total.requests, expected, "{step} s, {minutes} min");
+                let nodes: u64 = answer.nodes.iter().map(|n| n.counts.requests).sum();
+                let routes: u64 = answer.routes.iter().map(|r| r.counts.requests).sum();
+                assert_eq!(
+                    (nodes, routes),
+                    (expected, expected),
+                    "{step} s, {minutes} min"
+                );
+            }
+        }
     }
 
     #[test]

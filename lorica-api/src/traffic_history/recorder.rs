@@ -31,15 +31,15 @@ const MINUTES_HELD: usize = 10;
 /// One finished request, as `logging` saw it.
 #[derive(Debug, Clone, Copy)]
 pub struct Observation<'a> {
-    /// The matched route, `None` when no route matched.
+    /// The matched route, `None` when none was looked up or matched.
     pub route_id: Option<&'a str>,
     /// The status written to the client, 0 when none was.
     pub status: u16,
     /// From the request's first byte to its end.
     pub elapsed: Duration,
-    /// Whether the proxy answered in the backend's place on purpose,
-    /// whatever the reason.
-    pub answered_by_proxy: bool,
+    /// Whether a backend was asked or the cache answered. False for what
+    /// the proxy answered itself: a refusal, a redirect, a set status.
+    pub served: bool,
     /// What refused it, when a security feature did.
     pub refusal: Option<Refusal>,
     /// Response body bytes written to the client.
@@ -84,13 +84,9 @@ impl Observation<'_> {
             counts.bump(Column::SlaJudged, 1);
             counts.bump(Column::SlaMet, u64::from(met));
         }
-        // A tunnel's duration is not a response time, and a refusal in
-        // microseconds would make a slow backend look fast.
-        let timed = self.route_id.is_some()
-            && !self.answered_by_proxy
-            && self.status != 0
-            && self.status != 101;
-        if timed {
+        // A tunnel's duration is not a response time, and what the proxy
+        // answers in microseconds would make a slow backend look fast.
+        if self.served && self.status != 0 && self.status != 101 {
             counts.time(u64::try_from(self.elapsed.as_micros()).unwrap_or(u64::MAX));
         }
         counts
@@ -165,7 +161,7 @@ mod tests {
             route_id: Some("r1"),
             status,
             elapsed: Duration::from_millis(20),
-            answered_by_proxy: false,
+            served: true,
             refusal: None,
             bytes_sent: 100,
             cache_hit: None,
@@ -213,13 +209,13 @@ mod tests {
         assert!(served(200).counts().latency().is_some());
         for left_out in [
             Observation {
-                answered_by_proxy: true,
+                served: false,
                 refusal: Some(Refusal::RateLimit),
                 ..served(429)
             },
             Observation {
-                route_id: None,
-                ..served(404)
+                served: false,
+                ..served(301)
             },
             served(101),
         ] {

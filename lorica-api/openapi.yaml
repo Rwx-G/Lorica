@@ -3537,12 +3537,15 @@ paths:
           in: query
           description: >
             Where `total`, `routes` and `nodes` stop, a whole minute within
-            the edges. The last edge when absent.
+            the edges; past 3 days, a quarter of an hour. The last edge when
+            absent.
           schema:
             type: integer
         - name: route
           in: query
-          description: One route id, or `_unknown` for what matched none.
+          description: >
+            One route id, or `_unknown` for what matched none or was refused
+            before a route was looked up.
           schema:
             type: string
         - name: node

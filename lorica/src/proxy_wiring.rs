@@ -3258,16 +3258,13 @@ impl ProxyHttp for LoricaProxy {
             }
         });
 
-        lorica_api::traffic_history::recorder().record(&lorica_api::traffic_history::Observation {
-            route_id: ctx.route_id.as_deref(),
-            status,
-            elapsed,
-            answered_by_proxy: refused_by_proxy,
-            refusal: ctx.refusal,
-            bytes_sent: session.as_downstream().body_bytes_sent() as u64,
-            cache_hit: ctx.cache_hit,
-            sla_met,
-        });
+        // A subrequest is the cache's own, refreshing an entry a client
+        // was already answered from.
+        if !session.as_downstream().is_subrequest() {
+            let bytes_sent = session.as_downstream().body_bytes_sent() as u64;
+            lorica_api::traffic_history::recorder()
+                .record(&ctx.observation(status, elapsed, bytes_sent, sla_met));
+        }
 
         // Update EWMA latency tracker for Peak EWMA load balancing
         if let Some(ref addr) = ctx.backend_addr {

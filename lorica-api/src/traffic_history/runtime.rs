@@ -36,6 +36,10 @@ pub const FLUSH_INTERVAL: Duration = Duration::from_secs(15);
 /// the node has flushed it by then.
 const SETTLE_S: i64 = 20;
 
+/// The same for the flush of a process that exits: the minute under way
+/// counts too, as it does for the process that starts in it.
+const SETTLE_AT_EXIT_S: i64 = -60;
+
 /// The most ended minutes one flush marks. A clock that jumped further
 /// (a machine that slept) recorded nothing in between.
 const MARKED_AT_ONCE: i64 = 3;
@@ -124,7 +128,7 @@ impl TrafficHistory {
     /// nothing in a process that never called [`Self::start`].
     pub fn flush_at_exit() {
         if let Some(history) = HISTORY.get() {
-            history.flush(recorder(), unix_now(), 0);
+            history.flush(recorder(), unix_now(), SETTLE_AT_EXIT_S);
         }
     }
 
@@ -184,6 +188,8 @@ impl Pending {
         let next = self
             .next_present
             .unwrap_or(running)
+            // A clock set back: the minutes to come are not marked yet.
+            .min(running)
             .max(ended - MARKED_AT_ONCE * 60);
         self.present
             .extend((next..ended).step_by(60).collect::<Vec<_>>());
@@ -220,7 +226,7 @@ mod tests {
             route_id: Some("r1"),
             status: 200,
             elapsed: Duration::from_millis(5),
-            answered_by_proxy: false,
+            served: true,
             refusal: None,
             bytes_sent: 10,
             cache_hit: None,
@@ -267,6 +273,31 @@ mod tests {
         history.flush(&recorder, T0, SETTLE_S);
         history.flush(&recorder, T0 + 8 * 3600, SETTLE_S);
         assert!(minutes_and_requests(&history).0 <= MARKED_AT_ONCE);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_marks() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let history = TrafficHistory::new(dir.path().into(), true);
+        let recorder = Recorder::default();
+        history.flush(&recorder, T0 + 7200, SETTLE_S);
+        for minute in 0..5 {
+            history.flush(&recorder, T0 + minute * 60 + SETTLE_S, SETTLE_S);
+        }
+        assert_eq!(minutes_and_requests(&history).0, 4);
+    }
+
+    #[test]
+    fn a_restart_across_a_minute_leaves_no_gap() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let recorder = Recorder::default();
+        let stopped = TrafficHistory::new(dir.path().into(), true);
+        stopped.flush(&recorder, T0, SETTLE_S);
+        stopped.flush(&recorder, T0 + 50, SETTLE_AT_EXIT_S);
+        let started = TrafficHistory::new(dir.path().into(), true);
+        started.flush(&recorder, T0 + 65, SETTLE_S);
+        started.flush(&recorder, T0 + 120 + SETTLE_S, SETTLE_S);
+        assert_eq!(minutes_and_requests(&started).0, 2);
     }
 
     #[test]

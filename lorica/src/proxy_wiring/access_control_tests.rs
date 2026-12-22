@@ -909,5 +909,33 @@ async fn each_refusal_names_the_feature_the_history_counts_it_under() {
         assert!(answered.expect("the filter runs"), "{name}");
         assert!(ctx.block_reason.is_some() || ctx.waf_blocked, "{name}");
         assert_eq!(ctx.refusal, expected, "{name}");
+        let counted = ctx.observation(403, Duration::from_millis(1), 0, None);
+        // A ban and the blocklist refuse before a route is looked up.
+        let route = (!["ban", "blocklist"].contains(&name)).then_some("r1");
+        assert_eq!(counted.route_id, route, "{name}");
+        assert!(!counted.served, "{name}");
+    }
+}
+
+/// `upstream_peer`, which sets `route_id`, runs for neither a cache hit
+/// nor a redirect: the history still counts both on their route, and
+/// times the first alone.
+#[tokio::test]
+async fn the_history_counts_a_request_on_its_route_without_a_backend() {
+    let mut redirected = route();
+    redirected.redirect_to = Some("https://example.com".into());
+    for (route, answered, cache_hit, served) in [
+        (route(), false, Some(true), true),
+        (redirected, true, None, false),
+    ] {
+        let proxy = proxy(vec![route]);
+        let (mut session, _wire) = session(CLIENT, "GET /", &[]).await;
+        let mut ctx = proxy.new_ctx();
+        let done = proxy.request_filter(&mut session, &mut ctx).await;
+        assert_eq!(done.expect("the filter runs"), answered);
+        ctx.cache_hit = cache_hit;
+        assert_eq!(ctx.route_id, None);
+        let counted = ctx.observation(200, Duration::from_millis(1), 0, None);
+        assert_eq!((counted.route_id, counted.served), (Some("r1"), served));
     }
 }

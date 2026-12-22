@@ -30,10 +30,16 @@ averaged.
 - The unit of record is `lorica_api::traffic_history::Counts`. Its columns are
   the variants of `Column`, in an order that is also the wire order: append
   only, never reorder.
-- A request that matched no route is recorded under the route id `_unknown`,
-  as in `/metrics`.
-- Latency leaves out what the proxy refused, requests that matched no route
-  and protocol upgrades, whose duration is the tunnel's.
+- A request is recorded under the route it matched, whether a backend, the
+  cache or the proxy itself answered. The rest is recorded under the route id
+  `_unknown`: a request that matched no route, and one refused before a route
+  is looked up, which bans, the IP blocklist and the limit on connections do.
+  `/metrics` puts more there: everything that never reached a backend.
+- Latency is timed when a backend was asked or the cache answered. It leaves
+  out what the proxy answered itself (a refusal, a redirect, a set status) and
+  protocol upgrades, whose duration is the tunnel's.
+- The requests the cache sends of its own accord, to refresh an entry it
+  already answered from, are not counted.
 - Rows have no text besides the route id. No client address, URL or host is
   recorded.
 
@@ -56,8 +62,10 @@ A row exists only for a route that served something in the span. Four nodes
 with 50 routes each, all busy every minute, is the size this was measured at:
 under 500 MiB, and a 28 day chart read in a third of a second.
 
-A query reads the longest span that divides all its boundaries. Time zones are
-the reason for the 15 minutes: every offset in use is a multiple of it.
+A query reads the longest span that divides all its edges. Where `until` falls
+inside an interval, the part of that interval before it is read by a finer one.
+Time zones are the reason for the 15 minutes: every offset in use is a multiple
+of it.
 
 ## Recording path
 
@@ -68,6 +76,9 @@ adds to the stored rows, so the workers, and the two generations of a hot
 upgrade, share them without coordination. A write that fails keeps the counts
 for the next flush, up to a bound, past which the oldest minutes are dropped
 and logged.
+
+A process that exits marks the minute under way as recorded, so a restart that
+crosses a minute leaves no gap.
 
 ## Fan-in
 
@@ -84,10 +95,21 @@ log quota: a figure that silently lost a node's hour would be worse than a
 missing log line, and their number is bounded by routes and time, not by
 traffic. Past the size limit of the fan-in databases the control plane stops
 taking them, and they wait on the follower, as they do behind a control plane
-before 1.12.2, which skips the field.
+before 1.12.2, which skips the field. The other classes of a push do not wait
+for them.
+
+The control plane bounds what one node can store. Rows are kept for the routes
+of its configuration, and for a limited number of others
+(`UNKNOWN_ROUTES_MAX`), which are the routes deleted since the node recorded
+them. A row that starts more than a day ahead of the control plane's clock is
+left out; under that, a node whose clock is wrong has its figures at the times
+it gave them.
 
 The rows of a node that left the cluster stay until they age out: its requests
-were served, and taking them away would draw a drop that never happened.
+were served, and taking them away would draw a drop that never happened. A node
+that enrols again has a new id, and its first rows by the quarter and by the
+hour hold what it recorded since the start of that quarter or hour: what it had
+sent of it under the old id counts twice there, for that hour at most.
 
 ## API
 
@@ -97,7 +119,7 @@ every node; the access log of another node stays reserved to operators.
 | Parameter | Meaning |
 |---|---|
 | `edges` | Required. Unix seconds, comma separated, strictly ascending, 2 to 201 of them, each a multiple of 60. N edges give N-1 intervals, `[edge, next edge)`. The caller computes them, which is what puts a day's bar on local midnight across a clock change. |
-| `until` | Optional, a multiple of 60 inside the edges. `total`, `routes` and `nodes` stop there; `intervals` do not. Used to compare a period in progress with the same elapsed part of an earlier one. |
+| `until` | Optional, a multiple of 60 inside the edges, of 900 past three days. `total`, `routes` and `nodes` stop there; `intervals` do not. Used to compare a period in progress with the same elapsed part of an earlier one. |
 | `route` | Optional route id, or `_unknown`. |
 | `node` | Optional: `all` (default), `local` for the node that answers, or a node id. A node that is not a control plane only knows itself, and `all` is itself. |
 

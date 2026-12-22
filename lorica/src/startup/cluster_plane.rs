@@ -47,7 +47,7 @@
 //! edge, which is the honest lifecycle for a socket that usually does
 //! not exist.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::AtomicU32;
@@ -61,6 +61,7 @@ use lorica_api::cluster::{BREAK_GLASS_OPEN_ACTION, LEAVE_ACTION};
 use lorica_api::db::db_blocking;
 use lorica_api::error::ApiError;
 use lorica_api::log_store::LogStore;
+use lorica_api::metrics::UNMATCHED_ROUTE_LABEL;
 use lorica_api::server::LogStoreSlot;
 use lorica_api::traffic_history::{StoredRow, TrafficHistoryHandle};
 use lorica_cluster::enroll::{
@@ -519,6 +520,19 @@ impl std::ops::Deref for FleetHandlers {
     }
 }
 
+/// The most routes this node does not know a follower may name: ones
+/// deleted since it recorded them. The bound on what a node can have
+/// stored, together with the retention.
+const UNKNOWN_ROUTES_MAX: usize = 200;
+
+/// The route ids one node's traffic figures were taken under.
+#[derive(Default)]
+struct SentRoutes {
+    taken: HashSet<String>,
+    /// How many of them were no route of this node's configuration.
+    unknown: usize,
+}
+
 struct FleetState {
     control: Arc<ControlPlane>,
     /// The same control plane with its refresh coalescer: every roster
@@ -527,6 +541,8 @@ struct FleetState {
     store: Arc<Mutex<ConfigStore>>,
     log_store: LogStoreSlot,
     traffic_history: TrafficHistoryHandle,
+    /// The routes each node has sent traffic figures of.
+    traffic_routes: StdMutex<HashMap<String, SentRoutes>>,
     alert_sender: AlertSender,
     /// Last renewal grant per node, for [`RENEWAL_COOLDOWN`].
     renewals: StdMutex<HashMap<String, Instant>>,
@@ -665,6 +681,67 @@ impl FleetState {
 }
 
 impl FleetState {
+    /// `rows` without those of routes `node_id` cannot have served: a
+    /// node that invents ids would fill the history for every other.
+    ///
+    /// The configuration is read for an id not seen from the node yet.
+    async fn of_acceptable_routes(
+        &self,
+        node_id: &str,
+        rows: Vec<lorica_cluster::TelemetryTrafficRow>,
+    ) -> Result<Vec<lorica_cluster::TelemetryTrafficRow>, ApiError> {
+        let new: HashSet<String> = {
+            let sent = self
+                .traffic_routes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let taken = sent.get(node_id).map(|routes| &routes.taken);
+            rows.iter()
+                .map(|row| &row.route_id)
+                .filter(|id| !id.is_empty() && *id != UNMATCHED_ROUTE_LABEL)
+                .filter(|id| !taken.is_some_and(|taken| taken.contains(*id)))
+                .cloned()
+                .collect()
+        };
+        if new.is_empty() {
+            return Ok(rows);
+        }
+        let looked_up = db_blocking(&self.store, move |store| {
+            new.into_iter()
+                .map(|id| Ok((store.get_route(&id)?.is_some(), id)))
+                .collect::<lorica_config::Result<Vec<_>>>()
+        })
+        .await?;
+        let mut sent = self
+            .traffic_routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let routes = sent.entry(node_id.to_string()).or_default();
+        let mut left_out = HashSet::new();
+        for (known, id) in looked_up {
+            if known {
+                routes.taken.insert(id);
+            } else if routes.unknown < UNKNOWN_ROUTES_MAX {
+                routes.unknown += 1;
+                routes.taken.insert(id);
+            } else {
+                left_out.insert(id);
+            }
+        }
+        if left_out.is_empty() {
+            return Ok(rows);
+        }
+        warn!(
+            node_id,
+            routes = left_out.len(),
+            "a node sent traffic figures of routes this control plane does not know; they are left out"
+        );
+        Ok(rows
+            .into_iter()
+            .filter(|row| !left_out.contains(&row.route_id))
+            .collect())
+    }
+
     /// Store the traffic history rows of the node the session proved.
     /// Returns what to acknowledge: all of them, or none, which leaves
     /// them on the node to be sent again.
@@ -679,6 +756,13 @@ impl FleetState {
         let sent = rows.len() as u64;
         let Some(history) = self.traffic_history.store() else {
             return 0;
+        };
+        let rows = match self.of_acceptable_routes(node_id, rows).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                warn!(node_id, error = %e, "the routes of a node's traffic history could not be checked; the node sends it again");
+                return 0;
+            }
         };
         let stamped = node_id.to_string();
         let stored = tokio::task::spawn_blocking(move || {
@@ -2089,6 +2173,7 @@ pub(crate) async fn spawn_cluster_plane(
         log_store: opts.log_store,
         traffic_history: opts.traffic_history,
         alert_sender: opts.alert_sender,
+        traffic_routes: StdMutex::default(),
         renewals: StdMutex::new(HashMap::new()),
         telemetry,
         quota: IngestQuota::new(),
@@ -2901,6 +2986,7 @@ mod tests {
             log_store: LogStoreSlot::default(),
             traffic_history,
             alert_sender: AlertSender::new(16),
+            traffic_routes: StdMutex::default(),
             renewals: StdMutex::new(HashMap::new()),
             telemetry: Some(Arc::new(telemetry)),
             quota: IngestQuota::with_budget(rows, u64::MAX, Duration::from_secs(3600)),
@@ -2948,6 +3034,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_cannot_fill_the_history_with_invented_routes() {
+        let dir = tempfile::tempdir().expect("test setup: tempdir");
+        let history = TrafficHistoryStore::open(dir.path()).expect("test setup: history");
+        let fleet = fleet_receiving(dir.path(), TrafficHistoryHandle::opened(history), 100);
+        let rows = push_with_traffic().traffic;
+        let invented = |from: usize| -> Vec<lorica_cluster::TelemetryTrafficRow> {
+            (from..from + UNKNOWN_ROUTES_MAX)
+                .map(|i| lorica_cluster::TelemetryTrafficRow {
+                    route_id: format!("invented-{i}"),
+                    ..rows[0].clone()
+                })
+                .chain([rows[1].clone()])
+                .collect()
+        };
+        for (from, kept) in [
+            (0, UNKNOWN_ROUTES_MAX),
+            (UNKNOWN_ROUTES_MAX, 0),
+            (0, UNKNOWN_ROUTES_MAX),
+        ] {
+            let taken = fleet
+                .of_acceptable_routes("id-a", invented(from))
+                .await
+                .expect("checked");
+            assert_eq!(taken.len(), kept + 1, "with the presence row, from {from}");
+        }
+        let push = lorica_cluster::TelemetryPush {
+            traffic: invented(UNKNOWN_ROUTES_MAX),
+            ..Default::default()
+        };
+        let sent = push.traffic.len() as u64;
+        let ack = fleet
+            .on_telemetry_push("id-a", push)
+            .await
+            .expect("the push is answered");
+        assert_eq!(
+            ack.accepted_traffic, sent,
+            "kept back, they would come again"
+        );
+    }
+
+    #[tokio::test]
     async fn traffic_that_cannot_be_stored_is_not_acknowledged() {
         let dir = tempfile::tempdir().expect("test setup: tempdir");
         let fleet = fleet_receiving(dir.path(), TrafficHistoryHandle::default(), 100);
@@ -2977,6 +3104,7 @@ mod tests {
             log_store: LogStoreSlot::opened(Arc::clone(&log_store), None),
             traffic_history: TrafficHistoryHandle::default(),
             alert_sender,
+            traffic_routes: StdMutex::default(),
             renewals: StdMutex::new(HashMap::new()),
             telemetry: None,
             quota: IngestQuota::new(),

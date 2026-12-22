@@ -90,9 +90,8 @@ const DRAIN_INTERVAL: Duration = Duration::from_secs(10);
 /// at this many. The bound is what keeps a huge backlog from
 /// monopolising the control plane's ingest for one node: 20 batches
 /// is about 1 000 rows a second sustained, an order of magnitude
-/// above the documented envelope, and the loop also stops early on
-/// any partial acceptance so a quota shedding this node ends the
-/// burst immediately.
+/// above the documented envelope, and a quota shedding this node ends
+/// the burst immediately.
 const MAX_BATCHES_PER_TICK: usize = 20;
 
 /// Bound on one push exchange.
@@ -140,8 +139,9 @@ pub(crate) fn spawn_telemetry_drain(
                     warn!(%reason, "could not seed the traffic history cursor; the node sends its whole history");
                 }
             }
+            let mut stores = stores;
             for _ in 0..MAX_BATCHES_PER_TICK {
-                match drain_once(&runtime, &stores, &config_store, &bans).await {
+                match drain_once(&runtime, &mut stores, &config_store, &bans).await {
                     // A short batch means the backlog is gone; wait
                     // for the next tick rather than spinning.
                     Ok(DrainOutcome::CaughtUp) => break,
@@ -262,15 +262,48 @@ enum DrainOutcome {
     /// The batch was short, or the control plane asked this node to
     /// back off: stop until the next tick.
     CaughtUp,
-    /// The batch was full and fully accepted, so there is very likely
-    /// more waiting: go again inside this tick.
+    /// A class filled its share of the batch and was accepted whole, so
+    /// there is very likely more of it waiting: go again inside this
+    /// tick.
     MoreWaiting,
+}
+
+/// What became of one class of rows in a push.
+#[derive(Debug, Clone, Copy)]
+struct Delivery {
+    sent: usize,
+    accepted: u64,
+    /// The most rows of the class one push carries.
+    limit: usize,
+}
+
+impl Delivery {
+    fn whole(self) -> bool {
+        self.accepted as usize == self.sent
+    }
+}
+
+/// Whether to push again at once.
+///
+/// Each class answers for itself: a control plane that does not know a
+/// class, or cannot store it, must not slow the others down to one batch
+/// a tick, below what a busy node records. A node over its quota is told
+/// to wait, which is not decided here.
+fn next_step(classes: &[Delivery]) -> DrainOutcome {
+    let more = classes
+        .iter()
+        .any(|class| class.sent >= class.limit && class.whole());
+    if more {
+        DrainOutcome::MoreWaiting
+    } else {
+        DrainOutcome::CaughtUp
+    }
 }
 
 /// One drain pass: read, push, advance.
 async fn drain_once(
     runtime: &FollowerRuntime,
-    stores: &LocalStores,
+    stores: &mut LocalStores,
     config_store: &Arc<Mutex<ConfigStore>>,
     bans: &BanApplier,
 ) -> Result<DrainOutcome, String> {
@@ -335,7 +368,12 @@ async fn drain_once(
                 history.local_rows_after(traffic_cursor, MAX_TELEMETRY_ROWS)
             })
             .await
-            .map_err(|e| format!("the traffic history read task failed: {e}"))??
+            .map_err(|e| format!("the traffic history read task failed: {e}"))?
+            .unwrap_or_else(|reason| {
+                // A file of its own: the logs and the bans still go.
+                debug!(%reason, "the traffic history was not sent");
+                Vec::new()
+            })
         }
         None => Vec::new(),
     };
@@ -351,14 +389,6 @@ async fn drain_once(
     {
         return Ok(DrainOutcome::CaughtUp);
     }
-    // A full batch on any kind means there is very likely more behind
-    // it, which is what lets one tick ship more than one.
-    let batch_was_full = access.len() >= MAX_TELEMETRY_ROWS
-        || waf.len() >= MAX_TELEMETRY_ROWS
-        || audit.len() >= MAX_TELEMETRY_AUDIT
-        || stream.len() >= MAX_TELEMETRY_ROWS
-        || traffic.len() >= MAX_TELEMETRY_ROWS;
-
     let next_access = access
         .last()
         .map(|(id, _)| *id as u64)
@@ -446,11 +476,17 @@ async fn drain_once(
         // rows that did arrive.
         dropped_since_last: 0,
     };
-    let sent_access = batch.access.len();
-    let sent_waf = batch.waf.len();
-    let sent_audit = batch.audit.len();
-    let sent_stream = batch.stream.len();
-    let sent_traffic = batch.traffic.len();
+
+    let delivery = |sent: usize, limit: usize| Delivery {
+        sent,
+        accepted: 0,
+        limit,
+    };
+    let mut access = delivery(batch.access.len(), MAX_TELEMETRY_ROWS);
+    let mut waf = delivery(batch.waf.len(), MAX_TELEMETRY_ROWS);
+    let mut audit = delivery(batch.audit.len(), MAX_TELEMETRY_AUDIT);
+    let mut stream = delivery(batch.stream.len(), MAX_TELEMETRY_ROWS);
+    let mut traffic = delivery(batch.traffic.len(), MAX_TELEMETRY_ROWS);
 
     let response = tokio::time::timeout(
         PUSH_DEADLINE,
@@ -492,20 +528,20 @@ async fn drain_once(
     // a control plane before 1.11.0 skips them and answers zero, so
     // their cursor stays put, the rows wait here, and the other classes
     // carry on. Traffic history rows, new in 1.12.2, are in the same case.
-    let access_ok = ack.accepted_access as usize == sent_access;
-    let waf_ok = ack.accepted_waf as usize == sent_waf;
-    let audit_ok = ack.accepted_audit as usize == sent_audit;
-    let stream_ok = ack.accepted_stream as usize == sent_stream;
-    let traffic_ok = ack.accepted_traffic as usize == sent_traffic;
+    access.accepted = ack.accepted_access;
+    waf.accepted = ack.accepted_waf;
+    audit.accepted = ack.accepted_audit;
+    stream.accepted = ack.accepted_stream;
+    traffic.accepted = ack.accepted_traffic;
     let advances: Vec<(TelemetryCursor, u64)> = [
-        (TelemetryCursor::Access, access_ok, ack.access_cursor),
-        (TelemetryCursor::Waf, waf_ok, ack.waf_cursor),
-        (TelemetryCursor::Audit, audit_ok, ack.audit_cursor),
-        (TelemetryCursor::Stream, stream_ok, ack.stream_cursor),
-        (TelemetryCursor::Traffic, traffic_ok, ack.traffic_cursor),
+        (TelemetryCursor::Access, access, ack.access_cursor),
+        (TelemetryCursor::Waf, waf, ack.waf_cursor),
+        (TelemetryCursor::Audit, audit, ack.audit_cursor),
+        (TelemetryCursor::Stream, stream, ack.stream_cursor),
+        (TelemetryCursor::Traffic, traffic, ack.traffic_cursor),
     ]
     .into_iter()
-    .filter(|(_, ok, _)| *ok)
+    .filter(|(_, class, _)| class.whole())
     .map(|(cursor, _, to)| (cursor, to))
     .collect();
     if !advances.is_empty() {
@@ -519,23 +555,23 @@ async fn drain_once(
         })
         .await?;
     }
-    let accepted_all = access_ok && waf_ok && audit_ok && stream_ok && traffic_ok;
-    if accepted_all {
+    let classes = [access, waf, audit, stream, traffic];
+    if classes.iter().all(|class| class.whole()) {
         debug!(
-            access = sent_access,
-            waf = sent_waf,
-            audit = sent_audit,
-            stream = sent_stream,
-            traffic = sent_traffic,
+            access = access.sent,
+            waf = waf.sent,
+            audit = audit.sent,
+            stream = stream.sent,
+            traffic = traffic.sent,
             "telemetry delivered to the control plane"
         );
     } else {
         info!(
-            sent_access,
-            sent_waf,
-            sent_audit,
-            sent_stream,
-            sent_traffic,
+            sent_access = access.sent,
+            sent_waf = waf.sent,
+            sent_audit = audit.sent,
+            sent_stream = stream.sent,
+            sent_traffic = traffic.sent,
             accepted_access = ack.accepted_access,
             accepted_waf = ack.accepted_waf,
             accepted_audit = ack.accepted_audit,
@@ -546,6 +582,11 @@ async fn drain_once(
              class stays put so nothing is lost, and the rest is offered again"
         );
     }
+    if !traffic.whole() {
+        // Not again before the next tick: the same rows would come back
+        // with every batch of the others.
+        stores.history = None;
+    }
 
     if ack.retry_after_s > 0 {
         // Told to back off: sleep past the window rather than
@@ -554,9 +595,30 @@ async fn drain_once(
         tokio::time::sleep(Duration::from_secs(u64::from(ack.retry_after_s))).await;
         return Ok(DrainOutcome::CaughtUp);
     }
-    Ok(if batch_was_full && accepted_all {
-        DrainOutcome::MoreWaiting
-    } else {
-        DrainOutcome::CaughtUp
-    })
+    Ok(next_step(&classes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn class(sent: usize, accepted: u64) -> Delivery {
+        Delivery {
+            sent,
+            accepted,
+            limit: 10,
+        }
+    }
+
+    #[test]
+    fn a_class_the_control_plane_does_not_take_slows_none_of_the_others() {
+        for (classes, expected) in [
+            (vec![class(10, 10), class(10, 0)], DrainOutcome::MoreWaiting),
+            (vec![class(9, 9), class(10, 0)], DrainOutcome::CaughtUp),
+            (vec![class(10, 4), class(3, 3)], DrainOutcome::CaughtUp),
+            (vec![class(0, 0), class(10, 10)], DrainOutcome::MoreWaiting),
+        ] {
+            assert_eq!(next_step(&classes), expected, "{classes:?}");
+        }
+    }
 }

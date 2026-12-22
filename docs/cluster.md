@@ -1841,7 +1841,7 @@ for the five things that go wrong:
 | Partition shorter than local retention | as above, on reconnect | nothing: the rows waited locally | no | nothing |
 | Partition longer than local retention | as above | rows retention evicted before the drain sent them never reach the fleet view | no | those rows, counted on the follower by `lorica_cluster_telemetry_lost_to_retention_total{kind}` |
 | Control plane machine lost | nothing converges: no changes, no renewals, no fleet actions until it is back; traffic keeps flowing | stops | **yes**, see below | see below |
-| Node re-enrolled under a new id | the new id is a new node; the old row must be revoked first because names are unique | the old id's rows are reclaimed by the hourly pass; the new id starts at the present | yes: revoke the dead row before re-enrolling under the same name | nothing that was not already on the dead node |
+| Node re-enrolled under a new id | the new id is a new node; the old row must be revoked first because names are unique | the old id's log rows are reclaimed by the hourly pass, its traffic figures stay until they age out; the new id starts at the present | yes: revoke the dead row before re-enrolling under the same name | nothing that was not already on the dead node |
 
 ### Replacing the control plane
 
