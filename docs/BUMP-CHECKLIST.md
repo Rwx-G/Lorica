@@ -64,6 +64,12 @@ When bumping the version, update ALL of these files:
 ## Packaging
 - [ ] `dist/rpm/lorica.spec` - `Version` field
 
+## Performance baseline
+- [ ] `NFR1_BASELINE` in `tests-e2e-docker/perf/analyse.py`, and
+      `LORICA_BASELINE_VERSION` and the image tag in
+      `tests-e2e-docker/docker-compose.perf.yml` - the latest released version,
+      which the performance phase compares the tree against
+
 ## NOT bumped (forked crates stay at their own version)
 - lorica-core, lorica-proxy, lorica-http, lorica-error, lorica-pool,
   lorica-timeout, lorica-header-serde, lorica-runtime, lorica-ketama,
