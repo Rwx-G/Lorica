@@ -33,6 +33,7 @@ This document supplements the Pingora framework architecture by defining how new
 - [Worker Shared State](./worker-shared-state.md)
 - [Bot Protection](./bot-protection.md)
 - [Certificate Resolver](./cert-resolver.md)
+- [Traffic History](./traffic-history.md)
 
 ### Planes added after the v1.0 blueprint
 

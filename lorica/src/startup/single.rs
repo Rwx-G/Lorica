@@ -20,6 +20,7 @@ use arc_swap::ArcSwap;
 use lorica_api::logs::LogBuffer;
 use lorica_api::server::AppState;
 use lorica_api::system::SystemCache;
+use lorica_api::traffic_history::TrafficHistory;
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -142,6 +143,7 @@ pub(crate) fn run_single_process(cli: Cli) {
         // `startup::log_store_health`.
         let log_store =
             startup::log_store_health::open_log_store(&data_dir, LogStoreRole::Single);
+        let traffic_history = TrafficHistory::start(data_dir.clone(), true);
 
         let store = Arc::new(Mutex::new(store));
         let log_buffer = Arc::new(LogBuffer::new(10_000));
@@ -517,6 +519,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 inherited_operational: None,
                 auto_activate: cluster_auto_activate,
                 log_store: log_store.clone(),
+                traffic_history: traffic_history.clone(),
                 alert_sender: alert_sender.clone(),
                 config_reload: config_reload_tx.clone(),
                 data_dir: data_dir.clone(),
@@ -677,7 +680,7 @@ pub(crate) fn run_single_process(cli: Cli) {
             stream_runtime.died(),
             move || {
                 lorica::stream_log::flush_rows_at_exit_blocking(&died_log_store);
-                startup::worker::flush_sla_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
+                startup::worker::flush_counts_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
                 lorica::otel::shutdown();
             },
         ) {
@@ -728,6 +731,7 @@ pub(crate) fn run_single_process(cli: Cli) {
                 alerts: Some(alert_sender.clone()),
                 adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
+                traffic_history,
             };
 
             // The automation API rides the same `AppState` as the

@@ -3510,6 +3510,64 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /api/v1/traffic/history:
+    get:
+      tags: [System]
+      summary: Requests, errors, response times and refusals over time
+      description: >
+        The recorded traffic added up over the intervals `edges` draws, with
+        the totals by route and by node. On a control plane it covers every
+        node of the cluster; elsewhere, this node. Kept 60 days, by the minute
+        for the last 3. Viewer: these are counts, and hold no client address
+        and no URL.
+      security:
+        - sessionCookie: []
+      parameters:
+        - name: edges
+          in: query
+          required: true
+          description: >
+            Unix seconds, comma separated, ascending, 2 to 201 of them, each a
+            whole minute; past 3 days, each a quarter of an hour. Each interval
+            runs from one to just before the next.
+          schema:
+            type: string
+          example: "1797800400,1797804000,1797807600"
+        - name: until
+          in: query
+          description: >
+            Where `total`, `routes` and `nodes` stop, a whole minute within
+            the edges. The last edge when absent.
+          schema:
+            type: integer
+        - name: route
+          in: query
+          description: One route id, or `_unknown` for what matched none.
+          schema:
+            type: string
+        - name: node
+          in: query
+          description: "`all`, `local` for the node that answers, or a node id."
+          schema:
+            type: string
+            default: all
+      responses:
+        "200":
+          description: Traffic history
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/TrafficHistory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /api/v1/security/summary:
     get:
       tags: [WAF]
@@ -7752,6 +7810,190 @@ components:
           description: >
             The timestamp of the newest problem alert the operator saw, as
             the history answered it.
+    TrafficCounts:
+      type: object
+      description: >
+        Counts over a stretch of time.
+      properties:
+        requests:
+          type: integer
+          description: Every finished request.
+        status_2xx:
+          type: integer
+        status_3xx:
+          type: integer
+        status_4xx:
+          type: integer
+        status_5xx:
+          type: integer
+        status_500:
+          type: integer
+        status_502:
+          type: integer
+        status_503:
+          type: integer
+        status_504:
+          type: integer
+        blocked:
+          $ref: "#/components/schemas/TrafficBlocked"
+        bytes_sent:
+          type: integer
+          description: Response body bytes written to clients.
+        cache_lookups:
+          type: integer
+          description: Requests the response cache looked up.
+        cache_hits:
+          type: integer
+          description: Of those, the ones it answered.
+        sla_judged:
+          type: integer
+          description: Requests the passive SLA judged.
+        sla_met:
+          type: integer
+          description: Of those, the ones that met the route's target.
+        latency:
+          allOf:
+            - $ref: "#/components/schemas/TrafficLatency"
+          nullable: true
+          description: Null when no request was timed.
+    TrafficBlocked:
+      type: object
+      description: >
+        Requests a security feature refused, by feature.
+      properties:
+        total:
+          type: integer
+          description: The sum of the others.
+        waf:
+          type: integer
+        rate_limit:
+          type: integer
+          description: Rate limits, and too many Basic auth attempts.
+        banned_ip:
+          type: integer
+        ip_list:
+          type: integer
+          description: The IP blocklist and the route's own lists.
+        country:
+          type: integer
+        ai_crawler:
+          type: integer
+        slow_request:
+          type: integer
+    TrafficLatency:
+      type: object
+      description: >
+        Response times. Leaves out what the proxy refused, requests that matched no route, and protocol upgrades.
+      properties:
+        count:
+          type: integer
+          description: Requests timed.
+        average_ms:
+          type: number
+          description: The exact mean.
+        p50_ms:
+          type: number
+          description: Estimated from a histogram, 30000 at most.
+        p95_ms:
+          type: number
+          description: Estimated from a histogram, 30000 at most.
+        p99_ms:
+          type: number
+          description: Estimated from a histogram, 30000 at most.
+    TrafficHistory:
+      type: object
+      description: >
+        What the Overview charts read.
+      required: [available, recording_since, span_seconds, intervals, total, routes, nodes, recent, pace]
+      properties:
+        available:
+          type: boolean
+          description: False when the history database could not be opened; every list is then empty.
+        recording_since:
+          type: integer
+          nullable: true
+          description: The first instant the chosen nodes recorded.
+        span_seconds:
+          type: integer
+          description: The length of the stored rows read.
+        intervals:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/TrafficCounts"
+              - type: object
+                properties:
+                  start:
+                    type: integer
+                  end:
+                    type: integer
+                  recorded_minutes:
+                    type: integer
+                    description: Minutes recorded by the node that recorded the most; 0 is a gap.
+                  nodes:
+                    type: integer
+                    description: How many of the chosen nodes recorded any of it.
+        total:
+          $ref: "#/components/schemas/TrafficCounts"
+        routes:
+          type: array
+          description: >
+            Honours `node`, not `route`.
+          items:
+            allOf:
+              - $ref: "#/components/schemas/TrafficCounts"
+              - type: object
+                properties:
+                  route_id:
+                    type: string
+        nodes:
+          type: array
+          description: >
+            Honours `route`, not `node`.
+          items:
+            allOf:
+              - $ref: "#/components/schemas/TrafficCounts"
+              - type: object
+                properties:
+                  node_id:
+                    type: string
+                  name:
+                    type: string
+                    nullable: true
+                    description: Null on the node that answers, and on a deleted one.
+                  removed:
+                    type: boolean
+                    description: A node that left the cluster and recorded part of the range.
+                  recorded_from:
+                    type: integer
+                    nullable: true
+                  recorded_until:
+                    type: integer
+                    nullable: true
+        recent:
+          nullable: true
+          description: The last five whole minutes the chosen nodes had time to report.
+          allOf:
+            - $ref: "#/components/schemas/TrafficCounts"
+            - type: object
+              properties:
+                start:
+                  type: integer
+                end:
+                  type: integer
+        pace:
+          type: object
+          nullable: true
+          description: >
+            The last fifteen of those minutes against the same ones a day
+            before, over the nodes that recorded both in full.
+          properties:
+            requests:
+              type: integer
+            requests_yesterday:
+              type: integer
+              nullable: true
+              description: Null when no node recorded both.
     SecurityWindowCounts:
       type: object
       description: What was counted over one window.

@@ -530,11 +530,19 @@ pub enum TelemetryCursor {
     /// Progress through the local `stream_access_logs` table
     /// (Story 12.9 D-i).
     Stream,
+    /// Progress through the writes of this node's traffic history.
+    Traffic,
 }
 
 impl TelemetryCursor {
     /// Every cursor, for the passes that reset or seed them all.
-    pub const ALL: [TelemetryCursor; 4] = [Self::Access, Self::Waf, Self::Audit, Self::Stream];
+    pub const ALL: [TelemetryCursor; 5] = [
+        Self::Access,
+        Self::Waf,
+        Self::Audit,
+        Self::Stream,
+        Self::Traffic,
+    ];
 
     /// The `cluster_state` key, a compile-time constant of this module.
     pub fn as_key(self) -> &'static str {
@@ -543,6 +551,7 @@ impl TelemetryCursor {
             Self::Waf => "telemetry_waf_cursor",
             Self::Audit => "telemetry_audit_cursor",
             Self::Stream => "telemetry_stream_cursor",
+            Self::Traffic => "telemetry_traffic_cursor",
         }
     }
 }

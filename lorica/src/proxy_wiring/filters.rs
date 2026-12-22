@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lorica_api::traffic_history::Refusal;
 use lorica_config::models::{AiBotPolicy, Route, SpoofedFallback, WafMode};
 use lorica_error::Result;
 use lorica_http::ResponseHeader;
@@ -765,6 +766,7 @@ impl LoricaProxy {
         let banned = self.is_banned(ip) || (counted != ip && self.is_banned(&counted));
         if banned {
             ctx.block_reason = Some("IP banned".to_string());
+            ctx.refusal = Some(Refusal::BannedIp);
             // Pre-route stage: no route override consultable.
             return self
                 .write_error_response(session, 403, &ctx.request_id, None, "IP banned", &[])
@@ -782,6 +784,7 @@ impl LoricaProxy {
                 "request blocked by IP blocklist"
             );
             ctx.waf_blocked = true;
+            ctx.refusal = Some(Refusal::IpList);
             // Record as WAF event + Prometheus metric + persist
             let req = session.req_header();
             let path = req.uri.path();
@@ -1131,6 +1134,7 @@ impl LoricaProxy {
         }
 
         ctx.block_reason = Some("rate limited".to_string());
+        ctx.refusal = Some(Refusal::RateLimit);
 
         // Story 8.10 AC #4. Auto-ban escalation now lives on the unified
         // path, so a route using the structured config (or a legacy config
@@ -1689,6 +1693,7 @@ impl LoricaProxy {
             && !client_addr.is_some_and(|a| entry.ip_allowlist_nets.iter().any(|n| n.contains(&a)))
         {
             ctx.block_reason = Some("IP not in allowlist".to_string());
+            ctx.refusal = Some(Refusal::IpList);
             return self
                 .write_error_response(
                     session,
@@ -1703,6 +1708,7 @@ impl LoricaProxy {
         }
         if client_addr.is_some_and(|a| entry.ip_denylist_nets.iter().any(|n| n.contains(&a))) {
             ctx.block_reason = Some("IP in denylist".to_string());
+            ctx.refusal = Some(Refusal::IpList);
             return self
                 .write_error_response(
                     session,
@@ -1798,6 +1804,7 @@ impl LoricaProxy {
                 AiBotPolicy::Deny => {
                     lorica_api::metrics::record_ai_bot(&crawler.name, route_id, "deny");
                     ctx.block_reason = Some(format!("ai_bot deny {}", crawler.name));
+                    ctx.refusal = Some(Refusal::AiCrawler);
                     self.write_error_response(
                         session,
                         403,
@@ -1824,6 +1831,7 @@ impl LoricaProxy {
                     SpoofedFallback::Deny => {
                         lorica_api::metrics::record_ai_bot(&crawler.name, route_id, "spoofed");
                         ctx.block_reason = Some(format!("ai_bot spoofed {}", crawler.name));
+                        ctx.refusal = Some(Refusal::AiCrawler);
                         self.write_error_response(
                             session,
                             403,
@@ -1950,6 +1958,7 @@ impl LoricaProxy {
 
                         let reason = format!("GeoIP blocked ({country} via {mode_str})");
                         ctx.block_reason = Some(reason.clone());
+                        ctx.refusal = Some(Refusal::Country);
                         let handled = self
                             .write_error_response(
                                 session,
@@ -2256,6 +2265,7 @@ impl LoricaProxy {
                     "slowloris detected - slow request headers"
                 );
                 ctx.block_reason = Some("slowloris detected".to_string());
+                ctx.refusal = Some(Refusal::SlowRequest);
                 session.set_keepalive(None);
                 return self
                     .write_error_response(
@@ -2558,6 +2568,7 @@ impl LoricaProxy {
                     sender.send(crate::alerts::waf_alert(ev, Some(path)));
                 }
                 ctx.waf_blocked = true;
+                ctx.refusal = Some(Refusal::Waf);
                 ctx.matched_host = Some(host.to_string());
                 ctx.matched_path = Some(path.to_string());
 

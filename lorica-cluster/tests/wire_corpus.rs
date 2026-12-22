@@ -207,6 +207,8 @@ fn telemetry_push() -> TelemetryPush {
         audit_cursor: 41,
         stream: Vec::new(),
         stream_cursor: 0,
+        traffic: Vec::new(),
+        traffic_cursor: 0,
     }
 }
 
@@ -408,6 +410,8 @@ fn corpus() -> Vec<Entry> {
                 audit_cursor: 41,
                 accepted_stream: 0,
                 stream_cursor: 0,
+                accepted_traffic: 0,
+                traffic_cursor: 0,
             },
         ),
         entry(

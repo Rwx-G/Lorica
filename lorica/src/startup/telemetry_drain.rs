@@ -56,6 +56,7 @@ use std::time::Duration;
 
 use lorica_api::log_store::LogStore;
 use lorica_api::server::LogStoreSlot;
+use lorica_api::traffic_history::{StoredRow, TrafficHistoryHandle, TrafficHistoryStore};
 use lorica_cluster::{
     ClusterRequest, TelemetryAccessRow, TelemetryAuditRow, TelemetryPush, TelemetryWafRow,
     MAX_TELEMETRY_AUDIT, MAX_TELEMETRY_ROWS,
@@ -105,16 +106,21 @@ const PUSH_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) fn spawn_telemetry_drain(
     runtime: Arc<FollowerRuntime>,
     log_store: LogStoreSlot,
+    traffic_history: TrafficHistoryHandle,
     config_store: Arc<Mutex<ConfigStore>>,
     bans: BanApplier,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut seeded = false;
+        let mut traffic_seeded = false;
         let mut interval = tokio::time::interval(DRAIN_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let logs = log_store.store();
+            let stores = LocalStores {
+                logs: log_store.store(),
+                history: traffic_history.store(),
+            };
             // A node that has never drained starts at the PRESENT rather
             // than replaying everything local retention holds. Up to
             // 100 000 rows per kind arriving in one burst is not a useful
@@ -122,14 +128,20 @@ pub(crate) fn spawn_telemetry_drain(
             // predates the fleet knowing about this node at all. Seeded
             // on the first tick with a store rather than at spawn, so a
             // store that opens late is seeded too.
-            if let (false, Some(logs)) = (seeded, &logs) {
+            if let (false, Some(logs)) = (seeded, &stores.logs) {
                 seeded = true;
                 if let Err(reason) = seed_cursors(&config_store, Arc::clone(logs)).await {
                     warn!(%reason, "could not seed the telemetry cursors; the drain starts from zero");
                 }
             }
+            if let (false, Some(history)) = (traffic_seeded, &stores.history) {
+                traffic_seeded = true;
+                if let Err(reason) = seed_traffic_cursor(&config_store, Arc::clone(history)).await {
+                    warn!(%reason, "could not seed the traffic history cursor; the node sends its whole history");
+                }
+            }
             for _ in 0..MAX_BATCHES_PER_TICK {
-                match drain_once(&runtime, logs.as_ref(), &config_store, &bans).await {
+                match drain_once(&runtime, &stores, &config_store, &bans).await {
                     // A short batch means the backlog is gone; wait
                     // for the next tick rather than spinning.
                     Ok(DrainOutcome::CaughtUp) => break,
@@ -145,6 +157,38 @@ pub(crate) fn spawn_telemetry_drain(
             }
         }
     })
+}
+
+/// What the drain reads, each `None` while its file is not open.
+struct LocalStores {
+    logs: Option<Arc<LogStore>>,
+    history: Option<Arc<TrafficHistoryStore>>,
+}
+
+/// [`seed_cursors`] for the traffic history, whose file opens on its own.
+///
+/// Never to 0: a control plane before 1.12.2 lets the cursor advance no
+/// further, and a cursor still at 0 would be seeded again by the next
+/// start, past everything recorded meanwhile.
+async fn seed_traffic_cursor(
+    config_store: &Arc<Mutex<ConfigStore>>,
+    history: Arc<TrafficHistoryStore>,
+) -> Result<(), String> {
+    let newest = tokio::task::spawn_blocking(move || history.newest_seq())
+        .await
+        .map_err(|e| format!("the cursor seed task failed: {e}"))??;
+    cursor_write(config_store, move |store| {
+        let current = store
+            .telemetry_cursor(TelemetryCursor::Traffic)
+            .map_err(|e| format!("could not read a telemetry cursor: {e}"))?;
+        if current == 0 {
+            store
+                .advance_telemetry_cursor(TelemetryCursor::Traffic, newest.max(1))
+                .map_err(|e| format!("could not seed a telemetry cursor: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Point every cursor at the newest local row, once, when this node
@@ -226,7 +270,7 @@ enum DrainOutcome {
 /// One drain pass: read, push, advance.
 async fn drain_once(
     runtime: &FollowerRuntime,
-    logs: Option<&Arc<LogStore>>,
+    stores: &LocalStores,
     config_store: &Arc<Mutex<ConfigStore>>,
     bans: &BanApplier,
 ) -> Result<DrainOutcome, String> {
@@ -236,7 +280,7 @@ async fn drain_once(
         return Ok(DrainOutcome::CaughtUp);
     };
 
-    let (access_cursor, waf_cursor, audit_cursor, stream_cursor) = {
+    let (access_cursor, waf_cursor, audit_cursor, stream_cursor, traffic_cursor) = {
         let guard = Arc::clone(config_store).lock_owned().await;
         tokio::task::spawn_blocking(move || {
             Ok::<_, String>((
@@ -252,6 +296,9 @@ async fn drain_once(
                 guard
                     .telemetry_cursor(TelemetryCursor::Stream)
                     .map_err(|e| e.to_string())?,
+                guard
+                    .telemetry_cursor(TelemetryCursor::Traffic)
+                    .map_err(|e| e.to_string())?,
             ))
         })
         .await
@@ -265,7 +312,7 @@ async fn drain_once(
     // of these stores in this codebase offloads the same way; the one
     // module written to honour that discipline should not be the one
     // that breaks it.
-    let (access, waf, audit, stream) = match logs {
+    let (access, waf, audit, stream) = match &stores.logs {
         Some(logs) => {
             let logs = Arc::clone(logs);
             tokio::task::spawn_blocking(move || {
@@ -281,6 +328,17 @@ async fn drain_once(
         }
         None => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
     };
+    let traffic = match &stores.history {
+        Some(history) => {
+            let history = Arc::clone(history);
+            tokio::task::spawn_blocking(move || {
+                history.local_rows_after(traffic_cursor, MAX_TELEMETRY_ROWS)
+            })
+            .await
+            .map_err(|e| format!("the traffic history read task failed: {e}"))??
+        }
+        None => Vec::new(),
+    };
     let ban_snapshot = bans.snapshot().await;
 
     // Nothing new and nothing banned: do not spend a round trip.
@@ -288,6 +346,7 @@ async fn drain_once(
         && waf.is_empty()
         && audit.is_empty()
         && stream.is_empty()
+        && traffic.is_empty()
         && ban_snapshot.is_empty()
     {
         return Ok(DrainOutcome::CaughtUp);
@@ -297,7 +356,8 @@ async fn drain_once(
     let batch_was_full = access.len() >= MAX_TELEMETRY_ROWS
         || waf.len() >= MAX_TELEMETRY_ROWS
         || audit.len() >= MAX_TELEMETRY_AUDIT
-        || stream.len() >= MAX_TELEMETRY_ROWS;
+        || stream.len() >= MAX_TELEMETRY_ROWS
+        || traffic.len() >= MAX_TELEMETRY_ROWS;
 
     let next_access = access
         .last()
@@ -379,6 +439,8 @@ async fn drain_once(
         waf_cursor: next_waf,
         stream: stream.iter().map(|(_, row)| row.to_wire()).collect(),
         stream_cursor: next_stream,
+        traffic: traffic.iter().map(StoredRow::to_wire).collect(),
+        traffic_cursor: traffic.last().map_or(traffic_cursor, |row| row.seq),
         // The local writer already counts what it dropped; this field
         // carries it so the control plane can show the gap beside the
         // rows that did arrive.
@@ -388,6 +450,7 @@ async fn drain_once(
     let sent_waf = batch.waf.len();
     let sent_audit = batch.audit.len();
     let sent_stream = batch.stream.len();
+    let sent_traffic = batch.traffic.len();
 
     let response = tokio::time::timeout(
         PUSH_DEADLINE,
@@ -411,9 +474,9 @@ async fn drain_once(
     // rows: leaving that cursor behind means the next tick offers them
     // again.
     //
-    // The three classes advance independently, not on one conjunction
+    // The classes advance independently, not on one conjunction
     // (Epic 9 close, architecture review). Gated together, a class the
-    // peer did not acknowledge would freeze the other two as well: a
+    // peer did not acknowledge would freeze the others as well: a
     // control plane one release behind this node drops a class it
     // does not know at decode, answers zero for it, and access, WAF and
     // audit would all re-send the same batch every tick, forever,
@@ -428,16 +491,18 @@ async fn drain_once(
     // Stream rows are the case that paragraph foresaw (Story 12.9 D-i):
     // a control plane before 1.11.0 skips them and answers zero, so
     // their cursor stays put, the rows wait here, and the other classes
-    // carry on.
+    // carry on. Traffic history rows, new in 1.12.2, are in the same case.
     let access_ok = ack.accepted_access as usize == sent_access;
     let waf_ok = ack.accepted_waf as usize == sent_waf;
     let audit_ok = ack.accepted_audit as usize == sent_audit;
     let stream_ok = ack.accepted_stream as usize == sent_stream;
+    let traffic_ok = ack.accepted_traffic as usize == sent_traffic;
     let advances: Vec<(TelemetryCursor, u64)> = [
         (TelemetryCursor::Access, access_ok, ack.access_cursor),
         (TelemetryCursor::Waf, waf_ok, ack.waf_cursor),
         (TelemetryCursor::Audit, audit_ok, ack.audit_cursor),
         (TelemetryCursor::Stream, stream_ok, ack.stream_cursor),
+        (TelemetryCursor::Traffic, traffic_ok, ack.traffic_cursor),
     ]
     .into_iter()
     .filter(|(_, ok, _)| *ok)
@@ -454,13 +519,14 @@ async fn drain_once(
         })
         .await?;
     }
-    let accepted_all = access_ok && waf_ok && audit_ok && stream_ok;
+    let accepted_all = access_ok && waf_ok && audit_ok && stream_ok && traffic_ok;
     if accepted_all {
         debug!(
             access = sent_access,
             waf = sent_waf,
             audit = sent_audit,
             stream = sent_stream,
+            traffic = sent_traffic,
             "telemetry delivered to the control plane"
         );
     } else {
@@ -469,10 +535,12 @@ async fn drain_once(
             sent_waf,
             sent_audit,
             sent_stream,
+            sent_traffic,
             accepted_access = ack.accepted_access,
             accepted_waf = ack.accepted_waf,
             accepted_audit = ack.accepted_audit,
             accepted_stream = ack.accepted_stream,
+            accepted_traffic = ack.accepted_traffic,
             retry_after_s = ack.retry_after_s,
             "the control plane accepted part of the telemetry batch; the cursor of each short \
              class stays put so nothing is lost, and the rest is offered again"

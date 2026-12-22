@@ -417,8 +417,19 @@ message TelemetryStreamRow {
   uint64 suppressed = 26;
 }
 
-// A batch of telemetry. At most 512 access rows, 512 WAF events and
-// 512 stream rows per push; a longer batch is a PROTOCOL_VIOLATION.
+// One row of the traffic history (v1.12.2): what a route did on the
+// sending node over one span. Absolute, not a change: the control plane
+// puts it in place of the copy it holds.
+message TelemetryTrafficRow {
+  uint32 span_s = 1;             // Length of the span, in seconds
+  int64 bucket = 2;              // Its start, in unix seconds
+  string route_id = 3;           // Empty: this row says the node was recording
+  uint32 minutes = 4;            // Minutes recorded, on that row only
+  repeated uint64 counts = 5;    // By position, append only; see traffic-history.md
+}
+
+// A batch of telemetry. At most 512 rows of each of access, WAF events,
+// stream and traffic per push; a longer batch is a PROTOCOL_VIOLATION.
 //
 // The cursors are the sender's local rowids for the last row in each
 // list. The control plane echoes them back so the follower knows what
@@ -443,6 +454,11 @@ message TelemetryPush {
   // follower's stream cursor stays put.
   repeated TelemetryStreamRow stream = 9;
   uint64 stream_cursor = 10;
+  // v1.12.2. Never shed by the ingest quota: their number is bounded by
+  // routes and time, not by traffic. A control plane before 1.12.2 skips
+  // the field and answers accepted_traffic = 0.
+  repeated TelemetryTrafficRow traffic = 11;
+  uint64 traffic_cursor = 12;
 }
 
 // What the control plane stored. `accepted_*` may be lower than what
@@ -459,6 +475,8 @@ message TelemetryPushAck {
   uint64 audit_cursor = 8;
   uint64 accepted_stream = 9; // Story 12.9
   uint64 stream_cursor = 10;
+  uint64 accepted_traffic = 11; // v1.12.2: equals what was sent, or 0
+  uint64 traffic_cursor = 12;
 }
 
 // A fleet-wide ban issued by an operator on the control plane

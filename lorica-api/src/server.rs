@@ -327,6 +327,9 @@ pub struct AppState {
     /// from, read by the budget check of stream writes and the budget
     /// view.
     pub stream_plane: crate::stream_budget::StreamPlaneState,
+    /// The traffic history the Overview charts read, empty while its
+    /// database cannot be opened.
+    pub traffic_history: crate::traffic_history::TrafficHistoryHandle,
 }
 
 impl AppState {
@@ -1541,6 +1544,10 @@ pub fn build_router(
             )),
         )
         .route("/api/v1/waf/stats", get(crate::waf::get_waf_stats))
+        .route(
+            "/api/v1/traffic/history",
+            get(crate::traffic_history::get_traffic_history),
+        )
         .route(
             "/api/v1/security/summary",
             get(crate::security_summary::get_security_summary),

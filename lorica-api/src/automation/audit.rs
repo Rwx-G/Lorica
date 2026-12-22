@@ -1607,6 +1607,7 @@ mod tests {
             alerts: None,
             adcs: crate::adcs::AdcsRuntime::new(),
             stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
+            traffic_history: Default::default(),
         }
     }
 

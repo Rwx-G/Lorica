@@ -11,7 +11,13 @@ Author: Rwx-G
 
 ### Added
 
+- **The traffic history: 60 days of figures, kept by Lorica itself.** Every node records its requests by status class, response times, what security refused and by which feature, bytes sent, cache hits and SLA verdicts, per route and per minute, in `traffic-history.db` beside its other databases. Kept by the minute for 3 days, then by the quarter of an hour and the hour. No client address or URL is recorded.
+- **A control plane holds the whole cluster's figures.** Followers send theirs with their logs, and go on sending them until they arrive. Upgrade the control plane as well: until it runs this release, its followers keep their figures to themselves. Viewers can read every node's figures; the logs of the other nodes stay reserved to Operators.
+- **`GET /api/v1/traffic/history`** answers the counts over any intervals of those 60 days, with the totals by route and by node.
+
 ### Changed
+
+- **The request latency histogram has more buckets.** `lorica_http_request_duration_seconds` gains the bounds 2.5, 10 and 30 seconds, where a slow backend's requests all fell between 1 and 5 seconds or past the last bound. A query on `le` finds the bounds it had.
 
 ### Fixed
 

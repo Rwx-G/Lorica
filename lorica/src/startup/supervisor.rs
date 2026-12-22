@@ -21,6 +21,7 @@ use arc_swap::ArcSwap;
 use lorica_api::logs::LogBuffer;
 use lorica_api::server::AppState;
 use lorica_api::system::SystemCache;
+use lorica_api::traffic_history::TrafficHistory;
 use lorica_config::validation::route as validation;
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
@@ -507,6 +508,9 @@ pub(crate) fn run_supervisor(cli: Cli) {
             &data_dir,
             startup::log_store_health::LogStoreRole::Supervisor,
         );
+        // The workers count the requests; this process marks the minutes
+        // the node recorded.
+        let traffic_history = TrafficHistory::start(data_dir.clone(), true);
 
         let store = Arc::new(Mutex::new(store));
         let log_buffer = Arc::new(LogBuffer::new(10_000));
@@ -1037,6 +1041,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 inherited_operational,
                 auto_activate: hu_cli.cluster_auto_activate,
                 log_store: log_store.clone(),
+                traffic_history: traffic_history.clone(),
                 alert_sender: alert_sender.clone(),
                 config_reload: config_reload_tx.clone(),
                 data_dir: PathBuf::from(&hu_cli.data_dir),
@@ -1293,6 +1298,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                 alerts: Some(api_alert_sender.clone()),
                 adcs: lorica_api::adcs::AdcsRuntime::new(),
                 stream_plane: api_stream_plane,
+                traffic_history,
             };
             // The automation API rides the same `AppState` as the
             // management API and starts before it, so a refused

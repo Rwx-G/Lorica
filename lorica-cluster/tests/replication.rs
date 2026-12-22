@@ -355,6 +355,8 @@ impl SessionHandler for ControlPlaneHooks {
                 audit_cursor: batch.audit_cursor,
                 accepted_stream: batch.stream.len() as u64,
                 stream_cursor: batch.stream_cursor,
+                accepted_traffic: batch.traffic.len() as u64,
+                traffic_cursor: batch.traffic_cursor,
             };
             *self.telemetry_seen.lock().expect("lock") = Some(batch);
             Ok(ack)

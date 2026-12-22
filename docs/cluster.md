@@ -992,8 +992,9 @@ fleet at 03:14" without three SSH sessions.
 
 Access-log rows and WAF events travel; so do stream log rows (since
 1.11.0, one per stream connection or UDP session, and the refusal rows
-the stream limiter writes) and a snapshot of the live bans. Nothing
-else. Audit entries are Story 9.9's, and they need a different
+the stream limiter writes), a snapshot of the live bans, and since
+1.12.2 the traffic history the Overview charts read. Nothing else.
+Audit entries are Story 9.9's, and they need a different
 mechanism because the audit chain cannot simply be copied.
 
 Stream rows matter on a fleet in particular: a stream targeted at
@@ -1004,6 +1005,15 @@ are admitted as access rows are (charged to the per-node quota on the
 traffic side, shed by the storage watermark, counted under the same
 drop reasons), and land in `fleet_stream_logs` in
 `cluster-telemetry.db`, under the same per-node retention.
+
+The traffic history is counts per route and per minute, not log rows: no
+client address, no URL. It is therefore never shed by the log quota, a
+node sends it again until the control plane has it, and Viewers read
+every node's figures, while the logs of other nodes stay reserved to
+Operators. The control plane keeps it 60 days in `traffic-history.db`,
+a node that left the cluster included, since its requests were served
+(`docs/architecture/traffic-history.md`). A follower on 1.12.2 keeps its
+rows until its control plane is on 1.12.2 too.
 
 **No message carries a node identity.** The control plane stamps every
 row it stores with the `node_id` that node's mutual-TLS session

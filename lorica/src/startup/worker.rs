@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use lorica_api::logs::LogBuffer;
+use lorica_api::traffic_history::TrafficHistory;
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
@@ -251,6 +252,7 @@ pub(crate) fn run_worker(
         &data_dir,
         crate::startup::log_store_health::LogStoreRole::Worker,
     );
+    TrafficHistory::start(data_dir.clone(), false);
     // The stream SLA of this worker's connections (Story 12.9 D-g),
     // flushed by the background runtime below and reloaded with every
     // configuration change; the supervisor evaluates the targets.
@@ -626,7 +628,7 @@ pub(crate) fn run_worker(
         let rt = tokio::runtime::Runtime::new().expect("worker background runtime");
         rt.block_on(async move {
             // A worker's last minute is flushed by its exit
-            // (`flush_sla_at_exit`), not by a stop of these loops.
+            // (`flush_counts_at_exit`), not by a stop of these loops.
             stream_sla_flush_collector.start_flush_task(
                 Arc::clone(&sla_flush_store),
                 None,
@@ -907,7 +909,7 @@ pub(crate) fn run_worker(
     let died_sla = exit_sla.clone();
     if let Err(e) = exit_when_stream_runtime_dies(stream_runtime.died(), move || {
         lorica::stream_log::flush_rows_at_exit_blocking(&died_log_store);
-        flush_sla_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
+        flush_counts_at_exit(&died_sla.0, &died_sla.1, &died_sla.2);
         lorica::otel::shutdown();
     }) {
         error!(worker_id = id, error = %e, "stream runtime watcher not started");
@@ -1059,7 +1061,7 @@ pub(crate) fn run_worker(
             // `drained_by_upgrade` included, reach the store and then the
             // sinks before the process goes (Story 12.9 D-k).
             lorica::stream_log::flush_rows_at_exit_blocking(&exit_log_store);
-            flush_sla_at_exit(&exit_sla.0, &exit_sla.1, &exit_sla.2);
+            flush_counts_at_exit(&exit_sla.0, &exit_sla.1, &exit_sla.2);
             lorica::otel::shutdown();
             std::process::exit(0);
         },
@@ -1072,7 +1074,7 @@ pub(crate) fn run_worker(
         "proxy engine drained; flushing logs and OTel spans"
     );
     lorica::stream_log::flush_rows_at_exit_blocking(&served_log_store);
-    flush_sla_at_exit(&served_sla.0, &served_sla.1, &served_sla.2);
+    flush_counts_at_exit(&served_sla.0, &served_sla.1, &served_sla.2);
     lorica::otel::shutdown();
     std::process::exit(0);
 }
@@ -1123,12 +1125,12 @@ pub(crate) fn exit_when_stream_runtime_dies(
         })
 }
 
-/// Merge every SLA minute this worker holds, the open one included,
-/// before it exits: its flush loops run every minute, so without this a
-/// stop or a hot upgrade loses up to a minute of the worker's SLA, which
-/// the new generation's reports then lack. Blocking: called off the
+/// Merge every SLA minute this process holds, the open one included, and
+/// what its traffic history has not written, before it exits: both are
+/// flushed on a period, so without this a stop or a hot upgrade loses up
+/// to a period of them, which the new generation's reports then lack. Blocking: called off the
 /// runtime, on the exit path.
-pub(crate) fn flush_sla_at_exit(
+pub(crate) fn flush_counts_at_exit(
     store: &Arc<Mutex<ConfigStore>>,
     sla: &lorica_bench::SlaCollector,
     stream_sla: &lorica_bench::StreamSlaCollector,
@@ -1136,7 +1138,12 @@ pub(crate) fn flush_sla_at_exit(
     let store = store.blocking_lock();
     let routes = sla.flush_all(&store);
     let streams = stream_sla.flush_all(&store);
-    info!(routes, streams, "SLA buckets flushed at exit");
+    drop(store);
+    TrafficHistory::flush_at_exit();
+    info!(
+        routes,
+        streams, "SLA buckets and traffic history flushed at exit"
+    );
 }
 
 /// Load persisted certificates into the worker's SNI resolver at boot.

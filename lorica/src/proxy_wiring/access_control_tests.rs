@@ -787,3 +787,127 @@ async fn a_request_no_route_matched_is_never_served_by_a_route_added_since() {
         .expect_err("no backend is chosen");
     assert_eq!(refused.etype(), &ErrorType::HTTPStatus(404));
 }
+
+/// What the traffic history counts a refusal under: a security feature,
+/// or nothing when the refusal is access control or the route's answer.
+#[tokio::test]
+async fn each_refusal_names_the_feature_the_history_counts_it_under() {
+    use lorica_api::traffic_history::Refusal;
+    use lorica_config::models::AiBotPolicy;
+
+    let with = |change: &dyn Fn(&mut Route)| {
+        let mut route = route();
+        change(&mut route);
+        proxy(vec![route])
+    };
+    let banned = with(&|_| {});
+    banned.ban_for_rate_limit_abuse(CLIENT, 600, 12.5);
+    let blocklisted = with(&|_| {});
+    let list = blocklisted.waf_engine.ip_blocklist();
+    list.load_from_text(&format!("{CLIENT}\n"));
+    list.set_enabled(true);
+    let mut abroad = with(&|route| {
+        let refused = serde_json::json!({ "mode": "denylist", "countries": ["GB"] });
+        route.geoip = Some(serde_json::from_value(refused).expect("a country filter"));
+    });
+    let resolver = lorica_geoip::GeoIpResolver::empty();
+    let database = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tests-e2e-docker/fixtures/GeoIP2-Country-Test.mmdb");
+    resolver
+        .load_from_path(&database)
+        .expect("the test database");
+    abroad.geoip_resolver = Arc::new(resolver);
+
+    let attack = "GET /?q=%3Cscript%3Ealert(1)%3C/script%3E";
+    let crawler = [("User-Agent", "GPTBot/1.2")];
+    for (name, proxy, client, request, headers, expected) in [
+        (
+            "ban",
+            banned,
+            CLIENT,
+            "GET /",
+            vec![],
+            Some(Refusal::BannedIp),
+        ),
+        (
+            "blocklist",
+            blocklisted,
+            CLIENT,
+            "GET /",
+            vec![],
+            Some(Refusal::IpList),
+        ),
+        (
+            "country",
+            abroad,
+            "81.2.69.142",
+            "GET /",
+            vec![],
+            Some(Refusal::Country),
+        ),
+        (
+            "allow list",
+            with(&|route| route.ip_allowlist = vec!["198.51.100.0/24".into()]),
+            CLIENT,
+            "GET /",
+            vec![],
+            Some(Refusal::IpList),
+        ),
+        (
+            "deny list",
+            with(&|route| route.ip_denylist = vec!["192.0.2.0/24".into()]),
+            CLIENT,
+            "GET /",
+            vec![],
+            Some(Refusal::IpList),
+        ),
+        (
+            "rate limit",
+            with(&|route| {
+                route.rate_limit = Some(RateLimit {
+                    capacity: 0,
+                    refill_per_sec: 0,
+                    scope: RateLimitScope::PerIp,
+                });
+            }),
+            CLIENT,
+            "GET /",
+            vec![],
+            Some(Refusal::RateLimit),
+        ),
+        (
+            "WAF",
+            with(&|route| {
+                route.waf_enabled = true;
+                route.waf_mode = WafMode::Blocking;
+            }),
+            CLIENT,
+            attack,
+            vec![],
+            Some(Refusal::Waf),
+        ),
+        (
+            "AI crawler",
+            with(&|route| route.ai_bot_policy = Some(AiBotPolicy::Deny)),
+            CLIENT,
+            "GET /",
+            crawler.to_vec(),
+            Some(Refusal::AiCrawler),
+        ),
+        (
+            "configured status",
+            with(&|route| route.return_status = Some(410)),
+            CLIENT,
+            "GET /",
+            vec![],
+            None,
+        ),
+    ] {
+        let (mut session, _wire) = session(client, request, &headers).await;
+        let mut ctx = proxy.new_ctx();
+        let answered = proxy.request_filter(&mut session, &mut ctx).await;
+        assert!(answered.expect("the filter runs"), "{name}");
+        assert!(ctx.block_reason.is_some() || ctx.waf_blocked, "{name}");
+        assert_eq!(ctx.refusal, expected, "{name}");
+    }
+}

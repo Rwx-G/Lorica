@@ -357,6 +357,7 @@ pub fn translate_cluster_request(request: &ClusterRequest) -> BridgeOutcome {
             if push.access.len() > MAX_TELEMETRY_ROWS
                 || push.waf.len() > MAX_TELEMETRY_ROWS
                 || push.stream.len() > MAX_TELEMETRY_ROWS
+                || push.traffic.len() > MAX_TELEMETRY_ROWS
                 || push.bans.len() > MAX_TELEMETRY_BANS
                 || push.audit.len() > MAX_TELEMETRY_AUDIT
             {
@@ -1226,6 +1227,22 @@ Injected: 1"
             FrameKind::Response(_) => {
                 panic!("worker bytes must never materialise as a cluster response")
             }
+        }
+    }
+
+    #[test]
+    fn traffic_rows_are_bounded_at_the_decode_boundary() {
+        for (rows, taken) in [(MAX_TELEMETRY_ROWS, true), (MAX_TELEMETRY_ROWS + 1, false)] {
+            let push = ClusterRequest::telemetry_push(TelemetryPush {
+                traffic: vec![crate::messages::TelemetryTrafficRow::default(); rows],
+                ..TelemetryPush::default()
+            });
+            let outcome = translate_cluster_request(&push);
+            assert_eq!(
+                outcome != BridgeOutcome::ProtocolViolation,
+                taken,
+                "{rows} rows"
+            );
         }
     }
 

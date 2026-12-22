@@ -1010,6 +1010,8 @@ impl ProxyHttp for LoricaProxy {
             matched_backends: None,
             path_rule_literal_redirect: false,
             block_reason: None,
+            refusal: None,
+            cache_hit: None,
             body_bytes_received: 0,
             waf_body_buffer: None,
             waf_body_inspect: false,
@@ -1757,6 +1759,7 @@ impl ProxyHttp for LoricaProxy {
                                 self.persist_waf_event(ev);
                             }
                             ctx.waf_blocked = true;
+                            ctx.refusal = Some(lorica_api::traffic_history::Refusal::Waf);
                             let custom_html = ctx
                                 .route_snapshot
                                 .as_ref()
@@ -2557,15 +2560,14 @@ impl ProxyHttp for LoricaProxy {
             let _ = upstream_response.insert_header("X-Cache-Status", cache_status);
 
             // Increment cache counters for dashboard stats
-            match cache_status {
-                "HIT" | "REVALIDATED" => {
-                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                }
-                "MISS" | "BYPASS" | "STALE" => {
-                    self.cache_misses.fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
+            let hit = matches!(cache_status, "HIT" | "REVALIDATED");
+            let counter = if hit {
+                &self.cache_hits
+            } else {
+                &self.cache_misses
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            ctx.cache_hit = Some(hit);
         }
 
         // Traffic capture, response side (Story 10.1). A stream-by-design
@@ -3241,18 +3243,31 @@ impl ProxyHttp for LoricaProxy {
 
         // Record SLA metrics for passive monitoring: what counts and what
         // is left out is `sla_outcome`'s to say.
-        if let Some(ref route_id) = ctx.route_id {
-            let refused_by_proxy = ctx.block_reason.is_some() || ctx.waf_blocked;
+        let refused_by_proxy = ctx.block_reason.is_some() || ctx.waf_blocked;
+        let sla_met = ctx.route_id.as_deref().and_then(|route_id| {
             match sla_outcome::sla_outcome(status, refused_by_proxy, e) {
                 sla_outcome::SlaOutcome::Judged => {
-                    self.sla_collector.record(route_id, status, latency_ms)
+                    Some(self.sla_collector.record(route_id, status, latency_ms))
                 }
-                sla_outcome::SlaOutcome::UpstreamFailure => self
-                    .sla_collector
-                    .record_upstream_failure(route_id, latency_ms),
-                sla_outcome::SlaOutcome::Excluded => {}
+                sla_outcome::SlaOutcome::UpstreamFailure => {
+                    self.sla_collector
+                        .record_upstream_failure(route_id, latency_ms);
+                    Some(false)
+                }
+                sla_outcome::SlaOutcome::Excluded => None,
             }
-        }
+        });
+
+        lorica_api::traffic_history::recorder().record(&lorica_api::traffic_history::Observation {
+            route_id: ctx.route_id.as_deref(),
+            status,
+            elapsed,
+            answered_by_proxy: refused_by_proxy,
+            refusal: ctx.refusal,
+            bytes_sent: session.as_downstream().body_bytes_sent() as u64,
+            cache_hit: ctx.cache_hit,
+            sla_met,
+        });
 
         // Update EWMA latency tracker for Peak EWMA load balancing
         if let Some(ref addr) = ctx.backend_addr {

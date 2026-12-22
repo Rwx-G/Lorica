@@ -62,6 +62,7 @@ use lorica_api::db::db_blocking;
 use lorica_api::error::ApiError;
 use lorica_api::log_store::LogStore;
 use lorica_api::server::LogStoreSlot;
+use lorica_api::traffic_history::{StoredRow, TrafficHistoryHandle};
 use lorica_cluster::enroll::{
     BoxFuture, EnrollGrant, EnrollRefusal, EnrollRequest, EnrollmentHandler, RenewGrant,
     RenewRequest, SessionHandler,
@@ -164,6 +165,8 @@ pub(crate) struct ClusterPlaneOptions {
     /// The audit log the lifecycle hooks write to. Empty while the
     /// access-log store is not open; events still reach the sinks.
     pub log_store: LogStoreSlot,
+    /// The traffic history, where the followers' rows join this node's.
+    pub traffic_history: TrafficHistoryHandle,
     /// The alert dispatcher (`ClusterNodeLeft`, `ClusterDrift`).
     pub alert_sender: AlertSender,
     /// The proxy's configuration-reload signal. The control plane
@@ -523,6 +526,7 @@ struct FleetState {
     runtime: Arc<ControlPlaneRuntime>,
     store: Arc<Mutex<ConfigStore>>,
     log_store: LogStoreSlot,
+    traffic_history: TrafficHistoryHandle,
     alert_sender: AlertSender,
     /// Last renewal grant per node, for [`RENEWAL_COOLDOWN`].
     renewals: StdMutex<HashMap<String, Instant>>,
@@ -660,6 +664,42 @@ impl FleetState {
     }
 }
 
+impl FleetState {
+    /// Store the traffic history rows of the node the session proved.
+    /// Returns what to acknowledge: all of them, or none, which leaves
+    /// them on the node to be sent again.
+    async fn store_traffic(
+        &self,
+        node_id: &str,
+        rows: Vec<lorica_cluster::TelemetryTrafficRow>,
+    ) -> u64 {
+        if rows.is_empty() {
+            return 0;
+        }
+        let sent = rows.len() as u64;
+        let Some(history) = self.traffic_history.store() else {
+            return 0;
+        };
+        let stamped = node_id.to_string();
+        let stored = tokio::task::spawn_blocking(move || {
+            if history.used_bytes() >= lorica_cluster::DEFAULT_STORAGE_CAP_BYTES {
+                return Err("the traffic history is at its size limit".to_string());
+            }
+            let rows: Vec<StoredRow> = rows.into_iter().map(StoredRow::from_wire).collect();
+            history.replace_fanned_in(&stamped, &rows, chrono::Utc::now().timestamp())
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the traffic history task failed: {e}")));
+        match stored {
+            Ok(_) => sent,
+            Err(e) => {
+                warn!(node_id, error = %e, "a node's traffic history was not stored; the node keeps it and sends it again");
+                0
+            }
+        }
+    }
+}
+
 impl EnrollmentHandler for FleetHandlers {
     fn redeem(&self, request: EnrollRequest) -> BoxFuture<'_, Result<EnrollGrant, EnrollRefusal>> {
         let fleet = self.clone();
@@ -784,10 +824,16 @@ impl SessionHandler for FleetHandlers {
     fn on_telemetry_push(
         &self,
         node_id: &str,
-        batch: lorica_cluster::TelemetryPush,
+        mut batch: lorica_cluster::TelemetryPush,
     ) -> BoxFuture<'_, Result<lorica_cluster::TelemetryPushAck, String>> {
         let node_id = node_id.to_string();
         Box::pin(async move {
+            // Before everything that may refuse or shed the batch: the
+            // figures are bounded by routes and time, not by traffic.
+            let traffic_cursor = batch.traffic_cursor;
+            let accepted_traffic = self
+                .store_traffic(&node_id, std::mem::take(&mut batch.traffic))
+                .await;
             let Some(telemetry) = self.telemetry.as_ref() else {
                 // Refused rather than silently accepted: a control
                 // plane that cannot store what its fleet reports must
@@ -897,6 +943,8 @@ impl SessionHandler for FleetHandlers {
                         accepted_audit,
                         audit_cursor: batch.audit_cursor,
                         stream_cursor: batch.stream_cursor,
+                        accepted_traffic,
+                        traffic_cursor,
                         ..Default::default()
                     });
                 }
@@ -963,6 +1011,8 @@ impl SessionHandler for FleetHandlers {
                 audit_cursor: batch.audit_cursor,
                 accepted_stream: outcome.stream,
                 stream_cursor: batch.stream_cursor,
+                accepted_traffic,
+                traffic_cursor,
             })
         })
     }
@@ -2037,6 +2087,7 @@ pub(crate) async fn spawn_cluster_plane(
         runtime: Arc::clone(&runtime),
         store: Arc::clone(store),
         log_store: opts.log_store,
+        traffic_history: opts.traffic_history,
         alert_sender: opts.alert_sender,
         renewals: StdMutex::new(HashMap::new()),
         telemetry,
@@ -2134,6 +2185,7 @@ pub(crate) async fn spawn_cluster_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lorica_api::traffic_history::TrafficHistoryStore;
     use lorica_cluster::messages::{ClusterResponse, ConfigCommitAck, ConfigPrepareAck};
     use lorica_cluster::{ClusterFrame, NodeIdentity, NodeState, SessionGuard};
     use lorica_command::RpcEndpoint;
@@ -2832,6 +2884,80 @@ mod tests {
         assert_eq!(row.status, NodeStatus::Revoked);
     }
 
+    /// The handlers of a control plane keeping its history in
+    /// `traffic_history` and its fan-in database, whose quota admits
+    /// `rows` log rows, in `dir`.
+    fn fleet_receiving(
+        dir: &std::path::Path,
+        traffic_history: TrafficHistoryHandle,
+        rows: u64,
+    ) -> FleetHandlers {
+        let control = test_control(false);
+        let telemetry = ClusterTelemetryStore::open(dir).expect("test setup: telemetry");
+        FleetHandlers(Arc::new(FleetState {
+            control: Arc::clone(&control),
+            runtime: Arc::new(ControlPlaneRuntime::new(control)),
+            store: store_with_key(),
+            log_store: LogStoreSlot::default(),
+            traffic_history,
+            alert_sender: AlertSender::new(16),
+            renewals: StdMutex::new(HashMap::new()),
+            telemetry: Some(Arc::new(telemetry)),
+            quota: IngestQuota::with_budget(rows, u64::MAX, Duration::from_secs(3600)),
+            config_reload: watch::channel(0u64).0,
+        }))
+    }
+
+    /// Two access rows, and the current minute of the traffic history:
+    /// one route, and the row that says the node was recording.
+    fn push_with_traffic() -> lorica_cluster::TelemetryPush {
+        let now = Utc::now().timestamp();
+        let row = |route_id: &str, minutes: u32| lorica_cluster::TelemetryTrafficRow {
+            span_s: 60,
+            bucket: now - now.rem_euclid(60),
+            route_id: route_id.to_string(),
+            minutes,
+            counts: vec![7],
+        };
+        lorica_cluster::TelemetryPush {
+            access: vec![lorica_cluster::TelemetryAccessRow::default(); 2],
+            traffic: vec![row("r1", 0), row("", 1)],
+            traffic_cursor: 42,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_over_its_log_quota_keeps_its_traffic_figures() {
+        let dir = tempfile::tempdir().expect("test setup: tempdir");
+        let history = TrafficHistoryStore::open(dir.path()).expect("test setup: history");
+        let handle = TrafficHistoryHandle::opened(history);
+        let fleet = fleet_receiving(dir.path(), handle.clone(), 1);
+        let ack = fleet
+            .on_telemetry_push("id-a", push_with_traffic())
+            .await
+            .expect("the push is answered");
+        assert!(ack.accepted_access < 2, "the log rows are over the quota");
+        assert_eq!((ack.accepted_traffic, ack.traffic_cursor), (2, 42));
+        let stored = handle.store().expect("open");
+        assert!(
+            stored.local_rows_after(0, 10).expect("read").is_empty(),
+            "stored under the id the session proved, not as this node's own"
+        );
+        assert_eq!(stored.nodes().expect("read"), ["id-a"]);
+    }
+
+    #[tokio::test]
+    async fn traffic_that_cannot_be_stored_is_not_acknowledged() {
+        let dir = tempfile::tempdir().expect("test setup: tempdir");
+        let fleet = fleet_receiving(dir.path(), TrafficHistoryHandle::default(), 100);
+        let ack = fleet
+            .on_telemetry_push("id-a", push_with_traffic())
+            .await
+            .expect("the push is answered");
+        assert_eq!((ack.accepted_access, ack.accepted_traffic), (2, 0));
+    }
+
     /// The trail half of the same contract: a leave whose hook future
     /// is dropped after the row flipped still raises the alert and
     /// writes the audit row the revocation is owed.
@@ -2849,6 +2975,7 @@ mod tests {
             runtime: Arc::new(ControlPlaneRuntime::new(Arc::clone(&control))),
             store: Arc::clone(&store),
             log_store: LogStoreSlot::opened(Arc::clone(&log_store), None),
+            traffic_history: TrafficHistoryHandle::default(),
             alert_sender,
             renewals: StdMutex::new(HashMap::new()),
             telemetry: None,

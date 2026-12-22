@@ -677,6 +677,29 @@ else
     fail "Workers: no Lorica-prefixed metrics found"
 fi
 
+# Every worker writes to the one traffic history. Requests no route
+# matches are counted apart, so no other section adds to these.
+history_requests() {
+    local minute=$(( $(date +%s) / 60 * 60 ))
+    api_get "/api/v1/traffic/history?edges=$((minute - 3600)),$((minute + 60))&route=_unknown" \
+        | jq '.data.total.requests // 0'
+}
+sleep 16
+HISTORY_BEFORE=$(history_requests)
+for _ in $(seq 1 40); do
+    curl -s -o /dev/null -H "Host: no-route.example.com" "$PROXY/" || true
+done
+for _ in $(seq 1 20); do
+    HISTORY_AFTER=$(history_requests)
+    [ $((HISTORY_AFTER - HISTORY_BEFORE)) -ge 40 ] && break
+    sleep 2
+done
+if [ $((HISTORY_AFTER - HISTORY_BEFORE)) -eq 40 ]; then
+    ok "Workers: the traffic history holds every worker's requests, once"
+else
+    fail "Workers: 40 requests sent, the traffic history gained $((HISTORY_AFTER - HISTORY_BEFORE))"
+fi
+
 # =============================================================================
 # 11. SLA ENDPOINTS (Workers)
 # =============================================================================

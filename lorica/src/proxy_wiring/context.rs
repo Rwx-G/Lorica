@@ -94,6 +94,12 @@ pub struct RequestCtx {
     /// Human-readable reason when the proxy short-circuits with an error status
     /// (e.g. "WAF blocked", "rate limited", "return_status rule", "IP banned").
     pub block_reason: Option<String>,
+    /// The security feature that refused the request, for the traffic
+    /// history. `None` on a refusal that is access control or capacity.
+    pub refusal: Option<lorica_api::traffic_history::Refusal>,
+    /// Whether the response cache answered, `None` when it was not
+    /// looked up.
+    pub cache_hit: Option<bool>,
     /// Accumulated request body bytes for chunked transfer size enforcement.
     pub body_bytes_received: u64,
     /// Buffered request body for WAF body scanning (only when the

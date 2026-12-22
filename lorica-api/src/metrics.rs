@@ -40,9 +40,11 @@ static HTTP_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 
 /// The upper bounds, in seconds, of the request latency histogram. A
 /// worker ships its cumulative bucket counts in this order and the
-/// supervisor renders them against it: both are the same binary.
-pub const HTTP_REQUEST_DURATION_BUCKETS_S: &[f64] =
-    &[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0];
+/// supervisor renders them against it: both are the same binary. The
+/// traffic history stores one column per bound.
+pub const HTTP_REQUEST_DURATION_BUCKETS_S: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
 
 /// The one label of the request latency histogram.
 const ROUTE_ID_LABEL: &str = "route_id";

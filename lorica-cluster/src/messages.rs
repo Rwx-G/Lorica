@@ -699,7 +699,7 @@ pub struct CertMaterial {
 }
 
 /// Longest a telemetry batch may be in any row list: access rows, WAF
-/// events, and stream rows (Story 12.9).
+/// events, stream rows (Story 12.9) and traffic history rows.
 ///
 /// A follower drains its shared store on a timer, so a batch is one
 /// interval of traffic, not a backlog. The cap bounds the frame well
@@ -1039,6 +1039,28 @@ pub struct TelemetryStreamRow {
     pub suppressed: u64,
 }
 
+/// One row of the traffic history: what a route did on the sending node
+/// over one span. Absolute, not a change: the control plane puts it in
+/// place of the copy it holds, so sending it twice is harmless.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct TelemetryTrafficRow {
+    /// Length of the span, in seconds.
+    #[prost(uint32, tag = "1")]
+    pub span_s: u32,
+    /// Its start, in unix seconds.
+    #[prost(int64, tag = "2")]
+    pub bucket: i64,
+    /// The route. Empty on the row that says the node was recording.
+    #[prost(string, tag = "3")]
+    pub route_id: ::prost::alloc::string::String,
+    /// Minutes recorded, on that row only.
+    #[prost(uint32, tag = "4")]
+    pub minutes: u32,
+    /// The counts, by position: `lorica_api::traffic_history::Column`.
+    #[prost(uint64, repeated, tag = "5")]
+    pub counts: ::prost::alloc::vec::Vec<u64>,
+}
+
 /// A batch of telemetry (Story 9.6 AC #5), follower to control plane.
 ///
 /// Upwards only: a control plane sending one is inverting the fan-in
@@ -1090,6 +1112,17 @@ pub struct TelemetryPush {
     /// The sender's own rowid for the last stream row in this batch.
     #[prost(uint64, tag = "10")]
     pub stream_cursor: u64,
+    /// Traffic history rows, at most [`MAX_TELEMETRY_ROWS`]. Never shed
+    /// by the quota: their number is bounded by routes and time, not by
+    /// traffic, and a figure missing a node's hour is a wrong figure.
+    ///
+    /// A control plane of a release before 1.12.2 skips the field and
+    /// answers `accepted_traffic = 0`, so the rows wait on the node.
+    #[prost(message, repeated, tag = "11")]
+    pub traffic: ::prost::alloc::vec::Vec<TelemetryTrafficRow>,
+    /// The sender's own position after the last of them.
+    #[prost(uint64, tag = "12")]
+    pub traffic_cursor: u64,
 }
 
 /// What the control plane stored (Story 9.6).
@@ -1130,6 +1163,12 @@ pub struct TelemetryPushAck {
     /// The stream cursor from the request, echoed unmodified.
     #[prost(uint64, tag = "10")]
     pub stream_cursor: u64,
+    /// Traffic history rows taken: all of what was sent, or 0.
+    #[prost(uint64, tag = "11")]
+    pub accepted_traffic: u64,
+    /// The traffic cursor from the request, echoed unmodified.
+    #[prost(uint64, tag = "12")]
+    pub traffic_cursor: u64,
 }
 
 /// A fleet-wide ban (Story 9.6 AC #10), control plane to follower.
@@ -3753,6 +3792,58 @@ mod tests {
         );
     }
 
+    /// A traffic row with every field set.
+    fn traffic_row() -> TelemetryTrafficRow {
+        TelemetryTrafficRow {
+            span_s: 900,
+            bucket: 1_800_000_000,
+            route_id: "0b6f2a4e-6a43-4bd4-9b8e-3c1f8a2d5e70".to_string(),
+            minutes: 15,
+            counts: vec![1, 0, 300],
+        }
+    }
+
+    #[test]
+    fn the_traffic_telemetry_tags_match_the_published_proto() {
+        let tags = proto_tags();
+        let expected = |block: &str, fields: &[&str]| -> Vec<u32> {
+            fields
+                .iter()
+                .map(|field| {
+                    *tags
+                        .get(&(block.to_string(), field.to_string()))
+                        .unwrap_or_else(|| panic!("{block}.{field} missing from cluster.proto"))
+                })
+                .collect()
+        };
+        let row = traffic_row();
+        assert_eq!(
+            field_numbers(&row.encode_to_vec()),
+            expected(
+                "TelemetryTrafficRow",
+                &["span_s", "bucket", "route_id", "minutes", "counts"]
+            )
+        );
+        let push = TelemetryPush {
+            traffic: vec![row],
+            traffic_cursor: 7,
+            ..TelemetryPush::default()
+        };
+        assert_eq!(
+            field_numbers(&push.encode_to_vec()),
+            expected("TelemetryPush", &["traffic", "traffic_cursor"])
+        );
+        let ack = TelemetryPushAck {
+            accepted_traffic: 1,
+            traffic_cursor: 7,
+            ..TelemetryPushAck::default()
+        };
+        assert_eq!(
+            field_numbers(&ack.encode_to_vec()),
+            expected("TelemetryPushAck", &["accepted_traffic", "traffic_cursor"])
+        );
+    }
+
     /// The telemetry push and its ack exactly as the v1.10.7 tag
     /// declares them (`lorica-cluster/src/messages.rs` at that tag),
     /// frozen here as released artefacts: the control plane a 1.11.0
@@ -3849,6 +3940,8 @@ mod tests {
         let new = TelemetryPush {
             stream: vec![stream_row(); 3],
             stream_cursor: 99,
+            traffic: vec![traffic_row(); 3],
+            traffic_cursor: 98,
             ..push_without_stream_rows()
         };
         let old = v1_10_7::TelemetryPush::decode(new.encode_to_vec().as_slice())
@@ -3856,7 +3949,7 @@ mod tests {
         assert_eq!(
             old,
             released_push(),
-            "every class the old control plane knows survives the stream rows"
+            "every class the old control plane knows survives the newer rows"
         );
         // What that control plane answers, read by a 1.11.0 follower:
         // nothing accepted of a class it never saw, so the follower's
@@ -3873,6 +3966,7 @@ mod tests {
         };
         let read = TelemetryPushAck::decode(answer.encode_to_vec().as_slice()).expect("decodes");
         assert_eq!((read.accepted_stream, read.stream_cursor), (0, 0));
+        assert_eq!((read.accepted_traffic, read.traffic_cursor), (0, 0));
         assert_eq!(
             (read.accepted_access, read.access_cursor, read.audit_cursor),
             (1, 11, 13)
