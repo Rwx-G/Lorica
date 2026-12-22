@@ -37,7 +37,8 @@
 //!
 //! The TCP engine of Story 12.3 is [`tcp`], the UDP engine of Story 12.5
 //! is [`udp`]; what a TLS stream reads before forwarding (Story 12.4) is
-//! [`tls`]. What they share sits beside them: the [`seams`] the binary
+//! [`tls`], and what a detect stream reads (Story 12.15) is [`detect`].
+//! What they share sits beside them: the [`seams`] the binary
 //! implements (selection, breaker, resolution, the node's source
 //! controls), the backend selection both engines run around them
 //! (`selection`), the connect-time [`local`] check, the host-name
@@ -45,7 +46,9 @@
 //! and open rates live on the stream-caps regions of [`caps`] (Story
 //! 12.5 D-d, Story 12.6 D-e): created by the supervisor, mapped by every
 //! worker. Both engines admit through one sequence (Story 12.6 D-a), and
-//! report refusals through the [`refusal_log`] limiter.
+//! report refusals through the [`refusal_log`] limiter. A hot upgrade
+//! hands established TCP connections to the next generation through
+//! [`transfer`] (Story 12.16).
 //!
 //! The crate opens no store and spawns nothing on its own: the binary
 //! composes it (Story 12.2 Lot D), the API reads its types (Lot E3).
@@ -54,6 +57,7 @@ mod admission;
 pub mod budget;
 pub mod caps;
 pub mod counters;
+pub mod detect;
 pub mod handler;
 pub mod listener;
 pub mod local;
@@ -68,6 +72,7 @@ pub mod table;
 pub mod tcp;
 pub mod tls;
 pub mod tracker;
+pub mod transfer;
 pub mod transport;
 pub mod udp;
 
@@ -88,7 +93,7 @@ pub use refusal_log::{RefusalLogDecision, RefusalLogLimiter, REFUSAL_LOG_WINDOW}
 pub use resolver::ResolverCache;
 pub use runtime::{
     quiesce_end_reason, DrainReportError, Quiesced, StreamDeath, StreamRuntime, StreamRuntimeError,
-    StreamRuntimeHandle,
+    StreamRuntimeHandle, TransferDone, TransferDriver, TransferRequest,
 };
 pub use seams::{
     Admission, BackendSelector, BreakerGate, Candidate, Resolve, ResolveError, Resolved,
@@ -99,6 +104,10 @@ pub use table::{ClientIdentity, StreamTable, StreamTableSource};
 pub use tcp::{TcpEngine, TcpEngineParts};
 pub use tls::TlsParts;
 pub use tracker::{ConnectionTracker, TrackedConnection, UpgradeDrainCounts};
+pub use transfer::{
+    AdoptedTcp, AdoptedUdp, Adoption, Injection, KeptSessions, ParkedBatch, ParkedItem,
+    SlotReadHold, TransferRefusal,
+};
 pub use transport::{ControlTransport, InProcessPeer};
 pub use udp::{UdpEngine, UdpEngineParts};
 

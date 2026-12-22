@@ -60,10 +60,14 @@
 > rewrite operator data at every start, undoing every edit made since.
 > That is enforced by the type, not by review. A migration above the
 > floor is not a function but a `Replayed` step, data the runner turns
-> into one DDL statement: `AddColumn` (a column added when absent) or
-> `CreateTable` (`CREATE TABLE IF NOT EXISTS`). No step can hold an
+> into DDL, one statement at a time: `AddColumn` (a column added when
+> absent), `AddColumns` (several columns of one table, each added when
+> absent), `AddColumnToTables` (one column added to each of several
+> tables where absent) or `CreateTable` (`CREATE TABLE IF NOT EXISTS`).
+> A migration keeps one version whatever it adds, so the minor's numbers
+> move only by the patch's count at merge-back. No step can hold an
 > `UPDATE`, `INSERT` or `DELETE`, and a field that tries to append a
-> second statement is refused when the step runs
+> further statement is refused when the step runs
 > (`a_replayed_step_cannot_carry_a_second_statement`). A compile-time
 > assertion holds the two lists to meeting at the floor. The
 > `every_migration_above_the_floor_is_a_no_op_on_its_own_output` test
@@ -107,9 +111,10 @@
 >   trips through serde for the API. Field names match the column
 >   names ; field doc-comments explain when each was added.
 > - `lorica-config/src/canonical.rs` - the cluster replication blob.
->   `CANONICAL_FORMAT_VERSION` is `3`; it moved from 1 to 2 during the
->   v1.8.0 cycle and to 3 in v1.11.0 (streams, their backend links and
->   the typed backend health check). The number moves once per release,
+>   `CANONICAL_FORMAT_VERSION` is `4`; it moved from 1 to 2 during the
+>   v1.8.0 cycle, to 3 in v1.11.0 (streams, their backend links and
+>   the typed backend health check) and to 4 in v1.12.0 (the Phase 2
+>   stream and balancing shapes). The number moves once per release,
 >   not once per field, guarded by a shape digest rather than by the
 >   integer alone.
 >
@@ -183,6 +188,48 @@
 >   route. Every one is additive, so 1.10.7 still opens the database
 >   after a rollback (`docs/hot-upgrade.md`, "Rollback"). The column
 >   sets are the `STREAM_*_COLUMNS` constants beside the migrations.
+> - v1.12.0 (migrations from 86, Epic 12 Phase 2, numbered from 85
+>   until 1.11.3's migration 85 was taken in): `load_balancing_ext`
+>   on `routes` and `streams` (86), nullable, where an algorithm 1.11.x
+>   does not know (`p2c`) is stored so that `load_balancing` holds only
+>   values a rolled-back 1.11.x reads; and `streams.transparent` (87),
+>   default 0. Both replicate with their row. Migration 88 (Story 12.14)
+>   adds `backends.health_check_port` and
+>   `backends.health_check_enabled_ext`, both nullable with no default:
+>   the port every probe targets instead of the traffic port, and where
+>   an enabled check a 1.11.x binary cannot run (a UDP kind, or any kind
+>   with a check port) records that it is enabled and why, while
+>   `health_check_enabled` holds 0 for it so a rolled-back node does not
+>   probe it. The port replicates with the backend; the canonical blob
+>   carries one logical `health_check_enabled`, not the two columns.
+>   Migration 89 (Story 12.15) adds five nullable columns to `streams`
+>   with no default, `STREAM_DETECT_COLUMNS` beside the migrations:
+>   `tls_mode_ext` and `match_rules_ext` (TEXT, the mode and the JSON
+>   rules), `no_sni_acknowledged_ext`, `clienthello_timeout_ms_ext` and
+>   `silent_client_acknowledged_ext` (INTEGER). Only a `detect` stream
+>   fills them; its `tls_mode`, `match_rules`, `no_sni_acknowledged` and
+>   `clienthello_timeout_ms` then hold `none`, `[]`, 0 and NULL, values a
+>   rolled-back 1.11.x parses, and its links keep their rules. The
+>   reader honours them only while `tls_mode` still holds `none`, and
+>   reads an unknown mode or rule there as the 1.11 columns say, with a
+>   warning (`tls_to_columns` and `tls_from_columns` in
+>   `lorica-config/src/store/streams.rs`). The canonical blob carries the
+>   one logical `tls_mode`, `detect` included, not the columns.
+>   Migration 90 (Story 12.16) adds `streams.transfer_on_upgrade`,
+>   `INTEGER NOT NULL DEFAULT 1`: whether a hot upgrade hands the
+>   stream's connections to the new generation, on for every existing
+>   row. A rolled-back 1.11.x binary never names it, so its inserts take
+>   the default. It replicates with the stream, in the canonical blob's
+>   format 4 behind a serde default of true. The same story adds two
+>   keys to the `global_settings` key-value table, no migration needed:
+>   `stream_transfer_on_upgrade` (`true` by default) and
+>   `stream_transfer_timeout_ms` (1000 by default, 100 to 10000), both
+>   replicated fleet policy in `CanonicalGlobalSettings` with serde
+>   defaults, both ignored by a 1.11.x settings reader, which skips keys
+>   it does not know.
+>   All of them are additive for 1.11.2 and 1.11.3
+>   (`migrations_after_1_11_2_and_1_11_3_are_additive`; `docs/hot-upgrade.md`,
+>   "From 1.12.0 back to 1.11.x").
 >
 > The `Route` table grew from 9 columns to 30+ (basic-auth,
 > stale-while-revalidate, rate-limit struct, geoip, mTLS, forward-auth,
@@ -207,7 +254,8 @@
 - `hostname`: TEXT - Incoming hostname to match (e.g., `example.com`)
 - `path_prefix`: TEXT - Path prefix to match (default: `/`)
 - `certificate_id`: TEXT (nullable, FK) - Associated TLS certificate
-- `load_balancing`: TEXT - Algorithm: `round_robin`, `consistent_hash`, `random`, `peak_ewma`
+- `load_balancing`: TEXT - The balancing algorithm, a `LoadBalancing` variant (`lorica-config/src/models/enums.rs`, the one list). Since 1.12.0 it holds only an algorithm 1.11.x can read: `p2c` is stored as `least_conn` here
+- `load_balancing_ext`: TEXT (nullable, since 1.12.0) - The algorithm a 1.11.x binary does not know (`p2c`), read only while `load_balancing` still holds `least_conn` (`load_balancing_to_columns` and `load_balancing_from_columns` in `lorica-config/src/store/row_helpers.rs`)
 - `waf_enabled`: BOOLEAN - Whether WAF is active for this route
 - `waf_mode`: TEXT - `detection` or `blocking` (when WAF enabled)
 - `enabled`: BOOLEAN - Whether the route is active
@@ -228,7 +276,9 @@
 - `address`: TEXT - Backend address (e.g., `192.168.1.10:8080`)
 - `weight`: INTEGER - Load balancing weight (default: 100)
 - `health_status`: TEXT - `healthy`, `degraded`, `down`
-- `health_check_enabled`: BOOLEAN - Whether active health checks run
+- `health_check_enabled`: BOOLEAN - Whether active health checks run. Since 1.12.0 it holds 0 for an enabled check a 1.11.x binary cannot run, which `health_check_enabled_ext` then records
+- `health_check_enabled_ext`: INTEGER (nullable, since 1.12.0) - Why an enabled check is hidden from 1.11.x: 2 for a UDP kind, with or without a `health_check_port`, 1 for a `health_check_port` on another kind. Read only while `health_check_enabled` is 0 and that reason still holds (2: the stored check is still a UDP kind; 1: a check port is still set) (`health_check_enabled_to_columns` and `health_check_enabled_from_columns` in `lorica-config/src/store/row_helpers.rs`)
+- `health_check_port`: INTEGER (nullable, since 1.12.0) - The port every probe targets instead of the traffic port, NULL for the traffic port
 - `health_check_interval_s`: INTEGER - Seconds between checks (default: 10)
 - `lifecycle_state`: TEXT - `normal`, `closing`, `closed`
 - `active_connections`: INTEGER - Current connection count

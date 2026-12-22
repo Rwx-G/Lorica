@@ -32,6 +32,11 @@
 //! - `stream-caps:<caps_gen>`: the memfd of one stream's caps region
 //!   (`lorica_shmem::StreamCapsRegion`), sent only over the stream control
 //!   channel, never in the fork bundle
+//! - `stream-xfer`: a worker's end of a live-transfer channel
+//!   ([`crate::transfer`], Story 12.16): in the fork bundle of a new
+//!   generation's worker, the end that reaches the outgoing generation's
+//!   worker of the same slot; in a stream control `transfer`, the
+//!   outgoing worker's end
 
 use std::io::{IoSlice, IoSliceMut};
 use std::net::SocketAddr;
@@ -151,6 +156,8 @@ pub enum FdKind {
     /// control `caps`. `caps_gen` names the region among the stream's
     /// successive ones (a size change replaces it).
     StreamCaps { caps_gen: u64 },
+    /// A worker's end of a live-transfer channel ([`crate::transfer`]).
+    StreamTransfer,
 }
 
 impl FdKind {
@@ -167,6 +174,7 @@ impl FdKind {
                 addr,
             } => format!("stream:{proto}:{bind_gen}:{addr}"),
             FdKind::StreamCaps { caps_gen } => format!("stream-caps:{caps_gen}"),
+            FdKind::StreamTransfer => "stream-xfer".to_string(),
         }
     }
 
@@ -178,6 +186,8 @@ impl FdKind {
             Ok(FdKind::Rpc)
         } else if tok == "stream-ctl" {
             Ok(FdKind::StreamCtl)
+        } else if tok == "stream-xfer" {
+            Ok(FdKind::StreamTransfer)
         } else if let Some(caps_gen) = tok.strip_prefix("stream-caps:") {
             Ok(FdKind::StreamCaps {
                 caps_gen: parse_decimal_u64(caps_gen)?,
@@ -453,7 +463,8 @@ pub fn recv_listener_fds(sock: RawFd) -> Result<Vec<(RawFd, String)>, WorkerErro
             | FdKind::Rpc
             | FdKind::StreamCtl
             | FdKind::StreamSocket { .. }
-            | FdKind::StreamCaps { .. } => {
+            | FdKind::StreamCaps { .. }
+            | FdKind::StreamTransfer => {
                 // SAFETY: `recv_worker_fds` handed this FD over with
                 // exclusive ownership and nothing else refers to it.
                 unsafe { close_fd(e.fd) };
@@ -543,8 +554,6 @@ pub unsafe fn close_fd(fd: RawFd) {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
-    #[allow(unused_imports)]
-    use std::os::fd::IntoRawFd;
 
     #[test]
     fn test_create_socketpair() {
@@ -741,6 +750,7 @@ mod tests {
             },
             FdKind::StreamCaps { caps_gen: 0 },
             FdKind::StreamCaps { caps_gen: u64::MAX },
+            FdKind::StreamTransfer,
         ];
         for k in cases {
             let t = k.to_token();

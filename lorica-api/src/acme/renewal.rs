@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 
 use crate::db::db_blocking;
 use crate::error::ApiError;
+use crate::extract::PathParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -685,7 +686,7 @@ pub async fn renew_certificate(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
     Extension(rate_limiter): Extension<crate::middleware::rate_limit::RateLimiter>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let client_ip: String = connect_info
         .0

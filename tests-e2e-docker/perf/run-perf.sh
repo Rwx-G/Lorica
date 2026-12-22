@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# The performance phase of the e2e suite (Story 12.12 D-i to D-l), run by
-# run.sh on the host. Lorica 1.11.0 against nginx `stream` (TCP throughput
-# and CPU per GiB both ways, connection setup, a UDP hold at 80 % of
-# Lorica's ceiling), and NFR1 against the latest released version,
-# 1.10.10 (HTTP, gated; HTTPS, reported; docker-compose.perf.yml names the
-# version). Every number it gates on is a ratio taken on this
-# machine in this run.
+# The performance phase of the e2e suite (Story 12.12 D-i to D-l, Story
+# 12.18), run by run.sh on the host. This tree's Lorica against nginx
+# `stream` (TCP throughput and CPU per GiB both ways, connection setup, a
+# UDP hold at 80 % of Lorica's ceiling), NFR1 against the released
+# baseline (HTTP, gated; HTTPS, reported; perf/analyse.py's NFR1_BASELINE
+# names the version, docker-compose.perf.yml builds it), and checked TCP
+# passthrough across signed hot upgrades to this tree's own binary
+# (every connection transferred and intact, gated; the throughput through
+# the upgrade, reported). Every number it gates on is a ratio taken on
+# this machine in this run, or a count of connections.
 #
 # Usage: perf/run-perf.sh [--build] [--keep] [--advisory]
 #   --build     rebuild the phase's images first
@@ -27,8 +30,7 @@
 #   PERF_BOOTSTRAP_SEED  seed of the p99 bootstrap (default 12012), recorded
 #   PERF_MAX_RERUNS    re-runs of an inconclusive spread-rule measurement, or
 #                      of a p99 one that came back with too few runs (default 3)
-#   PERF_MEASUREMENTS  comma list, default every one:
-#                      tcp-up,tcp-down,connect,udp,nfr1-http,nfr1-https;
+#   PERF_MEASUREMENTS  comma list, default every one (the default below);
 #                      a measurement left out reports NOT-RUN, which gates
 #   L4_IMAGE_TAG       the Lorica and perf-tools image tag (default local)
 #
@@ -36,6 +38,10 @@
 # results/perf-<ts>.samples/ (every latency of every p99 run, gzip),
 # results/perf-<ts>.json and results/perf-summary.md (perf/analyse.py).
 # Exit 0 when every gated check passes, 1 otherwise, 2 on a harness error.
+# The last line is `E2E-RESULT perf <passed> <failed>`, the gated checks
+# of the report (analyse.py counts), with ` advisory` after it under
+# --advisory, which report.py shows and never fails on; a harness error
+# writes no report and no such line.
 
 set -eEuo pipefail
 # A command that fails unhandled is a harness error, whatever status it
@@ -64,7 +70,7 @@ PERF_REPS="${PERF_REPS:-5}"
 PERF_P99_REPS="${PERF_P99_REPS:-20}"
 PERF_BOOTSTRAP_SEED="${PERF_BOOTSTRAP_SEED:-12012}"
 PERF_MAX_RERUNS="${PERF_MAX_RERUNS:-3}"
-PERF_MEASUREMENTS="${PERF_MEASUREMENTS:-tcp-up,tcp-down,connect,udp,nfr1-http,nfr1-https}"
+PERF_MEASUREMENTS="${PERF_MEASUREMENTS:-tcp-up,tcp-down,connect,udp,nfr1-http,nfr1-https,tcp-upgrade}"
 if [ "$PERF_REPS" -lt 5 ]; then
     echo "run-perf.sh: PERF_REPS must be at least 5 (Story 12.12 AC #2)" >&2
     exit 2
@@ -92,6 +98,13 @@ UDP_HOLD_DURATION_S=30
 OHA_CONNECTIONS=64
 OHA_SATURATION_S=15s
 OHA_FIXED_RATE_S=20s
+# The upgrade measurement (Story 12.18): checked connections per proxy
+# worker, so every worker holds some at the handover; seconds of load
+# before the upload (analyse.py's steady state is all of it but the first
+# STEADY_SKIP_S); seconds of load once the replaced generation finished.
+UPGRADE_CONNECTIONS_PER_WORKER=8
+UPGRADE_STEADY_S=12
+UPGRADE_AFTER_S=5
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p results
@@ -145,7 +158,7 @@ case "$LAYOUT" in
 esac
 
 echo ""
-echo "=== Lorica E2E performance phase (Story 12.12) ==="
+echo "=== Lorica E2E performance phase (Stories 12.12 and 12.18) ==="
 echo "Layout ${LAYOUT} on ${NCPU} CPUs: proxy ${PERF_CPUS_PROXY}, load ${PERF_CPUS_LOAD}, backends ${PERF_CPUS_BACKEND}, ${PERF_WORKERS} worker(s) per proxy"
 
 finish() {
@@ -160,7 +173,11 @@ finish() {
         perf_compose down -v --remove-orphans >/dev/null 2>&1 || true
     fi
     echo "Performance phase: $(( $(date +%s) - PHASE_START )) s"
+    [ -z "$E2E_COUNTS" ] || echo "E2E-RESULT perf ${E2E_COUNTS}${E2E_ADVISORY}"
 }
+E2E_COUNTS=""
+E2E_ADVISORY=""
+[ "$ADVISORY" = false ] || E2E_ADVISORY=" advisory"
 trap finish EXIT
 
 report() {
@@ -168,6 +185,7 @@ report() {
     analyse report --runs "$RUNS" --json "/results/perf-${TS}.json" \
         --markdown /results/perf-summary.md --seed "$PERF_BOOTSTRAP_SEED" "$@" || status=$?
     echo "Wrote tests-e2e-docker/results/perf-${TS}.json and perf-summary.md"
+    [ "$status" -le 1 ] && E2E_COUNTS=$(analyse counts --json "/results/perf-${TS}.json" | tr -d '\r')
     if [ "$ADVISORY" = true ]; then
         [ "$status" -le 1 ] || exit "$status"
         echo "Advisory run (--perf-advisory): verdicts reported, not gated"
@@ -183,6 +201,8 @@ if [ "$LAYOUT" = none ]; then
     perf_compose run --rm --no-deps -T --entrypoint python3 perf-client /perf-driver/analyse.py \
         report --runs "$RUNS" --json "/results/perf-${TS}.json" --markdown /results/perf-summary.md \
         --seed "$PERF_BOOTSTRAP_SEED" --not-run "Docker reports ${NCPU} CPUs, fewer than the 4 the smallest layout needs" || status=$?
+    [ "$status" -le 1 ] && E2E_COUNTS=$(perf_compose run --rm --no-deps -T --entrypoint python3 perf-client \
+        /perf-driver/analyse.py counts --json "/results/perf-${TS}.json" | tr -d '\r')
     [ "$ADVISORY" = true ] && exit 0
     exit "$status"
 fi
@@ -579,6 +599,49 @@ run_oha() {
         --kind oha --file /tmp/run.json "${db[@]}"
 }
 
+# The upgrade (Story 12.18): UPGRADE_CONNECTIONS checked connections through
+# the stream UPGRADE_STREAM, then this tree's binary posted, signed, as an
+# upgrade of the node they cross, then the load stopped once the replaced
+# generation has finished. Both tools run in the client, on one clock.
+# What each run leaves (the tools' outputs, the checker's log, the
+# stream's log rows) is kept in UPGRADE_EVIDENCE.
+UPGRADE_EVIDENCE="results/perf-${TS}.upgrade"
+run_upgrade() {
+    local m="$1" attempt="$2" rep="$3" arm="$4" svc run
+    svc=$(service_of "$arm")
+    # Every file of the run carries its attempt and rep: a loader of an
+    # earlier run that outlived its wait cannot write this run's result.
+    run="/tmp/upgrade-a${attempt}-r${rep}"
+    in_client sh -c 'rm -f "$1".*' sh "$run"
+    perf_compose exec -d -T perf-client sh -c "echo \$\$ > ${run}.load.pid; exec python3 /perf-driver/upgrade_traffic.py load \
+        --target ${svc}:7004 --connections ${UPGRADE_CONNECTIONS} --stop-file ${run}.load.stop \
+        --ready-file ${run}.load.ready --out ${run}.load.json > ${run}.load.log 2>&1"
+    in_client sh -c 'for i in $(seq 1 200); do [ -e "$1.load.ready" ] && exit 0; sleep 0.1; done; exit 1' sh "$run" \
+        || echo "  the checked connections were not all up within 20 s"
+    sleep "$UPGRADE_STEADY_S"
+    # The upgrade tool borrows the API client's session: this call renews
+    # it if it lapsed.
+    api "$svc" GET /api/v1/system --field data.proxy.pid >/dev/null
+    in_client python3 /perf-driver/upgrade_traffic.py upgrade --api "https://${svc}:9443" \
+        --cookie-file "/tmp/perf-api-${svc}.cookie" --binary /upgrade/lorica-bin --signature "$UPGRADE_SIG" \
+        --stream-id "$UPGRADE_STREAM" --connections "$UPGRADE_CONNECTIONS" --out "${run}.upgrade.json" || true
+    sleep "$UPGRADE_AFTER_S"
+    in_client touch "${run}.load.stop"
+    in_client sh -c 'for i in $(seq 1 1200); do [ -s "$1.load.json" ] && exit 0; sleep 0.1; done; exit 1' sh "$run" \
+        || echo "  the checked connections wrote no result within 120 s of the stop"
+    # A loader still running now has overrun its wait: it is stopped here,
+    # before the next run's connections, and this run has no result.
+    in_client sh -c 'kill "$(cat "$1.load.pid")" 2>/dev/null && echo "  the load was still running: stopped"' sh "$run" || true
+    in_client sh -c 'grep "^TRANSFER_CHECK" "$1.load.log" | tail -n 4' sh "$run" || true
+    in_client sh -c 'mkdir -p "$1" && for f in load.json load.log upgrade.json; do
+        cp "$2.$f" "$1/$3.$f" 2>/dev/null || true; done' sh "/${UPGRADE_EVIDENCE}" "$run" "a${attempt}.r${rep}"
+    api "$svc" GET "/api/v1/stream-logs?stream_id=${UPGRADE_STREAM}&limit=1000" \
+        > "${UPGRADE_EVIDENCE}/a${attempt}.r${rep}.stream-logs.json" || true
+    analyse record --runs "$RUNS" --measurement "$m" --attempt "$attempt" --rep "$rep" --arm "$arm" \
+        --kind upgrade --file "${run}.load.json" --upgrade-file "${run}.upgrade.json" \
+        --connections "$UPGRADE_CONNECTIONS" --stream-id "$UPGRADE_STREAM"
+}
+
 # ---- Attempts, alternation and re-runs (D-j, D-k) --------------------------
 # One attempt: a discarded warm-up run per arm, then <reps> repetitions,
 # every arm once each, the first arm rotating. A gated measurement is run
@@ -683,6 +746,40 @@ if wanted nfr1-https; then
     echo "NFR1 HTTPS fixed rate: ${NFR1_RATE} requests/s"
     analyse env --runs "$RUNS" "nfr1_https_rate=${NFR1_RATE}"
     measure nfr1-https-p99 run_oha reported "$PERF_P99_REPS" B L0 L1
+fi
+
+# 5. TCP passthrough across signed hot upgrades (Story 12.18). Last: each
+# run replaces perf-lorica's generation, which no measurement above should
+# run on. The upgrade is this tree's own binary, which the entrypoint
+# published in PERF_UPGRADE_DIR, a volume the client mounts at /upgrade,
+# signed with a key made here, as the hot-upgrade profile does. The public
+# half goes beside the binary, and the node's upgrade_signing_pubkey_path
+# names it.
+if wanted tcp-upgrade; then
+    UPGRADE_DIR=$(perf_compose exec -T perf-lorica sh -c 'echo "$PERF_UPGRADE_DIR"' | tr -d '\r')
+    perf_compose exec -T perf-lorica test -s "${UPGRADE_DIR}/lorica-bin" \
+        || die "perf-lorica published no binary to upgrade to in '${UPGRADE_DIR}'"
+    in_client openssl genpkey -algorithm ed25519 -out /tmp/upgrade-key.pem
+    pubkey=$(in_client sh -c 'openssl pkey -in /tmp/upgrade-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d " \n"' | tr -d '\r')
+    [ "${#pubkey}" = 64 ] || die "the upgrade public key is ${#pubkey} hex characters, not 64"
+    printf '%s' "$pubkey" | perf_compose exec -T perf-lorica sh -c "cat > ${UPGRADE_DIR}/upgrade-pubkey.hex"
+    kept=$(api perf-lorica PUT /api/v1/settings "{\"upgrade_signing_pubkey_path\":\"${UPGRADE_DIR}/upgrade-pubkey.hex\"}" \
+        --field data.upgrade_signing_pubkey_path)
+    [ "$kept" = "${UPGRADE_DIR}/upgrade-pubkey.hex" ] || die "upgrade_signing_pubkey_path on perf-lorica is '${kept}'"
+    UPGRADE_SIG=$(in_client sh -c 'openssl pkeyutl -sign -inkey /tmp/upgrade-key.pem -rawin -in /upgrade/lorica-bin | od -An -v -tx1 | tr -d " \n"' | tr -d '\r')
+    [ "${#UPGRADE_SIG}" = 128 ] || die "the upgrade signature is ${#UPGRADE_SIG} hex characters, not 128"
+    UPGRADE_CONNECTIONS=$(( UPGRADE_CONNECTIONS_PER_WORKER * PERF_WORKERS ))
+    UPGRADE_BACKEND=$(api perf-lorica POST /api/v1/backends \
+        "{\"name\":\"perf-upgrade\",\"address\":\"${BACKEND_IP}:7500\",\"health_check_enabled\":false}" --field data.id)
+    UPGRADE_STREAM=$(create_stream "{\"name\":\"perf-upgrade\",${TCP_STREAM_BASE},\"port_first\":7004,\"backend_ids\":[\"${UPGRADE_BACKEND}\"]}")
+    analyse env --runs "$RUNS" "upgrade_connections=${UPGRADE_CONNECTIONS}" \
+        "upgrade_steady_s=${UPGRADE_STEADY_S}" "upgrade_after_s=${UPGRADE_AFTER_S}" \
+        "upgrade_binary_bytes=$(in_client stat -c %s /upgrade/lorica-bin | tr -d '\r')"
+    measure tcp-upgrade run_upgrade gated "$PERF_REPS" lorica
+    # The checked backend's connection events and every generation's log.
+    perf_compose logs --no-color perf-backend > "${UPGRADE_EVIDENCE}/backend.log" 2>&1 || true
+    perf_compose exec -T perf-lorica cat /tmp/lorica.log > "${UPGRADE_EVIDENCE}/lorica.log" 2>&1 || true
+    echo "Upgrade evidence in tests-e2e-docker/${UPGRADE_EVIDENCE}/"
 fi
 
 guard "end of the phase"

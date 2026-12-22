@@ -332,7 +332,12 @@ lives in.
   flags it in the default build and CI denies warnings (1.11.0). The `x509-parser`, `strum`, `blake2`,
   `brotli`, `daggy`, `float-cmp`, `hashbrown`, `i_key_sort`, `rstest` and
   `quick_cache` moves needed none; `lorica-lru` takes `hashbrown` with
-  only the `default-hasher` and `inline-more` features. On an upstream
+  only the `default-hasher` and `inline-more` features. In 1.12.0
+  `quick_cache` 0.8 (a `tinyufo` benchmark dev-dependency) needed none
+  either. `parking_lot` stays on 0.12 in every crate, forks included:
+  0.13 drops the eventual fairness 0.12 applies on its own, so a
+  contended lock would be handed over fairly only where the code asks
+  for it with an `unlock_fair` (backlog #103). On an upstream
   sync, keep Lorica's version and port the new code to its API rather
   than taking upstream's manifest line.
 - **`lorica-proxy`, no integration suites (v1.10.2, tests only).** Gone:

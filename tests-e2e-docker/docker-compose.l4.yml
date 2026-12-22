@@ -51,6 +51,12 @@ services:
     <<: *lorica-node
     profiles: ["streams"]
     entrypoint: ["/entrypoint-streams.sh"]
+    # CAP_NET_RAW ambient for Lorica, the transparent-mode drop-in of
+    # Story 12.13 (entrypoint-streams.sh). Docker's default capability
+    # set already holds it; the budget nodes and `streams-single` run
+    # without it.
+    environment:
+      LORICA_E2E_NET_RAW: "1"
     volumes:
       - l4-shared:/shared
       - streams-data:/var/lib/lorica
@@ -91,7 +97,10 @@ services:
     pid: "service:lorica-streams"
     user: root
     # Gives the node a second address on `l4` for the chosen-source-
-    # address scenario (12.3 `proxy_bind`, Story 12.12 D-e).
+    # address scenario (12.3 `proxy_bind`, Story 12.12 D-e), and the
+    # policy routing of the transparent scenarios (Story 12.13): replies
+    # addressed to a client's address are delivered locally, the routing
+    # Lorica leaves to the operator.
     cap_add:
       - NET_ADMIN
     depends_on:
@@ -114,19 +123,23 @@ services:
     volumes:
       - l4-shared:/shared:ro
 
-  # Story 12.1 AC #3, the cold rollback (Story 12.12 D-h, Lot L): the
-  # released 1.10.7 (baseline/Dockerfile, D-g) on the streams-single
-  # node's volumes, through that node's own entrypoint (setpriv and the
-  # socat forwarder are in the baseline image too). The scenario starts it
-  # while the node is stopped; its profile is its own, so the
-  # `streams-single` profile never starts it. One image name for every
-  # lane: it holds the signed release, not this tree.
+  # Story 12.1 AC #3, the cold rollback (Story 12.12 D-h, Lot L; moved to
+  # 1.11.2 with Story 12.13's cases): the released 1.11.2
+  # (baseline/Dockerfile, D-g) on the streams-single node's volumes,
+  # through that node's own entrypoint (setpriv and the socat forwarder
+  # are in the baseline image too). The scenario starts it while the node
+  # is stopped; its profile is its own, so the `streams-single` profile
+  # never starts it. One image name for every lane: it holds the signed
+  # release, not this tree. l4/scenarios/12.1.sh checks that the binary
+  # is the version the tag names.
   lorica-baseline-single:
     build:
       context: ./baseline
       additional_contexts:
         signing-key: ../docs
-    image: lorica-e2e/baseline:1.10.7
+      args:
+        LORICA_BASELINE_VERSION: "1.11.2"
+    image: lorica-e2e/baseline:1.11.2
     profiles: ["streams-single-baseline"]
     user: "0:0"
     entrypoint: ["sh", "/entrypoint-streams-single.sh"]
@@ -216,6 +229,16 @@ services:
     <<: *tcp-backend
     entrypoint: ["python3", "/tests/l4/tcp_backend.py", "--name", "tcp-backend-proxy", "--ports", "9000", "--proxy"]
 
+  # The backend of Story 12.13's transparent scenarios, a backend of its
+  # own because they route its replies: NET_ADMIN lets the scenario
+  # (`exec -u root`) send traffic for the client's addresses through the
+  # node, as a transparent deployment's backend must.
+  tcp-backend-transparent:
+    <<: *tcp-backend
+    entrypoint: ["python3", "/tests/l4/tcp_backend.py", "--name", "tcp-backend-transparent", "--ports", "9000"]
+    cap_add:
+      - NET_ADMIN
+
   # One listener per port of the 12.3 port-range stream, each reporting
   # its port.
   tcp-backend-range:
@@ -278,6 +301,40 @@ services:
     entrypoint: ["python3", "/tests/l4/smtp_banner.py", "--mode", "silent", "--port", "2525"]
     networks:
       - l4
+
+  # ---- Story 12.15 backends ------------------------------------------
+
+  # The SSH server of the detection scenarios: the hot-upgrade profile's
+  # image (ssh-backend/), which generates its keys at start and leaves the
+  # client's private key in its own /shared, where the scenario reads it.
+  # No volume: that key never reaches the node's /shared.
+  ssh-backend:
+    build:
+      context: ./ssh-backend
+    image: lorica-e2e-l4/ssh-backend:${L4_IMAGE_TAG:-local}
+    profiles: ["streams"]
+    networks:
+      - l4
+
+  # A PostgreSQL 17 server with SSL on, so a client can open with an
+  # SSLRequest (12.15 IV3) or with PostgreSQL 17's direct SSL (IV4). The
+  # certificate is self-signed and generated when the container starts,
+  # never at build time; nothing verifies it (sslmode=require).
+  pg-ssl:
+    <<: *postgres
+    entrypoint:
+      - "sh"
+      - "-c"
+      - >-
+        mkdir -p /var/lib/postgresql/tls &&
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30
+        -subj /CN=pg.l4v.test -keyout /var/lib/postgresql/tls/server.key
+        -out /var/lib/postgresql/tls/server.crt 2>/dev/null &&
+        chown -R postgres:postgres /var/lib/postgresql/tls &&
+        chmod 0600 /var/lib/postgresql/tls/server.key &&
+        exec docker-entrypoint.sh postgres -c ssl=on
+        -c ssl_cert_file=/var/lib/postgresql/tls/server.crt
+        -c ssl_key_file=/var/lib/postgresql/tls/server.key
 
   # ---- Story 12.9 (Story 12.12 Lot I) --------------------------------
 
@@ -379,7 +436,10 @@ services:
 
   # Not a test service: runs test-runner/l4/report.py over the run's log
   # (Story 12.12 D-c). run.sh invokes it with the host user's uid so the
-  # Markdown it writes into results/ belongs to that user.
+  # Markdown it writes into results/ belongs to that user. run.sh also
+  # runs test-runner/l4/unchanged.py in it (Story 12.18), which reads this
+  # directory as /harness; the release run's report reads CONTRIBUTING.md
+  # for the profile table.
   l4-report:
     build:
       context: ./test-runner
@@ -390,6 +450,8 @@ services:
     volumes:
       - ./l4/scenarios.tsv:/l4/scenarios.tsv:ro
       - ../docs/prd/epic-12-v1.11.0.md:/l4/prd.md:ro
+      - ../CONTRIBUTING.md:/l4/CONTRIBUTING.md:ro
+      - ./:/harness:ro
       - ./results:/results
 
 volumes:

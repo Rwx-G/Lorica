@@ -2,8 +2,10 @@ import { describe, it, expect } from 'vitest';
 
 import type { NodeStreamPlane, StreamLiveCounters, StreamPortsEntry, StreamResponse } from './api';
 import {
+  BIND_FAILURE_REMEDY,
   BIND_STATE_BADGE,
   STREAM_BADGES,
+  STREAM_OPTED_OUT_OF_TRANSFER,
   bindSummary,
   nodeStreamRows,
   ratesBetween,
@@ -12,10 +14,21 @@ import {
   streamBackendIds,
   streamBadges,
   streamEndpoint,
+  tlsModeBadge,
   unboundCounts,
   type StreamBadgeKind,
 } from './streams';
+import { SCALAR_SPECS } from './stream-form';
+import { STREAM_BIND_FAILURE_KINDS } from './stream-vocabulary.generated';
 import { status, stream, udpSettings } from '../test-stream-fixtures';
+import networkTabSource from '../components/settings-tabs/NetworkTab.svelte?raw';
+
+/** The text of the label a Settings control carries, read from the component the operator sees. */
+function settingsLabel(id: string): string {
+  const label = new RegExp(`<label for="${id}">([^<]+)</label>`).exec(networkTabSource);
+  if (label === null) throw new Error(`no label for ${id} in NetworkTab.svelte`);
+  return label[1];
+}
 
 /**
  * A stream that carries `kind` and nothing else, built from the field
@@ -42,8 +55,19 @@ function carrying(kind: StreamBadgeKind): { stream: StreamResponse; status: Retu
         }),
         status: status(),
       };
+    case 'silent_client':
+      return {
+        stream: stream({
+          tls_mode: 'detect',
+          backend_ids: [],
+          match_rules: [{ name: 'banner', matcher: { kind: 'silent_client', after_ms: 1500 }, backend_ids: ['b1'] }],
+        }),
+        status: status(),
+      };
     case 'local_backend':
       return { stream: stream({ allow_local_backend: true }), status: status() };
+    case 'transparent':
+      return { stream: stream({ transparent: true }), status: status() };
     case 'drains_on_upgrade':
       return { stream: stream({ drains_on_upgrade: true }), status: status() };
     case 'unverified_upstream':
@@ -106,6 +130,37 @@ describe('streamBadges', () => {
     ).toBe('no SNI (allowlisted)');
   });
 
+  it('suffixes a silent client with "allowlisted" or "acknowledged", the allowlist first', () => {
+    const base = carrying('silent_client').stream;
+    expect(streamBadges(base, null)[0].label).toBe('silent client');
+    expect(streamBadges({ ...base, silent_client_acknowledged: true }, null)[0].label).toBe('silent client (acknowledged)');
+    expect(
+      streamBadges({ ...base, silent_client_acknowledged: true, source_allow_cidrs: ['192.0.2.0/24'] }, null)[0].label,
+    ).toBe('silent client (allowlisted)');
+  });
+
+  it('names a stream opted out of transfer as draining on upgrade, with its reason (Story 12.16)', () => {
+    const [b] = streamBadges(stream({ transfer_on_upgrade: false }), null);
+    expect(b.kind).toBe('drains_on_upgrade');
+    expect(b.label).toBe(`${STREAM_BADGES.drains_on_upgrade.label} (${STREAM_OPTED_OUT_OF_TRANSFER.suffix})`);
+    expect(b.help).toBe(STREAM_OPTED_OUT_OF_TRANSFER.help);
+    expect(b.className).toBe(`badge-${STREAM_BADGES.drains_on_upgrade.tone}`);
+  });
+
+  it('names TLS, not the transfer setting, for a stream that drains for TLS', () => {
+    for (const transfer_on_upgrade of [true, false]) {
+      const [b] = streamBadges(stream({ drains_on_upgrade: true, transfer_on_upgrade }), null);
+      expect(b.label, String(transfer_on_upgrade)).toBe(STREAM_BADGES.drains_on_upgrade.label);
+      expect(b.help, String(transfer_on_upgrade)).toBe(STREAM_BADGES.drains_on_upgrade.help);
+    }
+  });
+
+  it('names a mode that reads before choosing as the list shows it', () => {
+    expect(tlsModeBadge('passthrough')).toBe('TLS passthrough');
+    expect(tlsModeBadge('terminate')).toBe('TLS terminate');
+    expect(tlsModeBadge('detect')).toBe('Detect');
+  });
+
   it('puts every failed node in the failed-bind tooltip: node, kind, port, OS error, since', () => {
     const st = status({
       bind: null,
@@ -120,6 +175,35 @@ describe('streamBadges', () => {
       'host02, address_in_use, port 5432, Address already in use (os error 98), since 2026-11-18T10:00:00Z',
       'host03, source_ports',
     ]);
+  });
+
+  it('names the remedy of a transparent stream on a node without the capability', () => {
+    const st = status({ bind: { state: 'failed', kind: 'transparent_capability', port: 5432 } });
+    const [b] = streamBadges(stream({ transparent: true }), st).filter((badge) => badge.kind === 'failed_bind');
+    expect(b.help).toBe(`this node, transparent_capability, port 5432, ${BIND_FAILURE_REMEDY.transparent_capability}`);
+    expect(b.help).toContain('CAP_NET_RAW');
+  });
+
+  // The kernel lets a socket set IP_TRANSPARENT under either capability
+  // (`probe_transparent_capability` in lorica-worker's stream_sockets.rs),
+  // so no text the operator reads may name one alone as the requirement.
+  it('names both capabilities that let a worker bind transparently', () => {
+    const texts = [STREAM_BADGES.transparent.help, BIND_FAILURE_REMEDY.transparent_capability ?? '', SCALAR_SPECS.transparent.help ?? ''];
+    for (const text of texts) {
+      expect(text).toContain('CAP_NET_RAW');
+      expect(text).toContain('CAP_NET_ADMIN');
+    }
+  });
+
+  it('names the two Settings controls an untrusted hairpin needs, as the Settings page labels them', () => {
+    const remedy = BIND_FAILURE_REMEDY.hairpin_untrusted ?? '';
+    expect(remedy).toContain(settingsLabel('proxy-protocol-https'));
+    expect(remedy).toContain(settingsLabel('proxy-protocol-cidrs'));
+    expect(remedy).toContain('always sends a PROXY v2 header');
+  });
+
+  it('says what every bind failure kind the API reports means, a remedy or a deliberate null', () => {
+    expect(Object.keys(BIND_FAILURE_REMEDY).sort()).toEqual([...STREAM_BIND_FAILURE_KINDS].sort());
   });
 });
 

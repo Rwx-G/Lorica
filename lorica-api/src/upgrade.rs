@@ -23,23 +23,25 @@
 //!
 //! [`GlobalSettings::upgrade_signing_pubkey_path`]: lorica_config::models::GlobalSettings::upgrade_signing_pubkey_path
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use std::time::Duration;
 
-use axum::extract::{Extension, Multipart};
+use axum::extract::Extension;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
-use lorica_config::models::{GlobalSettings, StreamProtocol, UpgradePolicy};
+use lorica_config::models::{GlobalSettings, Stream, StreamProtocol, UpgradePolicy};
 use lorica_stream::BindState;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::{multipart_refusal, MultipartBody};
 use crate::metrics::record_hot_upgrade;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
@@ -132,6 +134,305 @@ pub fn previous_generation() -> Option<u32> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// ---- The generation drain report (Story 12.11 D-g, Story 12.16) ----
+//
+// The outgoing supervisor writes it as a file for the new one, which
+// records its metrics, keeps the last one for
+// `GET /api/v1/system/upgrade/report`, and deletes the file.
+
+/// How a generation's drain ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationDrainEnd {
+    /// Every worker ran out of traffic before the deadline.
+    Idle,
+    /// A worker reached the deadline and closed what was left.
+    Deadline,
+    /// A worker outlived the deadline and its margin and was SIGKILLed.
+    Killed,
+}
+
+impl GenerationDrainEnd {
+    /// Whether the drain reached `worker_drain_timeout_s` with traffic
+    /// still open, which `lorica_hot_upgrade_total{outcome="drain_timeout"}`
+    /// counts.
+    pub fn reached_the_deadline(self) -> bool {
+        matches!(
+            self,
+            GenerationDrainEnd::Deadline | GenerationDrainEnd::Killed
+        )
+    }
+
+    /// The token the summary log line uses, the serialized form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GenerationDrainEnd::Idle => "idle",
+            GenerationDrainEnd::Deadline => "deadline",
+            GenerationDrainEnd::Killed => "killed",
+        }
+    }
+}
+
+/// One stream's counts in a drain report.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamDrainCounts {
+    /// Connections and sessions the upgrade ended, `drained_by_upgrade`.
+    pub closed: u64,
+    /// Those the upgrade marked draining that ended on their own.
+    pub finished: u64,
+    /// Those handed to the new generation (Story 12.16). Defaulted so
+    /// this release reads a report a 1.11.x generation wrote, which
+    /// never transfers; a 1.11.x reader ignores the field.
+    #[serde(default)]
+    pub transferred: u64,
+    /// Datagrams the kernel dropped on the stream's slot sockets that the
+    /// generation counted `slot_overflow` over its life, summed over its
+    /// workers (Story 12.16). When the transfer reached the park, each
+    /// drop is counted by one generation only, so this plus what the
+    /// next generation serves is every drop across the handover; without
+    /// one, both count the drops of their overlap (the rule is in
+    /// `lorica_stream::transfer::slots`). Defaulted so a report written
+    /// before the field reads as none counted.
+    #[serde(default)]
+    pub slot_overflow: u64,
+}
+
+/// Why a hot upgrade ran no live transfer (Story 12.16 AC #11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferSkip {
+    /// The node's `stream_transfer_on_upgrade` was off.
+    NodeSwitch,
+    /// The new generation took no transfer channel: a binary without
+    /// live transfer, another worker count, or a brokering that failed.
+    NotPulled,
+}
+
+impl TransferSkip {
+    /// Every reason, for the published schema's test.
+    pub const ALL: [TransferSkip; 2] = [TransferSkip::NodeSwitch, TransferSkip::NotPulled];
+
+    /// The serialized word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransferSkip::NodeSwitch => "node_switch",
+            TransferSkip::NotPulled => "not_pulled",
+        }
+    }
+}
+
+/// Why one worker pair's live transfer kept everything on the old side
+/// (Story 12.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairAbort {
+    /// The new worker never said `HELLO`, or one the old does not speak.
+    NoPeer,
+    /// An item or `END` could not be sent in time.
+    SendFailed,
+    /// No `READY` in time.
+    NoReady,
+    /// `READY` counted other items than were sent.
+    ReadyMismatch,
+    /// A kept session or `COMMIT` could not be sent, or no `COMMITTED`
+    /// was read.
+    NotCommitted,
+    /// More UDP sessions to declare kept than the protocol allows.
+    TooManyKept,
+    /// The new worker broke the protocol.
+    Violation,
+    /// The old worker did not run it: already quiesced, or its run
+    /// failed.
+    NotRun,
+    /// The old worker did not answer in time, or its slot had none.
+    NoAnswer,
+}
+
+impl PairAbort {
+    /// Every reason, for the published schema's test.
+    pub const ALL: [PairAbort; 9] = [
+        PairAbort::NoPeer,
+        PairAbort::SendFailed,
+        PairAbort::NoReady,
+        PairAbort::ReadyMismatch,
+        PairAbort::NotCommitted,
+        PairAbort::TooManyKept,
+        PairAbort::Violation,
+        PairAbort::NotRun,
+        PairAbort::NoAnswer,
+    ];
+
+    /// The serialized word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PairAbort::NoPeer => "no_peer",
+            PairAbort::SendFailed => "send_failed",
+            PairAbort::NoReady => "no_ready",
+            PairAbort::ReadyMismatch => "ready_mismatch",
+            PairAbort::NotCommitted => "not_committed",
+            PairAbort::TooManyKept => "too_many_kept",
+            PairAbort::Violation => "violation",
+            PairAbort::NotRun => "not_run",
+            PairAbort::NoAnswer => "no_answer",
+        }
+    }
+}
+
+/// How one worker pair's live transfer ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairEnd {
+    /// The new worker took what crossed.
+    Committed,
+    /// The old worker had nothing to hand over.
+    Idle,
+    /// Everything stayed on the old side, to drain.
+    Aborted(PairAbort),
+}
+
+/// The worker pairs a live transfer aborted for one reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairAborts {
+    /// Why.
+    pub reason: PairAbort,
+    /// How many pairs.
+    pub pairs: u32,
+}
+
+/// Whether an outgoing generation handed connections over (Story 12.16
+/// AC #11), and how each of its worker pairs ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationTransfer {
+    /// The transfer ran: the node switch was on and the new generation
+    /// took its channels. How far it went is the pair counts; what each
+    /// stream handed over is its `transferred`, a stream's own setting
+    /// or its TLS keeping its connections out.
+    pub applied: bool,
+    /// What decided against it, when it did not run.
+    pub skipped: Option<TransferSkip>,
+    /// `stream_transfer_timeout_ms` as read at the handoff.
+    pub timeout_ms: u32,
+    /// Worker pairs the transfer ran on, one per worker slot: the sum of
+    /// the three counts after it. 0 when it did not run.
+    #[serde(default)]
+    pub worker_pairs: u32,
+    /// Pairs whose new worker took what crossed.
+    #[serde(default)]
+    pub pairs_committed: u32,
+    /// Pairs whose old worker had nothing to hand over.
+    #[serde(default)]
+    pub pairs_idle: u32,
+    /// Pairs that kept everything on the old side, to drain.
+    #[serde(default)]
+    pub pairs_aborted: u32,
+    /// The aborted pairs per reason, reasons in [`PairAbort`] order, only
+    /// those with a pair.
+    #[serde(default)]
+    pub pair_aborts: Vec<PairAborts>,
+}
+
+impl GenerationTransfer {
+    /// Count how each worker pair of the transfer ended.
+    pub fn record_pairs(&mut self, ends: impl IntoIterator<Item = PairEnd>) {
+        let mut aborts: BTreeMap<PairAbort, u32> = BTreeMap::new();
+        for end in ends {
+            self.worker_pairs = self.worker_pairs.saturating_add(1);
+            match end {
+                PairEnd::Committed => self.pairs_committed = self.pairs_committed.saturating_add(1),
+                PairEnd::Idle => self.pairs_idle = self.pairs_idle.saturating_add(1),
+                PairEnd::Aborted(reason) => {
+                    self.pairs_aborted = self.pairs_aborted.saturating_add(1);
+                    *aborts.entry(reason).or_default() += 1;
+                }
+            }
+        }
+        for existing in std::mem::take(&mut self.pair_aborts) {
+            *aborts.entry(existing.reason).or_default() += existing.pairs;
+        }
+        self.pair_aborts = aborts
+            .into_iter()
+            .map(|(reason, pairs)| PairAborts { reason, pairs })
+            .collect();
+    }
+}
+
+/// What an outgoing generation's drain did, as its supervisor writes it
+/// for the new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrainReport {
+    /// The outgoing supervisor.
+    pub old_pid: u32,
+    /// The supervisor it handed over to, which the file is addressed to.
+    pub new_pid: u32,
+    /// `worker_drain_timeout_s` as read at the handoff.
+    pub drain_timeout_s: u64,
+    /// From the SIGTERM to the last worker's exit.
+    pub drain_secs: f64,
+    /// How the drain ended.
+    pub end: GenerationDrainEnd,
+    /// Workers that sent no `drained_end`: killed, crashed, or whose
+    /// channel was full. Their streams are counted from what they sent.
+    pub workers_unreported: u32,
+    /// HTTP requests in flight at the deadline, cut by the exits.
+    pub http_cut: u64,
+    /// Per stream id, summed over the workers.
+    pub streams: BTreeMap<String, StreamDrainCounts>,
+    /// Whether the generation transferred (Story 12.16). Absent from a
+    /// report a 1.11.x generation wrote, which never transfers.
+    #[serde(default)]
+    pub transfer: Option<GenerationTransfer>,
+}
+
+/// The last drain report this process received, with when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceivedDrainReport {
+    /// When the new supervisor read it.
+    pub received_at: DateTime<Utc>,
+    /// The report.
+    pub report: DrainReport,
+}
+
+/// The answer of `GET /api/v1/system/upgrade/report`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpgradeReport {
+    /// The last drain report of this node's previous generation, `None`
+    /// until a hot upgrade started this process and its predecessor's
+    /// report arrived. Kept in memory: a restart forgets it.
+    pub last: Option<ReceivedDrainReport>,
+}
+
+static LAST_DRAIN_REPORT: std::sync::Mutex<Option<ReceivedDrainReport>> =
+    std::sync::Mutex::new(None);
+
+/// Keep `report` as the one `GET /api/v1/system/upgrade/report` serves.
+/// Set by the supervisor only, when its predecessor's report arrives.
+pub fn record_last_drain_report(report: DrainReport) {
+    *LAST_DRAIN_REPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ReceivedDrainReport {
+        received_at: Utc::now(),
+        report,
+    });
+}
+
+/// The report [`record_last_drain_report`] kept, if any.
+pub fn last_drain_report() -> Option<ReceivedDrainReport> {
+    LAST_DRAIN_REPORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// GET /api/v1/system/upgrade/report - the last drain report of this
+/// node's previous generation (Story 12.16 AC #7, #11): what each stream
+/// had drained, finished and transferred, and whether the transfer ran.
+///
+/// Authorization: `SuperAdmin`, as the preview beside it.
+pub async fn get_upgrade_report() -> Json<serde_json::Value> {
+    json_data(UpgradeReport {
+        last: last_drain_report(),
+    })
+}
+
 /// What a hot upgrade started now would do on this node (Story 12.11
 /// D-f), the answer of `GET /api/v1/system/upgrade/preview`.
 ///
@@ -176,11 +477,80 @@ pub struct UpgradePreviewStream {
     /// Connections (TCP) or sessions (UDP) open on this node now: the
     /// `lorica_stream_active` aggregate.
     pub established: u64,
-    /// What the upgrade does to them, [`lorica_config::models::Stream::upgrade_policy`].
+    /// What the upgrade does to them, [`lorica_config::models::Stream::upgrade_policy`]
+    /// with the node's transfer switch and whether a handoff exists.
     pub on_upgrade: UpgradePolicy,
-    /// Whether the stream would still drain once live transfer exists
+    /// What decided whether its connections cross (Story 12.16 AC #11).
+    pub transfer: TransferDecision,
+    /// Of `established`, those a transfer would hand over now: in a
+    /// forwarding loop over two plain sockets on a stream that
+    /// transfers. 0 when `transfer` is not `transfer`.
+    pub transfer_eligible: u64,
+    /// Of `established`, those the old generation would drain:
+    /// `established` minus `transfer_eligible`, so every one on a stream
+    /// that does not transfer, and on one that does, every one not in a
+    /// loop that can park now.
+    pub draining: u64,
+    /// Whether the stream drains whatever the transfer settings say
     /// (TLS terminated or originated, [`lorica_config::models::Stream::drains_on_upgrade`]).
     pub drains_on_upgrade: bool,
+}
+
+/// What decided whether a stream's connections cross a hot upgrade
+/// (Story 12.16 AC #11), the first switch that says no, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDecision {
+    /// Every switch allows it: its eligible connections transfer.
+    Transfer,
+    /// Single-process mode: no new generation to hand anything to.
+    SingleProcess,
+    /// The node's `stream_transfer_on_upgrade` is off.
+    NodeSwitch,
+    /// The stream terminates or originates TLS, whose state no other
+    /// process can take over.
+    NotEligible,
+    /// The stream's own `transfer_on_upgrade` is off.
+    StreamSetting,
+}
+
+impl TransferDecision {
+    /// Every decision, for the published schema's test.
+    pub const ALL: [TransferDecision; 5] = [
+        TransferDecision::Transfer,
+        TransferDecision::SingleProcess,
+        TransferDecision::NodeSwitch,
+        TransferDecision::NotEligible,
+        TransferDecision::StreamSetting,
+    ];
+
+    /// The serialized word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransferDecision::Transfer => "transfer",
+            TransferDecision::SingleProcess => "single_process",
+            TransferDecision::NodeSwitch => "node_switch",
+            TransferDecision::NotEligible => "not_eligible",
+            TransferDecision::StreamSetting => "stream_setting",
+        }
+    }
+
+    /// The decision for `stream` on a node that hands off when
+    /// `handoff_available`, its switch `node_switch`. `Transfer` exactly
+    /// when [`Stream::upgrade_policy`] says [`UpgradePolicy::Transfer`].
+    pub fn of(stream: &Stream, handoff_available: bool, node_switch: bool) -> TransferDecision {
+        if !handoff_available {
+            TransferDecision::SingleProcess
+        } else if !node_switch {
+            TransferDecision::NodeSwitch
+        } else if stream.drains_on_upgrade() {
+            TransferDecision::NotEligible
+        } else if !stream.transfer_on_upgrade {
+            TransferDecision::StreamSetting
+        } else {
+            TransferDecision::Transfer
+        }
+    }
 }
 
 /// How long the preview waits for the workers' counters, the budget the
@@ -206,6 +576,10 @@ pub(crate) async fn upgrade_preview(
     })
     .await?;
     let counters = collector.live_counters();
+    let eligible = collector.transfer_eligible();
+    let handoff_available = state.upgrade_trigger().is_some();
+    // Single-process mode has no new generation to hand anything to.
+    let node_transfers = settings.stream_transfer_on_upgrade && handoff_available;
     let streams: Vec<UpgradePreviewStream> = streams
         .into_iter()
         .filter(|stream| {
@@ -214,13 +588,34 @@ pub(crate) async fn upgrade_preview(
                 Some(BindState::Bound { .. })
             )
         })
-        .map(|stream| UpgradePreviewStream {
-            established: counters.get(&stream.id).map_or(0, |live| live.active),
-            on_upgrade: stream.upgrade_policy(),
-            drains_on_upgrade: stream.drains_on_upgrade(),
-            stream_id: stream.id,
-            name: stream.name,
-            protocol: stream.protocol,
+        .map(|stream| {
+            let established = counters.get(&stream.id).map_or(0, |live| live.active);
+            let transfer = TransferDecision::of(
+                &stream,
+                handoff_available,
+                settings.stream_transfer_on_upgrade,
+            );
+            // Read from two reports apart, the eligible gauge may run
+            // ahead of the open count: it never exceeds it here.
+            let transfer_eligible = match transfer {
+                TransferDecision::Transfer => eligible
+                    .get(&stream.id)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(established),
+                _ => 0,
+            };
+            UpgradePreviewStream {
+                established,
+                on_upgrade: stream.upgrade_policy(node_transfers),
+                transfer,
+                transfer_eligible,
+                draining: established - transfer_eligible,
+                drains_on_upgrade: stream.drains_on_upgrade(),
+                stream_id: stream.id,
+                name: stream.name,
+                protocol: stream.protocol,
+            }
         })
         .collect();
     Ok(UpgradePreview {
@@ -228,7 +623,7 @@ pub(crate) async fn upgrade_preview(
         drain_timeout_s: settings
             .worker_drain_timeout_s
             .min(GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S),
-        handoff_available: state.upgrade_trigger().is_some(),
+        handoff_available,
         previous_generation: previous_generation().map(|pid| PreviousGeneration { pid }),
         streams,
         as_of: Utc::now(),
@@ -515,7 +910,7 @@ pub async fn upgrade_binary(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    mut multipart: Multipart,
+    MultipartBody(mut multipart): MultipartBody,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let public_key: Vec<u8> = match load_signing_public_key(&state).await {
         Ok(key) => key,
@@ -540,7 +935,7 @@ pub async fn upgrade_binary(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| ApiError::BadRequest(format!("malformed multipart upload: {e}")))?
+        .map_err(|e| multipart_refusal("malformed multipart upload", e))?
     {
         let name: Option<String> = field.name().map(str::to_string);
         match name.as_deref() {
@@ -549,15 +944,17 @@ pub async fn upgrade_binary(
                 // contiguous owned buffer, so a `.to_vec()` here would
                 // duplicate the whole (up to 128 MiB) upload for no reason
                 // (audit M5). `Bytes` derefs to `&[u8]` for every consumer.
-                let bytes = field.bytes().await.map_err(|e| {
-                    ApiError::BadRequest(format!("failed to read binary part: {e}"))
-                })?;
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| multipart_refusal("failed to read binary part", e))?;
                 binary = Some(bytes);
             }
             Some("signature") => {
-                let text = field.text().await.map_err(|e| {
-                    ApiError::BadRequest(format!("failed to read signature part: {e}"))
-                })?;
+                let text = field
+                    .text()
+                    .await
+                    .map_err(|e| multipart_refusal("failed to read signature part", e))?;
                 signature_hex = Some(text);
             }
             _ => {}

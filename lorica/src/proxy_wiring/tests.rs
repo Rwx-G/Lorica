@@ -97,6 +97,7 @@ fn make_backend(id: &str, addr: &str) -> Backend {
         health_status: HealthStatus::Healthy,
         health_check_enabled: true,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
@@ -148,6 +149,81 @@ fn test_from_store_empty() {
         ProxyConfigGlobals::default(),
     );
     assert!(config.routes_by_host.is_empty());
+}
+
+/// The routes a snapshot serves are every enabled route, the ones served
+/// under `*.` names only included: the reload keeps their mirror
+/// semaphores and request series by this set, and a wildcard route
+/// left out of it lost its semaphore on every reload.
+#[test]
+fn route_ids_names_every_served_route_wildcards_included() {
+    let mut aliased = make_route("aliased", "a.example.com", "/", true);
+    aliased.hostname_aliases = vec!["*.b.example.com".to_string()];
+    let config = ProxyConfig::from_store(
+        vec![
+            make_route("exact", "example.com", "/", true),
+            make_route("wildcard", "*.example.com", "/", true),
+            aliased,
+            make_route("disabled", "c.example.com", "/", false),
+        ],
+        vec![],
+        vec![],
+        vec![],
+        ProxyConfigGlobals::default(),
+    );
+    assert!(
+        !config.wildcard_routes.is_empty(),
+        "the wildcard route is indexed apart from the exact names"
+    );
+    assert_eq!(
+        config.route_ids(),
+        std::collections::HashSet::from(["exact", "wildcard", "aliased"])
+    );
+}
+
+/// A reload that keeps a route served under `*.` names only keeps its
+/// mirror semaphore, and with it the permits its mirrors in flight hold.
+/// Rebuilt free, the semaphore would admit a full new set of mirrors
+/// beside those.
+#[test]
+fn a_reload_keeps_the_mirror_semaphore_of_a_wildcard_only_route() {
+    let _commits = super::ai_bot_merged::TEST_HANDLE_WRITERS.blocking_lock();
+    let route_id = lorica_config::store::new_id();
+    let serving = || {
+        ProxyConfig::from_store(
+            vec![make_route(&route_id, "*.mirrored.example.com", "/", true)],
+            vec![],
+            vec![],
+            vec![],
+            ProxyConfigGlobals::default(),
+        )
+    };
+    let proxy_config = Arc::new(arc_swap::ArcSwap::from_pointee(serving()));
+    let semaphore = super::mirror_rewrite::route_mirror_semaphore(&route_id, 2);
+    let in_flight = Arc::clone(&semaphore)
+        .try_acquire_owned()
+        .expect("a permit is free");
+
+    crate::reload::commit_prepared_reload(
+        &proxy_config,
+        None,
+        crate::reload::PreparedReload {
+            config: serving(),
+            connection_allow_cidrs: vec![],
+            connection_deny_cidrs: vec![],
+            connection_limits_per_ip: None,
+            proxy_protocol: None,
+            mtls_fingerprint_drift: None,
+        },
+    );
+
+    let after = super::mirror_rewrite::route_mirror_semaphore(&route_id, 2);
+    assert!(
+        Arc::ptr_eq(&semaphore, &after),
+        "the reload rebuilt the semaphore of a route it kept"
+    );
+    assert_eq!(after.available_permits(), 1);
+    drop(in_flight);
 }
 
 #[test]
@@ -459,6 +535,31 @@ fn test_smooth_wrr_worker_offset() {
 
 // ---- Least Connections ----
 
+/// One `select_index` call over `backends` on fresh round-robin and
+/// latency state, with no client IP.
+fn select_once(
+    algorithm: &LoadBalancing,
+    backends: &[Backend],
+    connections: &BackendConnections,
+    seed: u64,
+) -> usize {
+    let refs: Vec<&Backend> = backends.iter().collect();
+    let wrr = SmoothWrrState::new(0);
+    let ewma = EwmaTracker::new();
+    lb::select_index(
+        algorithm,
+        &refs,
+        None,
+        None,
+        seed,
+        lb::SelectionState {
+            wrr: &wrr,
+            ewma: &ewma,
+            connections,
+        },
+    )
+}
+
 #[test]
 fn test_least_conn_selects_backend_with_fewest_connections() {
     let bc = BackendConnections::new();
@@ -467,43 +568,47 @@ fn test_least_conn_selects_backend_with_fewest_connections() {
     bc.increment("10.0.0.1:80");
     bc.increment("10.0.0.2:80");
 
-    // 10.0.0.3:80 has 0 connections, should be selected
     let backends = [
         make_backend("b1", "10.0.0.1:80"),
         make_backend("b2", "10.0.0.2:80"),
         make_backend("b3", "10.0.0.3:80"),
     ];
 
-    let idx = backends
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, b)| bc.get(&b.address))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    assert_eq!(idx, 2, "Should select backend with 0 connections");
-    assert_eq!(bc.get("10.0.0.1:80"), 3);
-    assert_eq!(bc.get("10.0.0.2:80"), 1);
-    assert_eq!(bc.get("10.0.0.3:80"), 0);
+    for seed in 0..8 {
+        assert_eq!(
+            select_once(&LoadBalancing::LeastConn, &backends, &bc, seed),
+            2,
+            "the backend with no connection, whatever the seed"
+        );
+    }
+    bc.increment("10.0.0.3:80");
+    bc.increment("10.0.0.3:80");
+    assert_eq!(
+        select_once(&LoadBalancing::LeastConn, &backends, &bc, 0),
+        1,
+        "the fewest moves with the counts"
+    );
 }
 
 #[test]
 fn test_least_conn_with_equal_connections() {
     let bc = BackendConnections::new();
-    // All have 0 connections - should select index 0 (first min)
     let backends = [
         make_backend("b1", "10.0.0.1:80"),
         make_backend("b2", "10.0.0.2:80"),
     ];
-
-    let idx = backends
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, b)| bc.get(&b.address))
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-
-    assert_eq!(idx, 0, "Equal connections should select first backend");
+    assert_eq!(
+        select_once(&LoadBalancing::LeastConn, &backends, &bc, 0),
+        0,
+        "a tie at zero goes to the first backend"
+    );
+    bc.increment("10.0.0.1:80");
+    bc.increment("10.0.0.2:80");
+    assert_eq!(
+        select_once(&LoadBalancing::LeastConn, &backends, &bc, 0),
+        0,
+        "a tie above zero goes to the first backend too"
+    );
 }
 
 // ---- pick_consistent_hash ----
@@ -5072,6 +5177,129 @@ fn select_index_peak_ewma_matches_the_former_block_when_exploiting() {
         20,
     );
     assert_eq!(picks.iter().filter(|&&p| p == 1).count(), 18, "{picks:?}");
+}
+
+#[test]
+fn select_index_selects_as_the_former_block_for_every_algorithm_but_p2c() {
+    // HTTP non-regression for Story 12.13: a route on any algorithm that
+    // existed before P2C selects exactly as before, on weighted backends
+    // with uneven loads and a client IP, so every input an algorithm
+    // reads is exercised.
+    use strum::VariantArray as _;
+    let backends = [
+        weighted("b1", "10.0.0.1:80", 5),
+        weighted("b2", "10.0.0.2:80", 1),
+        weighted("b3", "10.0.0.3:80", 3),
+    ];
+    let connections = BackendConnections::new();
+    connections.increment("10.0.0.1:80");
+    connections.increment("10.0.0.1:80");
+    connections.increment("10.0.0.3:80");
+    for algorithm in LoadBalancing::VARIANTS {
+        if *algorithm == LoadBalancing::P2c {
+            continue;
+        }
+        for client_ip in [None, Some("203.0.113.5")] {
+            both_paths(algorithm.clone(), &backends, client_ip, &connections, 32);
+        }
+    }
+}
+
+// ---- Weighted P2C (Story 12.13) ----
+
+#[test]
+fn p2c_weights_1_and_9_with_equal_loads_favour_the_heavier_backend() {
+    let backends = [
+        weighted("light", "10.0.0.1:80", 1),
+        weighted("heavy", "10.0.0.2:80", 9),
+    ];
+    let connections = BackendConnections::new();
+    let heavy_wins = (0..10_000u64)
+        .filter(|&seed| select_once(&LoadBalancing::P2c, &backends, &connections, seed) == 1)
+        .count();
+    assert!(
+        (8_000..=9_500).contains(&heavy_wins),
+        "heavy won {heavy_wins} of 10000"
+    );
+}
+
+#[test]
+fn p2c_with_unequal_loads_always_takes_the_lighter_loaded_draw() {
+    // Two candidates are both drawn every time, so the lighter-loaded
+    // one wins whatever the weights and the seed.
+    let backends = [
+        weighted("b1", "10.0.0.1:80", 5),
+        weighted("b2", "10.0.0.2:80", 1),
+    ];
+    let connections = BackendConnections::new();
+    connections.increment("10.0.0.1:80");
+    for _ in 0..9 {
+        connections.increment("10.0.0.2:80");
+    }
+    for seed in 0..1_000 {
+        assert_eq!(
+            select_once(&LoadBalancing::P2c, &backends, &connections, seed),
+            0,
+            "seed {seed}"
+        );
+    }
+    for _ in 0..9 {
+        connections.increment("10.0.0.1:80");
+    }
+    for seed in 0..1_000 {
+        assert_eq!(
+            select_once(&LoadBalancing::P2c, &backends, &connections, seed),
+            1,
+            "seed {seed}: the lighter weight wins once it is the lighter load"
+        );
+    }
+}
+
+#[test]
+fn p2c_draws_two_distinct_candidates_so_the_most_loaded_never_wins() {
+    // Three candidates with distinct loads: the most loaded loses to any
+    // other draw, so it could only win if both draws were itself.
+    let backends = [
+        weighted("b1", "10.0.0.1:80", 1000),
+        weighted("b2", "10.0.0.2:80", 1),
+        weighted("b3", "10.0.0.3:80", 1),
+    ];
+    let connections = BackendConnections::new();
+    for _ in 0..3 {
+        connections.increment("10.0.0.1:80");
+    }
+    connections.increment("10.0.0.2:80");
+    let mut counts = [0usize; 3];
+    for seed in 0..10_000 {
+        counts[select_once(&LoadBalancing::P2c, &backends, &connections, seed)] += 1;
+    }
+    assert_eq!(counts[0], 0, "{counts:?}");
+    assert!(counts[1] > 0 && counts[2] > 0, "{counts:?}");
+}
+
+#[test]
+fn p2c_with_one_candidate_is_that_candidate_and_a_seed_replays() {
+    let one = [make_backend("b1", "10.0.0.1:80")];
+    let connections = BackendConnections::new();
+    for seed in [0, 1, u64::MAX] {
+        assert_eq!(
+            select_once(&LoadBalancing::P2c, &one, &connections, seed),
+            0
+        );
+    }
+    let backends = [
+        weighted("b1", "10.0.0.1:80", 2),
+        weighted("b2", "10.0.0.2:80", 3),
+        weighted("b3", "10.0.0.3:80", 5),
+    ];
+    connections.increment("10.0.0.2:80");
+    for seed in 0..256 {
+        assert_eq!(
+            select_once(&LoadBalancing::P2c, &backends, &connections, seed),
+            select_once(&LoadBalancing::P2c, &backends, &connections, seed),
+            "seed {seed}"
+        );
+    }
 }
 
 // ---- Response header precedence ----

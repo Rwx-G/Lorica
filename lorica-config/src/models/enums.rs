@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use strum::{EnumString, IntoStaticStr};
+use strum::{EnumString, IntoStaticStr, VariantArray};
 
 // --- Enums ---
 //
@@ -20,9 +20,22 @@ use strum::{EnumString, IntoStaticStr};
 /// Parsed from snake_case strings via `FromStr`; an unknown variant produces
 /// a `strum::ParseError` that callers wrap into `ConfigError::Validation`.
 ///
+/// Every surface that spells the variants (OpenAPI, dashboard types and
+/// labels) reads them from [`VariantArray::VARIANTS`] or is asserted
+/// against it.
+///
 /// [`Route::load_balancing`]: super::route::Route::load_balancing
 #[derive(
-    Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, EnumString, IntoStaticStr,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    EnumString,
+    IntoStaticStr,
+    VariantArray,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -41,6 +54,11 @@ pub enum LoadBalancing {
     PeakEwma,
     /// Least active in-flight connections at selection time.
     LeastConn,
+    /// Weighted power of two choices (Story 12.13): two distinct
+    /// candidates drawn with probability proportional to their weight,
+    /// the one with fewer open connections wins, a tie goes to the first
+    /// draw. Valid on routes and on TCP and UDP streams.
+    P2c,
 }
 
 impl LoadBalancing {

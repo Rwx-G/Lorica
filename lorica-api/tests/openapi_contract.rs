@@ -475,6 +475,7 @@ const AUTOMATION_WRITE_FIELD_NAMES: &[(&str, &str, &[&str])] = &[
             "health_check_enabled",
             "health_check_interval_s",
             "health_check_path",
+            "health_check_port",
             "managed_by",
             "name",
             "tls_skip_verify",
@@ -494,6 +495,7 @@ const AUTOMATION_WRITE_FIELD_NAMES: &[(&str, &str, &[&str])] = &[
             "health_check_enabled",
             "health_check_interval_s",
             "health_check_path",
+            "health_check_port",
             "managed_by",
             "name",
             "tls_skip_verify",
@@ -895,13 +897,13 @@ fn automation_write_routes() -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The type a handler's `Json<...>` extractor deserialises, or `None`
+/// The type a handler's `JsonBody<...>` extractor deserialises, or `None`
 /// when the handler takes no JSON body.
 fn handler_body_struct(module_src: &str, handler: &str) -> Option<String> {
     let opening = format!("pub async fn {handler}(");
     let at = module_src.find(&opening)?;
     let (parameters, _) = balanced_span(module_src, at + opening.len() - 1);
-    let (_, after) = parameters.split_once("Json<")?;
+    let (_, after) = parameters.split_once("JsonBody<")?;
     let (name, _) = after.split_once('>')?;
     Some(name.trim().to_string())
 }
@@ -986,7 +988,7 @@ fn every_automation_write_accepts_exactly_the_field_names_this_surface_committed
                 // The one bodiless POST: an action on a named resource.
                 continue;
             }
-            panic!("{method} {path}: `{handler}` takes no `Json<...>` body, so its field set cannot be pinned");
+            panic!("{method} {path}: `{handler}` takes no `JsonBody<...>` body, so its field set cannot be pinned");
         };
         if struct_name == ALLOWLISTED_BODY.0 {
             // The settings patch is committed to by the allowlist the
@@ -1432,6 +1434,92 @@ fn operation_description(spec: &str, path: &str, method: &str) -> String {
         description.push(line.trim());
     }
     description.join(" ")
+}
+
+/// The description of `property` on `components.schemas.<schema>`,
+/// its folded lines joined.
+fn schema_property_description(yaml: &str, schema: &str, property: &str) -> String {
+    let block = schema_block(yaml, schema);
+    let opening = format!("        {property}:");
+    let at = block
+        .iter()
+        .position(|line| *line == opening)
+        .unwrap_or_else(|| panic!("{schema}.{property} is not in the document"));
+    block[at + 1..]
+        .iter()
+        .take_while(|line| line.trim().is_empty() || line.len() - line.trim_start().len() > 8)
+        .map(|line| line.trim())
+        .skip_while(|line| !line.starts_with("description:"))
+        .map(|line| line.trim_start_matches("description:").trim())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn every_stream_log_entry_kind_is_named_wherever_a_reader_meets_the_word() {
+    // Story 12.16 added `transferred`, a row that is not an end. A word
+    // the API writes into `entry` and no document names reads as an end
+    // to whoever counts rows, so each surface that explains the rows
+    // names every kind, iterated from the enum rather than listed here.
+    let management = schema_property_description(MANAGEMENT_DOCUMENT, "StreamLogEntry", "entry");
+    let automation =
+        operation_description(AUTOMATION_DOCUMENT, "/automation/v1/stream-logs", "get");
+    assert!(
+        automation.contains("Required scope"),
+        "the description of GET /automation/v1/stream-logs was not found: {automation:?}"
+    );
+    let tool = lorica_mcp::tools::find("lorica_stream_logs")
+        .expect("lorica_stream_logs is in the catalogue")
+        .summary;
+    for kind in lorica_api::stream_logs::StreamLogEntryKind::ALL {
+        let word = format!("`{}`", kind.as_str());
+        for (surface, text) in [
+            ("openapi.yaml StreamLogEntry.entry", management.as_str()),
+            (
+                "openapi-automation.yaml GET /automation/v1/stream-logs",
+                automation.as_str(),
+            ),
+            ("the lorica_stream_logs tool", tool),
+        ] {
+            assert!(
+                text.contains(&word),
+                "{surface} does not name {word}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_upgrade_field_of_a_stream_is_named_by_the_automation_reads_of_it() {
+    // A stream drains on a hot upgrade for the TLS it holds keys for or
+    // because its own transfer setting is off (Story 12.16); a reader of
+    // the automation plane must find every field that decides it. The
+    // fields are read from `StreamResponse`, not typed here.
+    let streams_src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/streams.rs"));
+    let fields: Vec<String> = serde_field_names(streams_src, "StreamResponse")
+        .into_iter()
+        .filter(|field| field.ends_with("_on_upgrade"))
+        .collect();
+    assert!(
+        fields.len() > 1,
+        "StreamResponse lost its upgrade fields: {fields:?}"
+    );
+    let automation = operation_description(AUTOMATION_DOCUMENT, "/automation/v1/streams", "get");
+    assert!(
+        automation.contains("Required scope"),
+        "the description of GET /automation/v1/streams was not found: {automation:?}"
+    );
+    let tool = lorica_mcp::tools::find("lorica_streams")
+        .expect("lorica_streams is in the catalogue")
+        .summary;
+    for field in &fields {
+        let word = format!("`{field}`");
+        assert!(
+            automation.contains(&word),
+            "GET /automation/v1/streams does not name {word}"
+        );
+        assert!(tool.contains(&word), "lorica_streams does not name {word}");
+    }
 }
 
 #[test]
@@ -1974,13 +2062,17 @@ fn tagged_enum_vocabulary(name: &str) -> Option<BTreeSet<String>> {
 /// type decodes.
 fn every_health_check_kind() -> Vec<lorica_config::models::HealthCheck> {
     use lorica_config::models::{
-        Expectation, HealthCheck, MatchAnchor, Payload, TcpCheckTemplateName,
+        Expectation, HealthCheck, MatchAnchor, Payload, TcpCheckTemplateName, UdpCheckTemplateName,
         PROBE_TIMEOUT_MS_DEFAULT,
     };
     let template = lorica_automation_policy::TCP_CHECK_TEMPLATES
         .first()
         .and_then(|template| TcpCheckTemplateName::new(template.name))
         .expect("the release ships a template");
+    let udp_template = lorica_automation_policy::UDP_CHECK_TEMPLATES
+        .first()
+        .and_then(|template| UdpCheckTemplateName::new(template.name))
+        .expect("the release ships a UDP template");
     vec![
         HealthCheck::Http {
             path: "/healthz".to_string(),
@@ -1995,6 +2087,18 @@ fn every_health_check_kind() -> Vec<lorica_config::models::HealthCheck> {
             expect: vec![Expectation {
                 anchor: MatchAnchor::Prefix,
                 bytes: Payload::Text("+PONG".to_string()),
+            }],
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        },
+        HealthCheck::UdpTemplate {
+            template: udp_template,
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        },
+        HealthCheck::UdpSendExpect {
+            send: Payload::Text("ping".to_string()),
+            expect: vec![Expectation {
+                anchor: MatchAnchor::Prefix,
+                bytes: Payload::Text("pong".to_string()),
             }],
             timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
         },
@@ -2109,21 +2213,36 @@ fn both_documents_publish_the_template_catalogue_and_the_check_limits() {
         EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES, PROBE_TIMEOUT_MS_DEFAULT, PROBE_TIMEOUT_MS_MAX,
         PROBE_TIMEOUT_MS_MIN, SEND_MAX_BYTES,
     };
-    let names: Vec<&str> = lorica_automation_policy::TCP_CHECK_TEMPLATES
-        .iter()
-        .map(|template| template.name)
-        .collect();
-    let catalogue = format!("[{}]", names.join(", "));
+    let catalogue_of = |templates: &[lorica_automation_policy::CheckTemplate]| {
+        let names: Vec<&str> = templates.iter().map(|template| template.name).collect();
+        format!("[{}]", names.join(", "))
+    };
     for (document, yaml) in [
         ("openapi.yaml", MANAGEMENT_DOCUMENT),
         ("openapi-automation.yaml", AUTOMATION_DOCUMENT),
     ] {
-        assert_eq!(
-            schema_property_keyword(yaml, "TcpTemplateHealthCheck", "template", "enum"),
-            Some(catalogue.clone()),
-            "{document}: the template enum is not the catalogue"
-        );
-        for schema in ["TcpTemplateHealthCheck", "TcpSendExpectHealthCheck"] {
+        for (schema, templates) in [
+            (
+                "TcpTemplateHealthCheck",
+                lorica_automation_policy::TCP_CHECK_TEMPLATES,
+            ),
+            (
+                "UdpTemplateHealthCheck",
+                lorica_automation_policy::UDP_CHECK_TEMPLATES,
+            ),
+        ] {
+            assert_eq!(
+                schema_property_keyword(yaml, schema, "template", "enum"),
+                Some(catalogue_of(templates)),
+                "{document}: the {schema} template enum is not the catalogue"
+            );
+        }
+        for schema in [
+            "TcpTemplateHealthCheck",
+            "TcpSendExpectHealthCheck",
+            "UdpTemplateHealthCheck",
+            "UdpSendExpectHealthCheck",
+        ] {
             let bounds = extract_schema_property_bounds(yaml, schema);
             assert_eq!(
                 bounds.get("timeout_ms"),
@@ -2139,14 +2258,17 @@ fn both_documents_publish_the_template_catalogue_and_the_check_limits() {
                 "{document}: {schema}.timeout_ms default"
             );
         }
-        assert_eq!(
-            schema_property_keyword(yaml, "TcpSendExpectHealthCheck", "expect", "maxItems"),
-            Some(EXPECT_MAX_ALTERNATIVES.to_string()),
-            "{document}: expect.maxItems"
-        );
+        for schema in ["TcpSendExpectHealthCheck", "UdpSendExpectHealthCheck"] {
+            assert_eq!(
+                schema_property_keyword(yaml, schema, "expect", "maxItems"),
+                Some(EXPECT_MAX_ALTERNATIVES.to_string()),
+                "{document}: {schema}.expect.maxItems"
+            );
+        }
     }
     for (schema, property, limit) in [
         ("TcpSendExpectHealthCheck", "send", SEND_MAX_BYTES),
+        ("UdpSendExpectHealthCheck", "send", SEND_MAX_BYTES),
         ("HealthCheckExpectation", "bytes", EXPECT_MAX_BYTES),
     ] {
         assert_eq!(

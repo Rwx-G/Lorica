@@ -49,11 +49,46 @@ export interface NginxServer {
   directives: NginxDirective[];
 }
 
+/**
+ * One parameter of a stream `listen` or upstream `server` line, as
+ * written: `weight=5` is `{ name: 'weight', value: '5' }`, `backup` is
+ * `{ name: 'backup', value: null }`.
+ */
+export interface NginxStreamParam {
+  name: string;
+  value: string | null;
+}
+
+/** One `server` line of a stream `upstream` block. */
+export interface NginxStreamUpstreamServer {
+  /** The address as written: `host:port`, `[v6]:port`, a host without a port, or `unix:...`. */
+  address: string;
+  /** Every parameter after the address, in order. */
+  params: NginxStreamParam[];
+  line: number;
+}
+
+/**
+ * The balancing method of a stream `upstream` block, parsed from its
+ * `hash`, `least_conn`, `random` or `least_time` directive.
+ */
+export type NginxStreamBalancing =
+  | { method: 'hash'; key: string; consistent: boolean; line: number }
+  | { method: 'least_conn'; line: number }
+  | { method: 'random'; two: boolean; twoMethod: string | null; line: number }
+  | { method: 'least_time'; args: string[]; line: number };
+
 /** A parsed `upstream` block inside `stream {}`. */
 export interface NginxStreamUpstream {
   name: string;
-  /** Server entries as "ip:port" strings. */
-  servers: string[];
+  servers: NginxStreamUpstreamServer[];
+  /** `null` for nginx's default, weighted round robin. */
+  balancing: NginxStreamBalancing | null;
+  /**
+   * Every statement of the block but its `server` lines, the balancing
+   * one included, with its line; a nested block appears as its opener.
+   */
+  directives: NginxDirective[];
   /** Line of the `upstream` opener. */
   line: number;
 }
@@ -65,10 +100,30 @@ export interface NginxStreamUpstream {
  */
 export interface NginxStreamServer {
   listen: string[];
-  /** Raw `proxy_pass` value: a stream upstream name or a host:port. */
+  /** Raw `proxy_pass` value: a stream upstream name, a host:port, or a variable. */
   proxyPass: string | null;
+  /** Every statement of the block with its line; a nested block appears as its opener. */
   directives: NginxDirective[];
   /** Line of the `server` opener. */
+  line: number;
+}
+
+/** One line of a stream `map` block: a key and its value, or a parameter (`hostnames`, `volatile`) with an empty value. */
+export interface NginxStreamMapEntry {
+  /** The key as nginx reads it: unquoted, its escapes read (`streamWords`). */
+  key: string;
+  value: string;
+  line: number;
+}
+
+/** A parsed `map` block inside `stream {}`: `map <source> <variable> { ... }`. */
+export interface NginxStreamMap {
+  /** The variable read, e.g. `$ssl_preread_server_name`. */
+  source: string;
+  /** The variable set, e.g. `$upstream`. */
+  variable: string;
+  entries: NginxStreamMapEntry[];
+  /** Line of the `map` opener. */
   line: number;
 }
 
@@ -88,6 +143,16 @@ export interface NginxParseResult {
   streamServers: NginxStreamServer[];
   /** `upstream` blocks inside `stream {}`. Never used to resolve an HTTP `proxy_pass`. */
   streamUpstreams: NginxStreamUpstream[];
+  /** `map` blocks inside `stream {}`. */
+  streamMaps: NginxStreamMap[];
+  /**
+   * The statements written directly in `stream {}`, each with its line,
+   * which nginx lets its servers inherit; a block other than `server`,
+   * `upstream` and `map` appears as its opener.
+   */
+  streamDirectives: NginxDirective[];
+  /** The lines of each `stream {}` block, its opener to its closing brace. */
+  streamBlocks: { first: number; last: number }[];
   /**
    * The compression directives (`COMPRESSION_DIRECTIVES`) set in `http {}`
    * or at the top level, which nginx applies to every server that does
@@ -564,12 +629,7 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
   },
 
   include: (_v, _r, d, line) => {
-    d.push({
-      level: 'error',
-      line,
-      message: `Unresolved include: ${_v}. Paste file contents to resolve.`,
-      directive: 'include',
-    });
+    d.push(unresolvedInclude(_v, line));
   },
 
   ssl_certificate: (v, r) => {
@@ -617,6 +677,27 @@ const DIRECTIVE_MAP: Record<string, DirectiveHandler> = {
 // Tokenizer - line-based parser
 // ---------------------------------------------------------------------------
 
+/**
+ * The diagnostic of an `include` not expanded yet. The wizard reads the
+ * path back from its message and offers to paste the file it names.
+ */
+function unresolvedInclude(path: string, line: number): NginxDiagnostic {
+  return {
+    level: 'error',
+    line,
+    message: `Unresolved include: ${path}. Paste file contents to resolve.`,
+    directive: 'include',
+  };
+}
+
+/** The blocks of `stream {}` whose statements the stream importer reads. */
+const STREAM_BLOCK_TYPES: ReadonlySet<BlockType | undefined> = new Set<BlockType | undefined>([
+  'stream',
+  'stream_server',
+  'stream_upstream',
+  'stream_map',
+]);
+
 /** Represents a block type during parsing. */
 type BlockType =
   | 'root'
@@ -626,6 +707,7 @@ type BlockType =
   | 'stream'
   | 'stream_server'
   | 'stream_upstream'
+  | 'stream_map'
   | 'mail'
   | 'other';
 
@@ -647,6 +729,8 @@ function describeBlock(frame: BlockFrame): string {
       return 'stream server';
     case 'stream_upstream':
       return 'stream upstream';
+    case 'stream_map':
+      return 'stream map';
     case 'other':
       return frame.name || 'anonymous';
     default:
@@ -736,15 +820,120 @@ function splitStatements(line: string): string[] {
 }
 
 /**
- * Parse a directive string "name value1 value2" into name and value parts.
+ * Parse a directive string "name value1 value2" into name and value parts,
+ * the name ending at the first whitespace, a tab as much as a space.
  *
  * @param stmt - A single directive statement (without semicolon)
  * @returns Tuple of [name, value]
  */
 function parseDirectiveString(stmt: string): [string, string] {
-  const spaceIdx = stmt.indexOf(' ');
-  if (spaceIdx === -1) return [stmt, ''];
-  return [stmt.substring(0, spaceIdx), stmt.substring(spaceIdx + 1).trim()];
+  const separator = /\s/.exec(stmt);
+  if (!separator) return [stmt, ''];
+  return [stmt.substring(0, separator.index), stmt.substring(separator.index + 1).trim()];
+}
+
+/**
+ * What nginx makes of a backslash and the character after it: the escapes
+ * it knows, or both characters kept, so `"~^b\d"` stays the regex written.
+ */
+function unescaped(ch: string): string {
+  if (ch === '"' || ch === "'" || ch === '\\') return ch;
+  if (ch === 't') return '\t';
+  if (ch === 'r') return '\r';
+  if (ch === 'n') return '\n';
+  return `\\${ch}`;
+}
+
+/**
+ * The words of a statement inside `stream {}` as nginx reads them:
+ * separated by any whitespace, a quoted word taken whole and unquoted,
+ * a backslash in it read as `unescaped` reads it.
+ *
+ * @param stmt - A single statement (without semicolon)
+ */
+function streamWords(stmt: string): string[] {
+  const words: string[] = [];
+  let current = '';
+  let started = false;
+  let quote: string | null = null;
+  for (let i = 0; i < stmt.length; i++) {
+    const ch = stmt[i];
+    if (quote !== null) {
+      if (ch === '\\' && i + 1 < stmt.length) current += unescaped(stmt[++i]);
+      else if (ch === quote) quote = null;
+      else current += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) words.push(current);
+      current = '';
+      started = false;
+    } else {
+      current += ch;
+      started = true;
+    }
+  }
+  if (started) words.push(current);
+  return words;
+}
+
+/**
+ * A statement inside `stream {}` as name and value: its first word, and
+ * the others joined by one space, each unquoted (`streamWords`).
+ *
+ * @param stmt - A single statement (without semicolon)
+ */
+function parseStreamStatement(stmt: string): [string, string] {
+  const [name = '', ...rest] = streamWords(stmt);
+  return [name, rest.join(' ')];
+}
+
+/**
+ * Split `name=value` parameters as nginx writes them after an address.
+ *
+ * @param words - The words after the address
+ */
+function parseStreamParams(words: string[]): NginxStreamParam[] {
+  return words.map((word) => {
+    const eq = word.indexOf('=');
+    return eq === -1 ? { name: word, value: null } : { name: word.substring(0, eq), value: word.substring(eq + 1) };
+  });
+}
+
+/**
+ * Read a stream upstream `server` line: the address, then its parameters.
+ *
+ * @param value - The directive's value
+ * @param line - Its line
+ */
+function parseStreamUpstreamServer(value: string, line: number): NginxStreamUpstreamServer {
+  const [address = '', ...rest] = value.split(/\s+/).filter(Boolean);
+  return { address, params: parseStreamParams(rest), line };
+}
+
+/**
+ * The balancing method a stream upstream directive sets, or `null` for a
+ * directive that sets none.
+ *
+ * @param name - The directive's name, lowercased
+ * @param value - Its value
+ * @param line - Its line
+ */
+function parseStreamBalancing(name: string, value: string, line: number): NginxStreamBalancing | null {
+  const words = value.split(/\s+/).filter(Boolean);
+  switch (name) {
+    case 'hash':
+      return { method: 'hash', key: words[0] ?? '', consistent: words.slice(1).includes('consistent'), line };
+    case 'least_conn':
+      return { method: 'least_conn', line };
+    case 'random':
+      return { method: 'random', two: words[0] === 'two', twoMethod: words[0] === 'two' ? (words[1] ?? null) : null, line };
+    case 'least_time':
+      return { method: 'least_time', args: words, line };
+    default:
+      return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -761,9 +950,11 @@ function parseDirectiveString(stmt: string): [string, string] {
  * 3. Splits directives by semicolons
  * 4. Handles multi-line directives (continuation when no semicolon)
  *
- * `server` and `upstream` blocks inside `stream {}` are TCP/UDP listeners,
- * not HTTP virtual hosts: they go to `streamServers` / `streamUpstreams` and
- * each stream server yields a "not imported" warning. Everything inside
+ * `server`, `upstream` and `map` blocks inside `stream {}` are TCP/UDP
+ * listeners and what they route on, not HTTP virtual hosts: they go to
+ * `streamServers`, `streamUpstreams` and `streamMaps`, the statements
+ * written directly in `stream {}` to `streamDirectives`, every one with its
+ * line, for `lib/nginx-stream-import.ts` to map or report. Everything inside
  * `mail {}` is skipped, with one warning per mail `server`: Lorica does not
  * proxy mail. Everywhere else `server` and `upstream` are read as HTTP, so a
  * snippet pasted without its `http {}` wrapper parses the same as a wrapped one.
@@ -776,6 +967,9 @@ export function parseNginxConfig(text: string): NginxParseResult {
   const upstreams: NginxUpstream[] = [];
   const streamServers: NginxStreamServer[] = [];
   const streamUpstreams: NginxStreamUpstream[] = [];
+  const streamMaps: NginxStreamMap[] = [];
+  const streamDirectives: NginxDirective[] = [];
+  const streamBlocks: { first: number; last: number }[] = [];
   const httpDirectives: NginxDirective[] = [];
   const diagnostics: NginxDiagnostic[] = [];
 
@@ -787,6 +981,7 @@ export function parseNginxConfig(text: string): NginxParseResult {
   let currentLocation: NginxLocation | null = null;
   let currentStreamServer: NginxStreamServer | null = null;
   let currentStreamUpstream: NginxStreamUpstream | null = null;
+  let currentStreamMap: NginxStreamMap | null = null;
 
   // Multi-line directive accumulator
   let pendingLine = '';
@@ -873,21 +1068,20 @@ export function parseNginxConfig(text: string): NginxParseResult {
           currentUpstream = null;
         } else if (frame.type === 'stream_server' && currentStreamServer) {
           streamServers.push(currentStreamServer);
-          const listening = currentStreamServer.listen.join(', ') || 'no listen directive';
-          diagnostics.push({
-            level: 'warning',
-            line: currentStreamServer.line,
-            message: `Stream (TCP/UDP) server block (listen ${listening}) was not imported: stream {} blocks are not imported yet.`,
-          });
           currentStreamServer = null;
         } else if (frame.type === 'stream_upstream' && currentStreamUpstream) {
           streamUpstreams.push(currentStreamUpstream);
           currentStreamUpstream = null;
+        } else if (frame.type === 'stream_map' && currentStreamMap) {
+          streamMaps.push(currentStreamMap);
+          currentStreamMap = null;
+        } else if (frame.type === 'stream') {
+          streamBlocks.push({ first: frame.startLine, last: effectiveLine });
         }
         continue;
       }
 
-      const [name, value] = parseDirectiveString(stmt);
+      const [name, value] = blockStack.some((f) => f.type === 'stream') ? parseStreamStatement(stmt) : parseDirectiveString(stmt);
       const nameLower = name.toLowerCase();
 
       // Block openers: the statement right before a `{` token
@@ -910,8 +1104,25 @@ export function parseNginxConfig(text: string): NginxParseResult {
           currentStreamServer = { listen: [], proxyPass: null, directives: [], line: effectiveLine };
           blockStack.push({ type: 'stream_server', name: '', startLine: effectiveLine });
         } else if (inStream && nameLower === 'upstream') {
-          currentStreamUpstream = { name: value, servers: [], line: effectiveLine };
+          currentStreamUpstream = { name: value, servers: [], balancing: null, directives: [], line: effectiveLine };
           blockStack.push({ type: 'stream_upstream', name: value, startLine: effectiveLine });
+        } else if (inStream && nameLower === 'map' && blockStack[blockStack.length - 1].type === 'stream') {
+          const [source = '', variable = ''] = value.split(/\s+/).filter(Boolean);
+          currentStreamMap = { source, variable, entries: [], line: effectiveLine };
+          blockStack.push({ type: 'stream_map', name: nameLower, startLine: effectiveLine });
+        } else if (inStream) {
+          // Any other block in stream {}: its opener stays a statement of
+          // the block holding it, for the importer to report with its
+          // line; what it holds is not read.
+          const opener: NginxDirective = { name: nameLower, value, line: effectiveLine };
+          const holder = blockStack[blockStack.length - 1];
+          if (holder.type === 'stream') streamDirectives.push(opener);
+          else if (holder.type === 'stream_server' && currentStreamServer) currentStreamServer.directives.push(opener);
+          else if (holder.type === 'stream_upstream' && currentStreamUpstream) currentStreamUpstream.directives.push(opener);
+          else if (holder.type === 'stream_map' && currentStreamMap) {
+            currentStreamMap.entries.push({ key: name, value, line: effectiveLine });
+          }
+          blockStack.push({ type: 'other', name: nameLower, startLine: effectiveLine });
         } else if (!inStream && nameLower === 'server') {
           currentServer = {
             serverNames: [],
@@ -952,6 +1163,13 @@ export function parseNginxConfig(text: string): NginxParseResult {
       const currentFrame = blockStack[blockStack.length - 1];
       const directive: NginxDirective = { name: nameLower, value, line: effectiveLine };
 
+      // An include read by the stream blocks is asked for as the HTTP
+      // side asks for its own, through the same paste; the stream
+      // importer leaves it to this diagnostic.
+      if (nameLower === 'include' && STREAM_BLOCK_TYPES.has(currentFrame?.type)) {
+        diagnostics.push(unresolvedInclude(value, effectiveLine));
+      }
+
       // Duplicate detection (only within server blocks, skip repeatable directives)
       const repeatableDirectives = new Set([
         'listen',
@@ -983,8 +1201,27 @@ export function parseNginxConfig(text: string): NginxParseResult {
       // Place directive in the right container
       if (currentFrame?.type === 'stream_upstream' && currentStreamUpstream) {
         if (nameLower === 'server') {
-          currentStreamUpstream.servers.push(value.split(/\s+/)[0]);
+          currentStreamUpstream.servers.push(parseStreamUpstreamServer(value, effectiveLine));
+        } else {
+          currentStreamUpstream.directives.push(directive);
+          const balancing = parseStreamBalancing(nameLower, value, effectiveLine);
+          if (balancing) {
+            const previous = currentStreamUpstream.balancing;
+            if (previous) {
+              diagnostics.push({
+                level: 'warning',
+                line: effectiveLine,
+                message: `Upstream "${currentStreamUpstream.name}" sets a second balancing method ("${nameLower}") after the one at line ${previous.line}; the last one is read.`,
+                directive: nameLower,
+              });
+            }
+            currentStreamUpstream.balancing = balancing;
+          }
         }
+      } else if (currentFrame?.type === 'stream_map' && currentStreamMap) {
+        currentStreamMap.entries.push({ key: name, value, line: effectiveLine });
+      } else if (currentFrame?.type === 'stream') {
+        streamDirectives.push(directive);
       } else if (currentFrame?.type === 'stream_server' && currentStreamServer) {
         currentStreamServer.directives.push(directive);
         if (nameLower === 'listen') {
@@ -1047,7 +1284,17 @@ export function parseNginxConfig(text: string): NginxParseResult {
     }
   }
 
-  return { servers, upstreams, streamServers, streamUpstreams, httpDirectives, diagnostics };
+  return {
+    servers,
+    upstreams,
+    streamServers,
+    streamUpstreams,
+    streamMaps,
+    streamDirectives,
+    streamBlocks,
+    httpDirectives,
+    diagnostics,
+  };
 }
 
 // ---------------------------------------------------------------------------

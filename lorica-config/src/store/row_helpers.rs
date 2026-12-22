@@ -115,6 +115,70 @@ pub(super) fn json_column<T: serde::de::DeserializeOwned>(
         .map_err(|e| ConfigError::Corrupt(format!("invalid {entity} {field} JSON: {e}")))
 }
 
+/// The `load_balancing` and `load_balancing_ext` columns `algorithm` is
+/// written to, on routes and on streams alike (Story 12.13).
+///
+/// A 1.11.x binary reads `load_balancing` with `LoadBalancing::from_str`
+/// and takes a value it does not know as [`ConfigError::Corrupt`], which
+/// fails `list_routes` and `list_streams` whole: one such row would keep
+/// a rolled-back node from starting, or unbind every stream on it. So
+/// `load_balancing` only ever holds an algorithm 1.11.x knows, and one it
+/// does not goes to `load_balancing_ext`, beside the 1.11.x algorithm a
+/// rolled-back node serves in its place. No wildcard arm: a new variant
+/// decides here which column a 1.11.x binary would read it from.
+pub(super) fn load_balancing_to_columns(
+    algorithm: &LoadBalancing,
+) -> (&'static str, Option<&'static str>) {
+    match algorithm {
+        LoadBalancing::RoundRobin
+        | LoadBalancing::ConsistentHash
+        | LoadBalancing::Random
+        | LoadBalancing::PeakEwma
+        | LoadBalancing::LeastConn => (algorithm.as_str(), None),
+        LoadBalancing::P2c => (LoadBalancing::LeastConn.as_str(), Some(algorithm.as_str())),
+    }
+}
+
+/// The algorithm a row stores, read back from the two columns
+/// [`load_balancing_to_columns`] writes. `what` names the column in an
+/// error ("load_balancing", "stream load_balancing"), `id` the row in a
+/// warning.
+///
+/// `load_balancing_ext` is honoured only when it names an algorithm this
+/// binary knows and `load_balancing` still holds the value the writer
+/// pairs it with. A 1.11.x binary edits `load_balancing` and never names
+/// `load_balancing_ext`, so a row it changed after a rollback carries a
+/// stale `ext` beside a different `load_balancing`: that edit is what
+/// the row now means, and it survives the roll-forward. A value a newer
+/// release wrote is read as the `load_balancing` beside it, as a 1.11.x
+/// binary reads this release's.
+pub(super) fn load_balancing_from_columns(
+    stored: &str,
+    ext: Option<&str>,
+    what: &str,
+    id: &str,
+) -> Result<LoadBalancing> {
+    let base = LoadBalancing::from_str(stored)
+        .map_err(|e| ConfigError::Corrupt(format!("stored {what} is invalid: {e}")))?;
+    let Some(raw) = ext else {
+        return Ok(base);
+    };
+    match LoadBalancing::from_str(raw) {
+        Ok(extended) if load_balancing_to_columns(&extended).0 == stored => Ok(extended),
+        Ok(_) => Ok(base),
+        Err(_) => {
+            tracing::warn!(
+                id,
+                stored,
+                ext = raw,
+                "stored {what}_ext is not an algorithm this version knows; \
+                 serving the row by its {what}"
+            );
+            Ok(base)
+        }
+    }
+}
+
 pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     let hostname_aliases_json: String = row.get(11)?;
     let hostname_aliases: Vec<String> = serde_json::from_str(&hostname_aliases_json)
@@ -158,14 +222,21 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     let path_rules: Vec<PathRule> = serde_json::from_str(&path_rules_json)
         .map_err(|e| ConfigError::Corrupt(format!("invalid path_rules JSON: {e}")))?;
     let return_status: Option<u16> = row.get::<_, Option<i32>>(46)?.map(|v| v as u16);
+    let id: String = row.get(0)?;
+    // Column index 77 (Story 12.13 migration V86), read with column 4.
+    let load_balancing = load_balancing_from_columns(
+        &row.get::<_, String>(4)?,
+        row.get::<_, Option<String>>(77)?.as_deref(),
+        "load_balancing",
+        &id,
+    )?;
 
     Ok(Route {
-        id: row.get(0)?,
+        id,
         hostname: row.get(1)?,
         path_prefix: row.get(2)?,
         certificate_id: row.get(3)?,
-        load_balancing: LoadBalancing::from_str(&row.get::<_, String>(4)?)
-            .map_err(|e| ConfigError::Corrupt(format!("stored load_balancing is invalid: {e}")))?,
+        load_balancing,
         waf_enabled: row.get(5)?,
         waf_mode: WafMode::from_str(&row.get::<_, String>(6)?)
             .map_err(|e| ConfigError::Corrupt(format!("stored waf_mode is invalid: {e}")))?,
@@ -358,6 +429,77 @@ pub(super) fn row_to_route(row: &rusqlite::Row<'_>) -> Result<Route> {
     })
 }
 
+/// `health_check_enabled_ext` for a check aimed at a `health_check_port`
+/// on a kind 1.11.x knows: it never reads the column, so it would probe
+/// the traffic port instead.
+const EXT_CHECK_PORT: i64 = 1;
+/// `health_check_enabled_ext` for a UDP check, with or without a check
+/// port: 1.11.x reads the kind as one it does not know, and so as a TCP
+/// connect.
+const EXT_UDP_KIND: i64 = 2;
+
+/// Why a 1.11.x binary would probe a backend wrongly if it probed it at
+/// all (Story 12.14), as the `health_check_enabled_ext` value naming it,
+/// or `None` when it would probe it right. A wrong probe marks a
+/// healthy UDP or portless backend down and takes it out of the pool.
+fn hidden_from_1_11_because(check: &HealthCheck, port: Option<u16>) -> Option<i64> {
+    if check.probes_over_udp() {
+        Some(EXT_UDP_KIND)
+    } else if port.is_some() {
+        Some(EXT_CHECK_PORT)
+    } else {
+        None
+    }
+}
+
+/// The `health_check_enabled` and `health_check_enabled_ext` columns a
+/// backend's one logical `health_check_enabled` is written to (Story
+/// 12.14).
+///
+/// A 1.11.x binary probes every backend whose `health_check_enabled`
+/// column is set. So an enabled check it cannot run correctly is stored
+/// as `health_check_enabled = 0` with `health_check_enabled_ext` naming
+/// why ([`EXT_UDP_KIND`] or [`EXT_CHECK_PORT`]), and a rolled-back node
+/// serves that backend with passive detection only. Any other backend
+/// stores its flag as before and `ext` NULL.
+pub(super) fn health_check_enabled_to_columns(backend: &Backend) -> (bool, Option<i64>) {
+    match hidden_from_1_11_because(&backend.health_check, backend.health_check_port) {
+        Some(reason) if backend.health_check_enabled => (false, Some(reason)),
+        _ => (backend.health_check_enabled, None),
+    }
+}
+
+/// The logical `health_check_enabled` a row stores, read back from the
+/// two columns [`health_check_enabled_to_columns`] writes, beside the
+/// check and the check port the row is read as.
+///
+/// `ext` is honoured only while the legacy column is 0 and the reason it
+/// names still holds: [`EXT_UDP_KIND`] while the stored check is still a
+/// UDP kind, [`EXT_CHECK_PORT`] while a check port is still set. A 1.11.x
+/// binary edits `health_check_enabled` and the check, never `ext` nor
+/// the port: a row it switched on reads as on, and a row whose UDP check
+/// it replaced (with `tcp_connect`, or its path written over the typed
+/// check, see [`HealthCheck::reconcile`]) reads as it left it, off,
+/// whether or not a check port is set.
+///
+/// One edit does not survive: a 1.11.x node that switches a port-checked
+/// backend on and then off again leaves a row identical to one it never
+/// touched (legacy 0, `ext` and the port as written), so it reads back
+/// as on.
+pub(super) fn health_check_enabled_from_columns(
+    legacy: bool,
+    ext: Option<i64>,
+    check: &HealthCheck,
+    port: Option<u16>,
+) -> bool {
+    legacy
+        || match ext {
+            Some(EXT_UDP_KIND) => check.probes_over_udp(),
+            Some(EXT_CHECK_PORT) => port.is_some(),
+            _ => false,
+        }
+}
+
 pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
     let health_check_path: Option<String> = row.get(8)?;
     // Column index 18 (Story 12.1 migration V72): NULL on every row a
@@ -384,6 +526,27 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
             }
         };
     let health_check = HealthCheck::reconcile(stored_check, health_check_path.as_deref());
+    // Columns 19 and 20 (Story 12.14 migration V88): NULL on every row
+    // written before them and on every row a 1.11.x binary inserted.
+    // A port outside 1..=65535 is no row any writer stored: a damaged
+    // database, refused as one.
+    let health_check_port = match row.get::<_, Option<i64>>(19)? {
+        None => None,
+        Some(port) => Some(
+            u16::try_from(port)
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| {
+                    ConfigError::Corrupt(format!("stored health_check_port {port} is not a port"))
+                })?,
+        ),
+    };
+    let health_check_enabled = health_check_enabled_from_columns(
+        row.get(6)?,
+        row.get::<_, Option<i64>>(20)?,
+        &health_check,
+        health_check_port,
+    );
     Ok(Backend {
         id: row.get(0)?,
         address: row.get(1)?,
@@ -392,8 +555,9 @@ pub(super) fn row_to_backend(row: &rusqlite::Row<'_>) -> Result<Backend> {
         weight: row.get(4)?,
         health_status: HealthStatus::from_str(&row.get::<_, String>(5)?)
             .map_err(|e| ConfigError::Corrupt(format!("stored health_status is invalid: {e}")))?,
-        health_check_enabled: row.get(6)?,
+        health_check_enabled,
         health_check_interval_s: row.get(7)?,
+        health_check_port,
         health_check_path,
         health_check,
         lifecycle_state: LifecycleState::from_str(&row.get::<_, String>(9)?)

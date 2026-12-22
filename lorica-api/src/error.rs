@@ -52,9 +52,11 @@ pub enum ApiError {
     /// merits, a cap over its limit, a predicate that constrains
     /// nothing, an identifier naming no row, that is 422.
     ///
-    /// The split is not a preference. Axum already answers 422 when a
-    /// `deny_unknown_fields` body carries a field the server owns, such
-    /// as a client-supplied `expires_at` or a runtime counter. A
+    /// The split is not a preference. The body extractor
+    /// ([`crate::extract::JsonBody`]) already answers 422, as axum
+    /// classifies it, when a `deny_unknown_fields` body carries a field
+    /// the server owns, such as a client-supplied `expires_at` or a
+    /// runtime counter. A
     /// handler that then answered 400 for a cap over its limit would
     /// split one class of refusal across two statuses on the same
     /// endpoint, and a caller could not tell from the code which kind

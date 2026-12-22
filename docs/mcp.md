@@ -296,12 +296,27 @@ read` prints it with each tool's scope, and `tools/list` answers it.
 registers `lorica_streams` (every stream with its listen endpoint,
 backends, settings and this node's bind state, the flags an operator
 must notice named as such: unbounded UDP responses, a rule serving
-clients without SNI, `allow_local_backend`, `drains_on_upgrade`) and
+clients without SNI, a `silent_client` rule serving clients that send
+nothing and its `silent_client_acknowledged`, `allow_local_backend`
+(the node's own HTTPS listener included, the HTTPS hairpin, which
+always receives a PROXY `v2` header), `transparent`, `drains_on_upgrade`
+(a hot upgrade drains its connections whatever the transfer settings
+say) beside `transfer_on_upgrade` (since 1.12.0; false keeps a stream
+that could be handed to the new binary draining too); and what a
+`detect` mode
+means: each client routed by the protocol its first bytes open, the
+bytes no rule recognises refused) and
 `lorica_stream_status` (on a control plane the bind state on every
 active node that binds the stream, named, and this node's live
 counters), both paginated and
 capped like the other reads, filtered by group, protocol and name, and
-`lorica_stream_logs`, the stream log rows, which the plane answers only
+`lorica_stream_logs`, the stream log rows (since 1.12.0 with the
+protocol a `detect` stream recognised, `detected_protocol`, a word of
+Lorica's own rather than client text, and with `transferred` rows,
+whose `entry` word says a hot upgrade handed the connection or session
+to the new binary: an event, not an end, with an empty end reason and
+the counts as they stood then, the connection's one `ended` row coming
+later with the whole counts), which the plane answers only
 to a token that also holds `logs:read` (a token minted with `--tier
 read` holds both). Nothing about a stream is withheld, and `streams:read` reveals
 the names of the nodes that bind streams. No tier has a stream
@@ -464,11 +479,15 @@ so `?dryrun=true` typed into a direct client is not an apply.
 
 A backend's `health_check` is a nested object the tools declare: its
 keys are `kind`, `path`, `template` and `timeout_ms`, and the schema's
-`enum` for `template` is rendered from the release's catalogue
-(`TCP_CHECK_TEMPLATES`) when the schema is built, so a model reads the
-template names the node accepts. That is `{"kind": "http", "path":
-"..."}`, `{"kind": "tcp_connect"}` or `{"kind": "tcp_template",
-"template": "..."}` (`docs/health-checks.md`). The keys of a custom
+`enum` for `template` is rendered from the release's catalogues
+(`TCP_CHECK_TEMPLATES` and, since 1.12.0, `UDP_CHECK_TEMPLATES`) when
+the schema is built, so a model reads the template names the node
+accepts. That is `{"kind": "http", "path": "..."}`, `{"kind":
+"tcp_connect"}`, `{"kind": "tcp_template", "template": "..."}` or
+`{"kind": "udp_template", "template": "..."}` (`docs/health-checks.md`).
+The backend's `health_check_port` (since 1.12.0) is a field of the
+backend tools like any other: a port is not a payload, and `null`
+clears it. The keys of a custom
 send/expect check, `send` and `expect`, are refused by the tool by name,
 with the reason the policy gives, before the call leaves; the node
 refuses the same check on its own (next section), whatever the client.
@@ -614,8 +633,9 @@ strengthens one way: `HEALTH_CHECK_PAYLOAD`
 (`lorica-automation-policy/src/protections.rs`) says that a check whose
 bytes ship with the release, a template included, is set freely, and a
 stored custom send/expect check may be kept exactly as it is, on the
-address it was written for, or replaced, but never created, changed or
-moved to another address by a token. A custom check makes
+address and the `health_check_port` it was written for, or replaced,
+but never created, changed or moved to another address or check port
+by a token. A custom check makes
 the node send bytes an operator chose to the backend's address on every
 probe (PRD D9), so a model that read attacker text must not be the one
 choosing them; the template set is the whole of what a token can make
@@ -1009,6 +1029,12 @@ the story that built the tier names every field:
 - **`audit_log_retention_days`**, although it reads as retention:
   shortening it destroys the trail that tells a model's actions from a
   person's.
+- **The hot upgrade's stream settings**: `worker_drain_timeout_s` and,
+  since 1.12.0, `stream_transfer_on_upgrade` and
+  `stream_transfer_timeout_ms`. Whether the next upgrade cuts every SSH
+  session and database connection of the fleet, or hands them over, is
+  the operator's decision; neither direction is harmless, and the
+  switch replicates to every node.
 - **The IP blocklist family** (`ip_blocklist_*`, since 1.11.2): its
   source is a URL every process of every node fetches, which a model
   reading attacker-authored text must not be able to point anywhere,

@@ -1,12 +1,13 @@
 //! Global settings, notification channels, and per-user UI preferences endpoints.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{db_blocking, log_db_blocking};
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -69,6 +70,10 @@ pub fn settings_schema() -> serde_json::Value {
         "password_require_complexity": {
             "type": "boolean",
             "default": d.password_require_complexity,
+        },
+        "stream_transfer_on_upgrade": {
+            "type": "boolean",
+            "default": d.stream_transfer_on_upgrade,
         },
         "otlp_protocol": {
             "type": "enum",
@@ -290,6 +295,12 @@ pub struct UpdateSettingsRequest {
     pub worker_drain_timeout_s: Option<u32>,
     /// Stream listening sockets allowed per node (Story 12.2).
     pub stream_listen_socket_cap: Option<u32>,
+    /// Whether a hot upgrade transfers established stream connections
+    /// and sessions to the new generation (Story 12.16).
+    pub stream_transfer_on_upgrade: Option<bool>,
+    /// Bound (ms) on each step of a live transfer's outgoing side (Story
+    /// 12.16).
+    pub stream_transfer_timeout_ms: Option<u32>,
     /// Cap on concurrent synthetic probes (backlog #89).
     pub max_active_probes: Option<i32>,
     /// Load-test concurrency above which a run asks for confirmation
@@ -541,7 +552,7 @@ pub async fn update_settings(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<UpdateSettingsRequest>,
+    JsonBody(body): JsonBody<UpdateSettingsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     // The management router runs this request as one unit a hung-up
@@ -733,6 +744,16 @@ pub(crate) async fn update_settings_as(
             &mut settings.stream_listen_socket_cap,
             STREAM_LISTEN_SOCKET_CAP_MIN..=STREAM_LISTEN_SOCKET_CAP_MAX,
             "stream_listen_socket_cap",
+        )?;
+        apply_plain(
+            body.stream_transfer_on_upgrade,
+            &mut settings.stream_transfer_on_upgrade,
+        );
+        apply_ranged(
+            body.stream_transfer_timeout_ms,
+            &mut settings.stream_transfer_timeout_ms,
+            STREAM_TRANSFER_TIMEOUT_MS_MIN..=STREAM_TRANSFER_TIMEOUT_MS_MAX,
+            "stream_transfer_timeout_ms",
         )?;
         apply_ranged(
             body.max_active_probes,
@@ -1215,7 +1236,7 @@ fn apply_ranged_i64(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1223,7 +1244,7 @@ fn apply_ranged_i64(
 }
 
 /// Assign an `i32` field when present, rejecting values outside
-/// `range` with `400` and the caller-supplied `error_msg`. The full
+/// `range` with `422` and the caller-supplied `error_msg`. The full
 /// message is passed in (rather than built from a label) because the
 /// historical strings carry field-specific suffixes, e.g.
 /// `"(10 years)"`.
@@ -1235,7 +1256,7 @@ fn apply_ranged_i32(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1253,7 +1274,7 @@ fn apply_ranged_u32(
 ) -> Result<(), ApiError> {
     if let Some(v) = value {
         if !range.contains(&v) {
-            return Err(ApiError::BadRequest(error_msg.to_string()));
+            return Err(ApiError::Unprocessable(error_msg.to_string()));
         }
         *target = v;
     }
@@ -1261,14 +1282,11 @@ fn apply_ranged_u32(
 }
 
 /// Assign a numeric field when present, refusing a value outside
-/// `range` with `422 "<label> must be in <min>..=<max>"`.
-///
-/// It answers `422`, not the `400` [`apply_ranged_i32`] and
-/// [`apply_ranged_u32`] answer. The rule on [`ApiError::Unprocessable`]
-/// decides it: a cap over its documented limit is a request the server
-/// understood and refuses on its merits. Those two predate that rule
-/// and are in the set the doc comment explicitly leaves unswept, so
-/// they are not changed here; new fields use this one.
+/// `range` with `422 "<label> must be in <min>..=<max>"`, the status
+/// every ranged setter answers: the rule on [`ApiError::Unprocessable`]
+/// makes a value past its documented bound a request the server
+/// understood and refuses on its merits. [`apply_ranged_i32`] and its
+/// siblings differ only in taking the whole message.
 fn apply_ranged<T: PartialOrd + Copy + std::fmt::Display>(
     value: Option<T>,
     target: &mut T,
@@ -1498,12 +1516,12 @@ fn apply_syslog_extra_sd(
 }
 
 /// Assign a Unix permission mode field when present, rejecting values
-/// above `0o777` with `400 "<label> must fit in 9 permission bits
-/// (<= 0o777)"`.
+/// above `0o777` with `422 "<label> must fit in 9 permission bits
+/// (<= 0o777)"`, as every ranged setter does.
 fn apply_mode_u32(value: Option<u32>, target: &mut u32, label: &str) -> Result<(), ApiError> {
     if let Some(mode) = value {
         lorica_config::validation::settings::validate_mode(mode, label)
-            .map_err(ApiError::BadRequest)?;
+            .map_err(ApiError::Unprocessable)?;
         *target = mode;
     }
     Ok(())
@@ -1925,7 +1943,7 @@ pub async fn create_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateNotificationRequest>,
+    JsonBody(body): JsonBody<CreateNotificationRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let channel: lorica_config::models::NotificationChannel = body
         .channel
@@ -1974,7 +1992,7 @@ pub async fn test_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let notification_id = id.clone();
     let nc = db_blocking(&state.store, move |store| {
@@ -2067,23 +2085,34 @@ pub async fn test_notification(
 /// previous implementation returned `events.len()` as the total
 /// and would have silently plateaued at 200 once the history
 /// table filled up.
+///
+/// `acknowledgement` is the mark of
+/// [`crate::notification_acknowledgement`], `null` before the first or
+/// without a log store, and each event says whether the mark covers it.
+/// Below Operator the mark is read without who moved it
+/// ([`crate::notification_acknowledgement::acknowledgement_as`]).
 pub async fn notification_history(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    use crate::notification_acknowledgement::{acknowledgement_as, history_entries};
+
     // Read from persistent log store (survives restarts).
-    // Off the tokio worker (audit M-7 / backlog #23) - both calls
+    // Off the tokio worker (audit M-7 / backlog #23) - the calls
     // hit the SQLite WAL via `Mutex<Connection>` and an unrelated
     // proxy-side write would otherwise stall the reactor.
     if let Some(ref log_store) = state.log_store {
-        let (events, total) = log_db_blocking(log_store, move |store| {
+        let (events, total, acknowledgement) = log_db_blocking(log_store, move |store| {
             let events = store.list_notification_history(200)?;
             let total = store.notification_history_count()?;
-            Ok((events, total))
+            let acknowledgement = store.notification_acknowledgement()?;
+            Ok((events, total, acknowledgement))
         })
         .await?;
         return Ok(json_data(serde_json::json!({
-            "events": events,
+            "events": history_entries(events, acknowledgement.as_ref()),
             "total": total,
+            "acknowledgement": acknowledgement_as(acknowledgement.as_ref(), session.role),
         })));
     }
     // Fallback to in-memory history. The in-memory ring buffer
@@ -2094,9 +2123,11 @@ pub async fn notification_history(
     } else {
         vec![]
     };
+    let total = events.len();
     Ok(json_data(serde_json::json!({
-        "events": events,
-        "total": events.len(),
+        "events": history_entries(events, None),
+        "total": total,
+        "acknowledgement": null,
     })))
 }
 
@@ -2206,8 +2237,8 @@ pub async fn update_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<CreateNotificationRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<CreateNotificationRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let channel: lorica_config::models::NotificationChannel = body
         .channel
@@ -2320,7 +2351,7 @@ pub async fn delete_notification(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let notification_id = id.clone();
     db_blocking(&state.store, move |store| {
@@ -2378,8 +2409,8 @@ pub async fn update_preference(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdatePreferenceRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdatePreferenceRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let value: lorica_config::models::PreferenceValue = body
         .value
@@ -2445,7 +2476,7 @@ pub async fn delete_preference(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let preference_id = id.clone();
     db_blocking(&state.store, move |store| store.delete_user_preference(&id)).await?;
@@ -2472,39 +2503,50 @@ mod tests {
 
     use crate::tests::{parse_data, send, setup_admin_and_login, test_state};
 
-    /// The settings the dashboard's form writes since backlog #89 and
-    /// the Story 8.9 bounds its Network tab showed and never sent, plus
-    /// the downstream idle timeout (backlog #82), new in 1.9.0.
-    const FORM_WRITTEN_SINCE_1_9: [&str; 11] = [
-        "max_active_probes",
-        "loadtest_max_concurrency",
-        "loadtest_max_duration_s",
-        "loadtest_max_rps",
-        "audit_log_retention_days",
-        "connection_limits_per_ip",
-        "bot_stash_max_entries",
-        "bot_stash_per_prefix_max",
-        "mirror_max_concurrent_per_route",
-        "mirror_max_concurrent_global",
-        "downstream_idle_timeout_s",
+    /// Settings `GlobalSettings::validate_cross_fields` holds against
+    /// another one: written alone, or all at their maximum, the pair
+    /// breaks that rule (the certificate warning above the critical
+    /// threshold, strict flood mode below the plain one) before any
+    /// bound is reached, so the sweeps below leave them out.
+    const SWEPT_APART: [&str; 4] = [
+        "cert_warning_days",
+        "cert_critical_days",
+        "flood_threshold_rps",
+        "flood_strict_rps",
     ];
 
-    /// The Story 12.2 stream settings, new in 1.11.0.
-    const STREAM_SETTINGS_SINCE_1_11: [&str; 2] =
-        ["worker_drain_timeout_s", "stream_listen_socket_cap"];
-
-    /// Every setting the bound and write-back tests below sweep.
-    fn ranged_settings() -> impl Iterator<Item = &'static str> {
-        FORM_WRITTEN_SINCE_1_9
-            .into_iter()
-            .chain(STREAM_SETTINGS_SINCE_1_11)
+    /// Every setting the schema publishes an integer `min` and `max` for,
+    /// [`SWEPT_APART`] aside: the set the bound and write-back tests
+    /// below sweep.
+    fn ranged_settings() -> Vec<String> {
+        let schema = super::settings_schema();
+        let entries = schema.as_object().expect("the schema is an object");
+        let ranged_in_schema = |entry: &serde_json::Value| {
+            entry.get("min").is_some_and(serde_json::Value::is_i64)
+                && entry.get("max").is_some_and(serde_json::Value::is_i64)
+        };
+        for apart in SWEPT_APART {
+            assert!(
+                entries.get(apart).is_some_and(ranged_in_schema),
+                "{apart} is left out of the sweep but is no ranged setting of the schema"
+            );
+        }
+        let ranged: Vec<String> = entries
+            .iter()
+            .filter(|(field, entry)| {
+                ranged_in_schema(entry) && !SWEPT_APART.contains(&field.as_str())
+            })
+            .map(|(field, _)| field.clone())
+            .collect();
+        assert!(!ranged.is_empty(), "the schema publishes no ranged setting");
+        ranged
     }
 
     #[tokio::test]
     async fn each_setting_is_written_inside_the_bounds_the_schema_publishes_and_refused_past_them()
     {
         let schema = super::settings_schema();
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             // A node per field: the settings writes of one session share
             // a rate budget the whole sweep would exhaust.
             let (state, sessions, limiter) = test_state().await;
@@ -2879,7 +2921,7 @@ mod tests {
             .as_i64()
             .expect("a published min");
         let refused = put(serde_json::json!({ "stream_access_log_retention": min - 1 })).await;
-        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let message = String::from_utf8(
             axum::body::to_bytes(refused.into_body(), usize::MAX)
                 .await
@@ -2888,6 +2930,45 @@ mod tests {
         )
         .expect("utf-8");
         assert!(message.contains("stream_access_log_retention"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn the_live_transfer_switch_is_published_with_its_default_and_written_both_ways() {
+        // Story 12.16: the node-wide kill switch beside its bound.
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let defaults = lorica_config::models::GlobalSettings::default();
+        let schema = super::settings_schema();
+        assert_eq!(schema["stream_transfer_on_upgrade"]["type"], "boolean");
+        assert_eq!(
+            schema["stream_transfer_on_upgrade"]["default"],
+            defaults.stream_transfer_on_upgrade
+        );
+        assert_eq!(
+            schema["stream_transfer_timeout_ms"]["default"],
+            defaults.stream_transfer_timeout_ms
+        );
+        for value in [
+            !defaults.stream_transfer_on_upgrade,
+            defaults.stream_transfer_on_upgrade,
+        ] {
+            let answer = send(
+                &state,
+                &sessions,
+                &limiter,
+                "PUT",
+                "/api/v1/settings",
+                &admin,
+                Some(serde_json::json!({ "stream_transfer_on_upgrade": value })),
+            )
+            .await;
+            assert_eq!(answer.status(), StatusCode::OK, "{value}");
+            assert_eq!(
+                parse_data(answer).await["stream_transfer_on_upgrade"],
+                value,
+                "{value}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2910,7 +2991,7 @@ mod tests {
         .await;
         let mut document = parse_data(read).await;
         let schema = super::settings_schema();
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             document[field] = schema[field]["max"].clone();
         }
         let written = send(
@@ -2925,7 +3006,7 @@ mod tests {
         .await;
         assert_eq!(written.status(), StatusCode::OK);
         let stored = parse_data(written).await;
-        for field in ranged_settings() {
+        for field in ranged_settings().iter().map(String::as_str) {
             assert_eq!(stored[field], schema[field]["max"], "{field}");
         }
     }

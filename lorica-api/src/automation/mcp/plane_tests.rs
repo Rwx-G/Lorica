@@ -1956,3 +1956,63 @@ async fn iv2_on_this_binding_a_payload_is_refused_by_the_tool_and_a_template_is_
         "the template is applied"
     );
 }
+
+#[tokio::test]
+async fn on_this_binding_a_udp_datagram_is_refused_and_a_udp_template_and_check_port_apply() {
+    // Story 12.14, MCP half of D9 on the UDP kinds: a custom datagram is
+    // a `send` the backend tools refuse by name, while the release's
+    // UDP template and a check port go through to the store.
+    let f = a_node_with_something_to_write().await;
+    let stored = || async {
+        let store = f.state.store.lock().await;
+        store
+            .get_backend(&f.backend_id)
+            .expect("store")
+            .expect("the backend")
+    };
+    let before = stored().await.health_check;
+    for tool in ["lorica_backend_update", "lorica_backend_update_preview"] {
+        let answered = mcp_call(
+            &f.state,
+            &f.mcp_bearer,
+            tool,
+            serde_json::json!({ "id": f.backend_id, "backend": { "health_check": {
+                "kind": "udp_send_expect",
+                "send": { "hex": "deadbeef" },
+            } } }),
+        )
+        .await;
+        assert_eq!(
+            answered["error"]["code"],
+            serde_json::json!(-32602),
+            "{tool}: {answered}"
+        );
+        assert!(
+            answered["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("`backend.health_check.send`")),
+            "{tool}: {answered}"
+        );
+    }
+    assert_eq!(stored().await.health_check, before);
+
+    let answered = mcp_call(
+        &f.state,
+        &f.mcp_bearer,
+        "lorica_backend_update",
+        serde_json::json!({ "id": f.backend_id, "backend": {
+            "health_check": { "kind": "udp_template", "template": "dns" },
+            "health_check_port": 5353,
+        } }),
+    )
+    .await;
+    assert_eq!(
+        answered["result"]["isError"],
+        serde_json::json!(false),
+        "{answered}"
+    );
+    assert_eq!(plane_answer(&answered)["health_check_port"], 5353);
+    let after = stored().await;
+    assert_eq!(after.health_check.template_name(), Some("dns"));
+    assert_eq!(after.health_check_port, Some(5353));
+}

@@ -49,6 +49,14 @@ pub struct Backend {
     /// ([`HealthCheck::reconcile`]).
     #[serde(default)]
     pub health_check: HealthCheck,
+    /// The port every active probe targets instead of the traffic port,
+    /// whatever its kind (Story 12.14), 1 to 65535; `None` probes the
+    /// traffic port, as every backend was probed before 1.12.0. The only
+    /// way to check a portless backend: the operator names the port, and
+    /// one port then speaks for the whole range. A port, not a payload,
+    /// so a token with `backends:write` may set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check_port: Option<u16>,
     /// `Enabled` / `Draining` / `Disabled`. Updated by the drain
     /// controller; the LB skips anything that is not `Enabled`.
     pub lifecycle_state: LifecycleState,
@@ -83,6 +91,15 @@ pub struct Backend {
     /// Last-write timestamp (refreshed on every UPDATE).
     pub updated_at: DateTime<Utc>,
 }
+
+/// Consecutive failures of one backend, for one route or stream, after
+/// which the circuit breaker opens and that pair's traffic goes to the
+/// other backends. One value for every backend: there is no per-backend
+/// setting (an nginx `max_fails` is not imported for that reason).
+pub const CIRCUIT_BREAKER_FAILURE_THRESHOLD: u32 = 5;
+/// Seconds an open circuit breaker waits before letting one probe
+/// through to the backend; the probe closes it again or reopens it.
+pub const CIRCUIT_BREAKER_COOLDOWN_S: u64 = 10;
 
 /// Lowest load-balancing weight the management API accepts for a backend.
 pub const BACKEND_WEIGHT_MIN: i32 = 1;

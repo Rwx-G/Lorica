@@ -14,6 +14,8 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +27,7 @@ use lorica_config::models::{
 use lorica_config::ConfigStore;
 use once_cell::sync::Lazy;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::time::{timeout, timeout_at};
 use tracing::{debug, info, warn};
@@ -109,20 +111,26 @@ impl ProbeResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum ProbeFailure {
-    /// The TCP connection was refused or failed.
+    /// The TCP connection was refused or failed. For a UDP check: the
+    /// address resolved to nothing usable, or the backend's host
+    /// answered the datagram with an ICMP port unreachable.
     ConnectFailed,
-    /// The TCP connection did not complete before the deadline.
+    /// The TCP connection, or a UDP check's address resolution, did not
+    /// complete before the deadline.
     ConnectTimeout,
     /// The bytes to send could not be written before the deadline.
     SendFailed,
-    /// Reading the answer failed (a reset, for one).
+    /// Reading the answer failed (a reset, for one, or an ICMP error
+    /// other than port unreachable on a UDP check).
     ReadFailed,
-    /// No byte was read before the deadline.
+    /// No byte was read before the deadline. For a UDP check: no
+    /// datagram came back.
     ResponseTimeout,
     /// The backend closed the connection before sending a byte.
     ClosedBeforeMatch,
     /// Bytes were read and none of the expected answers matched them,
-    /// by end of stream, full buffer, early mismatch or deadline.
+    /// by end of stream, full buffer, early mismatch or deadline. For a
+    /// UDP check: datagrams came back and none matched by the deadline.
     NoMatch,
     /// The HTTP check got an answer outside 2xx.
     HttpStatus,
@@ -187,7 +195,8 @@ const HEALTH_LOOP_TICK: Duration = Duration::from_secs(1);
 /// `health_check_interval_s` says.
 const MIN_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Run TCP health checks and backend drain monitoring in a loop.
+/// Run active health checks (HTTP, TCP and UDP) and backend drain
+/// monitoring in a loop.
 ///
 /// - Health checks: probe each backend, update status (Healthy/Degraded/Down)
 /// - Drain checks: transition Closing backends to Closed when connections reach 0 or timeout expires
@@ -251,9 +260,16 @@ struct HealthLoopState {
     /// does not flip the stored status. See `confirm_status_flip` and
     /// `HEALTH_FLIP_THRESHOLD`.
     pending_health: HashMap<String, (HealthStatus, u32)>,
+    /// The check each backend was last probed with and the address it
+    /// targeted, so a streak counts failures of the check in force only.
+    probed_with: HashMap<String, (HealthCheck, String)>,
     /// When the last probe of each backend started, which decides when
     /// it is due the next one (`take_due`).
     last_probe: HashMap<String, Instant>,
+    /// The backends not probed because their check does not fit their
+    /// links, with why, so each is logged once per state rather than
+    /// every cycle.
+    misfit_checks: HashMap<String, String>,
 }
 
 impl HealthLoopState {
@@ -265,7 +281,45 @@ impl HealthLoopState {
             .retain(|id, _| listed.contains(id.as_str()));
         self.pending_health
             .retain(|id, _| listed.contains(id.as_str()));
+        self.probed_with
+            .retain(|id, _| listed.contains(id.as_str()));
         self.last_probe.retain(|id, _| listed.contains(id.as_str()));
+        self.misfit_checks
+            .retain(|id, _| listed.contains(id.as_str()));
+    }
+
+    /// Forget the flip tracking of a backend that is not probed.
+    fn forget_flip(&mut self, backend_id: &str) {
+        self.pending_health.remove(backend_id);
+        self.probed_with.remove(backend_id);
+    }
+
+    /// Record the check `backend` was probed with, and start its flip
+    /// streak over when that check or the address it probes changed
+    /// since its previous probe (an operator edit between two cycles).
+    fn note_probed_check(&mut self, backend: &Backend) {
+        let probed = (backend.health_check.clone(), probe_address(backend));
+        if let Some(previous) = self.probed_with.insert(backend.id.clone(), probed.clone()) {
+            if previous != probed {
+                self.pending_health.remove(&backend.id);
+            }
+        }
+    }
+
+    /// Set aside `backend_id`, whose check does not fit its links for
+    /// `reason`. True when it was not set aside for that reason the
+    /// cycle before, which is when it is logged.
+    fn set_aside(&mut self, backend_id: &str, reason: String) -> bool {
+        self.forget_flip(backend_id);
+        self.misfit_checks
+            .insert(backend_id.to_string(), reason.clone())
+            .as_ref()
+            != Some(&reason)
+    }
+
+    /// Whether `backend_id` was set aside, which it no longer is.
+    fn take_back(&mut self, backend_id: &str) -> bool {
+        self.misfit_checks.remove(backend_id).is_some()
     }
 }
 
@@ -329,6 +383,7 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
         .cloned()
         .collect();
     let due = take_due(&mut state.last_probe, eligible, now);
+    let due = set_aside_misfit_checks(health, state, due).await;
     // One slow or timing-out backend must not delay every other backend's
     // probe. Bound concurrency with the operator-tunable
     // `health_max_concurrent_probes` (default 32).
@@ -341,13 +396,13 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
             .map(|s| s.health_max_concurrent_probes.clamp(1, 512) as usize)
             .unwrap_or(32)
     };
-    let probe_results: Vec<(Backend, ProbeOutcome)> = futures_util::stream::iter(due)
+    let probe_results: Vec<Option<(Backend, ProbeOutcome)>> = futures_util::stream::iter(due)
         .map(|backend| async move {
-            let outcome = probe(&backend).await;
+            let outcome = probe(&backend).await?;
             if let ProbeResult::Down(reason) = outcome.result {
                 lorica_api::metrics::inc_backend_health_probe_failure(&backend.id, reason.as_str());
             }
-            (backend, outcome)
+            Some((backend, outcome))
         })
         .buffer_unordered(max_concurrent)
         .collect()
@@ -357,9 +412,11 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
     // `pending_health` is single-threaded loop state, so the decision runs
     // sequentially over the collected probe outcomes. Only confirmed flips
     // (the new status observed HEALTH_FLIP_THRESHOLD times in a row) are
-    // carried forward; a transient probe blip is absorbed.
+    // carried forward; a transient probe blip is absorbed. A backend not
+    // probed this cycle ([`ProbeTarget::Unprobed`]) decides nothing.
     let mut commits: Vec<HealthFlip> = Vec::new();
-    for (backend, outcome) in probe_results {
+    for (backend, outcome) in probe_results.into_iter().flatten() {
+        state.note_probed_check(&backend);
         if confirm_status_flip(
             &mut state.pending_health,
             &backend.id,
@@ -386,6 +443,81 @@ async fn run_health_cycle(health: &HealthLoop, state: &mut HealthLoopState, now:
         }
     }
     changed
+}
+
+/// The backends of `due` to probe: those whose check fits their links.
+///
+/// The management writes refuse a check that does not fit, but a node
+/// rolled back to 1.11.x can relink a backend whose check it reads as
+/// off, and a replica or an import keeps such a row
+/// (`check_backend_attachments_tolerating_check_fit`). A probe of the
+/// wrong kind would mark a healthy backend down (a UDP datagram to an
+/// HTTP backend, for one), so the backend keeps its status, as with
+/// passive detection alone. Logged when it is first set aside, and when
+/// it is probed again. A store whose links do not read sets nothing
+/// aside: every due backend is probed, as before the rule existed.
+async fn set_aside_misfit_checks(
+    health: &HealthLoop,
+    state: &mut HealthLoopState,
+    due: Vec<Backend>,
+) -> Vec<Backend> {
+    if due.is_empty() {
+        return due;
+    }
+    let misfits = {
+        let store = health.store.lock().await;
+        match (
+            store.list_streams(),
+            store.list_stream_backends(),
+            store.list_route_backends(),
+        ) {
+            (Ok(streams), Ok(stream_backends), Ok(route_backends)) => {
+                lorica_config::models::health_check_misfits(
+                    &lorica_config::models::AttachmentSnapshot {
+                        backends: &due,
+                        streams: &streams,
+                        stream_backends: &stream_backends,
+                        route_backends: &route_backends,
+                    },
+                )
+            }
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                warn!(error = %e, "health check: links unreadable; every due backend is probed");
+                Vec::new()
+            }
+        }
+    };
+    let mut reasons: HashMap<String, String> = misfits
+        .into_iter()
+        .map(|conflict| (conflict.backend_id.clone(), conflict.to_string()))
+        .collect();
+    let mut probed = Vec::with_capacity(due.len());
+    for backend in due {
+        match reasons.remove(&backend.id) {
+            Some(reason) => {
+                if state.set_aside(&backend.id, reason.clone()) {
+                    warn!(
+                        backend_id = %backend.id,
+                        address = %backend.address,
+                        kind = backend.health_check.kind(),
+                        %reason,
+                        "health check does not fit the backend's links; the backend is not probed and keeps its status"
+                    );
+                }
+            }
+            None => {
+                if state.take_back(&backend.id) {
+                    info!(
+                        backend_id = %backend.id,
+                        address = %backend.address,
+                        "health check fits the backend's links again; probing it"
+                    );
+                }
+                probed.push(backend);
+            }
+        }
+    }
+    probed
 }
 
 /// Phase 0, drain monitoring (sequential): move each `Closing` backend
@@ -452,7 +584,8 @@ async fn close_drained_backends(
         state.drain_start.remove(&backend.id);
         // A backend that is not health-checked keeps no flip streak.
         if !backend.health_check_enabled {
-            state.pending_health.remove(&backend.id);
+            state.forget_flip(&backend.id);
+            state.misfit_checks.remove(&backend.id);
         }
     }
     changed
@@ -466,8 +599,8 @@ struct HealthFlip {
 }
 
 /// Phase C: persist confirmed flips under a single lock, and send
-/// `BackendDown` for each flip to `Down`. Returns whether a flip was
-/// persisted.
+/// `BackendDown` for each flip to `Down` that was persisted. Returns
+/// whether a flip was persisted.
 ///
 /// Writes the health status alone, so an edit committed since the
 /// probed rows were listed survives.
@@ -486,11 +619,22 @@ async fn persist_health_flips(health: &HealthLoop, commits: &[HealthFlip]) -> bo
             "backend health status changed"
         );
 
+        if let Err(e) = store.set_backend_health_status(&backend.id, &new_status) {
+            warn!(
+                backend = %backend.address,
+                error = %e,
+                "failed to update backend health status"
+            );
+            continue;
+        }
+        changed = true;
         // Dispatch backend_down notification on a confirmed transition
         // to Down (not on a transient blip - the hysteresis already
-        // filtered those out). The check that failed and why; never
-        // a payload, never a byte the backend sent.
+        // filtered those out), once it is stored: a backend deleted
+        // while its probe ran raises nothing. The check that failed and
+        // why; never a payload, never a byte the backend sent.
         if let ProbeResult::Down(reason) = outcome.result {
+            log_confirmed_down(backend, reason, &outcome.read);
             if let Some(ref sender) = health.alert_sender {
                 let alert = backend_down_alert(backend)
                     .with_detail("check", check_label(&backend.health_check))
@@ -502,19 +646,6 @@ async fn persist_health_flips(health: &HealthLoop, commits: &[HealthFlip]) -> bo
                     None => alert,
                 };
                 sender.send(alert);
-            }
-        }
-
-        if let Err(e) = store.set_backend_health_status(&backend.id, &new_status) {
-            warn!(
-                backend = %backend.address,
-                error = %e,
-                "failed to update backend health status"
-            );
-        } else {
-            changed = true;
-            if let ProbeResult::Down(reason) = outcome.result {
-                log_confirmed_down(backend, reason, &outcome.read);
             }
         }
     }
@@ -583,6 +714,7 @@ fn log_confirmed_down(backend: &Backend, reason: ProbeFailure, read: &ReadSample
     info!(
         backend_id = %backend.id,
         address = %backend.address,
+        probed = %probe_address(backend),
         kind = backend.health_check.kind(),
         template = backend.health_check.template_name().unwrap_or("-"),
         reason = reason.as_str(),
@@ -613,23 +745,59 @@ enum ProbeTarget {
     Http(HttpCheck),
     /// A TCP connection to this `host:port`.
     TcpConnect {
-        /// The backend's address.
+        /// The probed address ([`probe_address`]).
         address: String,
     },
     /// A TCP connection to this `host:port`, then `exchange`.
     TcpExchange {
-        /// The backend's address.
+        /// The probed address ([`probe_address`]).
         address: String,
         /// What to send and what to expect, within one deadline.
         exchange: Exchange,
     },
+    /// A datagram to this `host:port` from a connected UDP socket, then
+    /// a datagram back that `exchange` expects (Story 12.14).
+    UdpExchange {
+        /// The probed address ([`probe_address`]).
+        address: String,
+        /// What to send and what to expect, within one deadline.
+        exchange: Exchange,
+    },
+    /// No probe this cycle: a UDP check whose datagram does not decode,
+    /// which only a row no write validated holds. A UDP service has no
+    /// connect to fall back on, and a backend is never marked down over
+    /// bytes Lorica could not send, so the backend keeps its status, as
+    /// with passive detection alone.
+    Unprobed {
+        /// The check's kind.
+        kind: &'static str,
+    },
+}
+
+/// The `host:port` every probe of `backend` targets, whatever its kind
+/// (Story 12.14): the stored address itself without a
+/// `health_check_port`, byte for byte what 1.11.2 probed; with one, the
+/// address's host and that port, a portless address included. The
+/// traffic port is never read here.
+fn probe_address(backend: &Backend) -> String {
+    match backend.health_check_port {
+        None => backend.address.clone(),
+        Some(port) => {
+            let host = lorica_config::models::backend_address_host(&backend.address);
+            if host.parse::<Ipv6Addr>().is_ok() {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        }
+    }
 }
 
 /// How an HTTP check reaches its backend: the address, TLS, SNI and
 /// HTTP version the proxy uses for it, and the path to GET.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpCheck {
-    /// The backend's address.
+    /// The probed address ([`probe_address`]).
     address: String,
     /// The backend's `tls_upstream`.
     tls: bool,
@@ -640,8 +808,8 @@ struct HttpCheck {
     sni: String,
     /// The backend's `h2_upstream`: HTTP/2 only, h2c in plaintext.
     h2: bool,
-    /// The `Host` header: the SNI override when one is set, the address
-    /// otherwise.
+    /// The `Host` header: the SNI override when one is set, the probed
+    /// address otherwise.
     host: String,
     /// The check's path.
     path: String,
@@ -658,12 +826,13 @@ impl HttpCheck {
             (None, true) if address_names_a_host => address_host.to_string(),
             (None, true) => String::new(),
         };
+        let address = probe_address(backend);
         Self {
-            address: backend.address.clone(),
+            host: override_sni.unwrap_or_else(|| address.clone()),
+            address,
             tls: backend.tls_upstream,
             sni,
             h2: backend.h2_upstream,
-            host: override_sni.unwrap_or_else(|| backend.address.clone()),
             path: path.to_string(),
         }
     }
@@ -694,33 +863,36 @@ impl HttpCheck {
 /// Read from `health_check` and never from the deprecated
 /// `health_check_path`: the store reconciles the two on read, so for a
 /// backend with a path set this is the URL the loop built from the path
-/// before 1.11.0, byte for byte.
+/// before 1.11.0, byte for byte. Every kind targets [`probe_address`].
 fn probe_for(backend: &Backend) -> ProbeTarget {
+    let address = probe_address(backend);
     match &backend.health_check {
         HealthCheck::Http { path } => ProbeTarget::Http(HttpCheck::of(backend, path)),
-        HealthCheck::TcpConnect => ProbeTarget::TcpConnect {
-            address: backend.address.clone(),
-        },
+        HealthCheck::TcpConnect => ProbeTarget::TcpConnect { address },
         // A payload that does not decode (only a row no write validated
         // holds one) exchanges nothing: probed by TCP connect, never
         // marked down over bytes it could not send.
         HealthCheck::TcpTemplate { .. } | HealthCheck::TcpSendExpect { .. } => {
             match backend.health_check.exchange() {
-                Some(exchange) => ProbeTarget::TcpExchange {
-                    address: backend.address.clone(),
-                    exchange,
-                },
-                None => ProbeTarget::TcpConnect {
-                    address: backend.address.clone(),
+                Some(exchange) => ProbeTarget::TcpExchange { address, exchange },
+                None => ProbeTarget::TcpConnect { address },
+            }
+        }
+        HealthCheck::UdpTemplate { .. } | HealthCheck::UdpSendExpect { .. } => {
+            match backend.health_check.exchange() {
+                Some(exchange) => ProbeTarget::UdpExchange { address, exchange },
+                None => ProbeTarget::Unprobed {
+                    kind: backend.health_check.kind(),
                 },
             }
         }
     }
 }
 
-/// Probe `backend` the way its check asks.
-async fn probe(backend: &Backend) -> ProbeOutcome {
-    match probe_for(backend) {
+/// Probe `backend` the way its check asks; `None` when its check runs
+/// no probe ([`ProbeTarget::Unprobed`]).
+async fn probe(backend: &Backend) -> Option<ProbeOutcome> {
+    let outcome = match probe_for(backend) {
         ProbeTarget::Http(check) => ProbeOutcome::reading_nothing(http_probe(&check).await),
         ProbeTarget::TcpConnect { address } => {
             ProbeOutcome::reading_nothing(tcp_probe(&address).await)
@@ -728,7 +900,18 @@ async fn probe(backend: &Backend) -> ProbeOutcome {
         ProbeTarget::TcpExchange { address, exchange } => {
             send_expect_probe(&address, &exchange).await
         }
-    }
+        ProbeTarget::UdpExchange { address, exchange } => udp_probe(&address, &exchange).await,
+        ProbeTarget::Unprobed { kind } => {
+            warn!(
+                backend_id = %backend.id,
+                address = %backend.address,
+                kind,
+                "health check datagram does not decode; the backend is not probed and keeps its status"
+            );
+            return None;
+        }
+    };
+    Some(outcome)
 }
 
 /// Attempt a TCP connection and measure latency.
@@ -931,6 +1114,134 @@ async fn send_expect_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
             }
         }
     }
+}
+
+/// Send `exchange.send` to `address` as one datagram and wait for a
+/// datagram back that one of `exchange.expect` matches, any datagram
+/// when `expect` is empty (Story 12.14).
+///
+/// One connected `SOCK_DGRAM` socket per probe, from an ephemeral port
+/// of the target's family: the kernel then drops datagrams from any
+/// other peer, and reports an ICMP port unreachable for the target as
+/// `ECONNREFUSED`, which fails the probe at once (`connect_failed`).
+/// One deadline, `exchange.timeout`, covers resolution, send and
+/// receive.
+///
+/// Each datagram is matched whole and alone, received into a buffer of
+/// [`UDP_DATAGRAM_MAX_BYTES`]: unlike a TCP read, a datagram's bytes
+/// past the buffer are discarded by `recv`, so a smaller buffer would
+/// hide the end of the answer from a `contains` match. A datagram that
+/// does not match is not a failure by itself, it may be a stray reply:
+/// only the deadline fails the probe, `no_match` when a datagram came
+/// back, `response_timeout` when none did. A match slower than
+/// [`DEGRADED_THRESHOLD_MS`] is `Degraded`.
+async fn udp_probe(address: &str, exchange: &Exchange) -> ProbeOutcome {
+    let start = Instant::now();
+    let deadline = tokio::time::Instant::now() + exchange.timeout;
+    let socket = match timeout_at(deadline, connected_udp_socket(address)).await {
+        Ok(Ok(socket)) => socket,
+        Ok(Err(e)) => {
+            debug!(address = %address, error = %e, "UDP health check: no socket to the address");
+            return ProbeOutcome::down(ProbeFailure::ConnectFailed, &[]);
+        }
+        Err(_) => return ProbeOutcome::down(ProbeFailure::ConnectTimeout, &[]),
+    };
+    let datagram = exchange.send.as_deref().unwrap_or_default();
+    match timeout_at(deadline, socket.send(datagram)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+            return ProbeOutcome::down(ProbeFailure::ConnectFailed, &[]);
+        }
+        Ok(Err(e)) => {
+            debug!(address = %address, error = %e, "UDP health check send failed");
+            return ProbeOutcome::down(ProbeFailure::SendFailed, &[]);
+        }
+        Err(_) => return ProbeOutcome::down(ProbeFailure::SendFailed, &[]),
+    }
+
+    let mut buffer = vec![0u8; UDP_DATAGRAM_MAX_BYTES];
+    let mut unmatched: Option<ReadSample> = None;
+    loop {
+        match timeout_at(deadline, socket.recv(&mut buffer)).await {
+            Err(_) => {
+                return match unmatched {
+                    Some(read) => ProbeOutcome {
+                        result: ProbeResult::Down(ProbeFailure::NoMatch),
+                        read,
+                    },
+                    None => ProbeOutcome::down(ProbeFailure::ResponseTimeout, &[]),
+                };
+            }
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                debug!(address = %address, "UDP health check refused: ICMP port unreachable");
+                return ProbeOutcome::down(ProbeFailure::ConnectFailed, &[]);
+            }
+            Ok(Err(e)) => {
+                debug!(address = %address, error = %e, "UDP health check receive failed");
+                return ProbeOutcome::down(ProbeFailure::ReadFailed, &[]);
+            }
+            Ok(Ok(read)) => {
+                let datagram = &buffer[..read];
+                if datagram_matches(&exchange.expect, datagram) {
+                    return ProbeOutcome {
+                        result: healthy_after(start),
+                        read: ReadSample::of(datagram),
+                    };
+                }
+                unmatched = Some(ReadSample::of(datagram));
+            }
+        }
+    }
+}
+
+/// The largest datagram a UDP probe can receive: the 16-bit UDP length
+/// field bounds every datagram below it.
+const UDP_DATAGRAM_MAX_BYTES: usize = 65_535;
+
+/// A UDP socket connected to one of the addresses `address` resolves
+/// to: the first, in resolution order, a socket connects to, as a TCP
+/// probe tries every address.
+async fn connected_udp_socket(address: &str) -> std::io::Result<UdpSocket> {
+    first_connected_udp_socket(tokio::net::lookup_host(address).await?).await
+}
+
+/// A UDP socket connected to the first of `targets` it can be, bound to
+/// an ephemeral port on the unspecified address of that target's
+/// family; the last error when none can, `NotFound` when there is none.
+async fn first_connected_udp_socket(
+    targets: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<UdpSocket> {
+    let mut last_error =
+        std::io::Error::new(ErrorKind::NotFound, "the address resolves to nothing");
+    for target in targets {
+        let local: SocketAddr = if target.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let socket = match UdpSocket::bind(local).await {
+            Ok(socket) => socket,
+            Err(e) => {
+                debug!(target = %target, error = %e, "UDP health check: no socket of this family");
+                last_error = e;
+                continue;
+            }
+        };
+        match socket.connect(target).await {
+            Ok(()) => return Ok(socket),
+            Err(e) => {
+                debug!(target = %target, error = %e, "UDP health check: address not connectable");
+                last_error = e;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// Whether one whole `datagram` is an expected answer: any datagram
+/// when `expect` is empty, else one an alternative matches.
+fn datagram_matches(expect: &[(MatchAnchor, Cow<'static, [u8]>)], datagram: &[u8]) -> bool {
+    expect.is_empty() || Matcher::new(expect).evaluate(datagram, true) == Verdict::Match
 }
 
 /// `Healthy`, or `Degraded` when the probe that started at `start` took
@@ -1500,7 +1811,14 @@ mod tests {
             state
                 .pending_health
                 .insert(id.to_string(), (HealthStatus::Down, 1));
+            state.probed_with.insert(
+                id.to_string(),
+                (HealthCheck::TcpConnect, "192.0.2.10:8080".to_string()),
+            );
             state.last_probe.insert(id.to_string(), now);
+            state
+                .misfit_checks
+                .insert(id.to_string(), "a reason".to_string());
         }
 
         state.forget_unlisted(std::slice::from_ref(&kept));
@@ -1508,7 +1826,9 @@ mod tests {
         for map_keys in [
             state.drain_start.keys().collect::<Vec<_>>(),
             state.pending_health.keys().collect::<Vec<_>>(),
+            state.probed_with.keys().collect::<Vec<_>>(),
             state.last_probe.keys().collect::<Vec<_>>(),
+            state.misfit_checks.keys().collect::<Vec<_>>(),
         ] {
             assert_eq!(map_keys, vec!["kept"]);
         }
@@ -1691,8 +2011,15 @@ mod tests {
             .delete_backend(&backend.id)
             .expect("test setup: backend deleted");
 
-        let health = health_loop_over(&store);
+        let alerts = lorica_notify::AlertSender::new(16);
+        let mut alerts_received = alerts.subscribe();
+        let mut health = health_loop_over(&store);
+        health.alert_sender = Some(alerts);
         assert!(!persist_health_flips(&health, &[flip_down(listed)]).await);
+        assert!(
+            alerts_received.try_recv().is_err(),
+            "no BackendDown for a flip that was not stored"
+        );
     }
 
     /// An HTTP backend answering every request `503`, which commits
@@ -2312,6 +2639,688 @@ mod tests {
             ProbeFailure::ResponseTimeout.as_str()
         );
         assert!(alerts_received.try_recv().is_err());
+    }
+
+    // ---- The check port (Story 12.14) ----
+
+    fn udp_template(name: &str, timeout_ms: u32) -> HealthCheck {
+        HealthCheck::UdpTemplate {
+            template: lorica_config::models::UdpCheckTemplateName::new(name)
+                .expect("test setup: a UDP catalogue template"),
+            timeout_ms,
+        }
+    }
+
+    /// A custom UDP check sending `send` and expecting any of the
+    /// prefixes `expect`, any datagram when it is empty.
+    fn udp_send_expect(send: &str, expect: &[&str], timeout_ms: u32) -> HealthCheck {
+        HealthCheck::UdpSendExpect {
+            send: lorica_config::models::Payload::Text(send.to_string()),
+            expect: expect
+                .iter()
+                .map(|bytes| lorica_config::models::Expectation {
+                    anchor: MatchAnchor::Prefix,
+                    bytes: lorica_config::models::Payload::Text(bytes.to_string()),
+                })
+                .collect(),
+            timeout_ms,
+        }
+    }
+
+    fn udp_exchange(check: HealthCheck) -> Exchange {
+        check.exchange().expect("a UDP check exchanges a datagram")
+    }
+
+    /// One check of every kind; [`one_check_of_each_kind_samples_every_kind`]
+    /// keeps it whole.
+    fn one_check_of_each_kind() -> Vec<HealthCheck> {
+        vec![
+            HealthCheck::Http {
+                path: "/healthz".to_string(),
+            },
+            HealthCheck::TcpConnect,
+            redis_ping(1_000),
+            HealthCheck::TcpSendExpect {
+                send: Some(lorica_config::models::Payload::Text("PING\r\n".to_string())),
+                expect: vec![lorica_config::models::Expectation {
+                    anchor: MatchAnchor::Prefix,
+                    bytes: lorica_config::models::Payload::Text("+PONG".to_string()),
+                }],
+                timeout_ms: 1_000,
+            },
+            udp_template("dns", 1_000),
+            udp_send_expect("ping", &["pong"], 1_000),
+        ]
+    }
+
+    #[test]
+    fn one_check_of_each_kind_samples_every_kind() {
+        // The kinds the type decodes, from serde's own refusal of a kind
+        // it does not know, so a kind added to the enum fails here until
+        // the sample carries it.
+        let refusal = serde_json::from_value::<HealthCheck>(serde_json::json!({
+            "kind": "no_such_kind"
+        }))
+        .expect_err("an unknown kind is refused")
+        .to_string();
+        let decoded: std::collections::BTreeSet<String> = refusal
+            .split("expected one of")
+            .nth(1)
+            .unwrap_or_else(|| panic!("serde names the kinds it expects: {refusal}"))
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect();
+        let sampled: std::collections::BTreeSet<String> = one_check_of_each_kind()
+            .iter()
+            .map(|check| check.kind().to_string())
+            .collect();
+        assert_eq!(sampled, decoded);
+    }
+
+    /// The address `target` probes.
+    fn probed_address(target: &ProbeTarget) -> &str {
+        match target {
+            ProbeTarget::Http(check) => &check.address,
+            ProbeTarget::TcpConnect { address }
+            | ProbeTarget::TcpExchange { address, .. }
+            | ProbeTarget::UdpExchange { address, .. } => address,
+            ProbeTarget::Unprobed { kind } => panic!("a {kind} check that runs no probe"),
+        }
+    }
+
+    /// Whether `target` is the probe `check`'s kind runs.
+    fn is_the_probe_of(check: &HealthCheck, target: &ProbeTarget) -> bool {
+        matches!(
+            (check, target),
+            (HealthCheck::Http { .. }, ProbeTarget::Http(_))
+                | (HealthCheck::TcpConnect, ProbeTarget::TcpConnect { .. })
+                | (
+                    HealthCheck::TcpTemplate { .. } | HealthCheck::TcpSendExpect { .. },
+                    ProbeTarget::TcpExchange { .. }
+                )
+                | (
+                    HealthCheck::UdpTemplate { .. } | HealthCheck::UdpSendExpect { .. },
+                    ProbeTarget::UdpExchange { .. }
+                )
+        )
+    }
+
+    /// The non-regression of 1.11.x: without `health_check_port`, every
+    /// kind probes the stored address as it is, the HTTP `Host` header
+    /// included.
+    #[test]
+    fn without_a_check_port_every_kind_probes_the_stored_address() {
+        for address in [
+            "192.0.2.10:5432",
+            "backend.example.com:5432",
+            "[2001:db8::1]:5432",
+            "2001:db8::1",
+        ] {
+            for check in one_check_of_each_kind() {
+                let mut backend = backend_checked_by(None, false);
+                backend.address = address.to_string();
+                backend.set_health_check(check.clone());
+                assert_eq!(backend.health_check_port, None);
+                let target = probe_for(&backend);
+                assert!(is_the_probe_of(&check, &target), "{target:?}");
+                assert_eq!(probed_address(&target), address, "{}", check.kind());
+                if let ProbeTarget::Http(http) = &target {
+                    assert_eq!(http.host, address);
+                    assert_eq!(http.url(), format!("http://{address}/healthz"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_port_moves_every_kind_to_that_port_and_leaves_the_traffic_address() {
+        for (address, probed) in [
+            ("192.0.2.10:5432", "192.0.2.10:9187"),
+            ("backend.example.com:5432", "backend.example.com:9187"),
+            ("[2001:db8::1]:5432", "[2001:db8::1]:9187"),
+            ("192.0.2.10", "192.0.2.10:9187"),
+            ("backend.example.com", "backend.example.com:9187"),
+            ("[2001:db8::1]", "[2001:db8::1]:9187"),
+        ] {
+            for check in one_check_of_each_kind() {
+                let mut backend = backend_checked_by(None, false);
+                backend.address = address.to_string();
+                backend.health_check_port = Some(9187);
+                backend.set_health_check(check.clone());
+                let target = probe_for(&backend);
+                assert!(is_the_probe_of(&check, &target), "{target:?}");
+                assert_eq!(probed_address(&target), probed, "{}", check.kind());
+                assert_eq!(backend.address, address, "the traffic address is kept");
+                if let ProbeTarget::Http(http) = &target {
+                    assert_eq!(http.host, probed);
+                    assert_eq!(http.url(), format!("http://{probed}/healthz"));
+                }
+            }
+        }
+
+        let mut backend = backend_checked_by(Some("/healthz"), true);
+        backend.address = "backend.example.com:8443".to_string();
+        backend.health_check_port = Some(9187);
+        let check = HttpCheck::of(&backend, "/healthz");
+        assert_eq!(check.sni, "backend.example.com", "the SNI is the host's");
+        backend.tls_sni = Some("internal.example.org".to_string());
+        let check = HttpCheck::of(&backend, "/healthz");
+        assert_eq!(
+            check.host, "internal.example.org",
+            "the override still wins"
+        );
+        assert_eq!(check.address, "backend.example.com:9187");
+    }
+
+    #[tokio::test]
+    async fn a_check_port_is_probed_while_traffic_keeps_its_port() {
+        let check_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: listener");
+        let check_port = check_listener
+            .local_addr()
+            .expect("test setup: local address")
+            .port();
+        let traffic = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test setup: listener")
+            .local_addr()
+            .expect("test setup: local address")
+            .to_string();
+        for check in [HealthCheck::TcpConnect, redis_ping(1_000)] {
+            let mut backend = backend_checked_by(None, false);
+            backend.address = traffic.clone();
+            backend.set_health_check(check.clone());
+            let outcome = probe(&backend).await.expect("a probe runs");
+            assert_eq!(
+                outcome.result,
+                ProbeResult::Down(ProbeFailure::ConnectFailed),
+                "{}: the traffic port is closed",
+                check.kind()
+            );
+            backend.health_check_port = Some(check_port);
+            let outcome = probe(&backend).await.expect("a probe runs");
+            if check == HealthCheck::TcpConnect {
+                assert_eq!(outcome.result, ProbeResult::Healthy);
+            } else {
+                // Nothing answers PING on the check port: what matters is
+                // that the probe connected there.
+                assert_eq!(
+                    outcome.result,
+                    ProbeResult::Down(ProbeFailure::ResponseTimeout)
+                );
+            }
+            assert_eq!(backend.address, traffic);
+        }
+    }
+
+    // ---- UDP probes (Story 12.14) ----
+
+    /// What a scripted UDP backend sends back for each datagram.
+    type Answer = Arc<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
+
+    /// A loopback UDP backend answering each datagram with `answer`
+    /// while the returned flag is set, and with nothing otherwise, as a
+    /// paused resolver that sends no ICMP. Returns its address.
+    async fn udp_backend(answer: Answer) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+        udp_backend_on("127.0.0.1:0", answer)
+            .await
+            .expect("test setup: UDP socket")
+    }
+
+    /// [`udp_backend`] bound to `bind`, or the error binding it.
+    async fn udp_backend_on(
+        bind: &str,
+        answer: Answer,
+    ) -> std::io::Result<(String, Arc<std::sync::atomic::AtomicBool>)> {
+        let socket = UdpSocket::bind(bind).await?;
+        let address = socket
+            .local_addr()
+            .expect("test setup: local address")
+            .to_string();
+        let answering = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag = Arc::clone(&answering);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            while let Ok((read, peer)) = socket.recv_from(&mut buffer).await {
+                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                for reply in answer(&buffer[..read]) {
+                    let _ = socket.send_to(&reply, peer).await;
+                }
+            }
+        });
+        Ok((address, answering))
+    }
+
+    /// A DNS response to `query`: its transaction ID, QR and RA set,
+    /// and `rcode`. The rest of the query is echoed, which the template
+    /// does not read.
+    fn dns_reply(query: &[u8], rcode: u8) -> Vec<u8> {
+        let mut reply = query.to_vec();
+        reply[2] |= 0x80;
+        reply[3] = 0x80 | rcode;
+        reply
+    }
+
+    /// [`dns_reply`] under another transaction ID.
+    fn dns_reply_to_another_query(query: &[u8]) -> Vec<u8> {
+        let mut reply = dns_reply(query, 0);
+        reply[0] ^= 0xff;
+        reply
+    }
+
+    fn answering_dns(rcode: u8) -> Answer {
+        Arc::new(move |query: &[u8]| vec![dns_reply(query, rcode)])
+    }
+
+    /// DNS answers. The template proves the service answers, not that a
+    /// name resolves, so every RCODE passes.
+    #[tokio::test]
+    async fn the_dns_template_passes_on_an_answer_to_its_query_whatever_the_rcode() {
+        for rcode in 0..16u8 {
+            let (address, _) = udp_backend(answering_dns(rcode)).await;
+            let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 2_000))).await;
+            assert_eq!(outcome.result, ProbeResult::Healthy, "rcode {rcode}");
+            assert!(outcome.read.total > 0);
+        }
+    }
+
+    /// DNS hung: no answer and no ICMP fails the probe at the deadline.
+    #[tokio::test]
+    async fn a_silent_udp_backend_is_a_response_timeout_at_the_deadline() {
+        let (address, _) = udp_backend(Arc::new(|_: &[u8]| Vec::<Vec<u8>>::new())).await;
+        let start = Instant::now();
+        let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 300))).await;
+        let elapsed = start.elapsed();
+        assert_eq!(
+            outcome.result,
+            ProbeResult::Down(ProbeFailure::ResponseTimeout)
+        );
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1_500), "{elapsed:?}");
+    }
+
+    /// Port closed: the ICMP port unreachable fails the probe at once,
+    /// long before the deadline.
+    #[tokio::test]
+    async fn a_closed_udp_port_fails_at_once_on_the_icmp_error() {
+        let address = std::net::UdpSocket::bind("127.0.0.1:0")
+            .expect("test setup: UDP socket")
+            .local_addr()
+            .expect("test setup: local address")
+            .to_string();
+        let start = Instant::now();
+        let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 5_000))).await;
+        let elapsed = start.elapsed();
+        assert_eq!(
+            outcome.result,
+            ProbeResult::Down(ProbeFailure::ConnectFailed)
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// Any answer: an empty `expect` passes on whatever datagram comes
+    /// back, an empty one included.
+    #[tokio::test]
+    async fn any_datagram_back_passes_an_empty_expect() {
+        for reply in [b"anything at all".to_vec(), Vec::new()] {
+            let (address, _) = udp_backend(Arc::new(move |_: &[u8]| vec![reply.clone()])).await;
+            let outcome =
+                udp_probe(&address, &udp_exchange(udp_send_expect("ping", &[], 2_000))).await;
+            assert_eq!(outcome.result, ProbeResult::Healthy);
+        }
+    }
+
+    /// Wrong answer: a datagram no alternative matches fails the probe
+    /// at the deadline, with what it read.
+    #[tokio::test]
+    async fn a_wrong_answer_is_no_match_at_the_deadline() {
+        let cases: [(HealthCheck, Answer); 2] = [
+            (
+                udp_template("dns", 300),
+                Arc::new(|query: &[u8]| vec![dns_reply_to_another_query(query)]),
+            ),
+            (
+                udp_send_expect("ping", &["pong"], 300),
+                Arc::new(|_: &[u8]| vec![b"nope".to_vec()]),
+            ),
+        ];
+        for (check, answer) in cases {
+            let (address, _) = udp_backend(answer).await;
+            let start = Instant::now();
+            let outcome = udp_probe(&address, &udp_exchange(check.clone())).await;
+            assert_eq!(
+                outcome.result,
+                ProbeResult::Down(ProbeFailure::NoMatch),
+                "{}",
+                check.kind()
+            );
+            assert!(outcome.read.total > 0);
+            assert!(start.elapsed() >= Duration::from_millis(300));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stray_datagram_before_the_answer_is_not_a_failure() {
+        let (address, _) = udp_backend(Arc::new(|query: &[u8]| {
+            vec![dns_reply_to_another_query(query), dns_reply(query, 0)]
+        }))
+        .await;
+        let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 2_000))).await;
+        assert_eq!(outcome.result, ProbeResult::Healthy);
+    }
+
+    /// An answer is matched whole, however long: the expected bytes at
+    /// the end of the largest datagram IPv4 carries, far past
+    /// [`PROBE_READ_MAX_BYTES`], pass, and different ones there fail.
+    #[tokio::test]
+    async fn a_contains_answer_at_the_end_of_a_long_datagram_is_found() {
+        const IPV4_UDP_PAYLOAD_MAX: usize = 65_507;
+        let check = HealthCheck::UdpSendExpect {
+            send: lorica_config::models::Payload::Text("ping".to_string()),
+            expect: vec![lorica_config::models::Expectation {
+                anchor: MatchAnchor::Contains,
+                bytes: lorica_config::models::Payload::Text("tail-ok".to_string()),
+            }],
+            timeout_ms: 300,
+        };
+        for (tail, expected) in [
+            (b"tail-ok", ProbeResult::Healthy),
+            (b"tail-no", ProbeResult::Down(ProbeFailure::NoMatch)),
+        ] {
+            let mut reply = vec![b'x'; IPV4_UDP_PAYLOAD_MAX - tail.len()];
+            reply.extend_from_slice(tail);
+            assert!(reply.len() > PROBE_READ_MAX_BYTES * 2);
+            let (address, _) = udp_backend(Arc::new(move |_: &[u8]| vec![reply.clone()])).await;
+            let outcome = udp_probe(&address, &udp_exchange(check.clone())).await;
+            assert_eq!(outcome.result, expected);
+            assert_eq!(outcome.read.total, IPV4_UDP_PAYLOAD_MAX);
+        }
+    }
+
+    /// The IPv6 branch of the probe socket: a backend on `[::1]` is
+    /// probed from an IPv6 socket. Skipped, saying so, only where the
+    /// test host has no IPv6 loopback to bind.
+    #[tokio::test]
+    async fn a_udp_backend_on_ipv6_loopback_is_probed() {
+        let (address, _) = match udp_backend_on("[::1]:0", answering_dns(0)).await {
+            Ok(backend) => backend,
+            Err(e) => {
+                eprintln!("skipped: this host cannot bind [::1] ({e})");
+                return;
+            }
+        };
+        assert!(address.starts_with("[::1]:"), "{address}");
+        let outcome = udp_probe(&address, &udp_exchange(udp_template("dns", 2_000))).await;
+        assert_eq!(outcome.result, ProbeResult::Healthy);
+    }
+
+    /// An address that cannot be connected to (limited broadcast without
+    /// `SO_BROADCAST`, refused by `connect`) is skipped for the next.
+    #[tokio::test]
+    async fn the_udp_socket_falls_back_to_the_next_resolved_address() {
+        let unconnectable: SocketAddr = (Ipv4Addr::BROADCAST, 9).into();
+        let (address, _) = udp_backend(answering_dns(0)).await;
+        let reachable: SocketAddr = address.parse().expect("test setup: a socket address");
+        let socket = first_connected_udp_socket([unconnectable, reachable])
+            .await
+            .expect("the second address connects");
+        assert_eq!(socket.peer_addr().expect("a connected socket"), reachable);
+
+        let refused = first_connected_udp_socket([unconnectable])
+            .await
+            .expect_err("no address connects");
+        assert_ne!(
+            refused.kind(),
+            ErrorKind::NotFound,
+            "the last error is kept"
+        );
+        let nothing = first_connected_udp_socket(Vec::<SocketAddr>::new())
+            .await
+            .expect_err("nothing to connect to");
+        assert_eq!(nothing.kind(), ErrorKind::NotFound);
+    }
+
+    /// Range backend: a portless backend is probed on its check port.
+    #[tokio::test]
+    async fn a_portless_backend_is_probed_on_its_check_port() {
+        let (address, _) = udp_backend(answering_dns(0)).await;
+        let check_port = address
+            .parse::<SocketAddr>()
+            .expect("test setup: a socket address")
+            .port();
+        let mut backend = backend_checked_by(None, false);
+        backend.address = "127.0.0.1".to_string();
+        backend.health_check_port = Some(check_port);
+        backend.set_health_check(udp_template("dns", 2_000));
+        let outcome = probe(&backend).await.expect("a probe runs");
+        assert_eq!(outcome.result, ProbeResult::Healthy);
+    }
+
+    #[tokio::test]
+    async fn a_udp_datagram_that_does_not_decode_runs_no_probe() {
+        let mut backend = backend_checked_by(None, false);
+        backend.set_health_check(HealthCheck::UdpSendExpect {
+            send: lorica_config::models::Payload::Hex("0".to_string()),
+            expect: Vec::new(),
+            timeout_ms: 1_000,
+        });
+        assert_eq!(
+            probe_for(&backend),
+            ProbeTarget::Unprobed {
+                kind: "udp_send_expect"
+            }
+        );
+        assert_eq!(probe(&backend).await, None);
+    }
+
+    /// IV1 at the loop's level: a resolver that stops answering, with no
+    /// ICMP, is marked down by the third failed probe, and comes back
+    /// once it answers again for as many probes.
+    #[tokio::test]
+    async fn iv1_a_resolver_that_stops_answering_is_marked_down_and_comes_back() {
+        let (address, answering) = udp_backend(answering_dns(0)).await;
+        let mut backend = backend_checked_by(None, false);
+        backend.id = "iv1-dns".to_string();
+        backend.address = address;
+        backend.set_health_check(udp_template("dns", 300));
+        let store = store_holding(&backend).await;
+        assert!(
+            stored(&store, &backend.id).await.health_check_enabled,
+            "a UDP check reads back enabled"
+        );
+
+        let alerts = lorica_notify::AlertSender::new(16);
+        let mut alerts_received = alerts.subscribe();
+        let mut health = health_loop_over(&store);
+        health.alert_sender = Some(alerts);
+        let mut state = HealthLoopState::default();
+        let start = Instant::now();
+        let probe_due = |cycle: u32| start + probe_interval(&backend) * cycle;
+        let status = || async { stored(&store, &backend.id).await.health_status };
+
+        assert!(!run_health_cycle(&health, &mut state, probe_due(0)).await);
+        answering.store(false, std::sync::atomic::Ordering::SeqCst);
+        for cycle in 1..HEALTH_FLIP_THRESHOLD {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+            assert_eq!(status().await, HealthStatus::Healthy, "cycle {cycle}");
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(HEALTH_FLIP_THRESHOLD)).await);
+        assert_eq!(status().await, HealthStatus::Down);
+        let alert = alerts_received.try_recv().expect("one BackendDown alert");
+        assert_eq!(alert.details["check"], "dns");
+        assert_eq!(
+            alert.details["reason"],
+            ProbeFailure::ResponseTimeout.as_str()
+        );
+
+        answering.store(true, std::sync::atomic::Ordering::SeqCst);
+        let back = HEALTH_FLIP_THRESHOLD * 2;
+        for cycle in HEALTH_FLIP_THRESHOLD + 1..back {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+            assert_eq!(status().await, HealthStatus::Down, "cycle {cycle}");
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(back)).await);
+        assert_eq!(status().await, HealthStatus::Healthy);
+        assert!(alerts_received.try_recv().is_err());
+    }
+
+    /// Story 12.14's promise: a backend is marked down by consecutive
+    /// failures of the check in force. Failures counted under a check
+    /// the operator has since replaced do not carry over.
+    #[tokio::test]
+    async fn an_edited_check_starts_its_flip_streak_over() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("test setup: a port nothing listens on");
+        let mut backend = backend_checked_by(None, false);
+        backend.address = closed.to_string();
+        let store = store_holding(&backend).await;
+        let health = health_loop_over(&store);
+        let mut state = HealthLoopState::default();
+        let start = Instant::now();
+        let probe_due = |cycle: u32| start + probe_interval(&backend) * cycle;
+
+        for cycle in 1..HEALTH_FLIP_THRESHOLD {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        let mut edited = stored(&store, &backend.id).await;
+        edited.set_health_check(HealthCheck::Http {
+            path: "/healthz".to_string(),
+        });
+        store
+            .lock()
+            .await
+            .update_backend(&edited)
+            .expect("test setup: the operator replaces the failing check");
+
+        let flips_at = 2 * HEALTH_FLIP_THRESHOLD - 1;
+        for cycle in HEALTH_FLIP_THRESHOLD..flips_at {
+            assert!(
+                !run_health_cycle(&health, &mut state, probe_due(cycle)).await,
+                "cycle {cycle} counts the edited check's failures only"
+            );
+            assert_eq!(
+                stored(&store, &backend.id).await.health_status,
+                HealthStatus::Healthy
+            );
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(flips_at)).await);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Down
+        );
+    }
+
+    /// A store holding `backend` linked to a TCP stream `stream_id`
+    /// although its check is a UDP one: what a node rolled back to
+    /// 1.11.x leaves when it relinks a UDP-checked backend, which a
+    /// replica applies (the management writes refuse it).
+    async fn store_with_a_misfit_link(
+        backend: &Backend,
+        stream_id: &str,
+    ) -> Arc<Mutex<ConfigStore>> {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store");
+        store
+            .create_backend(backend)
+            .expect("test setup: backend stored");
+        let mut tcp = lorica_config::models::Stream::new(
+            stream_id.into(),
+            "dns-tcp".into(),
+            lorica_config::models::StreamProtocol::Tcp,
+            "127.0.0.1".parse().expect("an address"),
+            5353,
+            5353,
+            chrono::Utc::now(),
+        );
+        tcp.allow_local_backend = true;
+        store.create_stream(&tcp).expect("test setup: stream");
+        let blob = lorica_config::canonical::canonical_bytes(&store).expect("test setup: encode");
+        let hash = lorica_config::canonical::sha256_hex(&blob);
+        let mut config =
+            ConfigStore::prepare_replica(&blob, &hash).expect("test setup: a valid snapshot");
+        config
+            .stream_backends
+            .push(lorica_config::models::StreamBackend::primary(
+                stream_id,
+                &backend.id,
+            ));
+        store
+            .apply_replica(&config, "node01", 1, &hash)
+            .expect("test setup: the relinked snapshot applies");
+        Arc::new(Mutex::new(store))
+    }
+
+    /// A backend whose check does not fit its links is not probed, so a
+    /// probe of the wrong kind cannot mark it down; relinked where its
+    /// check fits, it is probed again.
+    #[tokio::test]
+    async fn a_check_that_does_not_fit_the_backend_links_is_not_probed() {
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&received);
+        let (address, _) = udp_backend(Arc::new(move |_: &[u8]| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Vec::<Vec<u8>>::new()
+        }))
+        .await;
+        let mut backend = backend_checked_by(None, false);
+        backend.address = address;
+        backend.set_health_check(udp_template("dns", 300));
+        const TCP: &str = "6f1c1a52-5b0e-4f7e-9a51-1a7c5a1b2c04";
+        let store = store_with_a_misfit_link(&backend, TCP).await;
+        let health = health_loop_over(&store);
+        let mut state = HealthLoopState::default();
+        let start = Instant::now();
+        let probe_due = |cycle: u32| start + probe_interval(&backend) * cycle;
+
+        for cycle in 0..=HEALTH_FLIP_THRESHOLD {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Healthy
+        );
+        assert_eq!(
+            state.misfit_checks.keys().collect::<Vec<_>>(),
+            vec![&backend.id]
+        );
+
+        store
+            .lock()
+            .await
+            .set_stream_backends(TCP, &[])
+            .expect("test setup: the operator unlinks it");
+        let flips_at = 2 * HEALTH_FLIP_THRESHOLD;
+        for cycle in HEALTH_FLIP_THRESHOLD + 1..flips_at {
+            assert!(!run_health_cycle(&health, &mut state, probe_due(cycle)).await);
+        }
+        assert!(run_health_cycle(&health, &mut state, probe_due(flips_at)).await);
+        assert!(received.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(
+            stored(&store, &backend.id).await.health_status,
+            HealthStatus::Down
+        );
+        assert!(state.misfit_checks.is_empty());
+    }
+
+    #[test]
+    fn a_backend_set_aside_is_logged_once_per_state() {
+        let mut state = HealthLoopState::default();
+        state
+            .pending_health
+            .insert("b".to_string(), (HealthStatus::Down, 2));
+        assert!(state.set_aside("b", "on route r-1".to_string()));
+        assert!(state.pending_health.is_empty(), "its streak goes with it");
+        assert!(!state.set_aside("b", "on route r-1".to_string()));
+        assert!(state.set_aside("b", "on stream `dns-tcp`".to_string()));
+        assert!(state.take_back("b"));
+        assert!(!state.take_back("b"));
+        assert!(state.set_aside("b", "on route r-1".to_string()));
     }
 
     // ---- Flip hysteresis ----

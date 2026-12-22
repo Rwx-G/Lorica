@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::Path;
 use axum::response::IntoResponse;
 use axum::Extension;
 use axum::Json;
@@ -32,6 +31,7 @@ use std::time::Duration;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -202,7 +202,7 @@ pub async fn create_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateLoadTestConfig>,
+    JsonBody(body): JsonBody<CreateLoadTestConfig>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     let target_url = body.target_url.clone();
     let http_port = state.http_port;
@@ -300,8 +300,8 @@ pub async fn update_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateLoadTestConfig>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateLoadTestConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let http_port = state.http_port;
     let https_port = state.https_port;
@@ -379,7 +379,7 @@ pub async fn delete_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (id, before_config) = db_blocking(&state.store, move |store| {
         let before_config = store
@@ -411,7 +411,7 @@ pub async fn start_test(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(config_id): Path<String>,
+    PathParams(config_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let lookup_id = config_id.clone();
     let (config, limits) = db_blocking(&state.store, move |store| {
@@ -496,7 +496,7 @@ pub async fn start_test_confirmed(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(config_id): Path<String>,
+    PathParams(config_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let lookup_id = config_id.clone();
     let config = db_blocking(&state.store, move |store| {
@@ -601,7 +601,7 @@ fn results_of(
 /// GET /api/v1/loadtest/results/:config_id - list every persisted result for a config (newest first).
 pub async fn get_results(
     Extension(state): Extension<AppState>,
-    Path(config_id): Path<String>,
+    PathParams(config_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let results = db_blocking(&state.store, move |store| results_of(store, &config_id)).await?;
     Ok(json_data(results))
@@ -610,7 +610,7 @@ pub async fn get_results(
 /// GET /api/v1/loadtest/results/:config_id/compare - diff the latest and previous run for a config.
 pub async fn compare_results(
     Extension(state): Extension<AppState>,
-    Path(config_id): Path<String>,
+    PathParams(config_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let lookup_id = config_id.clone();
     let results = db_blocking(&state.store, move |store| results_of(store, &lookup_id)).await?;
@@ -705,8 +705,8 @@ pub async fn clone_config(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<CloneConfig>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<CloneConfig>,
 ) -> Result<(axum::http::StatusCode, Json<serde_json::Value>), ApiError> {
     let cloned = db_blocking(&state.store, move |store| {
         let new_name = body.name.unwrap_or_else(|| format!("Copy of {id}"));

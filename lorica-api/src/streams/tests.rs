@@ -1880,6 +1880,99 @@ async fn every_engine_and_link_refusal_answers_422_and_stores_nothing() {
     assert_eq!(status, StatusCode::OK, "{answer}");
 }
 
+// ---- Weighted P2C and transparent mode (Story 12.13) ----
+
+#[tokio::test]
+async fn every_balancing_algorithm_but_peak_ewma_is_taken_on_both_protocols() {
+    use lorica_config::models::LoadBalancing;
+    use strum::VariantArray as _;
+
+    let node = Node::standalone().await;
+    for (n, algorithm) in LoadBalancing::VARIANTS.iter().enumerate() {
+        let word = algorithm.as_str();
+        let offset = u16::try_from(n).expect("a handful of algorithms");
+        let tcp_stream = node
+            .created(merged(
+                tcp(&format!("tcp-{n}"), 6000 + offset),
+                &json!({ "load_balancing": word }),
+            ))
+            .await;
+        assert_eq!(tcp_stream["load_balancing"], word);
+        let mut small_udp = exposed_udp();
+        small_udp["max_sessions"] = json!(64);
+        let (status, answer) = node
+            .create(merged(
+                udp(&format!("udp-{n}"), 7000 + offset),
+                &json!({ "load_balancing": word, "udp": small_udp }),
+            ))
+            .await;
+        if *algorithm == LoadBalancing::PeakEwma {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        } else {
+            assert_eq!(status, StatusCode::CREATED, "{word} on UDP: {answer}");
+            assert_eq!(answer["data"]["load_balancing"], word);
+        }
+    }
+}
+
+#[tokio::test]
+async fn transparent_round_trips_on_tcp_and_is_refused_on_udp_and_beside_source_addresses() {
+    let node = Node::standalone().await;
+    let created = node
+        .created(merged(tcp("pg", 5432), &json!({ "transparent": true })))
+        .await;
+    assert_eq!(created["transparent"], true);
+    let id = created["id"].as_str().expect("an id");
+    assert!(stored_stream(&node, id).await.transparent);
+
+    for (what, patch, field) in [
+        (
+            "source addresses beside transparent",
+            json!({ "source_addresses": ["192.0.2.50"] }),
+            "source_addresses",
+        ),
+        (
+            "transparent on UDP",
+            json!({ "protocol": "udp", "udp": exposed_udp(), "transparent": true }),
+            "transparent",
+        ),
+    ] {
+        let (status, answer) = node.update(id, patch).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {answer}");
+        let message = answer["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(field), "{what}: {message}");
+        assert!(stored_stream(&node, id).await.transparent, "{what}");
+    }
+    let (status, answer) = node
+        .create(merged(
+            tcp("smtp", 2525),
+            &json!({ "transparent": true, "source_addresses": ["192.0.2.50"] }),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (status, answer) = node
+        .create(merged(udp("dns", 53), &json!({ "transparent": true })))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+
+    // A switch to UDP that does not send the flag resets it, as every
+    // TCP setting UDP keeps at its default.
+    let (status, answer) = node
+        .update(id, json!({ "protocol": "udp", "udp": exposed_udp() }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transparent"], false);
+
+    let (status, answer) = node
+        .update(id, json!({ "protocol": "tcp", "transparent": true }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = node.update(id, json!({ "transparent": false })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transparent"], false);
+    assert!(!stored_stream(&node, id).await.transparent);
+}
+
 // ---- Source controls and link caps (Story 12.6 Lot E) ----
 
 /// The `max_active` of each stored link of stream `id`, by backend id.
@@ -2213,6 +2306,10 @@ async fn iv4_a_stream_pointed_at_the_management_port_is_refused_at_creation() {
         }
     }
     // The same address as a backup, and in its other local spellings.
+    // The HTTPS port on a loopback literal is the hairpin, accepted from
+    // a stream leaving from the node's own loopback
+    // (`the_https_hairpin_needs_the_node_s_own_loopback_and_lifts_the_https_port_only`);
+    // `localhost` is no hairpin.
     let mut body = tcp("admin", 5000);
     body["allow_local_backend"] = json!(true);
     let primary = node.backend("192.0.2.60:5000").await;
@@ -2223,7 +2320,7 @@ async fn iv4_a_stream_pointed_at_the_management_port_is_refused_at_creation() {
     for address in [
         format!("localhost:{}", THIS_NODE.management),
         format!("[::1]:{}", THIS_NODE.management),
-        format!("127.0.0.1:{}", THIS_NODE.https),
+        format!("localhost:{}", THIS_NODE.https),
     ] {
         let backend = node.backend(&address).await;
         let mut body = tcp("admin", 5000);
@@ -2852,29 +2949,14 @@ fn the_published_enums_and_ranges_are_the_models() {
         .collect();
     assert_eq!(proxy, model);
 
-    // `LoadBalancing` lists no variants; this match fails to compile
-    // when one is added, which is when this list must grow with it.
-    let every_algorithm = |lb: &LoadBalancing| match lb {
-        LoadBalancing::RoundRobin
-        | LoadBalancing::ConsistentHash
-        | LoadBalancing::Random
-        | LoadBalancing::PeakEwma
-        | LoadBalancing::LeastConn => (),
-    };
-    let algorithms = [
-        LoadBalancing::RoundRobin,
-        LoadBalancing::ConsistentHash,
-        LoadBalancing::Random,
-        LoadBalancing::PeakEwma,
-        LoadBalancing::LeastConn,
-    ];
-    algorithms.iter().for_each(every_algorithm);
-    let published: BTreeSet<String> =
-        enum_words(&property_block("StreamResponse", "load_balancing"))
-            .into_iter()
-            .collect();
-    let model: BTreeSet<String> = algorithms.iter().map(|a| a.as_str().to_string()).collect();
-    assert_eq!(published, model);
+    let algorithms: Vec<String> = LoadBalancing::VARIANTS
+        .iter()
+        .map(|a| a.as_str().to_string())
+        .collect();
+    assert_eq!(
+        enum_words(&property_block("StreamResponse", "load_balancing")),
+        algorithms
+    );
 
     for (field, start, end) in [
         (
@@ -3493,6 +3575,427 @@ async fn every_tls_field_a_mode_does_not_take_is_refused_naming_field_and_mode()
     );
 }
 
+// ---- Protocol detection and the HTTPS hairpin (Story 12.15) ----
+
+/// A rule named `name` matching `matcher`, served by `backends`.
+fn matched_rule(name: &str, matcher: Value, backends: &[&String]) -> Value {
+    json!({ "name": name, "matcher": matcher, "backend_ids": backends })
+}
+
+/// A matcher of `kind` as a body writes it: a `tls` one names a server,
+/// which the model requires; every other kind is the model's own form
+/// with every field at its default.
+fn matcher_of(kind: lorica_config::models::StreamMatcherKind) -> Value {
+    use lorica_config::models::{StreamMatcher, StreamMatcherKind};
+    match kind {
+        StreamMatcherKind::Tls => json!({ "kind": "tls", "server_names": ["app.example.com"] }),
+        other => serde_json::to_value(StreamMatcher::of_kind(other)).expect("serialises"),
+    }
+}
+
+#[tokio::test]
+async fn a_detect_stream_takes_a_rule_of_every_kind_and_routes_each_by_its_own_links() {
+    use lorica_config::models::StreamMatcherKind;
+    use strum::VariantArray as _;
+
+    let node = Node::standalone().await;
+    for (port, &kind) in (4500u16..).zip(StreamMatcherKind::VARIANTS) {
+        let backend = node.backend(&format!("192.0.2.80:{port}")).await;
+        let matcher = matcher_of(kind);
+        let mut body = tls_stream(
+            &format!("one-{}", kind.as_str().replace('_', "-")),
+            port,
+            "detect",
+            json!([matched_rule("only", matcher.clone(), &[&backend])]),
+        );
+        body["no_sni_acknowledged"] = json!(kind == StreamMatcherKind::NoSni);
+        body["silent_client_acknowledged"] = json!(kind == StreamMatcherKind::SilentClient);
+        let created = node.created(body).await;
+        assert_eq!(created["tls_mode"], "detect", "{kind:?}");
+        let answered = &created["match_rules"][0];
+        let mut expected = matcher.clone();
+        if kind == StreamMatcherKind::Tls {
+            expected["alpn"] = json!([]);
+        }
+        assert_eq!(answered["matcher"], expected, "{kind:?}");
+        assert_eq!(answered["backend_ids"], json!([backend]), "{kind:?}");
+        assert_eq!(
+            created["silent_client_acknowledged"],
+            kind == StreamMatcherKind::SilentClient,
+            "{kind:?}"
+        );
+    }
+
+    // IV1's shape: SSH, TLS and PostgreSQL on one port, each rule with
+    // its own backend, the stream-level lists empty, nothing to drain.
+    let ssh = node.backend("192.0.2.81:22").await;
+    let pg = node.backend("192.0.2.82:5432").await;
+    let web = node.backend("192.0.2.83:443").await;
+    let created = node
+        .created(tls_stream(
+            "shared",
+            4443,
+            "detect",
+            json!([
+                matched_rule("ssh", json!({ "kind": "ssh" }), &[&ssh]),
+                matched_rule("pg", json!({ "kind": "postgresql" }), &[&pg]),
+                tls_rule("web", &["app.example.com"], &[&web]),
+            ]),
+        ))
+        .await;
+    assert_eq!(created["backend_ids"], json!([]));
+    assert_eq!(
+        created["drains_on_upgrade"], false,
+        "detection holds no TLS"
+    );
+    let id = created["id"].as_str().expect("an id").to_string();
+    let mut links: Vec<(String, Option<String>)> = node
+        .stored_links(&id)
+        .await
+        .into_iter()
+        .map(|link| (link.backend_id, link.rule))
+        .collect();
+    links.sort();
+    let mut expected = vec![
+        (ssh.clone(), Some("ssh".to_string())),
+        (pg.clone(), Some("pg".to_string())),
+        (web.clone(), Some("web".to_string())),
+    ];
+    expected.sort();
+    assert_eq!(links, expected);
+    let (_, read) = node
+        .call("GET", &format!("/api/v1/streams/{id}"), None)
+        .await;
+    assert_eq!(
+        without_bind(&read["data"]),
+        created,
+        "the read answers the write"
+    );
+
+    // A silent client behind a source allowlist needs no acknowledgement.
+    let banner = node.backend("192.0.2.84:25").await;
+    let mut fenced = tls_stream(
+        "smtp",
+        4444,
+        "detect",
+        json!([
+            matched_rule(
+                "banner",
+                json!({ "kind": "silent_client", "after_ms": 1500 }),
+                &[&banner]
+            ),
+            tls_rule("web", &["mail.example.com"], &[]),
+        ]),
+    );
+    fenced["source_allow_cidrs"] = json!(["192.0.2.0/24"]);
+    let created = node.created(fenced).await;
+    assert_eq!(created["silent_client_acknowledged"], false);
+    assert_eq!(
+        created["match_rules"][0]["matcher"],
+        json!({ "kind": "silent_client", "after_ms": 1500 })
+    );
+}
+
+#[tokio::test]
+async fn every_detection_refusal_answers_422_naming_the_stream_and_stores_nothing() {
+    let node = Node::standalone().await;
+    let first = node.backend("192.0.2.85:22").await;
+    let second = node.backend("192.0.2.86:22").await;
+    let ssh = || matched_rule("ssh", json!({ "kind": "ssh" }), &[]);
+    let silent = || matched_rule("banner", json!({ "kind": "silent_client" }), &[]);
+    let detect = |rules: Value| tls_stream("edge", 4600, "detect", rules);
+    let on = |base: Value, patch: Value| merged(base, &patch);
+    let acknowledged = json!({ "silent_client_acknowledged": true });
+    for (what, body, words) in [
+        (
+            "a silent client beside ssh",
+            on(detect(json!([ssh(), silent()])), acknowledged.clone()),
+            vec!["`edge`", "silent_client", "`banner`", "ssh", "`ssh`"],
+        ),
+        (
+            "a silent client without allowlist or acknowledgement",
+            detect(json!([silent()])),
+            vec!["`edge`", "silent_client_acknowledged", "source allowlist"],
+        ),
+        (
+            "an acknowledgement without a silent client",
+            on(detect(json!([ssh()])), acknowledged.clone()),
+            vec!["`edge`", "silent_client_acknowledged"],
+        ),
+        (
+            "a protocol kind on passthrough",
+            tls_stream("edge", 4600, "passthrough", json!([ssh()])),
+            vec!["`edge`", "ssh", "passthrough", "detect"],
+        ),
+        (
+            // The rules are judged before the certificates are looked up.
+            "a silent client on terminate",
+            on(
+                tls_stream("edge", 4600, "terminate", json!([silent()])),
+                json!({ "tls_terminate": { "certificate_ids": ["c1"] } }),
+            ),
+            vec!["`edge`", "silent_client", "terminate"],
+        ),
+        (
+            "one protocol kind in two rules",
+            detect(json!([
+                ssh(),
+                matched_rule("ssh-again", json!({ "kind": "ssh" }), &[]),
+            ])),
+            vec!["`edge`", "`ssh`", "`ssh-again`", "one rule at most"],
+        ),
+        (
+            "a silence as long as the read deadline",
+            on(
+                detect(json!([matched_rule(
+                    "banner",
+                    json!({
+                        "kind": "silent_client",
+                        "after_ms": lorica_config::models::Stream::DEFAULT_CLIENTHELLO_TIMEOUT_MS,
+                    }),
+                    &[]
+                )])),
+                acknowledged.clone(),
+            ),
+            vec!["`edge`", "after_ms", "clienthello_timeout_ms"],
+        ),
+        (
+            "a silence shorter than its minimum",
+            on(
+                detect(json!([matched_rule(
+                    "banner",
+                    json!({
+                        "kind": "silent_client",
+                        "after_ms": lorica_config::models::Stream::SILENT_CLIENT_AFTER_MS_MIN - 1,
+                    }),
+                    &[]
+                )])),
+                acknowledged.clone(),
+            ),
+            vec!["`edge`", "after_ms"],
+        ),
+        (
+            "a silent client served by two backends",
+            on(
+                detect(json!([matched_rule(
+                    "banner",
+                    json!({ "kind": "silent_client" }),
+                    &[&first, &second]
+                )])),
+                acknowledged.clone(),
+            ),
+            vec!["`edge`", "silent_client", "`banner`", "exactly one backend"],
+        ),
+        (
+            "detect without rules",
+            on(tcp("edge", 4600), json!({ "tls_mode": "detect" })),
+            vec!["`edge`", "match_rules", "detect"],
+        ),
+        (
+            "termination on detect",
+            on(
+                detect(json!([ssh()])),
+                json!({ "tls_terminate": { "certificate_ids": [] } }),
+            ),
+            vec!["`edge`", "tls_terminate", "detect"],
+        ),
+        (
+            "upstream TLS on detect",
+            on(detect(json!([ssh()])), json!({ "upstream_tls": {} })),
+            vec!["`edge`", "upstream_tls", "detect"],
+        ),
+        (
+            "a stream-level backend on detect",
+            on(detect(json!([ssh()])), json!({ "backend_ids": [first] })),
+            vec!["`edge`", "backend_ids", "detect", "match_rules"],
+        ),
+        (
+            "detection on UDP",
+            on(
+                udp("edge", 4600),
+                json!({ "tls_mode": "detect", "match_rules": [ssh()] }),
+            ),
+            vec!["`edge`", "tls_mode", "UDP"],
+        ),
+    ] {
+        let (status, answer) = node.create(body).await;
+        let message = unprocessable(status, &answer);
+        for word in words {
+            assert!(message.contains(word), "{what}: {word}: {message}");
+        }
+    }
+    assert!(
+        node.state
+            .store
+            .lock()
+            .await
+            .list_streams()
+            .expect("list")
+            .is_empty(),
+        "no refused create left a row"
+    );
+
+    // An update is judged alike, and moves nothing: a passthrough stream
+    // refuses a protocol kind, a detect stream a silent client beside
+    // ssh.
+    let sni = node
+        .created(tls_stream(
+            "sni",
+            4601,
+            "passthrough",
+            json!([tls_rule("web", &["app.example.com"], &[&first])]),
+        ))
+        .await;
+    let id = sni["id"].as_str().expect("an id");
+    let (status, answer) = node.update(id, json!({ "match_rules": [ssh()] })).await;
+    let message = unprocessable(status, &answer);
+    assert!(
+        message.contains("`sni`") && message.contains("passthrough"),
+        "{message}"
+    );
+    let (status, answer) = node
+        .update(
+            id,
+            json!({
+                "tls_mode": "detect",
+                "match_rules": [ssh(), silent()],
+                "silent_client_acknowledged": true,
+            }),
+        )
+        .await;
+    assert!(
+        unprocessable(status, &answer).contains("silent_client"),
+        "{answer}"
+    );
+    let (_, read) = node
+        .call("GET", &format!("/api/v1/streams/{id}"), None)
+        .await;
+    assert_eq!(without_bind(&read["data"]), sni, "nothing moved");
+
+    // Switching the stored stream to detect with a rule of each kind it
+    // keeps passes, its links following its rules.
+    let (status, moved) = node
+        .update(
+            id,
+            json!({
+                "tls_mode": "detect",
+                "match_rules": [
+                    tls_rule("web", &["app.example.com"], &[&first]),
+                    matched_rule("ssh", json!({ "kind": "ssh" }), &[&second]),
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(moved["data"]["tls_mode"], "detect");
+}
+
+/// The 443 hairpin (Story 12.15 AC #5 as amended): a loopback backend on
+/// the node's HTTPS port is accepted on a TCP stream leaving from the
+/// node's own loopback whatever its PROXY setting (the engine sends that
+/// backend v2 regardless), refused `stream_local_backend` with
+/// `source_addresses` or `transparent`, still under `allow_local_backend`,
+/// and lifts no other reserved port.
+#[tokio::test]
+async fn the_https_hairpin_needs_the_node_s_own_loopback_and_lifts_the_https_port_only() {
+    let node = Node::standalone().await;
+    let https = node
+        .backend(&format!("127.0.0.1:{}", THIS_NODE.https))
+        .await;
+    let ssh = node.backend("192.0.2.87:22").await;
+    let hairpin = |name: &str, port: u16, proxy: &str| {
+        let mut body = tls_stream(
+            name,
+            port,
+            "detect",
+            json!([
+                tls_rule("web", &["app.example.com"], &[&https]),
+                matched_rule("ssh", json!({ "kind": "ssh" }), &[&ssh]),
+            ]),
+        );
+        body["allow_local_backend"] = json!(true);
+        body["proxy_protocol_send"] = json!(proxy);
+        body
+    };
+    for (what, source) in [
+        (
+            "source addresses",
+            json!({ "source_addresses": ["192.0.2.50"] }),
+        ),
+        ("transparent", json!({ "transparent": true })),
+    ] {
+        let (status, answer) = node
+            .create(merged(hairpin("edge", 4700, "off"), &source))
+            .await;
+        let message = local_backend_conflict(status, &answer);
+        for part in [
+            "`edge`",
+            "this node",
+            &format!("127.0.0.1:{}", THIS_NODE.https),
+            "https",
+            "hairpin",
+        ] {
+            assert!(message.contains(part), "{what}, {part}: {message}");
+        }
+    }
+    // Rule A still holds: the hairpin is a local backend.
+    let mut without_flag = hairpin("edge", 4700, "off");
+    without_flag["allow_local_backend"] = json!(false);
+    let (status, answer) = node.create(without_flag).await;
+    assert!(
+        unprocessable(status, &answer).contains("allow_local_backend"),
+        "{answer}"
+    );
+    assert!(
+        node.state
+            .store
+            .lock()
+            .await
+            .list_streams()
+            .expect("list")
+            .is_empty(),
+        "no refused create left a row"
+    );
+
+    let mut ids = Vec::new();
+    for (port, proxy) in [(4700, "off"), (4701, "v1"), (4702, "v2")] {
+        let created = node
+            .created(hairpin(&format!("edge-{proxy}"), port, proxy))
+            .await;
+        assert_eq!(created["proxy_protocol_send"], proxy);
+        ids.push(created["id"].as_str().expect("an id").to_string());
+    }
+    let id = &ids[0];
+
+    // Leaving from another source afterwards is refused, and moves nothing.
+    let (status, answer) = node
+        .update(id, json!({ "source_addresses": ["192.0.2.50"] }))
+        .await;
+    local_backend_conflict(status, &answer);
+    let (_, read) = node
+        .call("GET", &format!("/api/v1/streams/{id}"), None)
+        .await;
+    assert_eq!(read["data"]["source_addresses"], json!([]), "nothing moved");
+
+    // The carve-out is the HTTPS port's alone, and any TCP stream's, not
+    // only a detecting one's.
+    let management = node
+        .backend(&format!("127.0.0.1:{}", THIS_NODE.management))
+        .await;
+    let mut admin = tcp("admin", 4711);
+    admin["allow_local_backend"] = json!(true);
+    admin["backend_ids"] = json!([management]);
+    let (status, answer) = node.create(admin).await;
+    assert!(
+        local_backend_conflict(status, &answer).contains("management"),
+        "{answer}"
+    );
+    let mut plain = tcp("plain", 4712);
+    plain["allow_local_backend"] = json!(true);
+    plain["backend_ids"] = json!([https]);
+    node.created(plain).await;
+}
+
 #[tokio::test]
 async fn certificate_coverage_follows_the_lookup_the_handshake_runs() {
     let node = Node::standalone().await;
@@ -3885,7 +4388,8 @@ async fn an_import_and_its_preview_run_the_tls_checks() {
 
 #[test]
 fn the_published_tls_words_and_limits_are_the_models() {
-    use lorica_config::models::{Stream, StreamMatcher, StreamTlsMode, UpstreamServerName};
+    use lorica_config::models::{Stream, StreamMatcherKind, StreamTlsMode, UpstreamServerName};
+    use std::collections::BTreeMap;
     use strum::VariantArray as _;
 
     let modes: Vec<String> = StreamTlsMode::VARIANTS
@@ -3894,27 +4398,47 @@ fn the_published_tls_words_and_limits_are_the_models() {
         .collect();
     assert_eq!(enum_words(&schema_block("StreamTlsMode")), modes);
 
-    // `StreamMatcher` and `UpstreamServerName` carry data, so they list
-    // no variants; these matches fail to compile when one is added,
-    // which is when the lists must grow with it.
-    let every_matcher = |matcher: &StreamMatcher| match matcher {
-        StreamMatcher::Tls { .. } | StreamMatcher::NoSni { .. } => matcher.kind(),
-    };
-    let matchers = [
-        StreamMatcher::Tls {
-            server_names: Vec::new(),
-            alpn: Vec::new(),
-        },
-        StreamMatcher::NoSni { alpn: Vec::new() },
-    ];
-    assert_eq!(
-        enum_words(&property_block("StreamTlsMatcher", "kind")),
-        vec![every_matcher(&matchers[0]).to_string()]
-    );
-    assert_eq!(
-        enum_words(&property_block("StreamNoSniMatcher", "kind")),
-        vec![every_matcher(&matchers[1]).to_string()]
-    );
+    // Every matcher kind is a discriminator value, mapped to a schema
+    // whose `kind` enum names it; every schema of the mapping names only
+    // kinds of the model.
+    let matcher = schema_block("StreamMatcher");
+    let mut mapped: BTreeMap<String, String> = BTreeMap::new();
+    for line in matcher
+        .iter()
+        .skip_while(|l| l.trim() != "mapping:")
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+    {
+        let (kind, target) = line.trim().split_once(": ").expect("a mapping line");
+        let schema = target
+            .trim_matches('"')
+            .strip_prefix("#/components/schemas/")
+            .expect("a component schema");
+        mapped.insert(kind.to_string(), schema.to_string());
+    }
+    let kinds: BTreeSet<String> = StreamMatcherKind::VARIANTS
+        .iter()
+        .map(|kind| kind.as_str().to_string())
+        .collect();
+    assert_eq!(mapped.keys().cloned().collect::<BTreeSet<_>>(), kinds);
+    let schemas: BTreeSet<&String> = mapped.values().collect();
+    for schema in schemas {
+        let named: BTreeSet<String> = enum_words(&property_block(schema, "kind"))
+            .into_iter()
+            .collect();
+        let routed: BTreeSet<String> = mapped
+            .iter()
+            .filter(|(_, target)| *target == schema)
+            .map(|(kind, _)| kind.clone())
+            .collect();
+        assert_eq!(named, routed, "{schema}");
+        assert!(
+            matcher
+                .iter()
+                .any(|line| line.trim() == format!("- $ref: \"#/components/schemas/{schema}\"")),
+            "{schema} is one of the oneOf"
+        );
+    }
     let every_name = |name: &UpstreamServerName| match name {
         UpstreamServerName::BackendAddress {}
         | UpstreamServerName::Client {}
@@ -4011,6 +4535,46 @@ fn the_published_tls_words_and_limits_are_the_models() {
         alpn.contains(&format!("1 to {} bytes", Stream::ALPN_PROTOCOL_MAX_LEN)),
         "{alpn}"
     );
+
+    // The silent client (Story 12.15): its delay's floor and default,
+    // the read deadline it stays below, and the kinds it is refused
+    // beside, which the description names and no other.
+    let after = property_block("StreamSilentClientMatcher", "after_ms");
+    assert_eq!(
+        scalar(&after, "minimum"),
+        Some(Stream::SILENT_CLIENT_AFTER_MS_MIN.to_string().as_str())
+    );
+    assert_eq!(
+        scalar(&after, "default"),
+        Some(Stream::DEFAULT_SILENT_CLIENT_AFTER_MS.to_string().as_str())
+    );
+    let after_prose = prose(&after);
+    assert!(
+        after_prose.contains(&format!(
+            "{} when `null`",
+            Stream::DEFAULT_CLIENTHELLO_TIMEOUT_MS
+        )),
+        "{after_prose}"
+    );
+    let silent = prose(&schema_block("StreamSilentClientMatcher"));
+    for kind in StreamMatcherKind::VARIANTS {
+        if *kind == StreamMatcherKind::SilentClient {
+            continue;
+        }
+        assert_eq!(
+            silent.contains(&format!("`{}`", kind.as_str())),
+            kind.clients_may_wait(),
+            "{kind:?} in: {silent}"
+        );
+    }
+    // Each protocol kind is described by the opening its client sends.
+    let protocol = prose(&schema_block("StreamProtocolMatcher"));
+    for kind in enum_words(&property_block("StreamProtocolMatcher", "kind")) {
+        assert!(
+            protocol.contains(&format!("`{kind}` ")),
+            "{kind} in: {protocol}"
+        );
+    }
 
     // Every nested TLS object publishes exactly the fields the view
     // answers, the model's own.
@@ -4449,4 +5013,176 @@ async fn an_edit_that_changes_the_shape_sends_only_the_new_shape() {
     // refused: the reset clears the old shape, not the request.
     let (status, answer) = node.update(&id, json!({ "tls_mode": "passthrough" })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+}
+
+// ---- Story 12.14: the check port and close_on_backend_down ----
+
+#[tokio::test]
+async fn a_local_backend_s_check_port_answers_to_the_rule_its_traffic_port_does() {
+    // Story 12.3 AC #11 rule B, held to the port every probe reaches:
+    // a check port on a node's port or a stream's is refused as the
+    // traffic port would be while checks are on, from the backend side
+    // and the stream side. With checks off nothing probes it, and
+    // switching them on is the backend update that refuses it.
+    let node = Node::standalone().await;
+    node.created(tcp("pg", 6100)).await;
+    let backend = node.backend("127.0.0.1:5999").await;
+    let mut local = tcp("local", 6000);
+    local["allow_local_backend"] = json!(true);
+    local["backend_ids"] = json!([backend]);
+    node.created(local).await;
+
+    let uri = format!("/api/v1/backends/{backend}");
+    for (port, holder) in [
+        (6100, "`pg`"),
+        (6000, "`local`"),
+        (THIS_NODE.management, "management"),
+    ] {
+        let (status, answer) = node
+            .call(
+                "PUT",
+                &uri,
+                Some(json!({ "health_check_port": port, "health_check_enabled": true })),
+            )
+            .await;
+        let message = local_backend_conflict(status, &answer);
+        assert!(
+            message.contains("stream `local`") && message.contains(holder),
+            "{port}: {message}"
+        );
+    }
+    let (_, read) = node.call("GET", &uri, None).await;
+    assert_eq!(
+        read["data"]["health_check_port"],
+        Value::Null,
+        "nothing set"
+    );
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_port": 6100 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "checks off: {answer}");
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_enabled": true })))
+        .await;
+    let message = local_backend_conflict(status, &answer);
+    assert!(message.contains("`pg`"), "{message}");
+    let (_, read) = node.call("GET", &uri, None).await;
+    assert_eq!(read["data"]["health_check_enabled"], false, "{read}");
+    let (status, answer) = node
+        .call("PUT", &uri, Some(json!({ "health_check_port": 5998 })))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    // A stream linking a local backend whose check port is the node's.
+    let (status, answer) = node
+        .call(
+            "POST",
+            "/api/v1/backends",
+            Some(json!({
+                "address": "127.0.0.1:5997",
+                "health_check_port": THIS_NODE.management,
+            })),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unlinked, it reaches no stream: {answer}"
+    );
+    let checked_on_management = answer["data"]["id"].as_str().expect("an id").to_string();
+    let mut forwarder = tcp("forwarder", 6200);
+    forwarder["allow_local_backend"] = json!(true);
+    forwarder["backend_ids"] = json!([checked_on_management]);
+    let (status, answer) = node.create(forwarder).await;
+    let message = local_backend_conflict(status, &answer);
+    assert!(
+        message.contains("`forwarder`") && message.contains("management"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn close_on_backend_down_rides_a_udp_stream_and_a_range_only_over_checked_backends() {
+    let node = Node::standalone().await;
+
+    // Lifted on UDP: a UDP backend can be marked down by its own check.
+    let mut dns = udp("dns", 5353);
+    dns["close_on_backend_down"] = json!(true);
+    let created = node.created(dns).await;
+    assert_eq!(created["close_on_backend_down"], true);
+    let id = created["id"].as_str().expect("an id");
+    assert!(stored_stream(&node, id).await.close_on_backend_down);
+
+    // On a range, every backend it links must carry a check.
+    let portless = node.backend("game.example.com").await;
+    let mut game = udp("game", 27000);
+    game["port_last"] = json!(27002);
+    game["close_on_backend_down"] = json!(true);
+    game["backend_ids"] = json!([portless]);
+    let (status, answer) = node.create(game.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let message = answer["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("`game`")
+            && message.contains("game.example.com")
+            && message.contains("close_on_backend_down"),
+        "{message}"
+    );
+
+    let backend_uri = format!("/api/v1/backends/{portless}");
+    let (status, answer) = node
+        .call(
+            "PUT",
+            &backend_uri,
+            Some(json!({
+                "health_check_enabled": true,
+                "health_check_port": 27015,
+                "health_check": { "kind": "udp_template", "template": "dns" },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let created = node.created(game).await;
+    assert_eq!(created["close_on_backend_down"], true);
+
+    // The check cannot then be switched off under the stream.
+    let (status, answer) = node
+        .call(
+            "PUT",
+            &backend_uri,
+            Some(json!({ "health_check_enabled": false })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (_, read) = node.call("GET", &backend_uri, None).await;
+    assert_eq!(read["data"]["health_check_enabled"], true);
+}
+
+// ---- Live transfer on upgrade (Story 12.16 Lot 1) ----
+
+#[tokio::test]
+async fn transfer_on_upgrade_defaults_on_and_is_written_on_every_stream_the_api_takes() {
+    let node = Node::standalone().await;
+    let plain = node.created(tcp("ssh", 2222)).await;
+    assert_eq!(plain["transfer_on_upgrade"], true, "absent is on");
+    let id = plain["id"].as_str().expect("an id").to_string();
+
+    let (status, answer) = node
+        .update(&id, json!({ "transfer_on_upgrade": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["transfer_on_upgrade"], false);
+    assert!(!stored_stream(&node, &id).await.transfer_on_upgrade);
+    let (status, answer) = node.update(&id, json!({ "enabled": false })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["data"]["transfer_on_upgrade"], false,
+        "absent keeps it"
+    );
+
+    let mut opted_out = udp("dns", 5353);
+    opted_out["transfer_on_upgrade"] = json!(false);
+    let created = node.created(opted_out).await;
+    assert_eq!(created["transfer_on_upgrade"], false, "accepted on UDP");
+    assert_eq!(created["drains_on_upgrade"], false);
 }

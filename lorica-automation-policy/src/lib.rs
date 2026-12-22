@@ -40,7 +40,7 @@
 //! ([`protections`]), the rule that keeps a custom health-check
 //! payload out of a token's writes
 //! ([`protections::backend::HEALTH_CHECK_PAYLOAD`]), and the named TCP
-//! health-check templates a token may select in its place
+//! and UDP health-check templates a token may select in its place
 //! ([`health_templates`]).
 //!
 //! Not here: anything that reads a row, a request or a clock. The
@@ -56,7 +56,8 @@ pub mod settings;
 pub mod tier;
 
 pub use health_templates::{
-    tcp_check_template, CheckTemplate, MatchAnchor, TemplateExpectation, TCP_CHECK_TEMPLATES,
+    tcp_check_template, udp_check_template, CheckTemplate, MatchAnchor, ProbeNonce,
+    TemplateExpectation, TemplateProbe, TCP_CHECK_TEMPLATES, UDP_CHECK_TEMPLATES,
 };
 pub use protections::{
     ProtectionRule, BACKEND_PROTECTION_RULES, ROUTE_PROTECTION_RULES, WITHHELD_ROUTE_FIELDS,

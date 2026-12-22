@@ -235,9 +235,10 @@ const MIGRATIONS: &[Migration] = &[
 /// never write data: a backfill or a default written there would rewrite
 /// operator data at every start. That is why the migrations above this
 /// version are not functions but [`Replayed`] steps, listed in
-/// [`REPLAYED`]: each is one DDL statement the runner builds from the
-/// step's fields, a column added when absent or a table created when
-/// absent, so none can hold an `UPDATE`, `INSERT` or `DELETE`.
+/// [`REPLAYED`]: each is DDL the runner builds from the step's fields,
+/// columns added when absent or a table created when absent, one
+/// statement at a time, so none can hold an `UPDATE`, `INSERT` or
+/// `DELETE`.
 ///
 /// Data a new column needs is written by application code, as the AD CS
 /// issuer backfill does for `issuer_cert_pem`, and code that runs at
@@ -251,15 +252,30 @@ const MIGRATIONS: &[Migration] = &[
 /// adds that table.
 const REPLAYED_AFTER: i64 = 81;
 
-/// One migration above [`REPLAYED_AFTER`], as data: the runner builds a
-/// single DDL statement from it, and it is a no-op on a schema that
-/// already holds what it adds.
+/// One migration above [`REPLAYED_AFTER`], as data: the runner builds
+/// its DDL from it, one statement per column or table, and it is a no-op
+/// on a schema that already holds what it adds.
 #[derive(Debug, Clone, Copy)]
 enum Replayed {
     /// `ALTER TABLE {table} ADD COLUMN {column} {definition}`, when the
     /// column is absent ([`add_column_if_absent`]).
     AddColumn {
         table: &'static str,
+        column: &'static str,
+        definition: &'static str,
+    },
+    /// [`Replayed::AddColumn`] for each `(column, definition)` in turn,
+    /// on one table: a migration that adds several columns keeps one
+    /// version, so the numbers after it do not move.
+    AddColumns {
+        table: &'static str,
+        columns: &'static [(&'static str, &'static str)],
+    },
+    /// [`Replayed::AddColumn`] of one column on each table in turn: a
+    /// migration that adds the same column to several tables keeps one
+    /// version.
+    AddColumnToTables {
+        tables: &'static [&'static str],
         column: &'static str,
         definition: &'static str,
     },
@@ -271,9 +287,10 @@ enum Replayed {
 }
 
 impl Replayed {
-    /// Run the step's one statement on `conn`. A field that tries to
-    /// append a second statement is refused: rusqlite prepares one
-    /// statement and fails on anything after it.
+    /// Run the step's statements on `conn`, each built from the fields
+    /// and prepared alone. A field that tries to append a further
+    /// statement is refused: rusqlite prepares one statement and fails on
+    /// anything after it.
     fn apply(self, conn: &Connection) -> rusqlite::Result<()> {
         match self {
             Replayed::AddColumn {
@@ -281,6 +298,18 @@ impl Replayed {
                 column,
                 definition,
             } => add_column_if_absent(conn, table, column, definition),
+            Replayed::AddColumns { table, columns } => {
+                columns.iter().try_for_each(|&(column, definition)| {
+                    add_column_if_absent(conn, table, column, definition)
+                })
+            }
+            Replayed::AddColumnToTables {
+                tables,
+                column,
+                definition,
+            } => tables
+                .iter()
+                .try_for_each(|&table| add_column_if_absent(conn, table, column, definition)),
             Replayed::CreateTable { table, columns } => conn
                 .execute(
                     &format!("CREATE TABLE IF NOT EXISTS {table} ({columns})"),
@@ -358,6 +387,94 @@ const REPLAYED: &[(i64, Replayed)] = &[
             definition: "TEXT DEFAULT NULL",
         },
     ),
+    // `load_balancing_ext` on `routes` and `streams` (Story 12.13): where
+    // an algorithm 1.11.x does not know is stored, so `load_balancing`
+    // holds only values a rolled-back 1.11.x parses
+    // (`row_helpers::load_balancing_to_columns`). Nullable, no default:
+    // NULL on every row written before it and on every row whose
+    // algorithm 1.11.x knows. A 1.11.x binary writes both tables with
+    // explicit column lists and never names it.
+    (
+        86,
+        Replayed::AddColumnToTables {
+            tables: &["routes", "streams"],
+            column: "load_balancing_ext",
+            definition: "TEXT",
+        },
+    ),
+    // `streams.transparent` (Story 12.13): whether backend connections
+    // leave from the client's address. Off on every existing row, which
+    // is what each of them did. A 1.11.x binary rolled back onto this
+    // database never names the column, so its own inserts take the
+    // default and a transparent stream serves from the node's own address
+    // there.
+    (
+        87,
+        Replayed::AddColumn {
+            table: "streams",
+            column: "transparent",
+            definition: "INTEGER NOT NULL DEFAULT 0",
+        },
+    ),
+    // `backends.health_check_port` and `backends.health_check_enabled_ext`
+    // (Story 12.14). The port a probe targets instead of the traffic
+    // port, NULL for the traffic port; and where an enabled check a
+    // 1.11.x binary cannot run is recorded, so `health_check_enabled`
+    // holds 0 for it and a rolled-back node does not probe it
+    // (`row_helpers::health_check_enabled_to_columns`). Both nullable, no
+    // default: NULL on every row written before them, which is what each
+    // of those rows meant. A 1.11.x binary writes the table with explicit
+    // column lists and names neither.
+    (
+        88,
+        Replayed::AddColumns {
+            table: "backends",
+            columns: &[
+                ("health_check_port", "INTEGER"),
+                ("health_check_enabled_ext", "INTEGER"),
+            ],
+        },
+    ),
+    // Where a detect stream (Story 12.15) keeps its detection state, so
+    // its 1.11-read columns hold only values a rolled-back 1.11.x binary
+    // parses and accepts (`streams::tls_to_columns`). 1.11.x fails its
+    // whole stream list on a `tls_mode` or a matcher kind it does not
+    // know, so a detect stream stores `tls_mode 'none'`, `match_rules
+    // '[]'`, no acknowledgement and no read deadline there, and its mode,
+    // rules, acknowledgements and deadline here. All nullable, no
+    // default: NULL on every row written before them and on every stream
+    // that is not a detect one. A 1.11.x binary writes the table with
+    // explicit column lists and names none of them.
+    (
+        89,
+        Replayed::AddColumns {
+            table: "streams",
+            columns: &STREAM_DETECT_COLUMNS,
+        },
+    ),
+    // `streams.transfer_on_upgrade` (Story 12.16): whether a hot upgrade
+    // hands the stream's connections to the new generation. On for every
+    // existing row, the shipped default. A 1.11.x binary rolled back onto
+    // this database never names the column, so its own inserts take the
+    // default, and it has no live transfer to apply it to.
+    (
+        90,
+        Replayed::AddColumn {
+            table: "streams",
+            column: "transfer_on_upgrade",
+            definition: "INTEGER NOT NULL DEFAULT 1",
+        },
+    ),
+];
+
+/// The `streams` columns migration 89 adds, with their DDL. Frozen here
+/// on purpose, as migration 77's are.
+const STREAM_DETECT_COLUMNS: [(&str, &str); 5] = [
+    ("tls_mode_ext", "TEXT"),
+    ("match_rules_ext", "TEXT"),
+    ("no_sni_acknowledged_ext", "INTEGER"),
+    ("clienthello_timeout_ms_ext", "INTEGER"),
+    ("silent_client_acknowledged_ext", "INTEGER"),
 ];
 
 /// The newest schema version this build knows, the last entry of
@@ -3155,6 +3272,15 @@ mod migration_tests {
                 column: "smuggled",
                 definition: "TEXT; DELETE FROM certificates",
             },
+            Replayed::AddColumns {
+                table: "certificates",
+                columns: &[("smuggled", "TEXT; DELETE FROM certificates")],
+            },
+            Replayed::AddColumnToTables {
+                tables: &["certificates"],
+                column: "smuggled",
+                definition: "TEXT; DELETE FROM certificates",
+            },
         ] {
             assert!(step.apply(&store.conn).is_err(), "{step:?}");
             assert_eq!(content_of(&store.conn), before, "{step:?}");
@@ -3440,12 +3566,12 @@ mod migration_tests {
     #[test]
     fn a_fresh_database_records_every_version_and_a_reopen_changes_nothing() {
         let store = ConfigStore::open_in_memory().expect("fresh store at head");
-        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        assert_at_head(&store);
         let shape = schema_of(&store.conn);
 
         store.run_migrations().expect("a second run");
         assert_eq!(schema_of(&store.conn), shape);
-        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        assert_at_head(&store);
     }
 
     /// The merge-back case: above the floor, a version recorded for
@@ -3494,6 +3620,297 @@ mod migration_tests {
             })
             .expect("renewals count");
         assert_eq!(renewals, 1, "re-running 83 kept the table's rows");
+    }
+
+    /// The columns of `table`, in their order.
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .expect("pragma_table_info query");
+        stmt.query_map(params![table], |row| row.get(0))
+            .expect("pragma_table_info rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("pragma_table_info read")
+    }
+
+    /// `AddColumns` adds each listed column the table lacks, in the
+    /// listed order, and leaves the one it already holds as it was,
+    /// whatever definition the step gives it. Run again, it changes
+    /// nothing.
+    #[test]
+    fn add_columns_adds_each_absent_column_and_is_a_no_op_the_second_time() {
+        let conn = Connection::open_in_memory().expect("raw connection");
+        conn.execute_batch(
+            "CREATE TABLE t (id TEXT PRIMARY KEY, present TEXT);
+             INSERT INTO t (id, present) VALUES ('r-1', 'kept');",
+        )
+        .expect("test setup: a table that holds one of the columns");
+        let step = Replayed::AddColumns {
+            table: "t",
+            columns: &[
+                ("first", "TEXT"),
+                ("present", "INTEGER NOT NULL DEFAULT 0"),
+                ("last", "INTEGER NOT NULL DEFAULT 1"),
+            ],
+        };
+        step.apply(&conn).expect("the first run");
+        let shape = schema_of(&conn);
+        let rows = content_of(&conn);
+        assert_eq!(column_names(&conn, "t"), ["id", "present", "first", "last"]);
+        assert_eq!(
+            columns(&conn)[&("t".to_string(), "present".to_string())].0,
+            "TEXT",
+            "the column already there keeps its definition"
+        );
+        let stored: (String, Option<String>, i64) = conn
+            .query_row("SELECT present, first, last FROM t", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .expect("the row reads");
+        assert_eq!(stored, ("kept".to_string(), None, 1));
+
+        step.apply(&conn).expect("the second run");
+        assert_eq!(schema_of(&conn), shape);
+        assert_eq!(content_of(&conn), rows);
+    }
+
+    /// `AddColumnToTables` adds the column to each table that lacks it
+    /// and leaves the table that already holds it as it was. Run again,
+    /// it changes nothing.
+    #[test]
+    fn add_column_to_tables_adds_the_column_where_it_is_absent_and_is_a_no_op_the_second_time() {
+        let conn = Connection::open_in_memory().expect("raw connection");
+        conn.execute_batch(
+            "CREATE TABLE a (id TEXT PRIMARY KEY, ext TEXT);
+             CREATE TABLE b (id TEXT PRIMARY KEY);
+             INSERT INTO a (id, ext) VALUES ('a-1', 'kept');
+             INSERT INTO b (id) VALUES ('b-1');",
+        )
+        .expect("test setup: one table holds the column, one does not");
+        let step = Replayed::AddColumnToTables {
+            tables: &["a", "b"],
+            column: "ext",
+            definition: "INTEGER NOT NULL DEFAULT 3",
+        };
+        step.apply(&conn).expect("the first run");
+        let shape = schema_of(&conn);
+        let rows = content_of(&conn);
+        for table in ["a", "b"] {
+            assert_eq!(column_names(&conn, table), ["id", "ext"], "{table}");
+        }
+        assert_eq!(
+            columns(&conn)[&("a".to_string(), "ext".to_string())].0,
+            "TEXT",
+            "the column already there keeps its definition"
+        );
+        let stored: (String, i64) = conn
+            .query_row(
+                "SELECT a.ext, b.ext FROM a, b WHERE a.id = 'a-1' AND b.id = 'b-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the rows read");
+        assert_eq!(stored, ("kept".to_string(), 3));
+
+        step.apply(&conn).expect("the second run");
+        assert_eq!(schema_of(&conn), shape);
+        assert_eq!(content_of(&conn), rows);
+    }
+
+    /// What `step` adds is in place on `conn`: each column it adds, or
+    /// the table it creates.
+    fn step_is_in_place(conn: &Connection, step: Replayed) -> bool {
+        let has = |table: &str, column: &str| column_exists(conn, table, column).expect("pragma");
+        match step {
+            Replayed::AddColumn { table, column, .. } => has(table, column),
+            Replayed::AddColumns { table, columns } => {
+                columns.iter().all(|&(column, _)| has(table, column))
+            }
+            Replayed::AddColumnToTables { tables, column, .. } => {
+                tables.iter().all(|&table| has(table, column))
+            }
+            Replayed::CreateTable { table, .. } => conn
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+                     WHERE type = 'table' AND name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .expect("sqlite_master read"),
+        }
+    }
+
+    /// `store` is at this build's head: every listed version recorded, up
+    /// to [`SCHEMA_HEAD`], what every replayed step adds in place, and
+    /// the schema a fresh database has, column order included.
+    /// `schema_migrations` is left out of that comparison: its DDL text
+    /// is whichever creator ran first, the runner or migration 1, and
+    /// what it holds is compared on its own.
+    fn assert_at_head(store: &ConfigStore) {
+        assert_eq!(recorded_versions(&store.conn), listed_versions());
+        assert_eq!(store.schema_version().expect("reads"), SCHEMA_HEAD);
+        for &(version, step) in REPLAYED {
+            assert!(
+                step_is_in_place(&store.conn, step),
+                "what migration {version} adds is missing"
+            );
+        }
+        let fresh = ConfigStore::open_in_memory().expect("fresh store at head");
+        let migrated_shape = |conn: &Connection| -> Vec<(String, String)> {
+            schema_of(conn)
+                .into_iter()
+                .filter(|(name, _)| name != "schema_migrations")
+                .collect()
+        };
+        assert_eq!(migrated_shape(&store.conn), migrated_shape(&fresh.conn));
+    }
+
+    /// A database file as a build left it: each migration `ran` lets
+    /// through, in order, on a raw connection, then each version of
+    /// `recorded` written to `schema_migrations`, as that build's runner
+    /// recorded it.
+    fn database_left_by(
+        path: &Path,
+        ran: impl Fn(i64) -> bool,
+        recorded: std::ops::RangeInclusive<i64>,
+    ) -> Connection {
+        let conn = Connection::open(path).expect("raw open");
+        conn.execute_batch("PRAGMA foreign_keys=ON;")
+            .expect("foreign keys");
+        for (version, migrate) in every_migration() {
+            if ran(version) {
+                migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
+            }
+        }
+        for version in recorded {
+            conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES (?1)",
+                params![version],
+            )
+            .expect("test setup: a recorded version");
+        }
+        conn
+    }
+
+    /// The last migration 1.11.2 shipped.
+    const LAST_1_11_2_MIGRATION: i64 = 84;
+
+    /// The last migration 1.11.3 shipped, its only one: the
+    /// `issuer_cert_pem` column.
+    const LAST_1_11_3_MIGRATION: i64 = 85;
+
+    /// The head of a 1.12.0 build from before 1.11.3 was taken in, whose
+    /// own migrations were numbered from 85.
+    const PRE_MERGE_1_12_0_HEAD: i64 = 89;
+
+    /// The 1.11.3 upgrade: a database 1.11.3 left at schema 85 opens at
+    /// head, and its rows read back as 1.11.3 stored them, with what
+    /// 1.12.0 adds at its defaults.
+    #[test]
+    fn a_1_11_3_database_at_schema_85_opens_at_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("1.11.3.db");
+        let id = crate::models::sample_stream_id("s-1");
+        database_left_by(
+            &path,
+            |version| version <= LAST_1_11_3_MIGRATION,
+            1..=LAST_1_11_3_MIGRATION,
+        )
+        .execute_batch(&format!(
+            "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                 issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                 adcs_authority_id, issuer_cert_pem)
+             VALUES ('c-1', 'web.example.com', '[\"web.example.com\"]', 'fp', 'pem',
+                 CAST('key' AS BLOB), 'CN=Example Root', '2026-11-01T00:00:00+00:00',
+                 '2027-11-01T00:00:00+00:00', 0, 1, '2026-11-01T00:00:00+00:00', 'adcs-1',
+                 'root');
+             INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                 port_first, port_last, node_selector, created_at, updated_at)
+             VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                 '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00');"
+        ))
+        .expect("test setup: 1.11.3 rows");
+
+        let store = ConfigStore::open(&path, None).expect("a 1.11.3 database opens");
+
+        assert_at_head(&store);
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(cert.issuer_cert_pem.as_deref(), Some("root"));
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432)
+        );
+    }
+
+    /// A database a 1.12.0 build from before 1.11.3 was taken in opened:
+    /// it records 85 to 89 for that build's own migrations, 85 for
+    /// `load_balancing_ext` up to 89 for `transfer_on_upgrade`, and has
+    /// no `issuer_cert_pem`. It opens at head, the column 1.11.3 added
+    /// in place, and its rows read back as that build stored them.
+    #[test]
+    fn a_database_a_pre_merge_1_12_0_build_opened_reaches_head() {
+        assert!(
+            matches!(
+                REPLAYED
+                    .iter()
+                    .find(|(version, _)| *version == LAST_1_11_3_MIGRATION),
+                Some((
+                    _,
+                    Replayed::AddColumn {
+                        table: "certificates",
+                        column: "issuer_cert_pem",
+                        ..
+                    }
+                ))
+            ),
+            "test setup: the 1.11.3 migration is the issuer column"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pre-merge-1.12.0.db");
+        let id = crate::models::sample_stream_id("s-1");
+        {
+            let conn = database_left_by(
+                &path,
+                |version| version != LAST_1_11_3_MIGRATION,
+                1..=PRE_MERGE_1_12_0_HEAD,
+            );
+            assert!(
+                !column_exists(&conn, "certificates", "issuer_cert_pem").expect("pragma"),
+                "test setup: that build never added the issuer column"
+            );
+            conn.execute_batch(&format!(
+                "INSERT INTO certificates (id, domain, san_domains, fingerprint, cert_pem, key_pem,
+                     issuer, not_before, not_after, is_acme, acme_auto_renew, created_at,
+                     acme_method, acme_contact_email)
+                 VALUES ('c-1', 'shop.example.com', '[\"shop.example.com\"]', 'fp', 'pem',
+                     CAST('key' AS BLOB), 'CN=R11', '2026-11-01T00:00:00+00:00',
+                     '2027-01-30T00:00:00+00:00', 1, 1, '2026-11-01T00:00:00+00:00', 'http01',
+                     'admin@example.com');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at,
+                     transfer_on_upgrade)
+                 VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00', 0);"
+            ))
+            .expect("test setup: rows that build stored");
+        }
+
+        let store = ConfigStore::open(&path, None).expect("a pre-merge 1.12.0 database opens");
+
+        assert_at_head(&store);
+        let cert = store.get_certificate("c-1").expect("reads").expect("kept");
+        assert_eq!(cert.issuer_cert_pem, None);
+        assert_eq!(
+            cert.acme_contact_email.as_deref(),
+            Some("admin@example.com")
+        );
+        let mut expected =
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432);
+        expected.transfer_on_upgrade = false;
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            expected
+        );
     }
 
     // ---- 1.11.0: migrations 71 to 74 ----
@@ -3649,6 +4066,360 @@ mod migration_tests {
             read.acme_contact_email.as_deref(),
             Some("admin@example.com")
         );
+    }
+
+    /// A route and a stream stored by 1.11.2, before migrations 86 and
+    /// 87, read back once they have run (twice) with the algorithm they
+    /// stored and the stream not transparent.
+    #[test]
+    fn rows_stored_before_migrations_86_and_87_keep_their_algorithm_and_are_not_transparent() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (table, column) in [
+            ("routes", "load_balancing_ext"),
+            ("streams", "load_balancing_ext"),
+            ("streams", "transparent"),
+        ] {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        let id = crate::models::sample_stream_id("s-1");
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO routes (id, hostname, load_balancing, created_at, updated_at)
+                 VALUES ('r-1', 'app.example.com', 'least_conn', '2026-12-01T00:00:00Z',
+                     '2026-12-01T00:00:00Z');
+                 INSERT INTO streams (id, name, group_name, protocol, enabled, listen_address,
+                     port_first, port_last, node_selector, created_at, updated_at,
+                     load_balancing)
+                 VALUES ('{id}', 'pg', '', 'tcp', 1, '0.0.0.0', 5432, 5432, '[]',
+                     '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00', 'least_conn');"
+            ))
+            .expect("test setup: 1.11.2 rows");
+        for _ in 0..2 {
+            replay(&store.conn, 86);
+            replay(&store.conn, 87);
+        }
+        let route = store.get_route("r-1").expect("reads").expect("kept");
+        assert_eq!(
+            route.load_balancing,
+            crate::models::LoadBalancing::LeastConn
+        );
+        let mut expected =
+            crate::models::sample_stream("s-1", "pg", crate::models::StreamProtocol::Tcp, 5432);
+        expected.load_balancing = crate::models::LoadBalancing::LeastConn;
+        assert_eq!(
+            store.get_stream(&id).expect("reads").expect("kept"),
+            expected
+        );
+    }
+
+    /// A backend stored by 1.11.2, before migration 88, reads back once
+    /// it has run (twice) with no check port and its flag as stored.
+    #[test]
+    fn a_backend_stored_before_migration_88_keeps_its_flag_and_has_no_check_port() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for column in ["health_check_port", "health_check_enabled_ext"] {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE backends DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO backends (id, address, health_check_enabled, health_check_json,
+                     created_at, updated_at)
+                 VALUES ('b-on', '192.0.2.10:5432', 1, '{\"kind\":\"tcp_connect\"}',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z'),
+                     ('b-off', '192.0.2.11:5432', 0, '{\"kind\":\"tcp_connect\"}',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');",
+            )
+            .expect("test setup: 1.11.2 rows");
+        for _ in 0..2 {
+            replay(&store.conn, 88);
+        }
+        for (id, enabled) in [("b-on", true), ("b-off", false)] {
+            let backend = store.get_backend(id).expect("reads").expect("kept");
+            assert_eq!(backend.health_check_enabled, enabled, "{id}");
+            assert_eq!(backend.health_check_port, None, "{id}");
+        }
+    }
+
+    /// TLS streams stored by 1.11.2, before migration 89, read back once
+    /// it has run (twice) with the mode, rules and settings they stored.
+    #[test]
+    fn streams_stored_before_migration_89_keep_their_tls_mode() {
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        for (column, _) in STREAM_DETECT_COLUMNS {
+            store
+                .conn
+                .execute(&format!("ALTER TABLE streams DROP COLUMN {column}"), [])
+                .expect("test setup: back to the 1.11.2 shape");
+        }
+        let tls = crate::models::sample_tls_stream("s-tls", "tls", 443);
+        let mut passthrough = tls.clone();
+        passthrough.id = crate::models::sample_stream_id("s-pass");
+        passthrough.name = "pass".to_string();
+        passthrough.port_first = 8443;
+        passthrough.port_last = 8443;
+        passthrough.tls_mode = crate::models::StreamTlsMode::Passthrough;
+        passthrough.tls_terminate = None;
+        passthrough.upstream_tls = None;
+        for s in [&tls, &passthrough] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO streams (id, name, group_name, protocol, enabled, \
+                     listen_address, port_first, port_last, node_selector, created_at, \
+                     updated_at, tls_mode, match_rules, no_sni_acknowledged, \
+                     clienthello_timeout_ms, tls_terminate, upstream_tls) \
+                     VALUES (?1, ?2, '', 'tcp', 1, '0.0.0.0', ?3, ?3, '[]', ?4, ?4, ?5, ?6, ?7, \
+                     ?8, ?9, ?10)",
+                    params![
+                        s.id,
+                        s.name,
+                        s.port_first,
+                        s.created_at.to_rfc3339(),
+                        s.tls_mode.as_str(),
+                        serde_json::to_string(&s.match_rules).expect("test setup: rules"),
+                        s.no_sni_acknowledged,
+                        s.clienthello_timeout_ms,
+                        s.tls_terminate
+                            .as_ref()
+                            .map(|t| serde_json::to_string(t).expect("test setup: terminate")),
+                        s.upstream_tls
+                            .as_ref()
+                            .map(|u| serde_json::to_string(u).expect("test setup: upstream")),
+                    ],
+                )
+                .expect("test setup: a 1.11.2 row");
+        }
+        for _ in 0..2 {
+            replay(&store.conn, 89);
+        }
+        for s in [tls, passthrough] {
+            assert_eq!(store.get_stream(&s.id).expect("reads").expect("kept"), s);
+        }
+    }
+
+    /// A stream written as 1.11.2 writes it, which never names
+    /// `transfer_on_upgrade`, reads back transferring: one stored before
+    /// migration 90 once it has run (twice), and one a rolled-back 1.11.2
+    /// inserts after it, which takes the column's default.
+    #[test]
+    fn streams_written_as_1_11_2_writes_them_transfer_on_upgrade() {
+        const AS_1_11_2_INSERTS: &str = "INSERT INTO streams (id, name, group_name, protocol, \
+             enabled, listen_address, port_first, port_last, node_selector, created_at, \
+             updated_at) VALUES (?1, ?2, '', 'tcp', 1, '0.0.0.0', ?3, ?3, '[]', \
+             '2026-11-14T00:00:00+00:00', '2026-11-14T00:00:00+00:00')";
+        let store = ConfigStore::open_in_memory().expect("fresh store at head");
+        store
+            .conn
+            .execute("ALTER TABLE streams DROP COLUMN transfer_on_upgrade", [])
+            .expect("test setup: back to the 1.11.2 shape");
+        let before = crate::models::sample_stream_id("s-before");
+        store
+            .conn
+            .execute(AS_1_11_2_INSERTS, params![before, "before", 5432])
+            .expect("test setup: a 1.11.2 row");
+        for _ in 0..2 {
+            replay(&store.conn, 90);
+        }
+        let after = crate::models::sample_stream_id("s-after");
+        store
+            .conn
+            .execute(AS_1_11_2_INSERTS, params![after, "after", 5433])
+            .expect("test setup: a row a rolled-back 1.11.2 inserts");
+        for (label, name, port) in [("s-before", "before", 5432), ("s-after", "after", 5433)] {
+            let expected =
+                crate::models::sample_stream(label, name, crate::models::StreamProtocol::Tcp, port);
+            assert!(expected.transfer_on_upgrade);
+            assert_eq!(
+                store
+                    .get_stream(&expected.id)
+                    .expect("reads")
+                    .expect("kept"),
+                expected
+            );
+        }
+    }
+
+    /// The two stored columns of `id`: `health_check_enabled` as a
+    /// 1.11.x binary reads it, and `health_check_enabled_ext`.
+    fn stored_check_flags(store: &ConfigStore, id: &str) -> (bool, Option<i64>) {
+        store
+            .conn
+            .query_row(
+                "SELECT health_check_enabled, health_check_enabled_ext FROM backends WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("test setup: the row is there")
+    }
+
+    fn dns_check() -> crate::models::HealthCheck {
+        crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        }
+    }
+
+    /// Story 12.14 AC #4, on the stored columns: a check a 1.11.x binary
+    /// cannot run (a UDP kind, or any kind aimed at a check port) leaves
+    /// `health_check_enabled` at 0, which is the column 1.11.2 probes
+    /// by, while every other check stores its flag as 1.11.2 did. This
+    /// release reads each back as it was written.
+    #[test]
+    fn a_check_1_11_cannot_run_is_stored_off_for_it_and_read_back_on() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let backend = |id: &str, address: &str, enabled: bool| {
+            let mut b = crate::models::sample_stream_backend(id, address);
+            b.health_check_enabled = enabled;
+            b
+        };
+        let mut udp = backend("b-udp", "192.0.2.53:53", true);
+        udp.set_health_check(dns_check());
+        let mut port = backend("b-port", "192.0.2.10:5432", true);
+        port.health_check_port = Some(9187);
+        let mut portless = backend("b-range", "backend.example.com", true);
+        portless.set_health_check(dns_check());
+        portless.health_check_port = Some(53);
+        let plain = backend("b-plain", "192.0.2.20:5432", true);
+        let mut udp_off = backend("b-udp-off", "192.0.2.54:53", false);
+        udp_off.set_health_check(dns_check());
+        let mut port_off = backend("b-port-off", "192.0.2.11:5432", false);
+        port_off.health_check_port = Some(9187);
+        for (b, stored, read_on) in [
+            (&udp, (false, Some(2)), true),
+            (&port, (false, Some(1)), true),
+            (&portless, (false, Some(2)), true),
+            (&plain, (true, None), true),
+            (&udp_off, (false, None), false),
+            (&port_off, (false, None), false),
+        ] {
+            store.create_backend(b).expect("test setup: backend");
+            assert_eq!(stored_check_flags(&store, &b.id), stored, "{}", b.id);
+            let read = store.get_backend(&b.id).expect("reads").expect("kept");
+            assert_eq!(read.health_check_enabled, read_on, "{}", b.id);
+            assert_eq!(read.health_check, b.health_check, "{}", b.id);
+            assert_eq!(read.health_check_port, b.health_check_port, "{}", b.id);
+        }
+
+        // An update goes through the same writer, both ways.
+        let mut toggled = plain.clone();
+        toggled.health_check_port = Some(9187);
+        store.update_backend(&toggled).expect("a port added");
+        assert_eq!(stored_check_flags(&store, "b-plain"), (false, Some(1)));
+        toggled.health_check_port = None;
+        store.update_backend(&toggled).expect("the port removed");
+        assert_eq!(stored_check_flags(&store, "b-plain"), (true, None));
+    }
+
+    /// What a node rolled back to 1.11.2 does to those rows, and what
+    /// this release reads after the roll-forward: 1.11.2 writes
+    /// `health_check_enabled`, `health_check_json` (its own reading of
+    /// the check) and `health_check_path`, never the port nor `ext`.
+    /// Its edit is what the row means afterwards.
+    #[test]
+    fn an_edit_made_while_rolled_back_survives_the_roll_forward() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let create = |id: &str, address: &str, udp: bool, port: Option<u16>| {
+            let mut b = crate::models::sample_stream_backend(id, address);
+            b.health_check_enabled = true;
+            if udp {
+                b.set_health_check(dns_check());
+            }
+            b.health_check_port = port;
+            store.create_backend(&b).expect("test setup: backend");
+        };
+        let rolled_back_edit = |id: &str, sql: &str| {
+            store
+                .conn
+                .execute(
+                    &format!("UPDATE backends SET {sql} WHERE id = ?1"),
+                    params![id],
+                )
+                .expect("test setup: a 1.11.2 edit");
+            store.get_backend(id).expect("reads").expect("kept")
+        };
+
+        // 1.11.2 switched the UDP-checked backend's check on: on it is.
+        create("b-on", "192.0.2.53:53", true, None);
+        let read = rolled_back_edit("b-on", "health_check_enabled = 1");
+        assert!(read.health_check_enabled);
+
+        // 1.11.2 edited a UDP-checked backend: it read the check as a TCP
+        // connect and wrote that back. Without a check port, what it left
+        // is a TCP connect switched off.
+        create("b-udp", "192.0.2.54:53", true, None);
+        let read = rolled_back_edit(
+            "b-udp",
+            "health_check_json = '{\"kind\":\"tcp_connect\"}', weight = 7",
+        );
+        assert_eq!(read.health_check, crate::models::HealthCheck::TcpConnect);
+        assert!(!read.health_check_enabled);
+
+        // 1.11.2 set a path on it: an HTTP check, off, as it left it.
+        create("b-path", "192.0.2.55:53", true, None);
+        let read = rolled_back_edit("b-path", "health_check_path = '/healthz'");
+        assert_eq!(
+            read.health_check,
+            crate::models::HealthCheck::Http {
+                path: "/healthz".to_string()
+            }
+        );
+        assert!(!read.health_check_enabled);
+
+        // 1.11.2 edited a port-checked backend: the port it never saw is
+        // still there, so the check is still one 1.11.2 cannot run, and
+        // it is on again.
+        create("b-port", "192.0.2.10:5432", false, Some(9187));
+        let read = rolled_back_edit(
+            "b-port",
+            "health_check_json = '{\"kind\":\"tcp_connect\"}', weight = 7",
+        );
+        assert_eq!(read.health_check_port, Some(9187));
+        assert!(read.health_check_enabled);
+        assert_eq!(read.weight, 7);
+    }
+
+    /// Story 12.14 review, triage row 1: a backend with a UDP check and a
+    /// check port, saved by a node rolled back to 1.11.2. It wrote the
+    /// check back as a TCP connect and left the legacy flag at 0, `ext`
+    /// and the port untouched. `ext` named the UDP kind, which is gone,
+    /// so the check reads back off, as 1.11.2 left it, rather than as an
+    /// enabled TCP connect aimed at a UDP port.
+    #[test]
+    fn a_udp_check_with_a_check_port_rewritten_by_1_11_reads_back_off() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut backend = crate::models::sample_stream_backend("b-udp-port", "192.0.2.53:53");
+        backend.health_check_enabled = true;
+        backend.set_health_check(dns_check());
+        backend.health_check_port = Some(5353);
+        store.create_backend(&backend).expect("test setup: backend");
+        assert_eq!(stored_check_flags(&store, "b-udp-port"), (false, Some(2)));
+
+        store
+            .conn
+            .execute(
+                "UPDATE backends SET health_check_json = '{\"kind\":\"tcp_connect\"}', \
+                 health_check_enabled = 0, weight = 7 WHERE id = 'b-udp-port'",
+                [],
+            )
+            .expect("test setup: a 1.11.2 edit");
+        assert_eq!(stored_check_flags(&store, "b-udp-port"), (false, Some(2)));
+        let read = store
+            .get_backend("b-udp-port")
+            .expect("reads")
+            .expect("kept");
+        assert_eq!(read.health_check, crate::models::HealthCheck::TcpConnect);
+        assert_eq!(read.health_check_port, Some(5353));
+        assert!(!read.health_check_enabled);
+        assert_eq!(read.weight, 7);
     }
 
     /// A certificate stored by 1.11.2, before migration 85, reads back
@@ -3969,13 +4740,21 @@ mod migration_tests {
         out
     }
 
-    #[test]
-    fn migrations_after_1_10_6_are_additive() {
+    /// Migrate a fresh database to `last_released` (the last migration of
+    /// `release`), then to head, and hold that every later migration is
+    /// additive for a `release` binary rolled back onto the result: no
+    /// column it knows changed, no column added to one of its tables that
+    /// its inserts would fail on, no `UNIQUE` index or trigger its writes
+    /// could trip on. Returns every column at head.
+    fn assert_additive_after(
+        last_released: i64,
+        release: &str,
+    ) -> std::collections::BTreeMap<(String, String), ColumnShape> {
         let conn = Connection::open_in_memory().expect("raw connection");
         conn.execute_batch("PRAGMA foreign_keys=ON;")
             .expect("foreign keys");
         for (version, migrate) in every_migration() {
-            if version <= LAST_1_10_6_MIGRATION {
+            if version <= last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
         }
@@ -3985,7 +4764,7 @@ mod migration_tests {
         let old_constraints = unique_indexes_and_triggers(&conn);
 
         for (version, migrate) in every_migration() {
-            if version > LAST_1_10_6_MIGRATION {
+            if version > last_released {
                 migrate(&conn).unwrap_or_else(|e| panic!("migration {version}: {e}"));
             }
         }
@@ -3995,7 +4774,7 @@ mod migration_tests {
             assert_eq!(
                 new_columns.get(key),
                 Some(shape),
-                "1.10.6 column {}.{} changed or disappeared",
+                "{release} column {}.{} changed or disappeared",
                 key.0,
                 key.1
             );
@@ -4004,25 +4783,64 @@ mod migration_tests {
             if old_tables.contains(table) && !old_columns.contains_key(key) {
                 assert!(
                     *notnull == 0 || default.is_some(),
-                    "{table}.{column} was added to a 1.10.6 table as NOT NULL without a \
-                     default; a 1.10.6 insert would fail on it"
+                    "{table}.{column} was added to a {release} table as NOT NULL without a \
+                     default; a {release} insert would fail on it"
                 );
             }
         }
         for added in unique_indexes_and_triggers(&conn).difference(&old_constraints) {
             assert!(
                 !old_tables.contains(&added.0),
-                "{} on 1.10.6 table {} is a UNIQUE index or a trigger a 1.10.6 write could \
-                 trip on",
+                "{} on {release} table {} is a UNIQUE index or a trigger a {release} write \
+                 could trip on",
                 added.1,
                 added.0
             );
         }
+        new_columns
+    }
+
+    #[test]
+    fn migrations_after_1_10_6_are_additive() {
+        let new_columns = assert_additive_after(LAST_1_10_6_MIGRATION, "1.10.6");
         // The guard saw the 1.11.0 additions, so it is not vacuous.
         assert!(
             new_columns.contains_key(&("backends".to_string(), "health_check_json".to_string()))
         );
         assert!(new_columns.contains_key(&("streams".to_string(), "port_first".to_string())));
+    }
+
+    /// The 1.11 patches a 1.12.0 rollback returns to, each with the last
+    /// migration it shipped: 1.11.3, the last patch, and 1.11.2, the one
+    /// before its migration.
+    const ROLLBACK_TARGETS: [(i64, &str); 2] = [
+        (LAST_1_11_2_MIGRATION, "1.11.2"),
+        (LAST_1_11_3_MIGRATION, "1.11.3"),
+    ];
+
+    #[test]
+    fn migrations_after_1_11_2_and_1_11_3_are_additive() {
+        for (last_released, release) in ROLLBACK_TARGETS {
+            let new_columns = assert_additive_after(last_released, release);
+            // The guard saw the 1.12.0 additions to the release's own
+            // tables, so it is not vacuous.
+            for (table, column) in [
+                ("routes", "load_balancing_ext"),
+                ("streams", "load_balancing_ext"),
+                ("streams", "transparent"),
+                ("backends", "health_check_port"),
+                ("backends", "health_check_enabled_ext"),
+                ("streams", "transfer_on_upgrade"),
+            ]
+            .into_iter()
+            .chain(STREAM_DETECT_COLUMNS.map(|(column, _)| ("streams", column)))
+            {
+                assert!(
+                    new_columns.contains_key(&(table.to_string(), column.to_string())),
+                    "{release}: {table}.{column}"
+                );
+            }
+        }
     }
 
     // ---- Migration 53: unique cluster node names ----

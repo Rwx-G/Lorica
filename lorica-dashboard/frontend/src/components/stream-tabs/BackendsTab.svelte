@@ -7,7 +7,7 @@
   interface Props {
     draft: StreamDraft;
     backends: BackendResponse[];
-    /** A TLS stream links its backends per rule, not at the stream level. */
+    /** A stream routing by rules links its backends per rule, not at the stream level. */
     perRule: boolean;
     protocol: StreamProtocol;
   }
@@ -20,7 +20,7 @@
 <div class="tab-content">
   {#if perRule}
     {#if draft.rules.length === 0}
-      <p class="hint">A TLS stream lists its backends per rule: add a rule on the TLS tab first.</p>
+      <p class="hint">A stream routing by rules lists its backends per rule: add a rule on the TLS tab first.</p>
     {/if}
     {#each draft.rules as rule, i (i)}
       <section class="subsection" aria-label="Backends of rule {rule.name || i + 1}">

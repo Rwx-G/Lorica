@@ -47,7 +47,7 @@ type GenericCounterRow = (String, Vec<(String, String)>, u64);
 /// or a future reason emitted by a newer worker) falls back to
 /// [`lorica_api::ban::BanReason::WafCriticalRule`] rather than dropping
 /// the row or mislabeling it, matching the worker-side decode in
-/// `startup::worker`. Single source of truth for the three metrics-report
+/// `startup::worker`. Single source of truth for the metrics-report
 /// ingestion sites that previously inlined this map closure verbatim.
 fn decode_ban_report_entry(
     b: &lorica_command::BanReportEntry,
@@ -76,6 +76,24 @@ fn capture_gauges_from(
         rules_active: report.capture_rules_active,
         inflight_bytes: report.capture_inflight_bytes,
     }
+}
+
+/// The request latency histograms a worker reported, in the shape the
+/// aggregator sums.
+fn request_latency_from(
+    report: &lorica_command::MetricsReport,
+) -> Vec<lorica_api::metrics::RouteLatency> {
+    report
+        .request_latency
+        .iter()
+        .flat_map(|latency| &latency.routes)
+        .map(|entry| lorica_api::metrics::RouteLatency {
+            route_id: entry.route_id.clone(),
+            cumulative_counts: entry.cumulative_counts.clone(),
+            sum_seconds: entry.sum_seconds,
+            count: entry.count,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +182,17 @@ pub(crate) fn run_supervisor(cli: Cli) {
     };
 
     let worker_count = cli.workers.resolved();
+
+    // Hot upgrade, NEW side (Story 12.16): one live-transfer channel per
+    // worker, pulled from the outgoing supervisor right after the
+    // listeners and handed to each worker in its fork bundle. None when
+    // the outgoing binary offers none or runs another worker count:
+    // its connections then drain, as every earlier upgrade did.
+    let inbound_transfer: Vec<std::os::fd::OwnedFd> = if cli.hot_upgrade && worker_count > 0 {
+        hot_upgrade::pull_transfer_channels(&data_dir_path, worker_count)
+    } else {
+        Vec::new()
+    };
 
     // The ports this node's listeners hold, for the workers' stream
     // engines, which never connect to them (Story 12.3 D-m). Workers are
@@ -288,6 +317,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
         use std::os::fd::AsRawFd;
         manager.set_shmem_fd(Some(shmem_fd.as_raw_fd()));
     }
+    manager.set_inbound_transfer_channels(inbound_transfer);
     // On a hot upgrade, build workers from the inherited listening
     // sockets (same kernel sockets the old workers accept on); otherwise
     // bind fresh ones. Either path captures long-lived handoff dups so
@@ -681,7 +711,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
         // the Closed/Open/HalfOpen state machine so probe admission
         // never races across workers. See design § 7 WPAR-3.
         let breaker_registry: Arc<SupervisorBreakerRegistry> = Arc::new(
-            SupervisorBreakerRegistry::new(5, Duration::from_secs(10)).publishing_to(shmem_region),
+            SupervisorBreakerRegistry::new(
+                lorica_config::models::CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                Duration::from_secs(lorica_config::models::CIRCUIT_BREAKER_COOLDOWN_S),
+            )
+            .publishing_to(shmem_region),
         );
 
         // Shared shutdown flag. Set by the SIGTERM handler before
@@ -1785,6 +1819,7 @@ pub(crate) fn run_supervisor(cli: Cli) {
                         // (Story 12.11 D-e).
                         stream_fds: stream_plane.handoff_fds().await,
                         child_argv,
+                        transfer_slots: worker_count,
                     })
                     .await;
 
@@ -1827,6 +1862,46 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             // 3. Read once: the drain an operator previewed
                             // is the one applied.
                             let drain = startup::drain::stored_drain_timeout(&*store.lock().await);
+                            // 3b. Live transfer (Story 12.16), before the
+                            // quiesce, so the drain finds only what
+                            // stayed.
+                            let channels = match run.transfer {
+                                Some(brokering) => brokering.finish().await,
+                                None => None,
+                            };
+                            let (node_transfers, transfer_timeout_ms) =
+                                hot_upgrade::stored_transfer_settings(&*store.lock().await);
+                            let mut transfer = hot_upgrade::decide_transfer(
+                                node_transfers,
+                                channels.is_some(),
+                                transfer_timeout_ms,
+                            );
+                            match hot_upgrade::ends_to_transfer(channels, &transfer) {
+                                Some(channels) => {
+                                    let pairs = stream_plane
+                                        .transfer_for_upgrade(
+                                            channels
+                                                .into_iter()
+                                                .map(lorica_worker::transfer::TransferChannel::into_fd)
+                                                .collect(),
+                                            std::time::Duration::from_millis(u64::from(
+                                                transfer_timeout_ms,
+                                            )),
+                                        )
+                                        .await;
+                                    transfer.record_pairs(pairs);
+                                    info!(
+                                        worker_pairs = transfer.worker_pairs,
+                                        committed = transfer.pairs_committed,
+                                        aborted = transfer.pairs_aborted,
+                                        "hot upgrade: live transfer done; draining what stayed"
+                                    );
+                                }
+                                None => info!(
+                                    skipped = transfer.skipped.map_or("", |s| s.as_str()),
+                                    "hot upgrade: no live transfer; every stream connection drains"
+                                ),
+                            }
                             // 4 and 5. Quiesce for the upgrade, then
                             // SIGTERM and wait up to the drain plus the
                             // kill margin. Until each old worker exits,
@@ -1850,7 +1925,8 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             let end = drained.end();
                             match run.child.and_then(|child| u32::try_from(child.as_raw()).ok()) {
                                 Some(new_pid) => {
-                                    let report = drained.report(std::process::id(), new_pid, drain);
+                                    let report =
+                                        drained.report(std::process::id(), new_pid, drain, transfer);
                                     match hot_upgrade::write_drain_report(&data_dir_path, &report) {
                                         Ok(path) => info!(path = %path.display(), "hot upgrade: drain report written"),
                                         Err(e) => warn!(error = %e,
@@ -1887,6 +1963,11 @@ pub(crate) fn run_supervisor(cli: Cli) {
                             // explains WHY the new side never connected
                             // (audit L6).
                             run.serve_task.abort();
+                            // No transfer on a rollback: the channels
+                            // close, and the broker socket goes with them.
+                            if let Some(brokering) = run.transfer {
+                                drop(brokering.finish().await);
+                            }
                             match run.serve_task.await {
                                 Ok(Ok(())) => {}
                                 Ok(Err(e)) => warn!(
@@ -2024,18 +2105,21 @@ async fn record_received_drain_report(
     let recorded = crate::startup::hot_upgrade::record_drain_report(report, |id| {
         held.as_ref().is_none_or(|held| held.contains(id))
     });
+    lorica_api::upgrade::record_last_drain_report(report.clone());
     for stream_id in &recorded.skipped {
         info!(%stream_id, "hot upgrade: the drain report names a stream this node no longer holds; not recorded");
     }
-    let (closed, finished) = report
-        .streams
-        .values()
-        .fold((0u64, 0u64), |(c, f), counts| {
-            (
-                c.saturating_add(counts.closed),
-                f.saturating_add(counts.finished),
-            )
-        });
+    let (closed, finished, transferred) =
+        report
+            .streams
+            .values()
+            .fold((0u64, 0u64, 0u64), |(c, f, t), counts| {
+                (
+                    c.saturating_add(counts.closed),
+                    f.saturating_add(counts.finished),
+                    t.saturating_add(counts.transferred),
+                )
+            });
     info!(
         previous_pid = report.old_pid,
         drain_timeout_s = report.drain_timeout_s,
@@ -2046,6 +2130,8 @@ async fn record_received_drain_report(
         streams = report.streams.len(),
         closed,
         finished,
+        transferred,
+        transfer_applied = report.transfer.as_ref().is_some_and(|t| t.applied),
         "hot upgrade: the previous generation drained"
     );
 }
@@ -2341,6 +2427,7 @@ fn spawn_worker_channel_task(
                                         backend_conns,
                                         req_counts,
                                         waf_counts,
+                                        request_latency_from(&report),
                                         capture_gauges_from(&report),
                                         report.waf_body_scan_inflight_bytes,
                                     )
@@ -3415,6 +3502,7 @@ async fn pull_all_metrics_via_rpc(
                             backend_conns,
                             req_counts,
                             waf_counts,
+                            request_latency_from(&report),
                             capture_gauges_from(&report),
                             report.waf_body_scan_inflight_bytes,
                         )
@@ -3921,6 +4009,7 @@ mod supervisor_tests {
             health_status: lorica_config::models::HealthStatus::Healthy,
             health_check_enabled: false,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: lorica_config::models::HealthCheck::TcpConnect,
             lifecycle_state: lorica_config::models::LifecycleState::Normal,
@@ -4763,5 +4852,91 @@ mod supervisor_tests {
 
         assert_eq!(channel_count_after_settling(&f.dispatcher).await, 1);
         assert!(f.legacy_rx.try_recv().is_ok());
+    }
+
+    /// A latency a worker times crosses the wire in its metrics report
+    /// and lands in the aggregate the supervisor's `/metrics` renders
+    /// (`lorica_api::tests` covers the rendering). The worker side is
+    /// the real report builder answering over a real RPC socketpair;
+    /// the supervisor side reads the answer as both ingestion sites do.
+    /// Not the whole pull: it also applies every generic counter of the
+    /// report to this process's registry, which other tests read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_latency_a_worker_records_reaches_the_supervisor_aggregate() {
+        use lorica::proxy_wiring::worker_rpc::WorkerMetricsCtx;
+        use lorica::proxy_wiring::BackendConnections;
+        use lorica_command::{response, CommandType, Response, RpcEndpoint};
+        use std::sync::atomic::AtomicU64;
+
+        let route = "worker-reported-latency";
+        lorica_api::metrics::record_request(route, 200, 0.02);
+        lorica_api::metrics::record_request(route, 502, 2.0);
+
+        let (supervisor_side, worker_side) = tokio::net::UnixStream::pair().expect("socketpair");
+        let (supervisor_endpoint, _supervisor_incoming) = RpcEndpoint::new(supervisor_side);
+        let (worker_endpoint, mut worker_incoming) = RpcEndpoint::new(worker_side);
+        let ctx = WorkerMetricsCtx::new(
+            Arc::new(lorica_api::ban::BanMap::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(BackendConnections::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let _worker = tokio::spawn(async move {
+            let _endpoint = worker_endpoint;
+            while let Some(request) = worker_incoming.recv().await {
+                assert_eq!(request.command_type(), CommandType::MetricsRequest);
+                let report = ctx.build_report(1);
+                let _ = request
+                    .reply(Response::ok_with(
+                        0,
+                        response::Payload::MetricsReport(report),
+                    ))
+                    .await;
+            }
+        });
+
+        let answer = supervisor_endpoint
+            .request(
+                lorica_command::Command::new(CommandType::MetricsRequest, 0),
+                Duration::from_millis(1_000),
+            )
+            .await
+            .expect("the worker answers");
+        let Some(response::Payload::MetricsReport(report)) = answer.payload else {
+            panic!("not a metrics report: {answer:?}");
+        };
+        let aggregated = lorica_api::workers::AggregatedMetrics::new();
+        aggregated
+            .update_worker(
+                1,
+                report.cache_hits,
+                report.cache_misses,
+                report.active_connections,
+                Vec::new(),
+                std::collections::HashMap::new(),
+                std::collections::HashMap::new(),
+                Vec::new(),
+                Vec::new(),
+                request_latency_from(&report),
+                capture_gauges_from(&report),
+                report.waf_body_scan_inflight_bytes,
+            )
+            .await;
+
+        let observed = lorica_api::metrics::snapshot_request_latency()
+            .into_iter()
+            .find(|latency| latency.route_id == route)
+            .expect("the worker observed the route");
+        let merged = aggregated.merged_request_latency().await;
+        assert_eq!(
+            merged.get(route),
+            Some(&observed),
+            "the supervisor holds what the worker timed: {merged:?}"
+        );
+        assert_eq!(observed.count, 2, "{observed:?}");
     }
 }

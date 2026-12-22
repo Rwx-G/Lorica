@@ -34,8 +34,13 @@
 //! and [`Forwarder::run`] can be dropped at any await and called again
 //! with nothing lost or repeated: between a completed write and the next
 //! read, with both directions [`DirectionState::Reading`] or
-//! [`DirectionState::Closed`], no forwarded byte is in userspace. That
-//! is the quiesce point Story 12.16 parks a connection on.
+//! [`DirectionState::Closed`], no forwarded byte is in userspace.
+//!
+//! Story 12.16 parks a connection at any of those awaits, not only at
+//! that quiesce point: [`Forwarder::snapshot`] takes the unwritten part
+//! of each buffer with the rest of the state, and [`Forwarder::resume`]
+//! rebuilds the loop in the next generation with those bytes written
+//! first, each in its own direction.
 
 use std::future::Future;
 use std::io;
@@ -55,6 +60,10 @@ use super::bandwidth::TokenBucket;
 use super::FORWARD_BUFFER_SIZE;
 use crate::counters::{LinkStats, ProxyHeaderOutcome, StreamStats};
 use crate::tracker::TrackedConnection;
+use crate::transfer::frame::MAX_HELD_BYTES;
+use crate::transfer::{
+    instant_at, monotonic_ns, BucketState, DirectionPhase, DirectionSnapshot, ForwardState, ParkArm,
+};
 
 /// Where one direction stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +201,77 @@ impl Direction {
 
     fn is_closed(&self) -> bool {
         self.state == DirectionState::Closed
+    }
+
+    /// What crosses of this direction, client bytes still being
+    /// classified and a replayed preamble past one buffer included. `None`
+    /// only past [`MAX_HELD_BYTES`], which no buffer a direction is given
+    /// reaches.
+    fn snapshot(&self) -> Option<DirectionSnapshot> {
+        let phase = match self.state {
+            _ if self.shutting_down => DirectionPhase::ShuttingDown,
+            DirectionState::Reading => DirectionPhase::Reading,
+            DirectionState::Classifying { filled } => {
+                DirectionPhase::Classifying(self.buf[..filled].to_vec())
+            }
+            DirectionState::Writing { filled, written } => {
+                let held = &self.buf[written..filled];
+                if held.len() > MAX_HELD_BYTES {
+                    return None;
+                }
+                DirectionPhase::Writing(held.to_vec())
+            }
+            DirectionState::Closed => DirectionPhase::Closed,
+        };
+        Some(DirectionSnapshot {
+            phase,
+            fin_after_write: self.fin_after_write,
+            classify: self.classify,
+            bucket: self.bucket.as_ref().map(|bucket| {
+                let (rate, tokens, refilled_at) = bucket.state();
+                BucketState {
+                    rate,
+                    tokens,
+                    refilled_at_ns: monotonic_ns(refilled_at),
+                }
+            }),
+        })
+    }
+
+    /// The direction a previous generation parked as `snapshot`, its held
+    /// bytes the first chunk it writes.
+    fn resumed(reads_from: Side, snapshot: &DirectionSnapshot) -> Self {
+        let held = match &snapshot.phase {
+            DirectionPhase::Writing(held) | DirectionPhase::Classifying(held) => held.as_slice(),
+            _ => &[],
+        };
+        let mut buf = vec![0u8; FORWARD_BUFFER_SIZE.max(held.len())];
+        buf[..held.len()].copy_from_slice(held);
+        let mut direction = Direction::new(reads_from, None, buf);
+        direction.bucket = snapshot.bucket.map(|bucket| {
+            TokenBucket::restored(
+                bucket.rate,
+                bucket.tokens,
+                instant_at(bucket.refilled_at_ns),
+            )
+        });
+        direction.fin_after_write = snapshot.fin_after_write;
+        direction.classify = snapshot.classify;
+        match snapshot.phase {
+            DirectionPhase::Reading => {}
+            DirectionPhase::Writing(_) => {
+                direction.state = DirectionState::Writing {
+                    filled: held.len(),
+                    written: 0,
+                };
+            }
+            DirectionPhase::Classifying(_) => {
+                direction.state = DirectionState::Classifying { filled: held.len() };
+            }
+            DirectionPhase::ShuttingDown => direction.shutting_down = true,
+            DirectionPhase::Closed => direction.state = DirectionState::Closed,
+        }
+        direction
     }
 
     /// Ready once the bucket, if any, allows a read. A bucket with
@@ -443,6 +523,16 @@ where
     }
 }
 
+/// Why [`Forwarder::run_or_park`] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Forwarded {
+    /// The connection ended.
+    Ended(StreamEndReason),
+    /// A park was requested; the forwarder is consistent and callable
+    /// again.
+    ParkRequested,
+}
+
 /// The two directions of one connection and its timers.
 #[derive(Debug)]
 pub struct Forwarder {
@@ -506,6 +596,39 @@ impl Forwarder {
         }
     }
 
+    /// The forwarder of a connection a previous generation parked as
+    /// `state` (Story 12.16): each direction where it stood, its held
+    /// bytes written before anything new is read; the deadlines, the
+    /// last activity and the buckets as they were, so the time parked
+    /// counts as idle. Its counts start at zero: this generation counts
+    /// only what it forwards.
+    pub(crate) fn resume(state: &ForwardState, stats: Arc<StreamStats>) -> Self {
+        Forwarder {
+            upload: Direction::resumed(Side::Client, &state.upload),
+            download: Direction::resumed(Side::Backend, &state.download),
+            first: Side::Client,
+            idle: state.idle_timeout,
+            total_deadline: state.total_deadline_ns.map(instant_at),
+            last_activity: instant_at(state.last_activity_ns),
+            first_end: state.first_end,
+            stats,
+            link: None,
+        }
+    }
+
+    /// What crosses to the next generation of the loop as it stands, or
+    /// `None` when it cannot cross now (see [`Direction::snapshot`]).
+    pub(crate) fn snapshot(&self) -> Option<ForwardState> {
+        Some(ForwardState {
+            idle_timeout: self.idle,
+            total_deadline_ns: self.total_deadline.map(monotonic_ns),
+            last_activity_ns: monotonic_ns(self.last_activity),
+            first_end: self.first_end,
+            upload: self.upload.snapshot()?,
+            download: self.download.snapshot()?,
+        })
+    }
+
     /// Count the forwarded bytes on the backend's link too (Story 12.9
     /// D-e), as they are written, beside the stream's.
     pub fn counting_link(mut self, link: Arc<LinkStats>) -> Self {
@@ -563,13 +686,43 @@ impl Forwarder {
         C: AsyncRead + AsyncWrite + Unpin,
         B: AsyncRead + AsyncWrite + Unpin,
     {
+        loop {
+            if let Forwarded::Ended(reason) = self.run_or_park(client, backend, tracked, None).await
+            {
+                return reason;
+            }
+        }
+    }
+
+    /// [`Forwarder::run`], returning [`Forwarded::ParkRequested`] as soon
+    /// as `park` is asked to park (Story 12.16), whatever each direction
+    /// holds: the tracker's close goes first, then the park, then the
+    /// timers and the sockets.
+    pub(crate) async fn run_or_park<C, B>(
+        &mut self,
+        client: &mut C,
+        backend: &mut B,
+        tracked: &mut TrackedConnection,
+        park: Option<&ParkArm>,
+    ) -> Forwarded
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+        B: AsyncRead + AsyncWrite + Unpin,
+    {
         let closed = tracked.closed();
         tokio::pin!(closed);
+        let parked = async {
+            match park {
+                Some(arm) => arm.requested().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(parked);
         let timer = tokio::time::sleep_until(self.next_deadline());
         tokio::pin!(timer);
         loop {
             if self.upload.is_closed() && self.download.is_closed() {
-                return self.natural_end();
+                return Forwarded::Ended(self.natural_end());
             }
             let (upload, download, first) = (&mut self.upload, &mut self.download, &mut self.first);
             let tally = Tally {
@@ -578,14 +731,15 @@ impl Forwarder {
             };
             let turn = tokio::select! {
                 biased;
-                reason = &mut closed => return reason,
+                reason = &mut closed => return Forwarded::Ended(reason),
+                () = &mut parked => return Forwarded::ParkRequested,
                 () = &mut timer => {
                     let now = Instant::now();
                     if self.total_deadline.is_some_and(|total| total <= now) {
-                        return StreamEndReason::TotalTimeout;
+                        return Forwarded::Ended(StreamEndReason::TotalTimeout);
                     }
                     if self.last_activity + self.idle <= now {
-                        return StreamEndReason::IdleTimeout;
+                        return Forwarded::Ended(StreamEndReason::IdleTimeout);
                     }
                     timer.as_mut().reset(self.next_deadline());
                     continue;
@@ -605,10 +759,10 @@ impl Forwarder {
                 Some(Event::ProxySignature) => {
                     self.stats
                         .proxy_header(ProxyHeaderOutcome::RefusedUntrustedPeer);
-                    return StreamEndReason::ProxyHeaderInvalid;
+                    return Forwarded::Ended(StreamEndReason::ProxyHeaderInvalid);
                 }
                 Some(Event::Failed(side)) => {
-                    return self.first_end.get_or_insert(side).end_reason();
+                    return Forwarded::Ended(self.first_end.get_or_insert(side).end_reason());
                 }
             }
         }
@@ -765,6 +919,120 @@ mod tests {
     /// A passthrough ClientHello, read into a buffer larger than one
     /// forwarding buffer, is forwarded from that same allocation: the
     /// connection does not keep it beside a copy.
+    /// A forwarder rebuilt in a next generation from `forwarder`'s state,
+    /// through its frame encoding as a transfer carries it.
+    fn crossed(forwarder: &Forwarder) -> Forwarder {
+        use crate::transfer::frame::tests::{record, round_trip};
+        use crate::transfer::{Frame, TcpConnectionState};
+        let state = forwarder.snapshot().expect("the state crosses");
+        let frame = Frame::TcpConnection(Box::new(TcpConnectionState {
+            hops: 0,
+            record: record(),
+            forward: state,
+        }));
+        let Frame::TcpConnection(state) = round_trip(&frame, 2) else {
+            panic!("a TCP_CONNECTION frame");
+        };
+        Forwarder::resume(&state.forward, Arc::new(StreamStats::default()))
+    }
+
+    /// A replayed preamble past one buffer crosses whole, and the next
+    /// generation writes it all before it reads.
+    #[tokio::test]
+    async fn a_preamble_past_one_buffer_crosses_and_is_written_first() {
+        let preamble: Vec<u8> = (0..crate::tls::client_hello::CLIENTHELLO_BUFFER)
+            .map(|i| i as u8)
+            .collect();
+        assert!(preamble.len() > FORWARD_BUFFER_SIZE);
+        let parked = Forwarder::new(
+            &stream(),
+            Instant::now(),
+            preamble.clone(),
+            false,
+            Arc::new(StreamStats::default()),
+        );
+        let mut resumed = crossed(&parked);
+        assert_eq!(resumed.upload().state().held_bytes(), preamble.len());
+
+        let (mut client_peer, mut client) = tokio::io::duplex(64 * 1024);
+        let (mut backend, mut backend_peer) = tokio::io::duplex(64 * 1024);
+        let snapshot = stream();
+        let tracker = ConnectionTracker::new();
+        let mut tracked = tracker.register(1, Arc::clone(&snapshot));
+        let run =
+            tokio::spawn(async move { resumed.run(&mut client, &mut backend, &mut tracked).await });
+        client_peer.write_all(b"after").await.unwrap();
+        client_peer.shutdown().await.unwrap();
+        let mut uploaded = Vec::new();
+        backend_peer.read_to_end(&mut uploaded).await.unwrap();
+        let mut expected = preamble;
+        expected.extend_from_slice(b"after");
+        assert_eq!(uploaded, expected);
+        backend_peer.shutdown().await.unwrap();
+        assert_eq!(run.await.unwrap(), StreamEndReason::ClientClose);
+    }
+
+    /// An untrusted client parked before its first bytes were classified
+    /// is classified by the next generation: what it held and what
+    /// follows are still refused as a PROXY signature, or forwarded once
+    /// known not to be one.
+    #[tokio::test]
+    async fn a_client_still_being_classified_crosses_and_is_classified_after() {
+        for (held, rest, refused) in [
+            (
+                &b""[..],
+                &b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n"[..],
+                true,
+            ),
+            (
+                &b"PROX"[..],
+                &b"Y TCP4 192.0.2.1 192.0.2.2 1 2\r\n"[..],
+                true,
+            ),
+            (&b"PROX"[..], &b"IMITY"[..], false),
+        ] {
+            let mut parked = Forwarder::new(
+                &stream(),
+                Instant::now(),
+                Vec::new(),
+                true,
+                Arc::new(StreamStats::default()),
+            );
+            if !held.is_empty() {
+                parked.upload.buf[..held.len()].copy_from_slice(held);
+                parked.upload.state = DirectionState::Classifying { filled: held.len() };
+            }
+            let mut resumed = crossed(&parked);
+            assert_eq!(resumed.upload().state(), parked.upload().state());
+
+            let (mut client_peer, mut client) = tokio::io::duplex(1024);
+            let (mut backend, mut backend_peer) = tokio::io::duplex(1024);
+            let snapshot = stream();
+            let tracker = ConnectionTracker::new();
+            let mut tracked = tracker.register(1, Arc::clone(&snapshot));
+            let run =
+                tokio::spawn(
+                    async move { resumed.run(&mut client, &mut backend, &mut tracked).await },
+                );
+            client_peer.write_all(rest).await.unwrap();
+            client_peer.shutdown().await.unwrap();
+            let mut uploaded = Vec::new();
+            backend_peer.read_to_end(&mut uploaded).await.unwrap();
+            if refused {
+                assert!(uploaded.is_empty(), "{held:?}: nothing forwarded");
+                assert_eq!(
+                    run.await.unwrap(),
+                    StreamEndReason::ProxyHeaderInvalid,
+                    "{held:?}"
+                );
+            } else {
+                assert_eq!(uploaded, [held, rest].concat());
+                backend_peer.shutdown().await.unwrap();
+                assert_eq!(run.await.unwrap(), StreamEndReason::ClientClose);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_preamble_buffer_becomes_the_upload_buffer() {
         let mut hello = vec![0u8; crate::tls::client_hello::CLIENTHELLO_BUFFER];

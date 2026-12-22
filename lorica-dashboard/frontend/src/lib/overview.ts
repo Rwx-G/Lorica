@@ -34,6 +34,8 @@ import type {
 import { certificateHref } from './cert-links';
 import type { CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
+import { settingsSectionHref } from './settings-sections';
+import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
 import { bindFailures, describeBindFailure, ratesBetween, type CounterSample } from './streams';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
@@ -91,12 +93,26 @@ export interface AttentionLine {
   href: string;
   /** The specifics behind a line that sums several, for its tooltip. */
   detail?: string;
+  /**
+   * What acknowledging the line covers, on a line about events rather
+   * than a state: a state line resolves when its cause is fixed, an
+   * event line only when someone says it was seen.
+   */
+  acknowledge?: AlertAcknowledgement;
+}
+
+/** The problem alerts one acknowledgement covers. */
+export interface AlertAcknowledgement {
+  /** The newest one's `timestamp`, as the history answered it: the mark sent to the server. */
+  upTo: string;
+  count: number;
 }
 
 /** One entry of `GET /notifications/history`, the fields read here. */
 export interface AlertHistoryEntry {
   alert_type: string;
   timestamp: string;
+  acknowledged: boolean;
 }
 
 /**
@@ -183,7 +199,7 @@ export interface RouteSlaHour {
   /** Routes that served requests. */
   routes: number;
   /** Of those, the routes below their target. */
-  breaches: number;
+  breaches: SlaSummary[];
 }
 
 /**
@@ -201,7 +217,7 @@ export function routeSlaHour(summaries: readonly SlaSummary[]): RouteSlaHour {
     successPct: requests > 0 ? (successful / requests) * 100 : null,
     avgLatencyMs: requests > 0 ? latency / requests : null,
     routes: hourly.length,
-    breaches: hourly.filter((s) => !s.meets_target).length,
+    breaches: hourly.filter((s) => !s.meets_target),
   };
 }
 
@@ -454,6 +470,20 @@ const PROBLEM_TYPES: ReadonlySet<string> = new Set(
   ALERT_TYPES.filter((definition) => definition.tone === 'problem').map((definition) => definition.value),
 );
 
+/**
+ * The problem alerts of the window nobody acknowledged yet. Which alerts
+ * the acknowledgement covers is the server's answer (`acknowledged`),
+ * not a comparison made again here against its mark.
+ */
+export function unacknowledgedProblemAlerts(alerts: readonly AlertHistoryEntry[], now: number): AlertHistoryEntry[] {
+  return alerts.filter(
+    (alert) =>
+      PROBLEM_TYPES.has(alert.alert_type) &&
+      !alert.acknowledged &&
+      now - Date.parse(alert.timestamp) <= PROBLEM_ALERT_WINDOW_HOURS * HOUR_MS,
+  );
+}
+
 function alertLabelOf(type: string): string {
   return ALERT_TYPES.find((definition) => definition.value === type)?.label ?? type;
 }
@@ -530,7 +560,7 @@ function securityLines(inputs: AttentionInputs): Draft[] {
     drafts.push({
       kind: 'flood_defence_active',
       text: `Flood defence engaged: ${Math.round(flood.proxy_rps ?? 0)} requests/s against a threshold of ${flood.threshold_rps}, per-client rate limits tightened`,
-      href: '#/settings',
+      href: settingsSectionHref('global'),
     });
   }
   const databases: [string, GeoDatabaseFreshness | null | undefined][] = [
@@ -548,7 +578,7 @@ function securityLines(inputs: AttentionInputs): Draft[] {
         stale.length === 1
           ? `${stale[0].name} database built ${durationText(stale[0].age)} ago`
           : `GeoIP and ASN databases built over ${plural(GEO_DATABASE_STALE_DAYS, 'day')} ago`,
-      href: '#/settings',
+      href: settingsSectionHref('network'),
       detail: stale.map(({ name, age }) => `${name}: built ${durationText(age)} ago`).join('\n'),
     });
   }
@@ -577,13 +607,13 @@ function deliveryLines(inputs: AttentionInputs): Draft[] {
     .map((channel) => `${channel.channel}: ${plural(channel.failures_in_window, 'failed send')}, last ${channel.last_failure_class ?? 'failure'}`)
     .join('\n');
   if (everyChannelFailing(deliveries)) {
-    return [{ kind: 'alert_delivery_down', text: 'Every alert channel is failing to deliver: alerts reach no one', href: '#/settings', detail }];
+    return [{ kind: 'alert_delivery_down', text: 'Every alert channel is failing to deliver: alerts reach no one', href: settingsSectionHref('notifications'), detail }];
   }
   return [
     {
       kind: 'alert_delivery_failing',
       text: `${plural(failing.length, 'alert channel')} failed to deliver in the last ${window}`,
-      href: '#/settings',
+      href: settingsSectionHref('notifications'),
       detail,
     },
   ];
@@ -696,7 +726,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
     drafts.push({ kind: 'load_test_running', text: `Load test running: ${inputs.loadTest.config_name}`, href: '#/loadtest' });
   }
   if (inputs.deliveries && !inputs.deliveries.channels.some((channel) => channel.enabled)) {
-    drafts.push({ kind: 'no_alert_channel', text: 'No alert channel enabled: alerts reach no one', href: '#/settings' });
+    drafts.push({ kind: 'no_alert_channel', text: 'No alert channel enabled: alerts reach no one', href: settingsSectionHref('notifications') });
   }
   const expiring = liveTokens(inputs.tokens ?? [], now).filter(
     (token) => Date.parse(token.expires_at) - now <= TOKEN_EXPIRY_NOTICE_DAYS * DAY_MS,
@@ -705,21 +735,23 @@ function operationLines(inputs: AttentionInputs): Draft[] {
     drafts.push({
       kind: 'tokens_expiring',
       text: `${plural(expiring.length, 'automation token')} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}`,
-      href: '#/settings',
+      href: settingsSectionHref('automation_tokens'),
       detail: expiring.map((token) => token.name).join(', '),
     });
   }
-  const problems = (inputs.alerts ?? []).filter(
-    (alert) => PROBLEM_TYPES.has(alert.alert_type) && now - Date.parse(alert.timestamp) <= PROBLEM_ALERT_WINDOW_HOURS * HOUR_MS,
-  );
+  const problems = unacknowledgedProblemAlerts(inputs.alerts ?? [], now);
   if (problems.length > 0) {
     const byType = new Map<string, number>();
     for (const alert of problems) byType.set(alert.alert_type, (byType.get(alert.alert_type) ?? 0) + 1);
+    const newest = problems.reduce((latest, alert) =>
+      Date.parse(alert.timestamp) > Date.parse(latest.timestamp) ? alert : latest,
+    );
     drafts.push({
       kind: 'problem_alerts',
       text: `${plural(problems.length, 'problem alert')} in the last ${PROBLEM_ALERT_WINDOW_HOURS} hours`,
-      href: '#/settings',
+      href: settingsSectionHref('history'),
       detail: [...byType].map(([type, count]) => `${alertLabelOf(type)}: ${count}`).join('\n'),
+      acknowledge: { upTo: newest.timestamp, count: problems.length },
     });
   }
   const overCeiling = (inputs.streamBudget?.nodes ?? []).filter((node) => node.over_ceiling);
@@ -765,9 +797,13 @@ function trafficLines(inputs: AttentionInputs): Draft[] {
       drafts.push({ kind: 'backends_degraded', text: `${plural(health.degraded, 'backend')} degraded`, href: '#/backends' });
     }
   }
-  const routeBreaches = inputs.routeSla ? routeSlaHour(inputs.routeSla).breaches : 0;
-  if (routeBreaches > 0) {
-    drafts.push({ kind: 'route_sla_breach', text: `${plural(routeBreaches, 'route')} below the SLA target over the last hour`, href: '#/sla' });
+  const routeBreaches = inputs.routeSla ? routeSlaHour(inputs.routeSla).breaches : [];
+  if (routeBreaches.length > 0) {
+    drafts.push({
+      kind: 'route_sla_breach',
+      text: `${plural(routeBreaches.length, 'route')} below the SLA target over the last hour`,
+      href: routeBreaches.length === 1 ? routeSlaHref(routeBreaches[0].route_id) : '#/sla',
+    });
   }
   return drafts;
 }

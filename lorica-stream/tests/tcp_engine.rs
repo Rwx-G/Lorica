@@ -37,8 +37,8 @@ use chrono::Utc;
 use lorica_config::listen_ports::ReservedPorts;
 use lorica_config::models::{
     Backend, GeoIpConfig, GeoIpMode, HealthStatus, LifecycleState, Stream, StreamBackend,
-    StreamEndKind, StreamEndReason, StreamProtocol, StreamProxyProtocol, StreamRefusal,
-    StreamTlsMode,
+    StreamEndKind, StreamEndReason, StreamMatchRule, StreamMatcher, StreamMatcherKind,
+    StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode,
 };
 use lorica_core::protocols::proxy_protocol::{
     encode_v2, encode_v2_dgram, parse, Addresses, Parsed, V2_SIGNATURE,
@@ -1014,6 +1014,145 @@ async fn an_untrusted_peer_header_forwards_nothing_and_ping_is_forwarded() {
     assert_eq!(record.proxied_from, None);
 }
 
+// ---- transparent streams (Story 12.13) -------------------------------
+
+/// Hands over the peer address of each connection it accepts, then reads
+/// the connection to its end.
+async fn peers() -> (SocketAddr, mpsc::UnboundedReceiver<SocketAddr>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, peer) = listener.accept().await.unwrap();
+            let _ = tx.send(peer);
+            tokio::spawn(async move {
+                let mut all = Vec::new();
+                let _ = socket.read_to_end(&mut all).await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// Send `bytes` on `client`, close its side, and wait for the engine to
+/// close the other.
+async fn send_and_close(mut client: TcpStream, bytes: &[u8]) {
+    client.write_all(bytes).await.unwrap();
+    client.shutdown().await.unwrap();
+    read_to_end(&mut client).await;
+}
+
+/// Whether `/proc/net/tcp` holds a socket between `client` (any port)
+/// and `backend`, in any state. The backend's answer to a TEST-NET
+/// address has no route back here, so the connection never completes:
+/// the engine's `SYN_SENT` socket, or the backend's `SYN_RECV` one, is
+/// what shows the attempt left from `client`.
+fn a_socket_between(client: Ipv4Addr, backend: SocketAddr) -> bool {
+    // The kernel prints an address as the `u32` its network-order bytes
+    // make in memory, and a port in host order.
+    let hex = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+    let IpAddr::V4(backend_ip) = backend.ip() else {
+        panic!("an IPv4 backend: {backend}");
+    };
+    let client = format!("{}:", hex(client));
+    let backend = format!("{}:{:04X}", hex(backend_ip), backend.port());
+    std::fs::read_to_string("/proc/net/tcp")
+        .expect("/proc/net/tcp")
+        .lines()
+        .skip(1)
+        .any(|line| {
+            let ends: Vec<&str> = line.split_whitespace().skip(1).take(2).collect();
+            match ends.as_slice() {
+                [a, b] => {
+                    (a.starts_with(&client) && *b == backend)
+                        || (b.starts_with(&client) && *a == backend)
+                }
+                _ => false,
+            }
+        })
+}
+
+/// A transparent stream behind a trusted PROXY peer (`127.0.0.1`) and
+/// direct clients alike. To a loopback backend, a header without a
+/// client, a carried loopback client, a direct loopback client and a
+/// carried client the node does not own all leave from the node's
+/// address, counted: the backend's answer to an address that is not the
+/// node's would never come back through loopback, so the connection
+/// could not complete. To a backend off the node, a carried TEST-NET
+/// client, an address the node does not own, is bound only with
+/// `IP_TRANSPARENT`: whether it is depends on the test process holding
+/// `CAP_NET_RAW` (a root container does, a CI runner user does not), and
+/// both outcomes are asserted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transparent_stream_connects_from_its_client_or_counts_its_fallback() {
+    let capable = lorica_worker::stream_sockets::probe_transparent_capability().is_ok();
+    let h = Harness::new().await;
+    let (addr, mut seen) = peers().await;
+    let mut s = accepting(&["127.0.0.1"], StreamProxyProtocol::Off);
+    s.transparent = true;
+    h.set(s.clone(), vec![(backend("b1", addr), false)]);
+    let node = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    // The node's own address each time, counted, never refused.
+    send_and_close(h.connect().await, b"PROXY UNKNOWN\r\nping").await;
+    send_and_close(
+        h.connect().await,
+        b"PROXY TCP4 127.0.0.2 127.0.0.1 51000 5432\r\nping",
+    )
+    .await;
+    send_and_close(h.connect_from(3).await, b"ping").await;
+    send_and_close(
+        h.connect().await,
+        b"PROXY TCP4 192.0.2.10 127.0.0.1 51000 5432\r\nping",
+    )
+    .await;
+    for _ in 0..4 {
+        let peer = tokio::time::timeout(WAIT, seen.recv()).await.unwrap();
+        assert_eq!(peer.map(|p| p.ip()), Some(node));
+    }
+    assert_eq!(h.stats().transparent_fallback, 4);
+    assert_eq!(h.stats().source_bind_failed, 0);
+    assert_eq!(
+        h.stats()
+            .proxy_header
+            .get(&ProxyHeaderOutcome::AcceptedLocal),
+        Some(&1)
+    );
+
+    // A carried client the node does not own, to a backend off the node
+    // (TEST-NET-2: the attempt never completes, its socket shows where it
+    // left from).
+    let far: SocketAddr = "198.51.100.1:5432".parse().unwrap();
+    h.set(s, vec![(backend("b-far", far), false)]);
+    let foreign = Ipv4Addr::new(192, 0, 2, 10);
+    let mut client = h.connect().await;
+    client
+        .write_all(b"PROXY TCP4 192.0.2.10 127.0.0.1 51000 5432\r\nping")
+        .await
+        .unwrap();
+    if capable {
+        wait_until("an attempt from the carried client", || {
+            a_socket_between(foreign, far)
+        })
+        .await;
+        assert_eq!(h.stats().source_bind_failed, 0);
+    } else {
+        wait_until("the connection ended connect_failed", || {
+            ended(&h.stats(), StreamEndKind::ConnectFailed) == 1
+        })
+        .await;
+        assert_eq!(
+            h.stats().source_bind_failed,
+            1,
+            "IP_TRANSPARENT refused is a failed source bind"
+        );
+    }
+    assert!(seen.try_recv().is_err(), "the loopback backend saw nothing");
+    assert_eq!(h.stats().transparent_fallback, 4);
+    drop(client);
+}
+
 // ---- local backends -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1513,6 +1652,110 @@ async fn two_thousand_silent_connections_never_pass_the_pending_cap() {
     assert_eq!(h.stats().pending, cap);
     drop(silent);
     wait_until("every pending slot given back", || region_pending(&h) == 0).await;
+}
+
+/// The I/O matrix's pending cap on a detect stream (Story 12.15): silent
+/// clients a stream without a `silent_client` rule waits on hold pending
+/// slots from accept, never more than the pending cap, and the ones past
+/// it are refused at accept, as on a TLS stream (Story 12.6 AC #5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_clients_of_a_detect_stream_never_pass_the_pending_cap() {
+    const SOURCES: u8 = 100;
+    const PER_SOURCE: usize = 20;
+    let h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = stream();
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    s.clienthello_timeout_ms = Some(60_000);
+    let cap = u64::from(s.effective_pending_connections());
+    assert!(PER_SOURCE as u64 <= u64::from(s.source_pending_share()));
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let mut silent = Vec::with_capacity(usize::from(SOURCES) * PER_SOURCE);
+    for n in 0..SOURCES {
+        for _ in 0..PER_SOURCE {
+            silent.push(h.connect_from(n + 2).await);
+        }
+        assert!(region_pending(&h) <= cap, "past the cap after source {n}");
+    }
+    let total = silent.len() as u64;
+    wait_until("every connection admitted or refused", || {
+        let stats = h.stats();
+        stats.accepted == total
+            && stats.refused.get(&StreamRefusal::PendingCap).copied() == Some(total - cap)
+    })
+    .await;
+    assert_eq!(region_pending(&h), cap);
+    assert_eq!(h.stats().pending, cap);
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no backend was opened");
+    drop(silent);
+    wait_until("every pending slot given back", || region_pending(&h) == 0).await;
+}
+
+/// A detect stream whose matched rule has no link, the shape a 1.11.x
+/// node is left with: the protocol is recognised and the connection
+/// ends `no_healthy_backend` without opening anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detected_protocol_whose_rule_has_no_link_ends_no_healthy_backend() {
+    let mut h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = stream();
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let mut client = h.connect().await;
+    let _ = client.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await;
+    assert!(read_to_end(&mut client).await.is_empty());
+    let record = h.record().await;
+    assert_eq!(record.end_reason, StreamEndReason::NoHealthyBackend);
+    assert_eq!(record.detected_protocol.as_deref(), Some("ssh"));
+    assert_eq!(accepted.load(Ordering::SeqCst), 0, "no backend was opened");
+    wait_until("the pending slot given back", || {
+        region_pending(&h) == 0 && h.stats().pending == 0
+    })
+    .await;
+}
+
+/// A trusted peer's PROXY header on a detect stream is read under the
+/// stream's read deadline, and missing it ends `detection_timeout`, not
+/// `clienthello_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detect_stream_s_proxy_header_ends_detection_timeout_at_the_read_deadline() {
+    let mut h = Harness::new().await;
+    let (addr, accepted) = echo().await;
+    let mut s = accepting(&["127.0.0.0/8"], StreamProxyProtocol::Off);
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = vec![StreamMatchRule {
+        name: "ssh".to_string(),
+        matcher: StreamMatcher::of_kind(StreamMatcherKind::Ssh),
+    }];
+    s.clienthello_timeout_ms = Some(1_000);
+    h.set(s, vec![(backend("b1", addr), false)]);
+
+    let started = Instant::now();
+    let mut client = h.connect().await;
+    client.write_all(b"PROXY TCP4 192.0.2.10").await.unwrap();
+    let record = h.record().await;
+    let took = started.elapsed();
+    assert_eq!(record.end_reason, StreamEndReason::DetectionTimeout);
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(3_000),
+        "{took:?}"
+    );
+    assert_eq!(
+        h.stats().clienthello.values().sum::<u64>(),
+        0,
+        "no ClientHello was read"
+    );
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

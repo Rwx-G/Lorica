@@ -10,7 +10,8 @@
 #   profiles  comma-separated profiles it runs in (one line expected per
 #             profile that ran); `-` for a not-e2e row
 #   level     full (PASS expected), partial (PASS or PARTIAL), not-e2e
-#   lot       the Story 12.12 Lot that delivers it
+#   lot       the Story 12.12 Lot that delivers it; for a Phase 2 row,
+#             the story that does (12.13 ...)
 #   state     pending until that Lot lands, then live; a pending row that
 #             prints a line fails the report until it is marked live
 #   matrix    `;`-separated Feature cells of the PRD coverage matrix it
@@ -24,8 +25,8 @@ name	source	story	profiles	level	lot	state	matrix
 12.12-x-harness-self-test	12.12 Lot A	12.12	streams,streams-single	full	A	live	-
 12.1-iv1-targeted-stream-binds-on-one-node	12.1 IV1	12.1	cluster	full	L	live	Dynamic reconfiguration
 12.1-iv2-follower-https-port-refused	12.1 IV2	12.1	cluster	full	L	live	-
-12.1-ac3-rollback-cold-1.10.7	12.1 AC #3	12.1	streams-single	full	L	live	-
-12.1-ac3-rollback-hot-1.10.7	12.1 AC #3	12.1	hot-upgrade	full	L	live	-
+12.1-ac3-rollback-cold-1.11.2	12.1 AC #3, 12.13 AC #4, 12.14 AC #4 and 12.15 AC #5	12.1	streams-single	full	L	live	-
+12.1-ac3-rollback-hot-1.11.2	12.1 AC #3 and 12.13 AC #4	12.1	hot-upgrade	full	L	live	-
 12.2-iv1-bind-and-release-within-5s	12.2 IV1	12.2	streams,streams-single	full	B	live	TCP proxying;Dynamic reconfiguration
 12.2-iv2-port-in-use-fails-cleanly	12.2 IV2	12.2	streams,streams-single	full	B	live	-
 12.2-ac3-privileged-port-853	12.2 AC #3	12.2	streams	partial	B	live	-
@@ -68,7 +69,7 @@ name	source	story	profiles	level	lot	state	matrix
 12.7-iv2-template-yes-payload-no	12.7 IV2	12.7	mcp	full	J	live	-
 12.8-iv1-proxy-v2-https-real-client	12.8 IV1	12.8	geoip	full	H	live	PROXY protocol accept on the HTTP listeners
 12.8-iv2-untrusted-and-forged-xff	12.8 IV2	12.8	geoip,workers	full	H	live	PROXY protocol accept on the HTTP listeners
-12.8-iv3-proxy-off-suite-unchanged	12.8 IV3	12.8	suite	partial	H	live	-
+12.8-iv3-proxy-off-suite-unchanged	12.8 IV3	12.8	suite	full	H	live	-
 12.9-iv1-end-reasons-in-api-and-syslog	12.9 IV1	12.9	streams	partial	I	live	L4 access log
 12.9-x-metrics-and-sink-up	12.9 Lot J	12.9	streams	full	I	live	L4 metrics
 12.9-x-stream-sla	12.9 Lot J	12.9	streams	full	I	live	-
@@ -77,4 +78,34 @@ name	source	story	profiles	level	lot	state	matrix
 12.11-x-stream-new-connection-after-upgrade	12.11 Lot G	12.11	hot-upgrade	full	K	live	Hot binary upgrade
 12.11-x-udp-across-upgrade	12.11 Lot G	12.11	hot-upgrade	full	K	live	Hot binary upgrade
 12.11-x-fd-transfer-past-32	12.11 Lot G	12.11	hot-upgrade	full	K	live	-
+12.16-iv1-ssh-interactive-across-upgrade	12.16 IV1 and AC #1 and #6 (one transferred row, one cumulative ended row)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv2-dns-session-one-backend-port	12.16 IV2 and AC #1 and #5 (one backend requester port)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv3-tcp-transfer-failure-drains	12.16 IV3 (TCP, LORICA_TRANSFER_FAULT=fail-mid-way) and AC #4	12.16	hot-upgrade	full	12.16	live	-
+12.16-iv3-udp-adoption-failure-forwarded	12.16 IV3 (UDP, LORICA_TRANSFER_FAULT=refuse-first-udp) and AC #10	12.16	hot-upgrade	full	12.16	live	-
+12.16-iv4-netem-50-upgrades	12.16 IV4 and AC #9 (netem loss and reordering on TCP, UDP losses against slot_overflow)	12.16	hot-upgrade	full	12.16	live	Hot binary upgrade
+12.16-iv5-switch-off-drains	12.16 IV5 and AC #11 (stream_transfer_on_upgrade off)	12.16	hot-upgrade	full	12.16	live	Connection draining
+12.16-iv5-stream-opt-out-beside-transfer	12.16 AC #11 and I/O matrix (stream opt-out row)	12.16	hot-upgrade	full	12.16	live	-
+12.16-ac5-rollback-1.11.2-drains	12.16 story AC 5 (hot rollback to 1.11.2: a TCP connection and a UDP session drain, transfer skipped not_pulled) and I/O matrix (1.12 to 1.11.2)	12.16	hot-upgrade	full	12.16	live	-
+12.16-ac5-forward-from-1.11.2-drains	12.16 story AC 5 and I/O matrix (1.11.2 to 1.12: a TCP connection and a UDP session drain, the report served with transfer null)	12.16	hot-upgrade	full	12.16	live	-
 12.0-matrix-nginx-import-fix	not e2e: Story 12.0 Vitest suite	12.0	-	not-e2e	-	-	Import from an nginx config
+12.13-iv1-transparent-backend-sees-client	12.13 IV1	12.13	streams	full	12.13	live	-
+12.13-x-transparent-proxy-address-and-local-fallback	12.13 I/O matrix (PROXY rows)	12.13	streams	full	12.13	live	-
+12.13-ac2-transparent-tcp-only-no-source-addresses	12.13 I/O matrix (validation rows)	12.13	streams,streams-single	full	12.13	live	-
+12.13-ac3-no-capability-failed	12.13 AC #3	12.13	streams-single	full	12.13	live	-
+12.13-ac1-p2c-weighted-spread	12.13 AC #1	12.13	streams	full	12.13	live	Random / power of two
+12.13-x-worker-seccomp-filter	12.13 AC #6	12.13	streams	full	12.13	live	-
+12.14-iv1-dns-hung-marked-down	12.14 IV1	12.14	streams	full	12.14	live	-
+12.14-iv2-range-check-port-closes-sessions	12.14 IV2	12.14	streams	full	12.14	live	-
+12.14-x-check-port-on-tcp-backend	12.14 AC #3 and I/O matrix (check port rows)	12.14	streams	full	12.14	live	-
+12.14-x-kind-and-portless-link-rules	12.14 I/O matrix (refusal rows)	12.14	streams,streams-single	full	12.14	live	-
+12.15-iv1-ssh-tls-pg-one-port	12.15 IV1 and AC #1	12.15	streams	full	12.15	live	-
+12.15-iv2-https-hairpin-and-ssh-on-443	12.15 IV2, AC #2 and AC #3 (stream PROXY off: the hairpin backend still gets v2, stock OpenSSH gets none)	12.15	streams	full	12.15	live	-
+12.15-iv3-pg-sslrequest-and-startup	12.15 IV3	12.15	streams	full	12.15	live	-
+12.15-iv4-pg17-direct-ssl-by-sni-alpn	12.15 IV4 (by host name: the tls matcher on its SNI and ALPN postgresql, not no_sni)	12.15	streams	full	12.15	live	-
+12.15-ac4-silent-client-to-smtp-banner	12.15 AC #4 and I/O matrix (silent client row)	12.15	streams	full	12.15	live	-
+12.15-x-detection-timeouts	12.15 I/O matrix (slow client, silent without a rule)	12.15	streams	full	12.15	live	-
+12.15-x-http-rdp-openvpn-as-bytes	12.15 I/O matrix (HTTP/1.x, HTTP/2, RDP, OpenVPN rows)	12.15	streams	full	12.15	live	-
+12.15-x-validation-refusals	12.15 I/O matrix (refusal rows, hairpin with source_addresses or transparent, hairpin probed on the HTTPS port, hairpin untrusted at bind)	12.15	streams,streams-single	full	12.15	live	-
+12.15-x-undecided-at-bound	not e2e: lorica-stream detect.rs bytes_still_undecided_at_the_bound_are_no_match (a hello the parser accepts always fits the bound, so no wire client reaches it)	12.15	-	not-e2e	-	-	-
+12.15-x-pending-cap-silent-clients	not e2e: lorica-stream tests/tcp_engine.rs silent_clients_of_a_detect_stream_never_pass_the_pending_cap (the 10,000-client cap path is 12.6 IV3)	12.15	-	not-e2e	-	-	-
+12.17-iv1-nginx-reference-import	12.17 IV1 (the importer's fixture of test-runner/l4/nginx-stream-reference.conf applied backends then streams: TCP weights, UDP DNS, SNI preread map with an unmapped name, PROXY accept and send)	12.17	streams	full	12.17	live	Import from an nginx config

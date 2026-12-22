@@ -10,10 +10,18 @@
 
 import type { DrawerChip } from './drawer';
 import { GROUP_PLACEHOLDER, LOAD_BALANCING_LABELS, geoipChipLabel, groupHint } from './proxy-wording';
-import { streamEndpoint } from './streams';
+import { streamEndpoint, tlsModeBadge } from './streams';
+import {
+  STREAM_FIELDS_APPLYING_ON_UDP,
+  STREAM_MATCHER_KINDS_BY_TLS_MODE,
+  STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT,
+  STREAM_TLS_MODES,
+} from './stream-vocabulary.generated';
 import type {
   CreateStreamRequest,
   GeoIpMode,
+  StreamMatcher,
+  StreamMatcherKind,
   StreamMatchRule,
   StreamProtocol,
   StreamProxyProtocol,
@@ -60,6 +68,7 @@ export const FIELD_TAB: Record<StreamField, StreamTab> = {
   match_rules: 'tls',
   clienthello_timeout_ms: 'tls',
   no_sni_acknowledged: 'tls',
+  silent_client_acknowledged: 'tls',
   tls_terminate: 'tls',
   upstream_tls: 'tls',
   load_balancing: 'connection',
@@ -77,7 +86,9 @@ export const FIELD_TAB: Record<StreamField, StreamTab> = {
   proxy_protocol_accept: 'connection',
   proxy_protocol_trusted_cidrs: 'connection',
   source_addresses: 'connection',
+  transparent: 'connection',
   allow_local_backend: 'connection',
+  transfer_on_upgrade: 'connection',
   udp: 'udp',
   source_allow_cidrs: 'protection',
   source_deny_cidrs: 'protection',
@@ -102,34 +113,40 @@ const ALWAYS: readonly StreamField[] = [
   'geoip',
   'source_open_rate',
   'open_rate',
+  'transfer_on_upgrade',
 ];
 
 /**
- * The settings of Story 12.3 a UDP stream gives a meaning to (Story 12.5 D-l); the others must hold their default there.
- * `close_on_backend_down` waits for UDP active checks (Story 12.14): until then nothing marks a UDP backend down.
+ * The settings of Story 12.3 a UDP stream gives a meaning to (Story 12.5 D-l), rendered from the Rust rule
+ * (`TCP_ENGINE_FIELDS`, `OnUdp::Applies`); the others must hold their default there.
  */
-const LIFTED_ON_UDP: readonly StreamField[] = [
-  'load_balancing',
-  'idle_timeout_s',
-  'total_timeout_s',
-  'allow_local_backend',
-  'proxy_protocol_send',
-  'source_addresses',
-];
+const LIFTED_ON_UDP: readonly StreamField[] = STREAM_FIELDS_APPLYING_ON_UDP;
 
 /** Every Connection field, TCP's whole set. */
 const CONNECTION: readonly StreamField[] = (Object.keys(FIELD_TAB) as StreamField[]).filter(
   (field) => FIELD_TAB[field] === 'connection',
 );
 
-/** Stream-level links, which a TLS stream carries per rule instead. */
+/** Stream-level links, which a stream routing by rules carries per rule instead. */
 const STREAM_LINKS: readonly StreamField[] = ['backend_ids', 'backup_backend_ids', 'backend_max_active'];
 
 /**
- * The fields a stream of `protocol` and `tlsMode` takes: the ones the
- * form shows, and the only ones it sends. The server refuses a field
- * that does not apply rather than ignoring it, so a field not shown is
- * never sent.
+ * The matcher kinds a rule may carry on a stream of `tlsMode`, in the
+ * order Rust renders them (`StreamTlsMode::accepts_matcher`); none on a
+ * stream that reads nothing before choosing.
+ */
+export function matcherKindsOf(tlsMode: StreamTlsMode): readonly StreamMatcherKind[] {
+  const kinds: readonly StreamMatcherKind[] = STREAM_MATCHER_KINDS_BY_TLS_MODE[tlsMode];
+  return kinds;
+}
+
+/**
+ * The fields a stream of `protocol` and `tlsMode` takes. The server
+ * refuses a field that does not apply rather than ignoring it, so a
+ * field not taken is never shown nor sent. A mode taking rules takes the
+ * acknowledgement of each kind that needs one among the kinds it takes.
+ * What a draft shows and sends is `draftFields`, which narrows this by
+ * what the draft's other fields make moot.
  */
 export function fieldsFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): ReadonlySet<StreamField> {
   const fields = new Set<StreamField>(ALWAYS);
@@ -140,10 +157,13 @@ export function fieldsFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): Rea
   for (const f of [...CONNECTION, 'source_max_connections', 'max_pending_connections', 'tls_mode'] as const) {
     fields.add(f);
   }
-  if (tlsMode === 'none') {
+  const kinds = matcherKindsOf(tlsMode);
+  if (kinds.length === 0) {
     for (const f of [...STREAM_LINKS, 'upstream_tls' as const]) fields.add(f);
   } else {
-    for (const f of ['match_rules', 'no_sni_acknowledged', 'clienthello_timeout_ms'] as const) fields.add(f);
+    for (const f of ['match_rules', 'clienthello_timeout_ms'] as const) fields.add(f);
+    if (kinds.includes('no_sni')) fields.add('no_sni_acknowledged');
+    if (kinds.includes('silent_client')) fields.add('silent_client_acknowledged');
     if (tlsMode === 'terminate') {
       fields.add('tls_terminate');
       fields.add('upstream_tls');
@@ -156,8 +176,8 @@ export function fieldsFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): Rea
 export function tabsFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): StreamTab[] {
   const fields = fieldsFor(protocol, tlsMode);
   const shown = new Set([...fields].map((f) => FIELD_TAB[f]));
-  // A TLS stream lists its backends per rule, which the Backends tab
-  // edits too.
+  // A stream routing by rules lists its backends per rule, which the
+  // Backends tab edits too.
   if (fields.has('match_rules')) shown.add('backends');
   return STREAM_TABS.map((t) => t.id).filter((id) => shown.has(id));
 }
@@ -168,12 +188,19 @@ const FIELDS_LONGEST_FIRST = (Object.keys(FIELD_TAB) as StreamField[]).sort((a, 
  * The tab holding the field a server refusal names, so the message is
  * shown where the field is. A field is named whole (`max_connections`
  * is not read inside `source_max_connections`); a rule's links are on
- * the Backends tab, the rest of a rule on the TLS one. `general` when no
- * field is named (a port conflict, the fd budget).
+ * the Backends tab, the rest of a rule on the TLS one. A refusal naming
+ * a rule by its name is about that rule whatever word it reads as a
+ * field (two rules of one protocol kind name "a protocol matcher").
+ * `general` when neither a field nor a rule is named (a port conflict,
+ * the fd budget).
  */
 export function fieldTab(message: string): StreamTab {
   const reason = reasonOf(message);
   const field = fieldNamedIn(reason);
+  if (/\brules? `/.test(reason)) {
+    const onLinks = /^backend /.test(reason) || (field !== null && STREAM_LINKS.includes(field));
+    return onLinks ? 'backends' : 'tls';
+  }
   if (field === null) return 'general';
   if (field === 'match_rules' && /backend/.test(reason)) return 'backends';
   return FIELD_TAB[field];
@@ -261,7 +288,8 @@ export type StreamSection =
   | 'tls_mode'
   | 'rules'
   | 'access'
-  | 'admission';
+  | 'admission'
+  | 'upgrade';
 
 /** The fields edited as one control, every one of them, keyed so a missing one is a type error. */
 export type ScalarField = Exclude<
@@ -305,12 +333,24 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
     kind: 'bool',
     help: 'A no-SNI rule admits clients that name no server; without a source allowlist the server asks for this acknowledgement.',
   },
-  clienthello_timeout_ms: { section: 'tls_mode', label: 'ClientHello timeout (ms)', kind: 'optional', empty: 'server default' },
+  silent_client_acknowledged: {
+    section: 'rules',
+    label: 'Acknowledge clients that send nothing',
+    kind: 'bool',
+    help: 'A silent-client rule admits clients that send no byte before its delay; without a source allowlist the server asks for this acknowledgement.',
+  },
+  clienthello_timeout_ms: {
+    section: 'tls_mode',
+    label: 'Read deadline (ms)',
+    kind: 'optional',
+    empty: 'server default',
+    help: 'How long a client has, from accept, to send a whole ClientHello, or on a detecting stream the bytes that tell its protocol.',
+  },
   load_balancing: {
     section: 'balancing',
     label: 'Load balancing',
     kind: 'choice',
-    help: 'Consistent hash keys on the client address; Peak EWMA weighs connect latency, so a TCP stream only.',
+    help: 'Consistent hash keys on the client address; Peak EWMA weighs connect latency, so a TCP stream only; power of two choices counts a UDP session as a connection.',
   },
   connect_timeout_ms: { section: 'timeouts', label: 'Connect timeout (ms)', kind: 'int', empty: 'server default' },
   idle_timeout_s: { section: 'timeouts', label: 'Idle timeout (s)', kind: 'int', empty: 'server default' },
@@ -318,7 +358,12 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
   max_connect_attempts: { section: 'balancing', label: 'Connect attempts', kind: 'int', empty: 'server default' },
   backend_keepalive: { section: 'keepalive', label: 'TCP keepalive to backends', kind: 'bool' },
   backend_keepalive_idle_s: { section: 'keepalive', label: 'Keepalive idle (s)', kind: 'int', empty: 'server default' },
-  close_on_backend_down: { section: 'balancing', label: 'Close connections to a backend that goes down', kind: 'bool' },
+  close_on_backend_down: {
+    section: 'balancing',
+    label: 'Close connections to a backend that goes down',
+    kind: 'bool',
+    help: 'A backend goes down by its active health check, so this acts only on backends that carry one; on a port range the server refuses it while any linked backend has none.',
+  },
   proxy_protocol_send: { section: 'proxy', label: 'Send PROXY protocol', kind: 'choice' },
   proxy_protocol_accept: {
     section: 'proxy',
@@ -328,11 +373,23 @@ export const SCALAR_SPECS: Record<ScalarField, ScalarSpec & { section: StreamSec
   },
   proxy_protocol_trusted_cidrs: { section: 'proxy', label: 'Trusted PROXY peers', kind: 'cidrs', empty: '192.0.2.0/24', help: 'CIDRs or addresses.' },
   source_addresses: { section: 'source', label: 'Source addresses', kind: 'lines', empty: 'kernel choice', help: 'Local addresses backend connections leave from, in turn; one per line.' },
+  transparent: {
+    section: 'source',
+    label: 'Transparent (connect from the client address)',
+    kind: 'bool',
+    help: "Backends see the client's own address, the PROXY-carried one behind a trusted load balancer. Excludes source addresses; needs CAP_NET_RAW or CAP_NET_ADMIN in the workers and policy routing outside Lorica, else the stream fails to bind.",
+  },
   allow_local_backend: {
     section: 'source',
     label: 'Allow a local backend',
     kind: 'bool',
-    help: 'Lets the stream reach a local address of the node (loopback, link-local, localhost or its own), never a reserved port.',
+    help: "Lets the stream reach a local address of the node (loopback, link-local, localhost or its own), never a reserved port but one: a TCP backend on a loopback address and the node's HTTPS port is the HTTPS hairpin, which always receives a PROXY v2 header (Send PROXY protocol decides for the other backends) and needs no source address and no transparent mode, since it leaves from the node's own loopback.",
+  },
+  transfer_on_upgrade: {
+    section: 'upgrade',
+    label: 'Transfer connections on a hot upgrade',
+    kind: 'bool',
+    help: "Hands the stream's established connections or UDP sessions to the new worker generation, which carries on forwarding them, while the node-wide setting (Settings, Global configuration) is on too; workers mode only. Off, they drain: for clients that must reconnect to pick up new backends or weights, or to keep a sensitive stream draining.",
   },
   upload_rate_bps: { section: 'limits', label: 'Upload rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
   download_rate_bps: { section: 'limits', pairsWithPrevious: true, label: 'Download rate (bytes/s per connection)', kind: 'optional', empty: 'no limit' },
@@ -415,7 +472,36 @@ const TLS_MODES: Record<StreamTlsMode, string> = {
   none: 'None (forward bytes)',
   passthrough: 'Passthrough (route on SNI)',
   terminate: 'Terminate',
+  detect: 'Detect (route on the protocol)',
 };
+
+/** What a rule of each matcher kind matches, as its select offers it. */
+export const MATCHER_KIND_LABELS: Record<StreamMatcherKind, string> = {
+  tls: 'Server names (TLS)',
+  no_sni: 'TLS clients naming no server',
+  http1: 'HTTP/1.x',
+  http2: 'HTTP/2 (prior knowledge)',
+  ssh: 'SSH',
+  postgresql: 'PostgreSQL',
+  rdp: 'RDP',
+  openvpn: 'OpenVPN over TCP',
+  silent_client: 'Clients that send nothing',
+};
+
+/**
+ * Why the server will refuse `rules` for holding a silent-client rule
+ * beside a kind whose clients may wait for the server before sending
+ * (the list Rust renders), or `null`. A hint beside the rules: the
+ * form refuses nothing itself.
+ */
+export function silentClientConflict(rules: readonly RuleDraft[]): string | null {
+  if (!rules.some((rule) => rule.kind === 'silent_client')) return null;
+  const waiting: readonly StreamMatcherKind[] = STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT;
+  const beside = waiting.filter((kind) => rules.some((rule) => rule.kind === kind));
+  if (beside.length === 0) return null;
+  const named = beside.map((kind) => MATCHER_KIND_LABELS[kind]).join(' and ');
+  return `A client of ${named} may wait for the server before it sends, so it would be taken for a silent one: the server refuses a silent-client rule beside it.`;
+}
 
 export function choicesOf(field: ScalarField, protocol: StreamProtocol): { value: string; label: string }[] {
   const pairs = (record: Record<string, string>) => Object.entries(record).map(([value, label]) => ({ value, label }));
@@ -442,10 +528,12 @@ export type DraftValue = string | number | boolean | null;
 
 export interface RuleDraft {
   name: string;
-  kind: 'tls' | 'no_sni';
+  kind: StreamMatcherKind;
   /** One per line. */
   server_names: string;
   alpn: string;
+  /** A silent client's delay; `null` for the server default. */
+  after_ms: number | null;
   backend_ids: string[];
   backup_backend_ids: string[];
   backend_max_active: Record<string, number | null>;
@@ -532,7 +620,16 @@ export function newDraft(): StreamDraft {
 }
 
 export function emptyRule(): RuleDraft {
-  return { name: '', kind: 'tls', server_names: '', alpn: '', backend_ids: [], backup_backend_ids: [], backend_max_active: {} };
+  return {
+    name: '',
+    kind: 'tls',
+    server_names: '',
+    alpn: '',
+    after_ms: null,
+    backend_ids: [],
+    backup_backend_ids: [],
+    backend_max_active: {},
+  };
 }
 
 /** An edit's draft: every field as stored. */
@@ -560,7 +657,8 @@ export function draftOf(stream: StreamResponse): StreamDraft {
       name: rule.name,
       kind: rule.matcher.kind,
       server_names: rule.matcher.kind === 'tls' ? lines(rule.matcher.server_names) : '',
-      alpn: lines(rule.matcher.alpn ?? []),
+      alpn: rule.matcher.kind === 'tls' || rule.matcher.kind === 'no_sni' ? lines(rule.matcher.alpn ?? []) : '',
+      after_ms: rule.matcher.kind === 'silent_client' ? (rule.matcher.after_ms ?? null) : null,
       backend_ids: [...(rule.backend_ids ?? [])],
       backup_backend_ids: [...(rule.backup_backend_ids ?? [])],
       backend_max_active: { ...(rule.backend_max_active ?? {}) },
@@ -584,12 +682,35 @@ export function draftOf(stream: StreamResponse): StreamDraft {
   };
 }
 
-/** The protocol and TLS mode a draft is for; TLS is TCP only. */
+/** The protocol and TLS mode a draft is for; a TLS mode is TCP only. */
 export function shapeOf(draft: StreamDraft): { protocol: StreamProtocol; tlsMode: StreamTlsMode } {
   const protocol = draft.scalars.protocol === 'udp' ? 'udp' : 'tcp';
   const mode = draft.scalars.tls_mode;
-  const tlsMode: StreamTlsMode = protocol === 'tcp' && (mode === 'passthrough' || mode === 'terminate') ? mode : 'none';
+  const tlsMode = protocol === 'tcp' ? (STREAM_TLS_MODES.find((m) => m === mode) ?? 'none') : 'none';
   return { protocol, tlsMode };
+}
+
+/**
+ * Whether the stream the save would leave drains on a hot upgrade
+ * whatever its transfer setting says: `Stream::drains_on_upgrade`, TLS
+ * it terminates or originates, read from the draft's own fields.
+ */
+export function draftDrainsOnUpgrade(draft: StreamDraft): boolean {
+  const { protocol, tlsMode } = shapeOf(draft);
+  return tlsMode === 'terminate' || (fieldsFor(protocol, tlsMode).has('upstream_tls') && draft.upstreamTls);
+}
+
+/**
+ * The fields the form shows for `draft`, and the only ones a save
+ * sends: `fieldsFor` its shape, less `transfer_on_upgrade` on a stream
+ * that drains on upgrade, where the server accepts it but it decides
+ * nothing (Story 12.16).
+ */
+export function draftFields(draft: StreamDraft): ReadonlySet<StreamField> {
+  const { protocol, tlsMode } = shapeOf(draft);
+  const fields = new Set(fieldsFor(protocol, tlsMode));
+  if (draftDrainsOnUpgrade(draft)) fields.delete('transfer_on_upgrade');
+  return fields;
 }
 
 function splitLines(value: DraftValue | string): string[] {
@@ -608,15 +729,25 @@ function caps(record: Record<string, number | null>, linked: readonly string[]):
   return out;
 }
 
+/** The matcher a rule's draft writes: each kind with its own fields only, an empty delay left to the server. */
+function matcherOf(rule: RuleDraft): StreamMatcher {
+  switch (rule.kind) {
+    case 'tls':
+      return { kind: 'tls', server_names: splitLines(rule.server_names), alpn: splitLines(rule.alpn) };
+    case 'no_sni':
+      return { kind: 'no_sni', alpn: splitLines(rule.alpn) };
+    case 'silent_client':
+      return typeof rule.after_ms === 'number' ? { kind: 'silent_client', after_ms: rule.after_ms } : { kind: 'silent_client' };
+    default:
+      return { kind: rule.kind };
+  }
+}
+
 function ruleOf(rule: RuleDraft): StreamMatchRule {
-  const alpn = splitLines(rule.alpn);
   const linked = [...rule.backend_ids, ...rule.backup_backend_ids];
   return {
     name: rule.name.trim(),
-    matcher:
-      rule.kind === 'tls'
-        ? { kind: 'tls', server_names: splitLines(rule.server_names), alpn }
-        : { kind: 'no_sni', alpn },
+    matcher: matcherOf(rule),
     backend_ids: rule.backend_ids,
     backup_backend_ids: rule.backup_backend_ids,
     backend_max_active: caps(rule.backend_max_active, linked),
@@ -679,14 +810,14 @@ export function editDraftError(draft: StreamDraft): { tab: StreamTab; message: s
 }
 
 /**
- * The body a save sends: only the fields `fieldsFor` the draft's shape
- * takes. On an edit, every one of them with its value, except a
- * required number left empty, which keeps its stored value. On a
- * create, only those the operator set, so the server fills the rest.
+ * The body a save sends: only the fields `draftFields` shows. On an
+ * edit, every one of them with its value, except a required number left
+ * empty, which keeps its stored value. On a create, only those the
+ * operator set, so the server fills the rest.
  */
 export function buildBody(draft: StreamDraft, mode: 'create' | 'edit'): UpdateStreamRequest {
-  const { protocol, tlsMode } = shapeOf(draft);
-  const fields = fieldsFor(protocol, tlsMode);
+  const { protocol } = shapeOf(draft);
+  const fields = draftFields(draft);
   const body: Record<string, unknown> = {};
   for (const field of fields) {
     if (field in SCALAR_SPECS) {
@@ -814,7 +945,7 @@ export function draftChips(draft: StreamDraft): DrawerChip[] {
   const fields = fieldsFor(protocol, tlsMode);
   const { scalars } = draft;
   const chips: DrawerChip[] = [{ label: PROTOCOLS[protocol], tone: 'blue' }];
-  if (tlsMode !== 'none') chips.push({ label: `TLS ${tlsMode}`, tone: 'green' });
+  if (tlsMode !== 'none') chips.push({ label: tlsModeBadge(tlsMode), tone: 'green' });
   const first = numberOf(scalars.port_first);
   const last = numberOf(scalars.port_last);
   if (first !== null && last !== null && last > first) chips.push({ label: `${last - first + 1} ports`, tone: 'slate' });
@@ -846,11 +977,11 @@ export function riskyDraftChanges(saved: StreamResponse, draft: StreamDraft): st
   const after = shapeOf(draft);
   if (before.protocol !== after.protocol) {
     risks.push(
-      `Protocol: ${PROTOCOLS[before.protocol]} -> ${PROTOCOLS[after.protocol]}. Saving resets every setting the old protocol held that the new one does not take: the UDP settings, the TLS rules and termination, and the TCP settings UDP keeps at their default.`,
+      `Protocol: ${PROTOCOLS[before.protocol]} -> ${PROTOCOLS[after.protocol]}. Saving resets every setting the old protocol held that the new one does not take: the UDP settings, the rules and the termination, and the TCP settings UDP keeps at their default.`,
     );
   } else if (before.tlsMode !== after.tlsMode) {
     risks.push(
-      `TLS mode: ${TLS_MODES[before.tlsMode]} -> ${TLS_MODES[after.tlsMode]}. Saving resets every setting the old mode held that the new one does not take: the TLS rules, the termination, or the stream-level backends.`,
+      `TLS mode: ${TLS_MODES[before.tlsMode]} -> ${TLS_MODES[after.tlsMode]}. Saving resets every setting the old mode held that the new one does not take: the rules and their acknowledgements, the termination, or the stream-level backends.`,
     );
   }
   const was = streamEndpoint(saved.listen_address, saved.port_first, saved.port_last);

@@ -60,18 +60,20 @@ use lorica_config::models::StreamRefusal;
 use lorica_config::models::{Backend, Certificate, LoadBalancing, Stream};
 use lorica_geoip::GeoIpResolver;
 use lorica_shmem::BreakerState;
+use lorica_stream::handler::HandlerFuture;
 use lorica_stream::seams::SeamFuture;
+use lorica_stream::transfer::{ForwardedDatagram, UdpSessionKey};
 use lorica_stream::{
-    Admission, BackendSelector, BreakerGate, Candidate, ClientIdentity, ConnectionObserver,
-    Datagram, DatagramHandler, Engines, Resolve, ResolveError, Resolved, ResolverCache,
-    SelectionRequest, SourceGate, StreamCounters, StreamTable, TcpEngine, TcpEngineParts, TlsParts,
-    UdpEngine, UdpEngineParts,
+    Admission, AdoptedUdp, BackendSelector, BreakerGate, Candidate, ClientIdentity,
+    ConnectionObserver, Datagram, DatagramHandler, Engines, Injection, Resolve, ResolveError,
+    Resolved, ResolverCache, SelectionRequest, SourceGate, StreamCounters, StreamTable, TcpEngine,
+    TcpEngineParts, TlsParts, TransferRefusal, UdpEngine, UdpEngineParts,
 };
 use lorica_tls::cert_resolver::{CertResolver, ResolvesServerCertByLocalIp};
 use lorica_waf::WafEngine;
 use tracing::{info, warn};
 
-use crate::connection_filter::GlobalConnectionFilter;
+use crate::connection_filter::{GlobalConnectionFilter, HttpListener};
 use crate::proxy_wiring::breaker_reports::{
     send_probe_success, HeldSuccesses, SUCCESS_REPORT_WINDOW,
 };
@@ -252,6 +254,10 @@ impl BackendSelector for StreamSelector {
         self.connections.increment(&backend.address);
         self.ewma
             .record(&backend.address, connect_latency.as_secs_f64() * 1e6);
+    }
+
+    fn adopted(&self, _stream_id: &str, backend: &Backend, _address: SocketAddr) {
+        self.connections.increment(&backend.address);
     }
 
     fn closed(&self, _stream_id: &str, backend: &Backend, _address: SocketAddr) {
@@ -452,6 +458,11 @@ struct ObservedUdp {
     observer: Arc<StreamLogObserver>,
 }
 
+// Every method is the engine's: a provided method left to the trait's
+// default here refuses what the engine does (a transferred session
+// adopted, a kept one declared or fed), in the binary only, where no
+// engine test sees it.
+#[deny(clippy::missing_trait_methods)]
 impl DatagramHandler for ObservedUdp {
     fn handle(&self, datagram: Datagram<'_>) {
         self.engine.handle(datagram);
@@ -460,6 +471,18 @@ impl DatagramHandler for ObservedUdp {
     fn table_changed(&self, table: &StreamTable) {
         self.engine.table_changed(table);
         self.observer.table_changed(table);
+    }
+
+    fn adopt(&self, adopted: AdoptedUdp) -> Result<HandlerFuture, TransferRefusal> {
+        self.engine.adopt(adopted)
+    }
+
+    fn inject(&self, datagram: &ForwardedDatagram) -> Injection {
+        self.engine.inject(datagram)
+    }
+
+    fn sessions_on(&self, streams: &HashSet<String>) -> Vec<UdpSessionKey> {
+        self.engine.sessions_on(streams)
     }
 }
 
@@ -552,6 +575,11 @@ impl Resolve for HickoryResolve {
 /// The Story 8.9 per-IP cap of the connection filter is not applied
 /// (streams have per-node per-source caps), nor is the WAF auto-ban list
 /// (Story 12.6 Resolved 2).
+///
+/// The filter also carries the node's PROXY protocol gate, which the
+/// connect-time check of an HTTPS hairpin reads (Story 12.15) through
+/// [`ProxyProtocolGate::trusts`](crate::connection_filter::ProxyProtocolGate::trusts):
+/// the gate the HTTPS listener itself admits PROXY headers with.
 pub struct StreamSourceGate {
     connection_filter: Arc<GlobalConnectionFilter>,
     waf_engine: Arc<WafEngine>,
@@ -617,6 +645,12 @@ impl SourceGate for StreamSourceGate {
     fn country(&self, client: IpAddr) -> Option<[u8; 2]> {
         let code = self.geoip.lookup_country(client)?;
         <[u8; 2]>::try_from(code.as_str().as_bytes()).ok()
+    }
+
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool {
+        self.connection_filter
+            .proxy_protocol()
+            .trusts(HttpListener::Https, &SocketAddr::new(peer, 0))
     }
 }
 

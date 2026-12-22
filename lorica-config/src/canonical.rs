@@ -104,8 +104,19 @@ pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
 /// `health_check` to [`Backend`]. All three are unknown fields to a
 /// 1.10.x decoder, so a 1.10.x node must refuse a 1.11.0 blob by
 /// version. The number moves once per release, not once per field:
-/// every later 1.11.0 stream field rides 3, which
-/// `every_1_11_0_shape_rides_format_version_three` records.
+/// every later 1.11.0 stream field rode 3.
+///
+/// Raised to 4 by Story 12.13 (1.12.0, owner decision), once for the
+/// release: format 4 carries every Phase 2 shape change, the `p2c`
+/// variant of `LoadBalancing` first, then the stream fields of Stories
+/// 12.13 to 12.15, and `every_1_12_0_shape_rides_format_version_four`
+/// records it. Unlike 1.11.2's additions, those fields cannot ride 3
+/// behind serde defaults and the schema gate: a control plane rolled
+/// back to 1.11.x would send a blob without `transparent` and without
+/// the detection read mode, and its 1.12.0 followers would default both
+/// and silently switch transparency and detection off. Refused by
+/// version, that blob leaves every follower serving what it holds until
+/// the control plane is upgraded again.
 ///
 /// What the strict equality costs during a rollout, upgraded followers
 /// first and the control plane last: between the first follower's
@@ -126,7 +137,7 @@ pub const REPLICATED_HEALTH_STATUS: crate::models::HealthStatus =
 /// it digests the field-name set of the blob's whole type inventory,
 /// so a shape change that leaves this number alone fails there and the
 /// decision has to be taken deliberately.
-pub const CANONICAL_FORMAT_VERSION: u32 = 3;
+pub const CANONICAL_FORMAT_VERSION: u32 = 4;
 
 fn default_downstream_idle_timeout_s() -> u32 {
     crate::models::DEFAULT_DOWNSTREAM_IDLE_TIMEOUT_S
@@ -138,6 +149,14 @@ fn default_worker_drain_timeout_s() -> u32 {
 
 fn default_stream_listen_socket_cap() -> u32 {
     GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
+}
+
+fn default_stream_transfer_on_upgrade() -> bool {
+    GlobalSettings::default().stream_transfer_on_upgrade
+}
+
+fn default_stream_transfer_timeout_ms() -> u32 {
+    GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
 }
 
 fn default_stream_access_log_retention() -> i64 {
@@ -398,16 +417,26 @@ pub struct CanonicalGlobalSettings {
     /// Replicated because it decides when a fleet-wide edit cuts
     /// connections, which must not differ between the nodes serving
     /// it. The serde default is not a version argument (the field joined
-    /// under format version 3, the one version step of 1.11.0, and no
-    /// released blob lacks it): it keeps a 1.11.0 blob encoded before
-    /// the field existed decodable to the shipped default rather than
-    /// to 0, which the API refuses.
+    /// in format 3, 1.11.0's version step, no released blob lacks it,
+    /// and a node accepts only blobs of its own format): it keeps a blob
+    /// shaped before the field existed decodable to the shipped default
+    /// rather than to 0, which the API refuses.
     #[serde(default = "default_worker_drain_timeout_s")]
     pub worker_drain_timeout_s: u32,
     /// Per-node cap on stream listening sockets, Story 12.2. Replicated
     /// and defaulted on the same reasoning as `worker_drain_timeout_s`.
     #[serde(default = "default_stream_listen_socket_cap")]
     pub stream_listen_socket_cap: u32,
+    /// The node-wide live transfer switch, Story 12.16. Replicated
+    /// because whether an upgrade cuts or keeps a stream's connections
+    /// must not depend on which node serves them; defaulted on the same
+    /// reasoning as `worker_drain_timeout_s`, to the shipped value.
+    #[serde(default = "default_stream_transfer_on_upgrade")]
+    pub stream_transfer_on_upgrade: bool,
+    /// The bound on a transfer's READY (ms), Story 12.16, beside the
+    /// switch it qualifies.
+    #[serde(default = "default_stream_transfer_timeout_ms")]
+    pub stream_transfer_timeout_ms: u32,
 }
 
 impl From<&GlobalSettings> for CanonicalGlobalSettings {
@@ -454,6 +483,8 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             mirror_max_concurrent_global: s.mirror_max_concurrent_global,
             worker_drain_timeout_s: s.worker_drain_timeout_s,
             stream_listen_socket_cap: s.stream_listen_socket_cap,
+            stream_transfer_on_upgrade: s.stream_transfer_on_upgrade,
+            stream_transfer_timeout_ms: s.stream_transfer_timeout_ms,
         }
     }
 }
@@ -511,6 +542,8 @@ impl CanonicalGlobalSettings {
         settings.mirror_max_concurrent_global = self.mirror_max_concurrent_global;
         settings.worker_drain_timeout_s = self.worker_drain_timeout_s;
         settings.stream_listen_socket_cap = self.stream_listen_socket_cap;
+        settings.stream_transfer_on_upgrade = self.stream_transfer_on_upgrade;
+        settings.stream_transfer_timeout_ms = self.stream_transfer_timeout_ms;
         before != *self
     }
 
@@ -1742,7 +1775,7 @@ mod tests {
         assert_eq!(decoded.stream_sla_configs, cut.stream_sla_configs);
     }
 
-    /// A version-3 blob written before Story 12.9 carries neither the
+    /// A blob shaped before Story 12.9 carries neither the
     /// stream SLA targets nor the stream access-log retention; it decodes
     /// to no target and the shipped retention.
     #[test]
@@ -2232,11 +2265,17 @@ mod tests {
 
     #[test]
     fn a_blob_without_the_stream_plane_settings_decodes_to_their_defaults() {
-        const STREAM_PLANE_SETTINGS: [&str; 2] =
-            ["worker_drain_timeout_s", "stream_listen_socket_cap"];
+        const STREAM_PLANE_SETTINGS: [&str; 4] = [
+            "worker_drain_timeout_s",
+            "stream_listen_socket_cap",
+            "stream_transfer_on_upgrade",
+            "stream_transfer_timeout_ms",
+        ];
         let mut cfg = fleet_config();
         cfg.global.worker_drain_timeout_s = 120;
         cfg.global.stream_listen_socket_cap = 64;
+        cfg.global.stream_transfer_on_upgrade = false;
+        cfg.global.stream_transfer_timeout_ms = 5000;
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let mut root: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
@@ -2256,9 +2295,14 @@ mod tests {
             decoded.global.stream_listen_socket_cap,
             GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
         );
+        assert!(decoded.global.stream_transfer_on_upgrade);
+        assert_eq!(
+            decoded.global.stream_transfer_timeout_ms,
+            GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
+        );
     }
 
-    /// A version-3 blob written before Story 12.3 carries none of the
+    /// A blob shaped before Story 12.3 carries none of the
     /// stream engine settings nor the backup flag; it decodes to their
     /// defaults, as a stream built by `Stream::new` holds them.
     #[test]
@@ -2287,7 +2331,7 @@ mod tests {
         assert_eq!(decoded.stream_backends, cfg.stream_backends);
     }
 
-    /// A version-3 blob written before Story 12.5 carries no `udp`
+    /// A blob shaped before Story 12.5 carries no `udp`
     /// object: a TCP stream decodes as it was, a UDP one with the UDP
     /// defaults, and a blob carrying them decodes them unchanged.
     #[test]
@@ -2426,7 +2470,7 @@ mod tests {
             .all(|s| s.tls_mode == crate::models::StreamTlsMode::None));
     }
 
-    /// A version-3 blob written before Story 12.6 carries none of the
+    /// A blob shaped before Story 12.6 carries none of the
     /// stream source controls nor the link's `max_active`; it decodes to
     /// their defaults, and a blob carrying them decodes them unchanged.
     #[test]
@@ -2480,13 +2524,17 @@ mod tests {
         let source = GlobalSettings {
             worker_drain_timeout_s: 600,
             stream_listen_socket_cap: 256,
+            stream_transfer_on_upgrade: false,
+            stream_transfer_timeout_ms: 2500,
             ..GlobalSettings::default()
         };
         let canonical = CanonicalGlobalSettings::from(&source);
         let mut target = GlobalSettings::default();
-        assert!(canonical.apply_to(&mut target), "both fields changed");
+        assert!(canonical.apply_to(&mut target), "the fields changed");
         assert_eq!(target.worker_drain_timeout_s, 600);
         assert_eq!(target.stream_listen_socket_cap, 256);
+        assert!(!target.stream_transfer_on_upgrade);
+        assert_eq!(target.stream_transfer_timeout_ms, 2500);
         assert!(
             !canonical.apply_to(&mut target),
             "a second apply is no change"
@@ -2494,12 +2542,12 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_format_version_is_three() {
+    fn the_canonical_format_version_is_four() {
         let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 3);
-        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
+        assert_eq!(peek["version"], 4);
+        assert_eq!(CANONICAL_FORMAT_VERSION, 4);
     }
 
     /// The field-name set of every type the canonical blob carries,
@@ -2570,7 +2618,8 @@ mod tests {
     /// stamped 3, and a 1.10.x peer is refused by version and by schema
     /// before it could meet the new fields. Pinned by
     /// `a_blob_without_the_stream_plane_settings_decodes_to_their_defaults`
-    /// and `every_1_11_0_shape_rides_format_version_three`.
+    /// and by the 1.11.0 guard on format 3, which
+    /// `every_1_12_0_shape_rides_format_version_four` replaced.
     ///
     /// Story 12.3 (1.11.0) moved it again inside the same cycle: `Stream`
     /// gained the TCP engine settings (D-q) and `StreamBackend` the
@@ -2706,8 +2755,42 @@ mod tests {
     /// (`ConfigStore::handshake_schema_version`), so a later rollback is
     /// refused at the handshake and stalls that node alone. Pinned by
     /// `a_1_11_2_blob_without_the_issuer_certificate_decodes_to_none`.
+    ///
+    /// Story 12.13 (1.12.0) moved it and, this time, the version, from 3
+    /// to 4 once for the release (see `CANONICAL_FORMAT_VERSION` for
+    /// why the Phase 2 fields cannot ride 3): `LoadBalancing` gained
+    /// `p2c`, which a 1.11.x decoder refuses as an unknown variant.
+    /// Stories 12.13 to 12.15 add their fields inside version 4 and
+    /// update this digest: Story 12.13's `Stream.transparent` first, a
+    /// field a 1.11.x control plane's blob would leave at off on every
+    /// follower, which is why it rides 4 and not 3. Story 12.14 added the
+    /// `udp_template` and `udp_send_expect` kinds, the UDP template
+    /// catalogue and `Backend.health_check_port`, inside 4 too: the blob
+    /// carries the one logical `health_check_enabled`, never the stored
+    /// pair a 1.11.x rollback reads. Story 12.15 added the `detect` read
+    /// mode, the protocol matcher kinds and `Stream.silent_client_acknowledged`,
+    /// inside 4 as well: the blob carries the logical mode and rules, never
+    /// the stored columns a 1.11.x rollback reads. Story 12.16 added
+    /// `Stream.transfer_on_upgrade` and the global
+    /// `stream_transfer_on_upgrade` and `stream_transfer_timeout_ms`,
+    /// inside 4 with serde defaults equal to the shipped values (on, on,
+    /// one second), so a blob shaped before them decodes to a fleet that
+    /// transfers. Every 1.11.x blob is stamped 3 and refused by
+    /// version before any field is read, so the serde-default tests
+    /// named after a 1.11.1 blob or a blob shaped before a 1.11.0 story
+    /// now pin only those defaults. Pinned by
+    /// `a_blob_stamped_version_three_is_refused_by_version` and
+    /// `every_1_12_0_shape_rides_format_version_four`.
+    ///
+    /// Taking 1.11.3 into 1.12.0 moved it to the union of both field
+    /// sets: `issuer_cert_pem` rides version 4 as it rode 3, with the
+    /// same serde default. It does not open a path from 1.11.3 to a
+    /// 1.12.0 follower: a 1.11.3 control plane stamps its blob 3, and a
+    /// 1.12.0 decoder refuses it by version before reading any field, the
+    /// issuer included, as it refuses every 1.11.x blob. Pinned by
+    /// `a_1_11_3_blob_is_refused_by_version_and_its_issuer_rides_four`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "008dfc940b041c3b63513f03f3f08c0dd43b7e087ba627fe58be226c6f0d2ecc";
+        "633a90e8f3f3c3035dadf82d8bb6e1c9778be914796fa76ea9b219b99e51f91d";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -2822,13 +2905,13 @@ mod tests {
     }
 
     /// The shape lines of a backend's health check (Story 12.7, D-4),
-    /// with `template_names` as the template catalogue: the accepted
-    /// kinds, each kind's fields, the payload spellings, the
-    /// expectation's fields and anchors, and the template names. A kind
-    /// or a template name a peer does not know makes it refuse the blob,
-    /// so each moves the digest; a template's bytes do not, since they
-    /// change nothing that decodes.
-    fn health_check_shape_lines(template_names: &[&str]) -> Vec<String> {
+    /// with `catalogues` as the TCP and UDP template names (Story
+    /// 12.14): the accepted kinds, each kind's fields, the payload
+    /// spellings, the expectation's fields and anchors, and the template
+    /// names. A kind or a template name a peer does not know makes it
+    /// refuse the blob, so each moves the digest; a template's bytes do
+    /// not, since they change nothing that decodes.
+    fn health_check_shape_lines(catalogues: &TemplateNames<'_>) -> Vec<String> {
         use crate::models::{Expectation, HealthCheck, MatchAnchor, Payload};
         let kinds = names_refused_with::<HealthCheck>(
             "HealthCheck",
@@ -2860,10 +2943,21 @@ mod tests {
             "unknown variant",
         );
         lines.push(format!("MatchAnchor({})", anchors.join(",")));
-        let mut names = template_names.to_vec();
-        names.sort_unstable();
-        lines.push(format!("TcpCheckTemplate({})", names.join(",")));
+        for (catalogue, names) in [
+            ("TcpCheckTemplate", catalogues.tcp),
+            ("UdpCheckTemplate", catalogues.udp),
+        ] {
+            let mut names = names.to_vec();
+            names.sort_unstable();
+            lines.push(format!("{catalogue}({})", names.join(",")));
+        }
         lines
+    }
+
+    /// The template names of each catalogue the digest reads.
+    struct TemplateNames<'a> {
+        tcp: &'a [&'a str],
+        udp: &'a [&'a str],
     }
 
     /// The shape lines of a stream's internally tagged TLS enums (Story
@@ -2900,18 +2994,20 @@ mod tests {
         lines
     }
 
-    fn catalogue_template_names() -> Vec<&'static str> {
-        lorica_automation_policy::TCP_CHECK_TEMPLATES
-            .iter()
-            .map(|template| template.name)
-            .collect()
+    fn catalogue_template_names(
+        catalogue: &[lorica_automation_policy::CheckTemplate],
+    ) -> Vec<&'static str> {
+        catalogue.iter().map(|template| template.name).collect()
     }
 
     /// One line per type, `Type(field,field,...)`, and one per unit
     /// enum field of a type, sorted twice so the digest depends on the
     /// shape and on nothing else.
     fn shape_lines() -> Vec<String> {
-        shape_lines_with(&catalogue_template_names())
+        shape_lines_with(&TemplateNames {
+            tcp: &catalogue_template_names(lorica_automation_policy::TCP_CHECK_TEMPLATES),
+            udp: &catalogue_template_names(lorica_automation_policy::UDP_CHECK_TEMPLATES),
+        })
     }
 
     /// One type of the blob's inventory, with the readers the guard runs
@@ -2977,14 +3073,14 @@ mod tests {
         ]
     }
 
-    /// [`shape_lines`] with `template_names` as the template catalogue.
-    fn shape_lines_with(template_names: &[&str]) -> Vec<String> {
+    /// [`shape_lines`] with `catalogues` as the template catalogues.
+    fn shape_lines_with(catalogues: &TemplateNames<'_>) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         for t in inventory() {
             lines.push(format!("{}({})", t.name, (t.fields)(t.name).join(",")));
             lines.extend((t.enum_fields)(t.name));
         }
-        lines.extend(health_check_shape_lines(template_names));
+        lines.extend(health_check_shape_lines(catalogues));
         lines.extend(stream_tls_shape_lines());
         lines.sort();
         lines
@@ -3047,15 +3143,32 @@ mod tests {
         );
     }
 
-    /// The guard really watches template names: one more name in the
-    /// catalogue is one more name a peer that lacks it would refuse.
+    /// The guard really watches template names: one more name in
+    /// either catalogue is one more name a peer that lacks it would
+    /// refuse.
     #[test]
     fn a_template_name_more_moves_the_shape_digest() {
-        let digest = |names: &[&str]| sha256_hex(shape_lines_with(names).join("\n").as_bytes());
-        let mut names = catalogue_template_names();
-        let shipped = digest(&names);
-        names.push("test_only_extra_template");
-        assert_ne!(digest(&names), shipped);
+        let tcp = catalogue_template_names(lorica_automation_policy::TCP_CHECK_TEMPLATES);
+        let udp = catalogue_template_names(lorica_automation_policy::UDP_CHECK_TEMPLATES);
+        let digest = |tcp: &[&str], udp: &[&str]| {
+            sha256_hex(
+                shape_lines_with(&TemplateNames { tcp, udp })
+                    .join("\n")
+                    .as_bytes(),
+            )
+        };
+        let shipped = digest(&tcp, &udp);
+        let mut more_tcp = tcp.clone();
+        more_tcp.push("test_only_extra_template");
+        assert_ne!(digest(&more_tcp, &udp), shipped);
+        let mut more_udp = udp.clone();
+        more_udp.push("test_only_extra_template");
+        assert_ne!(digest(&tcp, &more_udp), shipped);
+        assert_ne!(
+            digest(&more_tcp, &udp),
+            digest(&tcp, &more_udp),
+            "a name is watched in its own catalogue"
+        );
     }
 
     #[test]
@@ -3097,42 +3210,135 @@ mod tests {
     // Story 10.4: ownership marks and the environment row
     // -----------------------------------------------------------------
 
-    /// A GUARD, not an accident: Story 12.1 takes the one version step
-    /// of 1.11.0 (D-3), and every 1.11.0 shape rides it. Stories 12.2
-    /// to 12.11 add stream fields inside version 3 and update
+    /// A GUARD, not an accident: Story 12.13 takes the one version step
+    /// of 1.12.0, and every 1.12.0 shape rides it. Stories 12.13 to
+    /// 12.16 add their fields inside version 4 and update
     /// `CANONICAL_SHAPE_DIGEST`; a second bump inside one release would
     /// tell a mixed-version fleet that two incompatible things happened
     /// when only one did. A change that moves this number must be
     /// deliberate about it; this test is where that deliberation gets
-    /// recorded. It replaces the 1.8.0 guard of the same kind (Story
-    /// 10.4 rode version 2 beside Story 10.1).
+    /// recorded. It replaces the 1.11.0 guard of the same kind (Stories
+    /// 12.2 to 12.11 rode version 3 beside Story 12.1), and still checks
+    /// what that guard did: the 1.11.0 shapes travel in a 1.12.0 blob.
     #[test]
-    fn every_1_11_0_shape_rides_format_version_three() {
-        assert_eq!(CANONICAL_FORMAT_VERSION, 3);
+    fn every_1_12_0_shape_rides_format_version_four() {
+        assert_eq!(CANONICAL_FORMAT_VERSION, 4);
         let mut cfg = fleet_config();
         cfg.backends[0].health_check = crate::models::HealthCheck::Http {
             path: "/healthz".to_string(),
         };
         cfg.backends[0].health_check_path = Some("/healthz".to_string());
+        cfg.backends[0].health_check_port = Some(9187);
+        let udp_backend = cfg.backends.len() - 1;
+        cfg.backends[udp_backend].set_health_check(crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        cfg.backends[udp_backend].health_check_enabled = true;
         assert!(!cfg.streams.is_empty(), "the fixture carries a stream");
         assert!(
             !cfg.stream_backends.is_empty(),
             "the fixture carries a stream link"
         );
+        assert!(!cfg.routes.is_empty(), "the fixture carries a route");
+        for route in &mut cfg.routes {
+            route.load_balancing = LoadBalancing::P2c;
+        }
+        for stream in &mut cfg.streams {
+            stream.load_balancing = LoadBalancing::P2c;
+            stream.transparent = stream.protocol == crate::models::StreamProtocol::Tcp;
+        }
+        assert!(
+            cfg.streams.iter().any(|s| s.transparent),
+            "the fixture carries a TCP stream"
+        );
+        // Story 12.15: two detect streams carry every matcher kind
+        // between them, since the silent client never shares a stream
+        // with a kind whose clients may wait.
+        cfg.streams.extend([
+            crate::models::sample_detect_stream("s-detect-1", "detect-1", 4431, false),
+            crate::models::sample_detect_stream("s-detect-2", "detect-2", 4432, true),
+        ]);
+        // Story 12.16: one stream opted out of live transfer, and the
+        // node switch off with a bound off its default.
+        cfg.streams[0].transfer_on_upgrade = false;
+        cfg.global.stream_transfer_on_upgrade = false;
+        cfg.global.stream_transfer_timeout_ms = 2500;
         let bytes = encode_canonical(&cfg).expect("test setup: encode");
         let peek: serde_json::Value =
             serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
-        assert_eq!(peek["version"], 3, "a 1.11.0 blob is a version-3 blob");
+        assert_eq!(peek["version"], 4, "a 1.12.0 blob is a version-4 blob");
         for field in ["streams", "stream_backends"] {
             assert!(peek.get(field).is_some(), "{field} is on the wire");
         }
         assert_eq!(peek["backends"][0]["health_check"]["kind"], "http");
-        let decoded = decode_canonical(&bytes).expect("a version-3 decoder accepts it");
-        assert_eq!(decoded.streams, cfg.streams);
+        assert_eq!(peek["backends"][0]["health_check_port"], 9187);
         assert_eq!(
-            decoded.backends[0].health_check,
-            cfg.backends[0].health_check
+            peek["backends"][udp_backend]["health_check"]["kind"],
+            "udp_template"
         );
+        assert_eq!(
+            peek["backends"][udp_backend]["health_check_enabled"], true,
+            "the blob carries the one logical flag, not the stored pair"
+        );
+        assert_eq!(peek["routes"][0]["load_balancing"], "p2c");
+        assert_eq!(peek["streams"][0]["load_balancing"], "p2c");
+        let on_the_wire = peek["streams"]
+            .as_array()
+            .expect("test setup: streams is a list")
+            .iter()
+            .filter(|s| s["transparent"] == true)
+            .count();
+        assert_eq!(
+            on_the_wire,
+            cfg.streams.iter().filter(|s| s.transparent).count(),
+            "transparent is on the wire"
+        );
+        let detect_on_the_wire: Vec<&serde_json::Value> = peek["streams"]
+            .as_array()
+            .expect("test setup: streams is a list")
+            .iter()
+            .filter(|s| s["tls_mode"] == "detect")
+            .collect();
+        assert_eq!(
+            detect_on_the_wire.len(),
+            2,
+            "the detect mode is on the wire"
+        );
+        assert!(
+            detect_on_the_wire
+                .iter()
+                .any(|s| s["silent_client_acknowledged"] == true),
+            "the silent acknowledgement is on the wire"
+        );
+        let kinds_on_the_wire: std::collections::BTreeSet<&str> = detect_on_the_wire
+            .iter()
+            .flat_map(|s| s["match_rules"].as_array().expect("a rule list"))
+            .filter_map(|rule| rule["matcher"]["kind"].as_str())
+            .collect();
+        let every_kind: std::collections::BTreeSet<&str> =
+            <crate::models::StreamMatcherKind as strum::VariantArray>::VARIANTS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect();
+        assert_eq!(kinds_on_the_wire, every_kind, "every matcher kind rides 4");
+        assert_eq!(peek["streams"][0]["transfer_on_upgrade"], false);
+        assert_eq!(peek["global"]["stream_transfer_on_upgrade"], false);
+        assert_eq!(peek["global"]["stream_transfer_timeout_ms"], 2500);
+        let decoded = decode_canonical(&bytes).expect("a version-4 decoder accepts it");
+        assert_eq!(decoded.streams, cfg.streams);
+        assert!(!decoded.global.stream_transfer_on_upgrade);
+        assert_eq!(decoded.global.stream_transfer_timeout_ms, 2500);
+        assert!(decoded
+            .routes
+            .iter()
+            .all(|route| route.load_balancing == LoadBalancing::P2c));
+        for (decoded, sent) in decoded.backends.iter().zip(&cfg.backends) {
+            assert_eq!(decoded.health_check, sent.health_check);
+            assert_eq!(decoded.health_check_port, sent.health_check_port);
+            assert_eq!(decoded.health_check_enabled, sent.health_check_enabled);
+        }
     }
 
     #[test]
@@ -3222,6 +3428,60 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_stamped_version_three_is_refused_by_version() {
+        // A 1.11.x control plane encodes version 3, without the Phase 2
+        // fields. Read with their defaults, it would silently switch
+        // transparency and detection off on every 1.12.0 follower, so it
+        // is refused, and by version rather than by whichever field the
+        // strict decoder would otherwise reach first.
+        let bytes = encode_canonical(&fleet_config()).expect("test setup: encode");
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        root.as_object_mut()
+            .expect("test setup: the blob is an object")
+            .insert("version".to_string(), serde_json::json!(3));
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let err = decode_canonical(&older).expect_err("a version 3 blob is refused");
+        let message = err.to_string();
+        assert!(message.contains("format version 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
+    }
+
+    /// What a 1.12.0 follower does with the blob a 1.11.3 control plane
+    /// sends during a followers-first upgrade: 1.11.3 stamps format 3 and
+    /// carries `issuer_cert_pem`, and the follower refuses the blob by
+    /// version, not on the field, so its replication waits for the
+    /// control plane's upgrade as it does after every 1.11.x one. The
+    /// same certificate in a format-4 blob keeps its issuer.
+    #[test]
+    fn a_1_11_3_blob_is_refused_by_version_and_its_issuer_rides_four() {
+        let root_pem = "-----BEGIN CERTIFICATE-----\nroot\n-----END CERTIFICATE-----\n";
+        let mut cfg = fleet_config();
+        cfg.certificates[0].issuer_cert_pem = Some(root_pem.to_string());
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let decoded = decode_canonical(&bytes).expect("a format-4 blob decodes");
+        assert_eq!(
+            decoded.certificates[0].issuer_cert_pem.as_deref(),
+            Some(root_pem)
+        );
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        root["version"] = serde_json::json!(3);
+        assert_eq!(
+            root["certificates"][0]["issuer_cert_pem"], root_pem,
+            "test setup: the issuer is on the wire, as 1.11.3 sends it"
+        );
+        let as_1_11_3_sends_it = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let message = decode_canonical(&as_1_11_3_sends_it)
+            .expect_err("a format-3 blob is refused")
+            .to_string();
+        assert!(message.contains("format version 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
+        assert!(!message.contains("issuer_cert_pem"), "{message}");
+    }
+
+    #[test]
     fn a_blob_stamped_version_two_is_refused_by_version() {
         // A 1.10.x control plane encodes version 2, without `streams`,
         // `stream_backends` or `Backend.health_check`. The refusal must
@@ -3251,7 +3511,7 @@ mod tests {
         let err = decode_canonical(&older).expect_err("a version 2 blob is refused");
         let message = err.to_string();
         assert!(message.contains("format version 2"), "{message}");
-        assert!(message.contains("supports 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
     }
 
     #[test]
@@ -3263,7 +3523,7 @@ mod tests {
         let err = decode_canonical(&bytes).expect_err("a version 1 blob is refused");
         let message = err.to_string();
         assert!(message.contains("format version 1"), "{message}");
-        assert!(message.contains("supports 3"), "{message}");
+        assert!(message.contains("supports 4"), "{message}");
     }
 
     #[test]
@@ -3433,6 +3693,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             health_status: HealthStatus::Healthy,
             health_check_enabled: true,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: crate::models::HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,
@@ -3711,6 +3972,8 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             mirror_max_concurrent_global: _,
             worker_drain_timeout_s: _,
             stream_listen_socket_cap: _,
+            stream_transfer_on_upgrade: _,
+            stream_transfer_timeout_ms: _,
             // Node-local by decision (module doc lists the rationale).
             management_port: _,
             log_level: _,

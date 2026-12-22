@@ -9,6 +9,7 @@ use lorica_config::validation::route::{
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::server::AppState;
 
 /// Forward-auth subrequest configuration (address, timeout, propagated headers, verdict cache TTL).
@@ -170,7 +171,7 @@ pub struct ValidateForwardAuthResponse {
 /// not widen the attack surface - it just shortens the feedback loop.
 pub async fn validate_forward_auth(
     Extension(_state): Extension<AppState>,
-    Json(body): Json<ValidateForwardAuthRequest>,
+    JsonBody(body): JsonBody<ValidateForwardAuthRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Shape check first so we fail the same way the route save would.
     let fa_req = ForwardAuthConfigRequest {

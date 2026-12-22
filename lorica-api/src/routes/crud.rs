@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_config::models::{
@@ -3106,8 +3107,9 @@ fn validate_basic_auth_pair(route: &lorica_config::models::Route) -> Result<(), 
 /// `null`: with `#[serde(default)]` an absent key stays `None`, and
 /// this makes a present key `Some`, `null` included (`Some(None)`).
 /// For the fields where 0 is a value in its own right, so it cannot
-/// also be the "clear" sentinel the other numeric fields use.
-fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+/// also be the "clear" sentinel the other numeric fields use, and for
+/// the backend patch's `health_check_port`, where 0 is no port at all.
+pub(crate) fn absent_or_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -3508,7 +3510,7 @@ pub struct ListRoutesQuery {
 /// GET /api/v1/routes - list every configured route with its linked backend ids.
 pub async fn list_routes(
     Extension(state): Extension<AppState>,
-    axum::extract::Query(query): axum::extract::Query<ListRoutesQuery>,
+    QueryParams(query): QueryParams<ListRoutesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let responses: Vec<RouteResponse> = routes_with_links(&state, query)
         .await?
@@ -3580,7 +3582,7 @@ pub async fn create_route(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateRouteRequest>,
+    JsonBody(body): JsonBody<CreateRouteRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     create_route_as(
@@ -4097,7 +4099,7 @@ async fn record_settled(
 /// GET /api/v1/routes/:id - fetch a single route by id.
 pub async fn get_route(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (route, backend_ids) = db_blocking(&state.store, move |store| {
         let route = store
@@ -4116,8 +4118,8 @@ pub async fn update_route(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateRouteRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateRouteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     update_route_as(
@@ -4824,7 +4826,7 @@ pub async fn delete_route(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     delete_route_as(

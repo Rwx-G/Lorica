@@ -14,7 +14,7 @@
 
 //! HTTP-01 challenge provisioning: axum endpoints and the internal flow.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::Json;
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -23,6 +23,7 @@ use lorica_acme::{AcmeConfig, Http01ChallengeSolver};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -78,7 +79,7 @@ pub async fn provision_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AcmeProvisionRequest>,
+    JsonBody(body): JsonBody<AcmeProvisionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Support multi-domain: "www.rwx-g.fr, rwx-g.fr" or "www.rwx-g.fr,rwx-g.fr"
     let domains: Vec<String> = body
@@ -147,7 +148,7 @@ pub async fn provision_certificate(
 /// validation. The proxy must forward /.well-known/acme-challenge/* here.
 pub async fn serve_challenge(
     Extension(state): Extension<AppState>,
-    Path(token): Path<String>,
+    PathParams(token): PathParams<String>,
 ) -> Result<String, ApiError> {
     let challenge_store = state
         .acme_challenge_store

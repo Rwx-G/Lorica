@@ -4492,7 +4492,7 @@ async fn test_update_settings_sla_purge_retention_cap() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
@@ -4756,7 +4756,7 @@ async fn test_update_settings_cert_export_rejects_mode_out_of_range() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("test setup");
@@ -5381,6 +5381,43 @@ async fn test_create_route_invalid_load_balancing_returns_400() {
 
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn every_balancing_algorithm_is_taken_on_a_route_and_answered_back() {
+    use lorica_config::models::LoadBalancing;
+    use strum::VariantArray as _;
+
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    for (n, algorithm) in LoadBalancing::VARIANTS.iter().enumerate() {
+        let router = app(state.clone(), session_store.clone(), rate_limiter.clone());
+        let body = serde_json::json!({
+            "hostname": format!("lb{n}.example.com"),
+            "load_balancing": algorithm.as_str(),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/routes")
+            .header("Content-Type", "application/json")
+            .header("Cookie", &cookie)
+            .body(Body::from(
+                serde_json::to_string(&body).expect("test setup"),
+            ))
+            .expect("test setup");
+        let response = router.oneshot(req).await.expect("test setup");
+        assert_eq!(
+            response.status(),
+            StatusCode::CREATED,
+            "{}",
+            algorithm.as_str()
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("test setup");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
+        assert_eq!(json["data"]["load_balancing"], algorithm.as_str());
+    }
 }
 
 #[tokio::test]
@@ -6357,7 +6394,7 @@ async fn test_settings_invalid_log_level_returns_400() {
 }
 
 #[tokio::test]
-async fn test_settings_invalid_health_check_interval_returns_400() {
+async fn test_settings_invalid_health_check_interval_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6375,11 +6412,11 @@ async fn test_settings_invalid_health_check_interval_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
-async fn test_settings_invalid_cert_warning_days_returns_400() {
+async fn test_settings_invalid_cert_warning_days_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6397,11 +6434,11 @@ async fn test_settings_invalid_cert_warning_days_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
-async fn test_settings_invalid_cert_critical_days_returns_400() {
+async fn test_settings_invalid_cert_critical_days_returns_422() {
     let (state, session_store, rate_limiter) = test_state().await;
     let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
 
@@ -6419,7 +6456,7 @@ async fn test_settings_invalid_cert_critical_days_returns_400() {
         .expect("test setup");
 
     let response = router.oneshot(req).await.expect("test setup");
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 // ---- Notification Validation Tests ----
@@ -8135,6 +8172,7 @@ async fn test_unban_in_worker_mode_reaches_every_worker() {
         std::collections::HashMap::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
         crate::workers::CaptureGauges::default(),
         0,
     )
@@ -8171,6 +8209,110 @@ async fn test_unban_in_worker_mode_reaches_every_worker() {
         .await
         .expect("test setup");
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// Report `latency` for `worker_id` as its metrics report would, every
+/// other figure zero.
+async fn report_request_latency(
+    agg: &crate::workers::AggregatedMetrics,
+    worker_id: u32,
+    latency: Vec<crate::metrics::RouteLatency>,
+) {
+    agg.update_worker(
+        worker_id,
+        0,
+        0,
+        0,
+        Vec::new(),
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+        Vec::new(),
+        Vec::new(),
+        latency,
+        crate::workers::CaptureGauges::default(),
+        0,
+    )
+    .await;
+}
+
+/// Under `--workers` the requests are timed in the workers, whose
+/// registries nobody scrapes: the supervisor's `/metrics` renders the
+/// latency histogram they report, summed across them, in place of its
+/// own. Before, the family was absent and the dashboard's p50/p95/p99
+/// panel stayed empty on every multi-worker node.
+// `get_metrics` refreshes system counters under `block_in_place`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_worker_request_latency_reaches_the_supervisor_metrics() {
+    let (state, session_store, rate_limiter) = test_state_with_workers().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    // A request this process timed itself: in supervisor mode it is not
+    // the node's latency and must not show next to the workers'.
+    crate::metrics::record_request("supervisor-own-latency", 200, 0.002);
+
+    // Each worker's histogram is built against the exporter's own
+    // bounds, so the bucket layout is not one this test types.
+    let worker_histogram = |observations: &[f64]| -> crate::metrics::RouteLatency {
+        let bounds: &[f64] = crate::metrics::HTTP_REQUEST_DURATION_BUCKETS_S;
+        crate::metrics::RouteLatency {
+            route_id: "route-worker-latency".to_string(),
+            cumulative_counts: bounds
+                .iter()
+                .map(|bound| observations.iter().filter(|o| *o <= bound).count() as u64)
+                .collect(),
+            sum_seconds: observations.iter().sum(),
+            count: observations.len() as u64,
+        }
+    };
+    let agg = Arc::clone(state.aggregated_metrics().expect("supervisor mode"));
+    report_request_latency(&agg, 1, vec![worker_histogram(&[0.003, 0.2])]).await;
+    report_request_latency(&agg, 2, vec![worker_histogram(&[0.003])]).await;
+    let expected = worker_histogram(&[0.003, 0.2, 0.003]);
+
+    let router = app(state, session_store, rate_limiter);
+    let req = Request::builder()
+        .method("GET")
+        .uri("/metrics")
+        .header("Cookie", &cookie)
+        .body(Body::empty())
+        .expect("test setup");
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("test setup");
+    let text = String::from_utf8_lossy(&body);
+
+    let family = "lorica_http_request_duration_seconds";
+    assert_eq!(
+        text.matches(&format!("# TYPE {family} histogram")).count(),
+        1,
+        "the family is exposed once: {text}"
+    );
+    assert!(
+        !text.contains(&format!(
+            "{family}_count{{route_id=\"supervisor-own-latency\"}}"
+        )),
+        "the supervisor's own timings are not the node's: {text}"
+    );
+    for (bound, count) in crate::metrics::HTTP_REQUEST_DURATION_BUCKETS_S
+        .iter()
+        .zip(&expected.cumulative_counts)
+    {
+        let line =
+            format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"{bound}\"}} {count}");
+        assert!(text.contains(&line), "missing `{line}`: {text}");
+    }
+    let total = expected.count;
+    for line in [
+        format!("{family}_bucket{{route_id=\"route-worker-latency\",le=\"+Inf\"}} {total}"),
+        format!("{family}_count{{route_id=\"route-worker-latency\"}} {total}"),
+        format!(
+            "{family}_sum{{route_id=\"route-worker-latency\"}} {}",
+            expected.sum_seconds
+        ),
+    ] {
+        assert!(text.contains(&line), "missing `{line}`: {text}");
+    }
 }
 
 // ---- Hot binary upgrade (Story 8.4) ----
@@ -8232,8 +8374,8 @@ fn hot_upgrade_stream_connections_count_each_outcome_per_stream() {
             Some(first + 10)
         );
     }
-    // A zero still renders the series: both outcomes of a drained stream
-    // exist even when nothing finished on its own.
+    // A zero still renders the series: every outcome of a drained stream
+    // exists even when nothing finished on its own.
     record_hot_upgrade_stream_connections("s1211c-zero", HotUpgradeStreamOutcome::Finished, 0);
     assert_eq!(
         hot_upgrade_stream_connections_counter("s1211c-zero", "finished"),
@@ -8720,6 +8862,438 @@ async fn each_bound_stream_previews_what_the_upgrade_does_to_it_and_its_open_cou
         "every bound stream, its policy and its open count; the unbound one is absent"
     );
     assert!(preview.streams.iter().all(|s| !s.drains_on_upgrade));
+    assert!(
+        !preview.handoff_available,
+        "no handoff, so no transfer, whatever the switch says"
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_hands_off_previews_transfer_where_the_switch_and_the_stream_allow_it() {
+    use lorica_config::models::{StreamProtocol, UpgradePolicy};
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, _, _) = test_state_with_workers().await;
+    state.stream_plane = crate::stream_budget::StreamPlaneState::new(states.clone(), 65_536, 2);
+    let tcp = preview_stream(&state, Some(&states), "a-tcp", StreamProtocol::Tcp, 5432).await;
+    let mut opted_out = preview_model("b-pinned", StreamProtocol::Tcp, 5433);
+    opted_out.transfer_on_upgrade = false;
+    store_preview_stream(&state, Some(&states), &opted_out).await;
+    let udp = preview_stream(&state, Some(&states), "c-dns", StreamProtocol::Udp, 53).await;
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+
+    let policies = |preview: crate::upgrade::UpgradePreview| -> Vec<(String, UpgradePolicy)> {
+        assert!(preview.handoff_available);
+        preview
+            .streams
+            .into_iter()
+            .map(|s| (s.stream_id, s.on_upgrade))
+            .collect()
+    };
+    let on = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        policies(on),
+        vec![
+            (tcp.id.clone(), UpgradePolicy::Transfer),
+            (opted_out.id.clone(), UpgradePolicy::Drain),
+            (udp.id.clone(), UpgradePolicy::Transfer),
+        ],
+        "the switch on by default; the opted-out stream drains"
+    );
+
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.stream_transfer_on_upgrade = false;
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+    }
+    let off = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        policies(off),
+        vec![
+            (tcp.id.clone(), UpgradePolicy::Drain),
+            (opted_out.id.clone(), UpgradePolicy::Drain),
+            (udp.id.clone(), UpgradePolicy::RelayInFlight),
+        ],
+        "the switch off: every stream as 1.11 drained it"
+    );
+}
+
+#[tokio::test]
+async fn the_preview_splits_each_streams_open_count_and_names_the_switch_that_decided() {
+    use crate::upgrade::TransferDecision;
+    use lorica_config::models::StreamProtocol;
+
+    let states = lorica_stream::StreamBindStates::new();
+    let (mut state, _, _) = test_state_with_workers().await;
+    state.stream_plane = crate::stream_budget::StreamPlaneState::new(states.clone(), 65_536, 2);
+    let tcp = preview_stream(&state, Some(&states), "a-tcp", StreamProtocol::Tcp, 5432).await;
+    let mut opted_out = preview_model("b-pinned", StreamProtocol::Tcp, 5433);
+    opted_out.transfer_on_upgrade = false;
+    store_preview_stream(&state, Some(&states), &opted_out).await;
+    let mut terminating = preview_model("c-tls", StreamProtocol::Tcp, 5434);
+    terminating.tls_mode = lorica_config::models::StreamTlsMode::Terminate;
+    terminating.tls_terminate = Some(lorica_config::models::StreamTlsTerminate {
+        certificate_ids: vec!["server".into()],
+        client_auth: None,
+    });
+    terminating.match_rules = vec![lorica_config::models::StreamMatchRule {
+        name: "db".into(),
+        matcher: lorica_config::models::StreamMatcher::Tls {
+            server_names: vec!["db.example.com".into()],
+            alpn: Vec::new(),
+        },
+    }];
+    store_preview_stream(&state, Some(&states), &terminating).await;
+
+    let counters = lorica_stream::StreamCounters::new();
+    let _open = [
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&tcp.id).accept(),
+        counters.stream(&opted_out.id).accept(),
+        counters.stream(&terminating.id).accept(),
+        counters.stream(&terminating.id).accept(),
+    ];
+    let collector = crate::stream_metrics::StreamMetricsCollector::new();
+    collector.apply_worker(1, &counters.snapshot());
+    // A gauge where the stream does not transfer is not counted: the
+    // decision is the preview's, not the worker's.
+    collector.apply_worker_transfer_eligible(
+        1,
+        std::collections::BTreeMap::from([
+            (tcp.id.clone(), 2),
+            (opted_out.id.clone(), 1),
+            (terminating.id.clone(), 1),
+        ]),
+    );
+
+    let split =
+        |preview: crate::upgrade::UpgradePreview| -> Vec<(String, TransferDecision, u64, u64)> {
+            preview
+                .streams
+                .into_iter()
+                .map(|s| {
+                    assert_eq!(s.transfer_eligible + s.draining, s.established);
+                    (s.stream_id, s.transfer, s.transfer_eligible, s.draining)
+                })
+                .collect()
+        };
+    let on = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    let json = serde_json::to_value(&on).expect("the preview serializes");
+    let tls_entry = json["streams"]
+        .as_array()
+        .expect("a stream list")
+        .iter()
+        .find(|s| s["stream_id"] == terminating.id.as_str())
+        .expect("the terminating stream listed");
+    assert_eq!(
+        tls_entry["transfer"],
+        TransferDecision::NotEligible.as_str()
+    );
+    assert_eq!(tls_entry["drains_on_upgrade"], true);
+    assert_eq!(
+        split(on),
+        vec![
+            (tcp.id.clone(), TransferDecision::Transfer, 2, 1),
+            (opted_out.id.clone(), TransferDecision::StreamSetting, 0, 1),
+            (terminating.id.clone(), TransferDecision::NotEligible, 0, 2),
+        ],
+        "the eligible gauge counts only where the stream transfers"
+    );
+
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup: settings");
+        settings.stream_transfer_on_upgrade = false;
+        store
+            .update_global_settings(&settings)
+            .expect("test setup: settings");
+    }
+    let off = crate::upgrade::upgrade_preview(&state, &collector)
+        .await
+        .expect("a preview");
+    assert_eq!(
+        split(off),
+        vec![
+            (tcp.id.clone(), TransferDecision::NodeSwitch, 0, 3),
+            (opted_out.id.clone(), TransferDecision::NodeSwitch, 0, 1),
+            (terminating.id.clone(), TransferDecision::NodeSwitch, 0, 2),
+        ],
+        "the node switch is named before the stream's own"
+    );
+}
+
+#[test]
+fn a_transfer_decision_says_transfer_exactly_when_the_policy_does() {
+    use crate::upgrade::TransferDecision;
+    use lorica_config::models::{StreamProtocol, StreamUpstreamTls, UpgradePolicy};
+
+    for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
+        for (handoff, node, own, tls) in
+            (0..16u8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0))
+        {
+            let mut stream = preview_model("s", protocol, 5432);
+            stream.transfer_on_upgrade = own;
+            if tls {
+                stream.upstream_tls = Some(StreamUpstreamTls::default());
+            }
+            let decision = TransferDecision::of(&stream, handoff, node);
+            assert_eq!(
+                decision == TransferDecision::Transfer,
+                stream.upgrade_policy(handoff && node) == UpgradePolicy::Transfer,
+                "{protocol:?} handoff={handoff} node={node} own={own} tls={tls}: {decision:?}"
+            );
+            if !handoff {
+                assert_eq!(decision, TransferDecision::SingleProcess);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_upgrade_report_serves_the_last_drain_report_received() {
+    use crate::upgrade::{
+        DrainReport, GenerationDrainEnd, GenerationTransfer, PairAbort, PairEnd, StreamDrainCounts,
+        TransferSkip,
+    };
+
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let operator = create_user_and_login(
+        &state,
+        &sessions,
+        &limiter,
+        "operator02",
+        lorica_config::models::Role::Operator,
+    )
+    .await;
+    let get = |cookie: String| {
+        let (state, sessions, limiter) = (state.clone(), sessions.clone(), limiter.clone());
+        async move {
+            let response = send(
+                &state,
+                &sessions,
+                &limiter,
+                "GET",
+                "/api/v1/system/upgrade/report",
+                &cookie,
+                None,
+            )
+            .await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).expect("json"),
+            )
+        }
+    };
+
+    let (status, _) = get(operator).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let mut transfer = GenerationTransfer {
+        applied: true,
+        timeout_ms: 1_000,
+        ..GenerationTransfer::default()
+    };
+    transfer.record_pairs([
+        PairEnd::Committed,
+        PairEnd::Idle,
+        PairEnd::Aborted(PairAbort::NoReady),
+        PairEnd::Committed,
+    ]);
+    let report = DrainReport {
+        old_pid: 10,
+        new_pid: 20,
+        drain_timeout_s: 30,
+        drain_secs: 1.5,
+        end: GenerationDrainEnd::Idle,
+        workers_unreported: 0,
+        http_cut: 0,
+        streams: std::collections::BTreeMap::from([(
+            "s1".to_string(),
+            StreamDrainCounts {
+                closed: 1,
+                finished: 2,
+                transferred: 3,
+                slot_overflow: 4,
+            },
+        )]),
+        transfer: Some(transfer),
+    };
+    crate::upgrade::record_last_drain_report(report.clone());
+    let (status, answer) = get(admin).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let last = &answer["data"]["last"];
+    assert_eq!(last["report"]["streams"]["s1"]["transferred"], 3);
+    assert_eq!(last["report"]["streams"]["s1"]["slot_overflow"], 4);
+    let served = &last["report"]["transfer"];
+    assert_eq!(served["skipped"], serde_json::Value::Null);
+    assert_eq!(
+        (
+            &served["worker_pairs"],
+            &served["pairs_committed"],
+            &served["pairs_idle"],
+            &served["pairs_aborted"]
+        ),
+        (
+            &serde_json::json!(4),
+            &serde_json::json!(2),
+            &serde_json::json!(1),
+            &serde_json::json!(1)
+        )
+    );
+    assert_eq!(
+        served["pair_aborts"],
+        serde_json::json!([{ "reason": "no_ready", "pairs": 1 }])
+    );
+
+    let schema = openapi_schema("DrainReport");
+    let body = serde_json::to_value(&report).expect("serialises");
+    assert_eq!(openapi_properties(&schema), json_keys(&body));
+    assert_eq!(
+        openapi_list(&schema, "      ", "required"),
+        json_keys(&body)
+    );
+    let skips: std::collections::BTreeSet<String> = TransferSkip::ALL
+        .iter()
+        .map(|s| s.as_str().to_string())
+        .collect();
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "            skipped:")
+        .expect("a skipped property");
+    assert_eq!(openapi_list(&schema[at..], "              ", "enum"), skips);
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        streams:")
+        .expect("a streams property");
+    assert_eq!(
+        openapi_list(&schema[at..], "            ", "required"),
+        json_keys(&body["streams"]["s1"])
+    );
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        transfer:")
+        .expect("a transfer property");
+    assert_eq!(
+        openapi_list(&schema[at..], "          ", "required"),
+        json_keys(&body["transfer"])
+    );
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "                  reason:")
+        .expect("a pair abort reason");
+    let reasons: std::collections::BTreeSet<String> = PairAbort::ALL
+        .iter()
+        .map(|r| r.as_str().to_string())
+        .collect();
+    assert_eq!(
+        openapi_list(&schema[at..], "                    ", "enum"),
+        reasons
+    );
+    for reason in PairAbort::ALL {
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            reason.as_str(),
+            "the served word is the published one"
+        );
+    }
+    assert!(
+        TransferSkip::ALL
+            .iter()
+            .all(|s| serde_json::to_value(s).unwrap() == s.as_str()),
+        "the served skip words are the published ones"
+    );
+    assert_eq!(
+        openapi_list(&openapi_schema("UpgradeReport"), "      ", "required"),
+        json_keys(&serde_json::to_value(crate::upgrade::UpgradeReport { last: None }).unwrap())
+    );
+}
+
+/// The preview computes `draining` as `established` minus
+/// `transfer_eligible`, and the published description says so.
+#[test]
+fn the_draining_description_states_what_the_preview_computes() {
+    let schema = openapi_schema("UpgradePreviewStream");
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        draining:")
+        .expect("the draining property");
+    let description: String = schema[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("          "))
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        description.contains("`established` minus `transfer_eligible`"),
+        "{description}"
+    );
+}
+
+/// `lorica_hot_upgrade_stream_slot_overflow_total` adds what each report
+/// carries per stream, and goes with the stream on the table's prune.
+#[test]
+fn hot_upgrade_slot_overflow_counts_per_stream_and_is_pruned() {
+    use crate::metrics::{
+        hot_upgrade_stream_slot_overflow_value, record_hot_upgrade_stream_slot_overflow,
+        retain_hot_upgrade_stream_connections,
+    };
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf", 5);
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf", 7);
+    record_hot_upgrade_stream_slot_overflow("s1216-ovf-deleted", 1);
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf"),
+        Some(12)
+    );
+    assert_eq!(hot_upgrade_stream_slot_overflow_value("s1216-never"), None);
+
+    retain_hot_upgrade_stream_connections(|id| id != "s1216-ovf-deleted");
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf-deleted"),
+        None
+    );
+    assert_eq!(
+        hot_upgrade_stream_slot_overflow_value("s1216-ovf"),
+        Some(12)
+    );
+}
+
+/// The published worst case of a live transfer is the step count the
+/// outgoing side runs, not a figure typed beside it.
+#[test]
+fn the_transfer_timeout_description_states_the_step_bound() {
+    let steps = lorica_config::models::GlobalSettings::STREAM_TRANSFER_STEPS;
+    let schema = openapi_schema("UpdateSettingsRequest");
+    let at = schema
+        .iter()
+        .position(|l| l.trim_end() == "        stream_transfer_timeout_ms:")
+        .expect("the timeout property");
+    let description: String = schema[at + 1..]
+        .iter()
+        .take_while(|l| l.starts_with("          "))
+        .map(|l| l.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for bound in [
+        format!("at most {steps} times this value"),
+        format!("at most {} times it", steps - 1),
+    ] {
+        assert!(description.contains(&bound), "{bound}: {description}");
+    }
 }
 
 #[tokio::test]
@@ -8820,6 +9394,24 @@ async fn the_published_upgrade_preview_names_exactly_the_fields_it_answers() {
         .map(|p| p.as_str().to_string())
         .collect();
     assert_eq!(openapi_list(&entry, "          ", "enum"), words);
+    let decisions: std::collections::BTreeSet<String> = crate::upgrade::TransferDecision::ALL
+        .iter()
+        .map(|d| d.as_str().to_string())
+        .collect();
+    let transfer_at = entry
+        .iter()
+        .position(|l| l.trim_end() == "        transfer:")
+        .expect("a transfer property");
+    assert_eq!(
+        openapi_list(&entry[transfer_at..], "          ", "enum"),
+        decisions
+    );
+    for decision in crate::upgrade::TransferDecision::ALL {
+        assert_eq!(
+            serde_json::to_value(decision).expect("serialises"),
+            decision.as_str()
+        );
+    }
     let pid =
         serde_json::to_value(crate::upgrade::PreviousGeneration { pid: 1 }).expect("serialises");
     assert_eq!(
@@ -8883,77 +9475,6 @@ async fn test_settings_schema_endpoint_shape() {
 }
 
 #[tokio::test]
-async fn test_settings_schema_bounds_match_validator() {
-    let (state, session_store, rate_limiter) = test_state().await;
-    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
-
-    let resp = send(
-        &state,
-        &session_store,
-        &rate_limiter,
-        "GET",
-        "/api/v1/settings/schema",
-        &admin,
-        None,
-    )
-    .await;
-    let schema = parse_data(resp).await;
-
-    // Anti-drift: the PUT validator must accept the advertised min and
-    // max and reject just past the max for every field carrying both
-    // bounds. If `update_settings` ever diverges from `settings_schema`
-    // the status flips and this fails.
-    //
-    // The rejection status is part of the table rather than one constant
-    // for the whole list. The project's rule, written on `ApiError`, is
-    // that a value the caller could have got right is 422; the older
-    // handlers still answer 400 and are corrected when they are touched
-    // for another reason. With a single expected status, the first field
-    // to follow the rule could only be left OUT of the list, and an
-    // anti-drift test that grows an exception per new field stops
-    // covering the thing it exists for.
-    for (field, rejected) in [
-        ("health_max_concurrent_probes", StatusCode::BAD_REQUEST),
-        ("default_health_check_interval_s", StatusCode::BAD_REQUEST),
-        ("waf_ban_duration_s", StatusCode::BAD_REQUEST),
-        ("header_timeout_s", StatusCode::BAD_REQUEST),
-        ("flood_strict_rps", StatusCode::BAD_REQUEST),
-        ("sla_purge_retention_days", StatusCode::BAD_REQUEST),
-        (
-            "waf_body_scan_max_inflight_bytes",
-            StatusCode::UNPROCESSABLE_ENTITY,
-        ),
-    ] {
-        let min = schema[field]["min"].as_i64().expect("schema min");
-        let max = schema[field]["max"].as_i64().expect("schema max");
-
-        for (value, expected) in [
-            (min, StatusCode::OK),
-            (max, StatusCode::OK),
-            (max + 1, rejected),
-        ] {
-            let mut map = serde_json::Map::new();
-            map.insert(field.to_string(), serde_json::json!(value));
-            let resp = send(
-                &state,
-                &session_store,
-                &rate_limiter,
-                "PUT",
-                "/api/v1/settings",
-                &admin,
-                Some(serde_json::Value::Object(map)),
-            )
-            .await;
-            assert_eq!(
-                resp.status(),
-                expected,
-                "{field}={value} should map to {expected}"
-            );
-        }
-    }
-}
-
-#[tokio::test]
 async fn test_header_timeout_has_no_off_value() {
     let (state, session_store, rate_limiter) = test_state().await;
     let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
@@ -8968,7 +9489,7 @@ async fn test_header_timeout_has_no_off_value() {
         Some(serde_json::json!({ "header_timeout_s": 0 })),
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     let resp = send(
         &state,

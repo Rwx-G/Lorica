@@ -25,12 +25,21 @@
 //! `allow_local_backend` (rule A). A cloud instance metadata address
 //! ([`is_instance_metadata_ip`]) is not this node, so rule B leaves it
 //! alone, but rule A refuses it as it refuses a local destination.
+//!
+//! The one reserved port rule B lets through is the HTTPS listener's, for
+//! the HTTPS hairpin of Story 12.15 ([`HttpsHairpin`]): a TCP stream
+//! leaving from the node's own loopback to a loopback literal on that
+//! port, which always receives PROXY v2, so HTTPS routes see the
+//! client's address. The listener must then trust the loopback
+//! source the connection arrives from ([`hairpin_source`]), which each
+//! node reads from its own PROXY settings: untrusted, the destination is
+//! refused, so no PROXY header reaches a listener that would not read it.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use lorica_config::listen_ports::ReservedPorts;
+use lorica_config::listen_ports::{ReservedListener, ReservedPorts};
 use lorica_config::local_address::{is_instance_metadata_ip, is_local_ip};
 
 /// The listen ports of every binding attached in this process, TCP and
@@ -85,6 +94,9 @@ pub enum LocalRefusal {
     /// listen port this process binds, refused whatever the flag. This
     /// is also the forwarding-loop guard.
     NodePort,
+    /// The HTTPS hairpin (Story 12.15) to a listener that does not trust
+    /// the loopback source: its PROXY header would not be read.
+    HairpinUntrusted,
 }
 
 impl LocalRefusal {
@@ -93,7 +105,39 @@ impl LocalRefusal {
         match self {
             Self::NeedsFlag => "local_needs_flag",
             Self::NodePort => "local_node_port",
+            Self::HairpinUntrusted => "hairpin_untrusted",
         }
+    }
+}
+
+/// What a destination is to the node's HTTPS listener (Story 12.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpsHairpin {
+    /// Not the hairpin: the HTTPS port is reserved like every other.
+    None,
+    /// The hairpin, to a listener that trusts its loopback source.
+    Trusted,
+    /// The hairpin, to a listener that does not.
+    Untrusted,
+}
+
+/// The address a connection to the loopback `destination` arrives from,
+/// as the listener there sees it: the loopback address of its family,
+/// which the kernel picks as the source of every loopback route. An
+/// IPv4-mapped destination is IPv4.
+///
+/// ```
+/// use lorica_stream::local::hairpin_source;
+/// use std::net::IpAddr;
+/// let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+/// assert_eq!(hairpin_source(ip("127.0.0.1")), ip("127.0.0.1"));
+/// assert_eq!(hairpin_source(ip("::ffff:127.0.0.1")), ip("127.0.0.1"));
+/// assert_eq!(hairpin_source(ip("::1")), ip("::1"));
+/// ```
+pub fn hairpin_source(destination: IpAddr) -> IpAddr {
+    match destination.to_canonical() {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
     }
 }
 
@@ -116,15 +160,31 @@ impl NodeLocality<'_> {
     }
 
     /// Check `destination` for a stream whose `allow_local_backend` is
-    /// `allow_local`: `Ok` when it may be connected.
+    /// `allow_local`: `Ok` when it may be connected. `hairpin` says what
+    /// the destination is to the HTTPS listener; the hairpin still needs
+    /// the flag, as any local destination does.
     ///
     /// # Errors
     ///
     /// The rule that refuses it.
-    pub fn check(&self, destination: SocketAddr, allow_local: bool) -> Result<(), LocalRefusal> {
+    pub fn check(
+        &self,
+        destination: SocketAddr,
+        allow_local: bool,
+        hairpin: HttpsHairpin,
+    ) -> Result<(), LocalRefusal> {
         if self.is_local(destination.ip()) {
             let port = destination.port();
-            if self.reserved.is_some_and(|r| r.clash(port).is_some()) || self.bound.contains(port) {
+            let reserved_by = self.reserved.and_then(|r| r.clash(port));
+            match (reserved_by, hairpin) {
+                (Some(ReservedListener::Https), HttpsHairpin::Trusted) => {}
+                (Some(ReservedListener::Https), HttpsHairpin::Untrusted) => {
+                    return Err(LocalRefusal::HairpinUntrusted)
+                }
+                (Some(_), _) => return Err(LocalRefusal::NodePort),
+                (None, _) => {}
+            }
+            if self.bound.contains(port) {
                 return Err(LocalRefusal::NodePort);
             }
         } else if !is_instance_metadata_ip(destination.ip()) {
@@ -176,25 +236,34 @@ mod tests {
             "0.0.0.0",
         ] {
             assert_eq!(
-                node.check(sa(&format!("{local}:9443")), true),
+                node.check(sa(&format!("{local}:9443")), true, HttpsHairpin::None),
                 Err(LocalRefusal::NodePort),
                 "{local} on the management port"
             );
             assert_eq!(
-                node.check(sa(&format!("{local}:5432")), true),
+                node.check(sa(&format!("{local}:5432")), true, HttpsHairpin::None),
                 Err(LocalRefusal::NodePort),
                 "{local} on a bound stream port"
             );
             assert_eq!(
-                node.check(sa(&format!("{local}:6000")), false),
+                node.check(sa(&format!("{local}:6000")), false, HttpsHairpin::None),
                 Err(LocalRefusal::NeedsFlag),
                 "{local} without the flag"
             );
-            assert_eq!(node.check(sa(&format!("{local}:6000")), true), Ok(()));
+            assert_eq!(
+                node.check(sa(&format!("{local}:6000")), true, HttpsHairpin::None),
+                Ok(())
+            );
         }
-        assert_eq!(node.check(sa("192.0.2.10:9443"), false), Ok(()));
+        assert_eq!(
+            node.check(sa("192.0.2.10:9443"), false, HttpsHairpin::None),
+            Ok(())
+        );
         bound.remove(5432);
-        assert_eq!(node.check(sa("127.0.0.1:5432"), true), Ok(()));
+        assert_eq!(
+            node.check(sa("127.0.0.1:5432"), true, HttpsHairpin::None),
+            Ok(())
+        );
     }
 
     #[test]
@@ -212,22 +281,75 @@ mod tests {
             for port in [80, 9443] {
                 let destination = SocketAddr::new(ip, port);
                 assert_eq!(
-                    node.check(destination, false),
+                    node.check(destination, false, HttpsHairpin::None),
                     Err(LocalRefusal::NeedsFlag),
                     "{service} on {port} without the flag"
                 );
                 assert_eq!(
-                    node.check(destination, true),
+                    node.check(destination, true, HttpsHairpin::None),
                     Ok(()),
                     "{service} on {port} with the flag: not this node's port"
                 );
             }
         }
         assert_eq!(
-            node.check(sa("[::ffff:100.100.100.200]:80"), false),
+            node.check(sa("[::ffff:100.100.100.200]:80"), false, HttpsHairpin::None),
             Err(LocalRefusal::NeedsFlag)
         );
-        assert_eq!(node.check(sa("100.100.100.201:80"), false), Ok(()));
+        assert_eq!(
+            node.check(sa("100.100.100.201:80"), false, HttpsHairpin::None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_hairpin_lifts_the_https_port_only_and_only_when_trusted() {
+        let interfaces: HashSet<IpAddr> = HashSet::new();
+        let bound = BoundPorts::new();
+        let reserved = reserved();
+        let node = NodeLocality {
+            interfaces: &interfaces,
+            reserved: Some(&reserved),
+            bound: &bound,
+        };
+        let https = sa("127.0.0.1:8443");
+        assert_eq!(
+            node.check(https, true, HttpsHairpin::None),
+            Err(LocalRefusal::NodePort)
+        );
+        assert_eq!(node.check(https, true, HttpsHairpin::Trusted), Ok(()));
+        assert_eq!(
+            node.check(https, false, HttpsHairpin::Trusted),
+            Err(LocalRefusal::NeedsFlag),
+            "rule A still holds"
+        );
+        assert_eq!(
+            node.check(https, true, HttpsHairpin::Untrusted),
+            Err(LocalRefusal::HairpinUntrusted)
+        );
+        for other in ["127.0.0.1:9443", "127.0.0.1:8080", "[::1]:9444"] {
+            assert_eq!(
+                node.check(sa(other), true, HttpsHairpin::Trusted),
+                Err(LocalRefusal::NodePort),
+                "{other}: no other reserved port"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hairpin_arrives_from_the_loopback_of_its_family() {
+        for (destination, source) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.2", "127.0.0.1"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("::1", "::1"),
+        ] {
+            assert_eq!(
+                hairpin_source(destination.parse().unwrap()),
+                source.parse::<IpAddr>().unwrap(),
+                "{destination}"
+            );
+        }
     }
 
     #[test]

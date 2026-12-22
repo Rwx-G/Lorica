@@ -414,7 +414,12 @@ means before enrollment, or inside a break-glass window (see
 (`proxy_protocol_trusted_cidrs` on the stream) is the exception and
 replicates with the stream: a stream is already a replicated perimeter
 object, and a control plane that can write its trust list can as well
-open its port.
+open its port. Since 1.12.0 a replicated stream may hairpin to each
+node's own HTTPS listener with a PROXY v2 header, which that backend
+always receives whatever the stream's `proxy_protocol_send`; whether the
+listener reads it is still the node's own trust list, which each node
+checks at bind and at every connect
+([streams.md](streams.md#the-https-hairpin)).
 
 Secret material is never in the blob. Certificate private keys,
 notification-channel payloads and DNS-provider credentials are carried
@@ -1677,6 +1682,121 @@ see, and admits the 1.11.0 followers, whose schema is ahead. Every round
 then aborts on their version refusal, so configuration changes stop
 replicating again until the control plane runs 1.11.0, while every node
 keeps serving.
+
+### From 1.11.x to 1.12.0
+
+1.12.0 carries schema migrations from 86 on (Story 12.13's: the
+`load_balancing_ext` column on routes and streams, and the stream's
+`transparent` flag; Story 12.14's: the backend's `health_check_port`
+and `health_check_enabled_ext`; Story 12.15's: the five `*_ext`
+detection columns of migration 89 on streams; Story 12.16's: the
+stream's `transfer_on_upgrade`, migration 90) and moves the canonical
+format from version 3 to 4, once for the whole release: every Phase 2
+shape change rides that one step, starting with the `p2c` algorithm,
+which a 1.11.x decoder refuses as an unknown value, the stream's
+`transparent` field, the UDP health check kinds, the backend's
+`health_check_port`, the `detect` mode with its matcher kinds and
+`silent_client_acknowledged`, the stream's `transfer_on_upgrade`, and
+the two live-transfer settings, `stream_transfer_on_upgrade` and
+`stream_transfer_timeout_ms`, which replicate as fleet policy like
+`worker_drain_timeout_s` (each new field read at its shipped default
+when absent). The blob carries a backend's one logical
+`health_check_enabled`, not the two columns it is stored in, and a
+`detect` stream as `detect`, not as the columns it is stored in. The
+order is
+the usual one, **followers first, the control plane last**: once the
+control plane carries the 1.12.0 migrations, the schema gate refuses a
+follower still on 1.11.x.
+
+The window is the one of the 1.10.x to 1.11.0 step. As long as the
+control plane runs 1.11.x it stamps version 3, every upgraded follower
+refuses that blob by version, and one refusal aborts the round for the
+whole fleet. So **from the first follower's upgrade to the control
+plane's, no configuration change reaches any node**; traffic is
+unaffected, every node serving what it applied last. The procedure is
+the same: freeze configuration changes, upgrade the followers one at a
+time, upgrade the control plane immediately after the last one, resume
+changes. Each follower then pulls the version 4 blob of the current
+generation on its reconnect. A change made in the window is stored on
+the control plane and reaches the fleet once it runs 1.12.0.
+
+**A port-range stream that carries `close_on_backend_down` over
+backends without an enabled check replicates as it is.** 1.11.x
+accepted the setting there, where it never fired; 1.12.0 refuses it on
+a management write unless every backend the range stream links is
+checked, but the follower's apply and the import do not run that rule,
+so such a stream keeps the setting, keeps replicating, and stays as
+inert as it was. The next management write to that stream or to one of
+its backends is refused (`422`) until the setting is switched off or
+each of those backends gets a check with a `health_check_port`.
+
+Why the format moves this time, when 1.11.2 added fields to the blob
+behind serde defaults and kept version 3: a control plane rolled back to
+1.11.x would send a blob without `transparent`, and without the Phase 2
+settings that follow it, and its 1.12.0 followers would read every
+missing field at its default, silently turning transparency off on
+every stream that had it. It would also send every `p2c` route and
+stream as `least_conn`, the value 1.11.x reads from the database
+(`docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x"). Refused by
+version, that blob leaves every follower serving what it holds instead
+(`CANONICAL_FORMAT_VERSION` in `lorica-config/src/canonical.rs` carries
+the same reason).
+
+**Rolling the control plane alone back to 1.11.x** is therefore the
+documented state of the previous step: 1.11.x opens the migrated
+database, serves its `p2c` routes and streams as `least_conn` and its
+transparent streams from its own address, leaves its UDP-checked and
+port-checked backends unprobed (passive detection only), ends every
+connection of its `detect` streams `no_healthy_backend`, and admits the
+1.12.0 followers, whose schema is ahead; every round then aborts on
+their version refusal until the control plane runs 1.12.0 again, while
+every node keeps serving.
+
+**A `detect` stream also stops a fleet rolled back whole to 1.11.x
+from replicating.** 1.11.x reads such a stream as one that reads nothing
+before choosing (`tls_mode` `none`, no rule; `docs/hot-upgrade.md`,
+"From 1.12.0 back to 1.11.x"), while its links still name its rules. A
+1.11.x control plane sends it that way, and a 1.11.x follower's
+`prepare_replica` runs the attachment rule on the whole blob and refuses
+a rule link on a stream that reads no ClientHello (`RuleOnNonTlsStream`),
+so every round aborts. (A 1.12.0 follower refuses that blob earlier, on
+its format version, as above.) Every node keeps serving what it applied
+last, and nothing is misrouted. The way out, in order of preference:
+run 1.12.0 on the control plane again; or, under 1.11.x, delete the
+`detect` stream, or send it an update with an empty `backend_ids`,
+which removes its rule links and lets replication resume, at the cost of
+relinking its rules once back on 1.12.0. A 1.12.0 control plane
+replicates `detect` streams to 1.12.0 followers as any other stream.
+
+**So does a UDP stream that sets `close_on_backend_down`.** 1.12.0
+accepts the setting on UDP; 1.11.x reads and serves such a stream as
+stored, but its `Stream::validate` requires the default on UDP, and a
+1.11.x follower's `prepare_replica` runs that validation on every
+stream of the blob, so every round aborts on the refusal, naming the
+stream. Every node keeps serving what it applied last. The way out, in
+order of preference: run 1.12.0 on the control plane again; or send the
+stream an update with `close_on_backend_down: false`, under 1.12.0
+before the rollback or through the 1.11.x API after it (the 1.11.x
+dashboard hides the field on UDP, and any other save of the stream is
+refused there for the same reason); or delete the stream under 1.11.x.
+The setting is to be set again once back on 1.12.0
+(`docs/hot-upgrade.md`, "From 1.12.0 back to 1.11.x").
+
+**Transparent streams are per node.** Each node asks its own kernel, at
+start, whether its processes may set `IP_TRANSPARENT`. A transparent
+stream targeted at a node without the capability is failed there with
+`transparent_capability`, which the fleet view's per-node bind state
+shows, and served on the nodes that hold it. Target such a stream with
+`node_selector` at the nodes given the hardening guide's drop-in.
+
+**Live transfer is per node, its switches are fleet policy.** A hot
+upgrade runs on one node, and so does the live transfer of its stream
+connections ([hot-upgrade.md](hot-upgrade.md#live-transfer)). The two
+settings that govern it and each stream's `transfer_on_upgrade`
+replicate, so they are set on the control plane, and each node reads
+what it last applied when its own upgrade reaches its drain. The first
+upgrade of each node from 1.11.x to 1.12.0 drains every stream
+connection whatever they say: the 1.11.x generation has no transfer.
 
 ## Failure Modes
 

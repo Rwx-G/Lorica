@@ -1,7 +1,7 @@
 # Story 12.1: The Stream Model, Shared Backends and the Release's Schema Decisions
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P0
 **Author:** Romain G.
 **Depends on:** the `lorica-fleet` extraction (backlog #52, "The cycle's

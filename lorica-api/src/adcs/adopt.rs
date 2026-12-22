@@ -56,7 +56,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use lorica_config::models::{AdcsAuthority, Certificate, CertificateSource};
@@ -76,6 +76,7 @@ use crate::certificates::{cert_to_response, subject_of, CertificateResponse};
 use crate::cluster::ClusterRuntime;
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -523,11 +524,11 @@ pub async fn adopt_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    body: Option<Json<AdcsAdoptRequest>>,
+    PathParams(id): PathParams<String>,
+    body: Option<JsonBody<AdcsAdoptRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_on_follower(&state)?;
-    let auto_renew: Option<bool> = body.and_then(|Json(request)| request.auto_renew);
+    let auto_renew: Option<bool> = body.and_then(|JsonBody(request)| request.auto_renew);
     let written: Written = db_blocking(&state.store, move |store| {
         Ok::<_, ApiError>(
             store.in_transaction(|store: &ConfigStore| write_adoption(store, &id, auto_renew)),
@@ -546,7 +547,7 @@ pub async fn revert_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_on_follower(&state)?;
     // A renewal in flight would write the row back with the authority

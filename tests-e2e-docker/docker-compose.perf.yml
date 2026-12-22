@@ -1,7 +1,7 @@
-# The performance phase of the e2e suite (Story 12.12 D-i to D-l): Lorica
-# 1.11.0 against nginx `stream` and, for NFR1, against the latest released
-# version (1.10.10, D-k as amended on 2026-11-25), on one machine,
-# comparing ratios. A compose project of its own
+# The performance phase of the e2e suite (Story 12.12 D-i to D-l, Story
+# 12.18): this tree's Lorica against nginx `stream`, for NFR1 against the
+# released baseline (D-k as amended on 2026-11-25), and across signed hot
+# upgrades of itself, on one machine, comparing ratios. A compose project of its own
 # (`lorica-e2e-perf`), driven by perf/run-perf.sh, which run.sh calls; never
 # start it with a bare `docker compose up`, since the cpusets and the
 # worker counts come from the driver's environment:
@@ -12,16 +12,17 @@
 #
 # The defaults below are the larger layout (8 CPUs or more). All three
 # proxies share the proxy cpuset and stay up for the whole phase; the load
-# alternates between them, so no container restarts between runs. No
-# service publishes a host port.
+# alternates between them, so no container restarts between runs. The
+# upgrade measurement, last, replaces perf-lorica's generation in place.
+# No service publishes a host port.
 #
 # Images: the Lorica one is the L4 phase's (one name, built once per run,
 # D-b), and the tools are the perf-tools image, which the L4 phase's DNS
 # load generator also uses. The baseline is baseline/Dockerfile built
 # here at the NFR1 baseline version (perf/analyse.py's NFR1_BASELINE,
-# which test_analyse.py holds this file to), not l4/build-images.sh's
-# 1.10.7 image: that one serves the rollback scenarios, which keep
-# 1.10.7.
+# which test_analyse.py holds this file to). The rollback scenarios build
+# the same Dockerfile at their own version, which moves on its own
+# schedule; when the two versions are equal, both name one image.
 name: lorica-e2e-perf
 
 x-proxy: &proxy
@@ -54,12 +55,22 @@ x-perf-tools: &perf-tools
     - perf
 
 services:
+  # PERF_UPGRADE_DIR, on a volume the client mounts read-only at
+  # /upgrade: where the entrypoint publishes the running binary, and where
+  # run-perf.sh puts the public key the node verifies its upgrades with.
+  # The anchor's environment and volumes, which these replace, plus it.
   perf-lorica:
     <<: *lorica
     build:
       context: ..
       dockerfile: tests-e2e-docker/Dockerfile
     image: lorica-e2e-l4/lorica:${L4_IMAGE_TAG:-local}
+    environment:
+      PERF_WORKERS: "${PERF_WORKERS:-2}"
+      PERF_UPGRADE_DIR: /shared
+    volumes:
+      - ./perf/entrypoint-perf.sh:/perf/entrypoint-perf.sh:ro
+      - perf-upgrade:/shared
 
   perf-lorica-baseline:
     <<: *lorica
@@ -68,8 +79,8 @@ services:
       additional_contexts:
         signing-key: ../docs
       args:
-        LORICA_BASELINE_VERSION: "1.10.10"
-    image: lorica-e2e/baseline:1.10.10
+        LORICA_BASELINE_VERSION: "1.11.2"
+    image: lorica-e2e/baseline:1.11.2
 
   perf-nginx:
     <<: *proxy
@@ -88,7 +99,9 @@ services:
       - ./perf/nginx-stream.conf:/perf/nginx-stream.conf:ro
 
   # iperf3's server (5201), the connect-latency backend (5202, control
-  # 5203) and the UDP echo that counts its peers (5300, control 5301).
+  # 5203), the UDP echo that counts its peers (5300, control 5301) and the
+  # hot-upgrade profile's checked TCP backend (7500), which checks every
+  # byte of the upgrade measurement's connections both ways.
   perf-backend:
     <<: *perf-tools
     cpuset: "${PERF_CPUS_BACKEND:-6-7}"
@@ -98,7 +111,10 @@ services:
       - >-
         iperf3 -s -p 5201 &
         python3 /opt/perf/l4_connect_latency.py serve --port 5202 --control-port 5203 &
+        python3 /opt/perf-l4/transfer_check.py backends --tcp-listen 0.0.0.0:7500 &
         exec python3 /opt/perf/udp_echo_peers.py serve --port 5300 --control-port 5301
+    volumes:
+      - ./test-runner/l4/transfer_check.py:/opt/perf-l4/transfer_check.py:ro
 
   # The NFR1 upstream: a static 200 with a 1 KiB body.
   perf-backend-http:
@@ -117,7 +133,9 @@ services:
 
   # The load generator: iperf3, oha, the Python tools, and the driver's
   # API client and analysis (perf/analyse.py), which write results/.
-  # udp_hold.py is the L4 phase's, mounted unchanged (Lot B). It runs as
+  # udp_hold.py is the L4 phase's, mounted unchanged (Lot B), and
+  # transfer_check.py the hot-upgrade profile's, which
+  # perf/upgrade_traffic.py imports unchanged (Story 12.18). It runs as
   # the host user (PERF_CLIENT_USER, which run-perf.sh sets to `id -u`:`id
   # -g`, as run.sh does for the L4 report): on a Linux host the bind-mounted
   # results/ is the host user's, mode 755, and the image's `perf` user
@@ -130,7 +148,12 @@ services:
     volumes:
       - ./perf:/perf-driver:ro
       - ./test-runner/l4/udp_hold.py:/opt/perf-l4/udp_hold.py:ro
+      - ./test-runner/l4/transfer_check.py:/opt/perf-l4/transfer_check.py:ro
       - ./results:/results
+      - perf-upgrade:/upgrade:ro
 
 networks:
   perf: {}
+
+volumes:
+  perf-upgrade: {}

@@ -58,11 +58,25 @@ import type {
   AdoptionUnavailableReason,
   CertificateSource,
 } from './adcs.generated';
-import type { MatchAnchor, TcpCheckTemplateName } from './health-check-templates.generated';
+import type {
+  MatchAnchor,
+  TcpCheckTemplateName,
+  UdpCheckTemplateName,
+} from './health-check-templates.generated';
 import type { CompressionEncoding } from './compression.generated';
+import type { LOAD_BALANCING_VALUES } from './route-bounds.generated';
+import type {
+  STREAM_BIND_FAILURE_KINDS,
+  STREAM_BIND_STATE_KINDS,
+  STREAM_CEILING_BOUNDS,
+  STREAM_MATCHER_KINDS,
+  STREAM_PROTOCOLS,
+  STREAM_PROXY_PROTOCOLS,
+  STREAM_TLS_MODES,
+} from './stream-vocabulary.generated';
 
 export type { AdcsKeyType, AdcsSubjectField, CertificateSource };
-export type { MatchAnchor, TcpCheckTemplateName };
+export type { MatchAnchor, TcpCheckTemplateName, UdpCheckTemplateName };
 
 export interface ApiError {
   code: string;
@@ -914,6 +928,18 @@ export type HealthCheck =
       send?: HealthCheckPayload;
       expect: HealthCheckExpectation[];
       timeout_ms?: number;
+    }
+  /// A UDP protocol check the release ships, by name (Story 12.14). For
+  /// a backend of UDP streams only.
+  | { kind: 'udp_template'; template: UdpCheckTemplateName; timeout_ms?: number }
+  /// A datagram of the operator's own and the answers that make the
+  /// probe healthy; an empty `expect` takes any datagram back. `send` is
+  /// read masked below Operator, as for `tcp_send_expect`.
+  | {
+      kind: 'udp_send_expect';
+      send: HealthCheckPayload;
+      expect: HealthCheckExpectation[];
+      timeout_ms?: number;
     };
 
 export interface BackendResponse {
@@ -928,6 +954,8 @@ export interface BackendResponse {
   health_check_enabled: boolean;
   health_check_interval_s: number;
   health_check: HealthCheck;
+  /** The port every probe targets instead of the traffic port (Story 12.14); `null` probes the traffic port. */
+  health_check_port: number | null;
   /** @deprecated since 1.11.0: `health_check`'s path when it is an `http` check. Read `health_check`. */
   health_check_path: string | null;
   tls_upstream: boolean;
@@ -1077,7 +1105,12 @@ export interface LogsQuery {
 export interface StreamLogEntry {
   id: number;
   timestamp: string;
-  /** `ended`, or `refusals_suppressed` for a count of held-back refusals. */
+  /**
+   * `ended`, `refusals_suppressed` for a count of held-back refusals, or
+   * `transferred` for a connection a hot upgrade handed to the new
+   * generation (Story 12.16), which is not an end: its `end_reason` is
+   * empty and a later `ended` row carries the cumulative counters.
+   */
   entry: string;
   stream_id: string;
   stream_name: string;
@@ -1324,11 +1357,26 @@ export interface UpgradeStageResult {
 }
 
 /// What a hot upgrade does to a stream's open connections or sessions
-/// (Story 12.11 D-c, D-e): `drain` serves them until they end or the
+/// (Story 12.11 D-c, D-e, Story 12.16): `transfer` hands them to the new
+/// generation, which carries on forwarding them, what it cannot take
+/// draining by the rule below; `drain` serves them until they end or the
 /// drain delay runs out, `relay_in_flight` relays the UDP responses
 /// already owed then ends each session, `close` ends every session at
 /// once.
-export type UpgradePolicy = 'drain' | 'relay_in_flight' | 'close';
+export type UpgradePolicy = 'transfer' | 'drain' | 'relay_in_flight' | 'close';
+
+/// What decided whether a stream's connections cross a hot upgrade
+/// (Story 12.16): the first switch that says no, `transfer` when none
+/// does. `UpgradePreviewStream.transfer` in `openapi.yaml` defines each
+/// word; a test pins this list to it.
+export const TRANSFER_DECISIONS = [
+  'transfer',
+  'single_process',
+  'node_switch',
+  'not_eligible',
+  'stream_setting',
+] as const;
+export type TransferDecision = (typeof TRANSFER_DECISIONS)[number];
 
 /// One stream this node binds, in an upgrade preview.
 export interface UpgradePreviewStream {
@@ -1338,6 +1386,15 @@ export interface UpgradePreviewStream {
   /// Connections (TCP) or sessions (UDP) open on this node now.
   established: number;
   on_upgrade: UpgradePolicy;
+  transfer: TransferDecision;
+  /// Of `established`, those a transfer would hand over now; 0 unless
+  /// `transfer` is `transfer`.
+  transfer_eligible: number;
+  /// Of `established`, those the old generation would drain: all of them
+  /// on a stream that does not transfer, and on one that does, those not
+  /// forwarding yet (first reads, backend connect, a UDP session still
+  /// opening), those to the HTTPS hairpin, and those already draining.
+  draining: number;
   drains_on_upgrade: boolean;
 }
 
@@ -1352,6 +1409,107 @@ export interface UpgradePreview {
   previous_generation: { pid: number } | null;
   streams: UpgradePreviewStream[];
   as_of: string;
+}
+
+/// How an outgoing generation's drain ended. `DrainReport.end` in
+/// `openapi.yaml` defines each word; a test pins this list to it.
+export const GENERATION_DRAIN_ENDS = ['idle', 'deadline', 'killed'] as const;
+export type GenerationDrainEnd = (typeof GENERATION_DRAIN_ENDS)[number];
+
+/// Why a hot upgrade ran no live transfer. `DrainReport.transfer.skipped`
+/// in `openapi.yaml` defines each word; a test pins this list to it.
+export const TRANSFER_SKIPS = ['node_switch', 'not_pulled'] as const;
+export type TransferSkip = (typeof TRANSFER_SKIPS)[number];
+
+/// Why one worker pair's live transfer kept everything on the old side.
+/// `DrainReport.transfer.pair_aborts[].reason` in `openapi.yaml` defines
+/// each word; a test pins this list to it.
+export const PAIR_ABORTS = [
+  'no_peer',
+  'send_failed',
+  'no_ready',
+  'ready_mismatch',
+  'not_committed',
+  'too_many_kept',
+  'violation',
+  'not_run',
+  'no_answer',
+] as const;
+export type PairAbort = (typeof PAIR_ABORTS)[number];
+
+/// The worker pairs a live transfer aborted for one reason.
+export interface PairAborts {
+  reason: PairAbort;
+  pairs: number;
+}
+
+/// Whether an outgoing generation handed connections over (Story 12.16),
+/// and how each of its worker pairs ended.
+export interface GenerationTransfer {
+  /// The node switch was on and the new generation took its channels.
+  /// How far it went is the pair counts; a stream's own setting or its
+  /// TLS still kept its connections out: its `transferred` says.
+  applied: boolean;
+  /// What decided against it, `null` when it ran.
+  skipped: TransferSkip | null;
+  /// `stream_transfer_timeout_ms` as read at the handoff.
+  timeout_ms: number;
+  /// Worker pairs the transfer ran on, one per worker slot: the sum of
+  /// the three counts below. 0 when it did not run.
+  worker_pairs: number;
+  /// Pairs whose new worker took what crossed.
+  pairs_committed: number;
+  /// Pairs whose old worker had nothing to hand over.
+  pairs_idle: number;
+  /// Pairs that kept everything on the old side, to drain.
+  pairs_aborted: number;
+  /// The aborted pairs per reason, only reasons with a pair.
+  pair_aborts: PairAborts[];
+}
+
+/// One stream's counts in a drain report, summed over the workers.
+export interface StreamDrainCounts {
+  /// Ended by the upgrade, `drained_by_upgrade`.
+  closed: number;
+  /// Marked draining, ended on their own.
+  finished: number;
+  /// Handed to the new generation.
+  transferred: number;
+  /// Datagrams dropped on the stream's full slot sockets that the replaced
+  /// generation counted over its life; 0 in a report written before the
+  /// field.
+  slot_overflow: number;
+}
+
+/// What an outgoing generation's drain did, as it wrote it for the new one.
+export interface DrainReport {
+  old_pid: number;
+  new_pid: number;
+  /// `worker_drain_timeout_s` as read at the handoff.
+  drain_timeout_s: number;
+  /// From the SIGTERM to the last worker's exit.
+  drain_secs: number;
+  end: GenerationDrainEnd;
+  /// Workers that sent no end of report; their streams count what they sent.
+  workers_unreported: number;
+  /// HTTP requests in flight at the deadline.
+  http_cut: number;
+  /// Per stream id.
+  streams: Record<string, StreamDrainCounts>;
+  /// `null` in a report a 1.11.x generation wrote, which never transfers.
+  transfer: GenerationTransfer | null;
+}
+
+/// `GET /api/v1/system/upgrade/report` (Story 12.16): the drain report the
+/// previous generation of the answering node wrote for it.
+export interface UpgradeReport {
+  /// `null` until a hot upgrade started this process and its
+  /// predecessor's report arrived. Kept in memory: a restart forgets it.
+  last: {
+    /// When this process read the report.
+    received_at: string;
+    report: DrainReport;
+  } | null;
 }
 
 /// A detached Ed25519 signature is the 64-byte sig hex-encoded, i.e.
@@ -1393,6 +1551,13 @@ export interface GlobalSettingsResponse {
   worker_drain_timeout_s: number;
   // Listening sockets the streams of one node may hold (Story 12.2).
   stream_listen_socket_cap: number;
+  // Whether a hot upgrade hands established stream connections and
+  // sessions to the new worker generation: the node-wide switch beside
+  // each stream's own `transfer_on_upgrade` (Story 12.16).
+  stream_transfer_on_upgrade: boolean;
+  // How long (ms) an outgoing worker waits for its successor to accept
+  // a live transfer before it drains what it parked (Story 12.16).
+  stream_transfer_timeout_ms: number;
   waf_ban_threshold: number;
   waf_ban_duration_s: number;
   // Process-wide ceiling on the bytes the WAF holds in body-scan
@@ -1511,6 +1676,8 @@ export interface UpdateSettingsRequest {
   downstream_idle_timeout_s?: number;
   worker_drain_timeout_s?: number;
   stream_listen_socket_cap?: number;
+  stream_transfer_on_upgrade?: boolean;
+  stream_transfer_timeout_ms?: number;
   waf_ban_threshold?: number;
   waf_ban_duration_s?: number;
   waf_body_scan_max_inflight_bytes?: number;
@@ -1746,6 +1913,35 @@ export interface NotificationDeliveries {
   since: string;
   window_seconds: number;
   channels: ChannelDeliveries[];
+}
+
+/**
+ * The acknowledgement of this node's problem alerts, shared by every
+ * operator: each problem alert raised at or before `up_to` has been seen.
+ */
+export interface NotificationAcknowledgement {
+  up_to: string;
+  /** The username that acknowledged; absent from a Viewer's history. */
+  acknowledged_by?: string;
+  acknowledged_at: string;
+}
+
+/** One alert of `GET /notifications/history`. */
+export interface NotificationHistoryEvent {
+  alert_type: string;
+  summary: string;
+  timestamp: string;
+  details: Record<string, string>;
+  /** A problem alert the acknowledgement covers; always false for the other tones. */
+  acknowledged: boolean;
+}
+
+/** `GET /notifications/history`: this node's newest alerts, newest first. */
+export interface NotificationHistory {
+  events: NotificationHistoryEvent[];
+  total: number;
+  /** `null` before the first acknowledgement, or without a log store. */
+  acknowledgement: NotificationAcknowledgement | null;
 }
 
 // ---- DNS Providers ----
@@ -2429,6 +2625,10 @@ export const api = {
   getUpgradePreview: () =>
     request<UpgradePreview>('GET', '/system/upgrade/preview'),
 
+  // Story 12.16, SuperAdmin like the preview beside it.
+  getUpgradeReport: () =>
+    request<UpgradeReport>('GET', '/system/upgrade/report'),
+
   // Settings
   getSettings: () =>
     request<GlobalSettingsResponse>('GET', '/settings'),
@@ -2477,7 +2677,11 @@ export const api = {
     request<{ message: string; channel: string }>('POST', `/notifications/${id}/test`),
 
   notificationHistory: () =>
-    request<{ events: { alert_type: string; summary: string; timestamp: string; details: Record<string, string> }[]; total: number }>('GET', '/notifications/history'),
+    request<NotificationHistory>('GET', '/notifications/history'),
+
+  /** Operator and above; `upTo` is the newest problem alert's `timestamp`, as the history answered it. */
+  acknowledgeProblemAlerts: (upTo: string) =>
+    request<NotificationAcknowledgement>('POST', '/notifications/history/acknowledge', { up_to: upTo }),
 
   notificationDeliveries: () =>
     request<NotificationDeliveries>('GET', '/notifications/deliveries'),
@@ -3342,24 +3546,17 @@ export interface WorkerStatus {
 
 // --- Stream plane (Story 12.2) ---
 
-export type StreamProtocol = 'tcp' | 'udp';
+export type StreamProtocol = (typeof STREAM_PROTOCOLS)[number];
 
 /**
  * A stream's bind state on one node. `unknown` is the control plane's
  * answer for a node whose state it cannot vouch for: the node drifts
  * from its configuration, or its report was cut.
  */
-export type StreamBindStateKind = 'pending' | 'bound' | 'failed' | 'unknown';
+export type StreamBindStateKind = (typeof STREAM_BIND_STATE_KINDS)[number];
 
 /** Why a bind failed (`StreamBindFailureKind` in `openapi.yaml`). */
-export type StreamBindFailureKind =
-  | 'address_in_use'
-  | 'permission_denied'
-  | 'address_not_available'
-  | 'reserved_port'
-  | 'fd_budget'
-  | 'source_ports'
-  | 'other';
+export type StreamBindFailureKind = (typeof STREAM_BIND_FAILURE_KINDS)[number];
 
 /** One stream's share of a node's fd budget. */
 export interface StreamBudgetShare {
@@ -3408,7 +3605,7 @@ export interface NodeStreamBudget {
   /** The UDP sessions the node can hold across its UDP streams. */
   session_ceiling: number;
   /** The limit that set `session_ceiling`, `fd_budget` on a tie. */
-  session_ceiling_bound_by: 'fd_budget' | 'source_ports';
+  session_ceiling_bound_by: (typeof STREAM_CEILING_BOUNDS)[number];
   /** The UDP streams' shares added up, each its `udp.max_sessions`. */
   udp_sessions_committed: number;
   /** Committed sessions past the ceiling or a pool's ports: writes that raise the demand are refused. */
@@ -3583,12 +3780,16 @@ export interface UpdateStreamSlaConfigRequest {
 // --- Streams (Stories 12.1 to 12.6, 12.10) ---
 
 /** The PROXY protocol header a stream sends its backends after connect. */
-export type StreamProxyProtocol = 'off' | 'v1' | 'v2';
+export type StreamProxyProtocol = (typeof STREAM_PROXY_PROTOCOLS)[number];
 
-export type StreamLoadBalancing = 'round_robin' | 'consistent_hash' | 'random' | 'peak_ewma' | 'least_conn';
+/** A balancing algorithm, routes and streams alike, read from the list Rust renders. */
+export type StreamLoadBalancing = (typeof LOAD_BALANCING_VALUES)[number];
 
-/** How a TCP stream treats TLS (Story 12.4). */
-export type StreamTlsMode = 'none' | 'passthrough' | 'terminate';
+/** What a TCP stream reads before choosing a backend and how it treats TLS (Stories 12.4, 12.15). */
+export type StreamTlsMode = (typeof STREAM_TLS_MODES)[number];
+
+/** The kind of a rule's matcher, read from the list Rust renders. */
+export type StreamMatcherKind = (typeof STREAM_MATCHER_KINDS)[number];
 
 /** A country allow or deny list, as on a route. */
 export interface StreamGeoIp {
@@ -3609,9 +3810,24 @@ export interface StreamNoSniMatcher {
   alpn?: string[];
 }
 
-export type StreamMatcher = StreamTlsMatcher | StreamNoSniMatcher;
+/**
+ * A client whose first bytes open the protocol `kind` names, on a
+ * `detect` stream (Story 12.15): every kind that carries no field.
+ */
+export interface StreamProtocolMatcher {
+  kind: Exclude<StreamMatcherKind, 'tls' | 'no_sni' | 'silent_client'>;
+}
 
-/** One rule of a TLS stream and the backends serving it. */
+/** A client that sends nothing for `after_ms`, which `silent_client_acknowledged` or a source allowlist admits. */
+export interface StreamSilentClientMatcher {
+  kind: 'silent_client';
+  /** Absent on a write for the server default. */
+  after_ms?: number;
+}
+
+export type StreamMatcher = StreamTlsMatcher | StreamNoSniMatcher | StreamProtocolMatcher | StreamSilentClientMatcher;
+
+/** One rule of a stream that reads before choosing, and the backends serving it. */
 export interface StreamMatchRule {
   name: string;
   matcher: StreamMatcher;
@@ -3685,6 +3901,8 @@ export interface StreamResponse {
   proxy_protocol_accept: boolean;
   proxy_protocol_trusted_cidrs: string[];
   source_addresses: string[];
+  /** Backend connections leave from the client's address (Story 12.13); TCP only, exclusive with `source_addresses`. */
+  transparent: boolean;
   allow_local_backend: boolean;
   upload_rate_bps: number | null;
   download_rate_bps: number | null;
@@ -3701,12 +3919,20 @@ export interface StreamResponse {
   tls_mode: StreamTlsMode;
   match_rules: StreamMatchRule[];
   no_sni_acknowledged: boolean;
+  /** A `silent_client` rule admits clients that send nothing; needed without a source allowlist. */
+  silent_client_acknowledged: boolean;
   clienthello_timeout_ms: number | null;
   tls_terminate: StreamTlsTerminate | null;
   upstream_tls: StreamUpstreamTls | null;
-  /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it for good. */
+  /**
+   * Whether a hot upgrade hands the stream's connections or sessions to
+   * the new generation (Story 12.16), beside the node-wide
+   * `stream_transfer_on_upgrade`; no effect on a stream that `drains_on_upgrade`.
+   */
+  transfer_on_upgrade: boolean;
+  /** Read-only: the stream terminates or originates TLS, so a hot upgrade drains it whatever the transfer settings say. */
   drains_on_upgrade: boolean;
-  /** Empty on a TLS stream, whose backends are listed per rule. */
+  /** Empty on a stream whose `tls_mode` is not `none`, whose backends are listed per rule. */
   backend_ids: string[];
   backup_backend_ids: string[];
   backend_max_active: Record<string, number>;
@@ -3969,6 +4195,8 @@ export interface CreateBackendRequest {
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
   health_check?: HealthCheck;
+  /** The port every probe targets instead of the traffic port; absent probes the traffic port. */
+  health_check_port?: number;
   /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;
@@ -3985,6 +4213,8 @@ export interface UpdateBackendRequest {
   health_check_enabled?: boolean;
   health_check_interval_s?: number;
   health_check?: HealthCheck;
+  /** Absent keeps the stored check port, `null` clears it back to the traffic port. */
+  health_check_port?: number | null;
   /** @deprecated since 1.11.0: send `health_check`. Sent beside it, it must be the same path. */
   health_check_path?: string;
   tls_upstream?: boolean;

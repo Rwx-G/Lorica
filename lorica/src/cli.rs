@@ -111,7 +111,9 @@ pub(crate) struct Cli {
 
     /// Path to a CRL (Certificate Revocation List) file in PEM or DER format.
     /// When set, upstream server certificates are checked against this CRL.
-    /// Requires a service restart after updating the CRL file.
+    /// An updated file is picked up without a restart: upstream TLS
+    /// connections re-check its modification time periodically and reload
+    /// it when it changed.
     #[arg(long)]
     pub(crate) upstream_crl_file: Option<String>,
 
@@ -1245,6 +1247,12 @@ pub(crate) fn run_upgrade(
             }
             Err(e) => eprintln!("Upgrade preview unavailable ({e}); uploading anyway."),
         }
+        if upload.is_none() {
+            match fetch_upgrade_report(&client, port).await {
+                Ok(report) => eprint!("{}", render_upgrade_report(&report)),
+                Err(e) => eprintln!("Last upgrade report unavailable ({e})."),
+            }
+        }
         let Some((binary, binary_bytes, signature_hex)) = upload else {
             return;
         };
@@ -1353,6 +1361,95 @@ async fn fetch_upgrade_preview(
         .ok_or_else(|| format!("unexpected answer: {body}"))
 }
 
+/// `GET /api/v1/system/upgrade/report` on the node at `port`, or why it
+/// could not be read.
+async fn fetch_upgrade_report(
+    client: &reqwest::Client,
+    port: u16,
+) -> Result<lorica_api::upgrade::UpgradeReport, String> {
+    let url = crate::cli_client::management_url(port, "/api/v1/system/upgrade/report");
+    let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let status = response.status();
+    let body = response.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("{status}: {body}"));
+    }
+    serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("data").cloned())
+        .and_then(|data| serde_json::from_value(data).ok())
+        .ok_or_else(|| format!("unexpected answer: {body}"))
+}
+
+/// The last upgrade's report as `lorica upgrade --preview` prints it.
+fn render_upgrade_report(report: &lorica_api::upgrade::UpgradeReport) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let Some(last) = &report.last else {
+        let _ = writeln!(out, "No upgrade report on this node since it started.");
+        return out;
+    };
+    let r = &last.report;
+    let _ = writeln!(
+        out,
+        "Last upgrade (from pid {}, received {}): drained in {:.1} s, ended {}.",
+        r.old_pid,
+        last.received_at.format("%Y-%m-%d %H:%M:%S UTC"),
+        r.drain_secs,
+        r.end.as_str()
+    );
+    let transfer = match &r.transfer {
+        None => "not available in the previous binary".to_string(),
+        Some(t) if t.applied => {
+            let mut ran = format!(
+                "applied (timeout {} ms), {} of {} worker pairs committed",
+                t.timeout_ms, t.pairs_committed, t.worker_pairs
+            );
+            if t.pairs_idle > 0 {
+                let _ = write!(ran, ", {} with nothing to hand over", t.pairs_idle);
+            }
+            for aborts in &t.pair_aborts {
+                let _ = write!(
+                    ran,
+                    ", {} aborted ({})",
+                    aborts.pairs,
+                    aborts.reason.as_str()
+                );
+            }
+            ran
+        }
+        Some(t) => format!(
+            "not applied ({})",
+            t.skipped.map_or("unknown", |s| s.as_str())
+        ),
+    };
+    let _ = writeln!(out, "  Live transfer: {transfer}");
+    if r.streams.is_empty() {
+        return out;
+    }
+    let id_width = r
+        .streams
+        .keys()
+        .map(|id| id.chars().count())
+        .chain(std::iter::once("STREAM ID".len()))
+        .max()
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "  {:<id_width$}  TRANSFERRED  CLOSED  FINISHED  SLOT OVERFLOW",
+        "STREAM ID"
+    );
+    for (stream_id, counts) in &r.streams {
+        let _ = writeln!(
+            out,
+            "  {:<id_width$}  {:<11}  {:<6}  {:<8}  {}",
+            stream_id, counts.transferred, counts.closed, counts.finished, counts.slot_overflow
+        );
+    }
+    out
+}
+
 /// The upgrade preview as `lorica upgrade` prints it.
 fn render_upgrade_preview(preview: &lorica_api::upgrade::UpgradePreview) -> String {
     use std::fmt::Write as _;
@@ -1397,17 +1494,20 @@ fn render_upgrade_preview(preview: &lorica_api::upgrade::UpgradePreview) -> Stri
         .unwrap_or_default();
     let _ = writeln!(
         out,
-        "  {:<name_width$}  PROTOCOL  ESTABLISHED  ON UPGRADE",
+        "  {:<name_width$}  PROTOCOL  ESTABLISHED  ELIGIBLE  DRAINING  ON UPGRADE       DECIDED BY",
         "STREAM"
     );
     for stream in &preview.streams {
         let _ = writeln!(
             out,
-            "  {:<name_width$}  {:<8}  {:<11}  {}",
+            "  {:<name_width$}  {:<8}  {:<11}  {:<8}  {:<8}  {:<15}  {}",
             stream.name,
             stream.protocol.as_str(),
             stream.established,
-            stream.on_upgrade.as_str()
+            stream.transfer_eligible,
+            stream.draining,
+            stream.on_upgrade.as_str(),
+            stream.transfer.as_str()
         );
     }
     out
@@ -1972,9 +2072,11 @@ mod tests {
             "previous_generation": null,
             "streams": [
                 { "stream_id": "s-1", "name": "postgres-primary", "protocol": "tcp",
-                  "established": 3, "on_upgrade": "drain", "drains_on_upgrade": false },
+                  "established": 3, "on_upgrade": "transfer", "transfer": "transfer",
+                  "transfer_eligible": 2, "draining": 1, "drains_on_upgrade": false },
                 { "stream_id": "s-2", "name": "dns", "protocol": "udp",
-                  "established": 0, "on_upgrade": "relay_in_flight", "drains_on_upgrade": false },
+                  "established": 0, "on_upgrade": "relay_in_flight", "transfer": "node_switch",
+                  "transfer_eligible": 0, "draining": 0, "drains_on_upgrade": false },
             ],
             "as_of": "2026-11-18T10:00:00Z",
         }));
@@ -1995,8 +2097,24 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                vec!["postgres-primary", "tcp", "3", "drain"],
-                vec!["dns", "udp", "0", "relay_in_flight"],
+                vec![
+                    "postgres-primary",
+                    "tcp",
+                    "3",
+                    "2",
+                    "1",
+                    "transfer",
+                    "transfer"
+                ],
+                vec![
+                    "dns",
+                    "udp",
+                    "0",
+                    "0",
+                    "0",
+                    "relay_in_flight",
+                    "node_switch"
+                ],
             ]
         );
     }
@@ -2016,5 +2134,60 @@ mod tests {
         assert!(printed.contains("single-process"), "{printed}");
         assert!(printed.contains("No stream is bound"), "{printed}");
         assert!(!printed.contains("STREAM"), "{printed}");
+    }
+
+    #[test]
+    fn the_last_upgrade_report_prints_whether_it_transferred_and_each_streams_counts() {
+        let report: lorica_api::upgrade::UpgradeReport = serde_json::from_value(serde_json::json!({
+            "last": {
+                "received_at": "2026-12-17T10:00:00Z",
+                "report": {
+                    "old_pid": 100, "new_pid": 200, "drain_timeout_s": 30,
+                    "drain_secs": 2.25, "end": "idle", "workers_unreported": 0,
+                    "http_cut": 0,
+                    "streams": {
+                        "s-1": { "closed": 1, "finished": 2, "transferred": 5, "slot_overflow": 3 }
+                    },
+                    "transfer": { "applied": false, "skipped": "node_switch", "timeout_ms": 1000 }
+                }
+            }
+        }))
+        .expect("the API's report");
+        let printed = render_upgrade_report(&report);
+        assert!(printed.contains("from pid 100"), "{printed}");
+        assert!(printed.contains("not applied (node_switch)"), "{printed}");
+
+        let mut ran = report.clone();
+        if let Some(last) = &mut ran.last {
+            let mut transfer = lorica_api::upgrade::GenerationTransfer {
+                applied: true,
+                timeout_ms: 1000,
+                ..Default::default()
+            };
+            transfer.record_pairs([
+                lorica_api::upgrade::PairEnd::Committed,
+                lorica_api::upgrade::PairEnd::Idle,
+                lorica_api::upgrade::PairEnd::Aborted(lorica_api::upgrade::PairAbort::NoReady),
+            ]);
+            last.report.transfer = Some(transfer);
+        }
+        let printed_ran = render_upgrade_report(&ran);
+        assert!(
+            printed_ran.contains(
+                "applied (timeout 1000 ms), 1 of 3 worker pairs committed, \
+                 1 with nothing to hand over, 1 aborted (no_ready)"
+            ),
+            "{printed_ran}"
+        );
+        let rows: Vec<Vec<&str>> = printed
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("STREAM ID"))
+            .skip(1)
+            .map(|line| line.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows, vec![vec!["s-1", "5", "1", "2", "3"]]);
+
+        let none = render_upgrade_report(&lorica_api::upgrade::UpgradeReport { last: None });
+        assert!(none.contains("No upgrade report"), "{none}");
     }
 }

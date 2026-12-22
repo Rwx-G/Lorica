@@ -1,7 +1,7 @@
 # Story 12.12: Parity Verification
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P0
 **Author:** Romain G.
 **Verified on:** `feat/v1.11.0` at `6e460a61` (2026-11-18). No stream
@@ -229,8 +229,8 @@ Completion Notes. No IV is left without a scenario.
 |---|---|---|---|---|
 | `12.1-iv1-targeted-stream-binds-on-one-node` | 12.1 IV1 | `cluster` | full | Selector `["edge-a"]`; each node's own `GET /api/v1/streams`: listed on `edge-a`, absent on `edge-b`, held on the control plane; a TCP connect from the runner succeeds on `edge-a` only (the external truth, no `ss` in the node image). |
 | `12.1-iv2-follower-https-port-refused` | 12.1 IV2 | `cluster` | full | 409 naming the follower. |
-| `12.1-ac3-rollback-cold-1.10.7` | 12.1 AC #3, handed | `streams-single` | full | D-h. |
-| `12.1-ac3-rollback-hot-1.10.7` | 12.1 AC #3 | `hot-upgrade` | full | D-h; gated on a clean, documented result (Resolved 7). |
+| `12.1-ac3-rollback-cold-1.11.2` | 12.1 AC #3, handed | `streams-single` | full | D-h. Named `12.1-ac3-rollback-cold-1.10.7` until Story 12.13 moved the rollback target to 1.11.2. |
+| `12.1-ac3-rollback-hot-1.11.2` | 12.1 AC #3 | `hot-upgrade` | full | D-h; gated on a clean, documented result (Resolved 7). Named `12.1-ac3-rollback-hot-1.10.7` until Story 12.13. |
 | `12.2-iv1-bind-and-release-within-5s` | 12.2 IV1 | `streams`, `streams-single` | full | 12.2 Lot H item, HTTP loop zero failures. |
 | `12.2-iv2-port-in-use-fails-cleanly` | 12.2 IV2 | `streams`, `streams-single` | full | Squatter in `streams-probe`. |
 | `12.2-ac3-privileged-port-853` | 12.2 AC #3 | `streams` | partial | Ambient capability set by `setpriv` as systemd would; the real unit is not booted in e2e (the package jobs boot it, without streams). |
@@ -331,7 +331,7 @@ The version is a build argument, `LORICA_BASELINE_VERSION=1.10.7`.
 *Amended 2026-11-25: NFR1's baseline is the latest released version,
 1.10.10, built from the same Dockerfile with the build argument set by
 `docker-compose.perf.yml`; 1.10.7, the argument's default, stays the
-rollback target of D-h (D-k, second amendment).*
+rollback target of D-h (D-k, second amendment).* *Amended 2026-12-12 (Story 12.13): the argument's default is now 1.11.2, the rollback target of the 1.12.0 cycle; NFR1 keeps its own value in `docker-compose.perf.yml`.*
 
 *Why the released package and not a build from the tag:* NFR1 is about
 what an operator regresses from, which is the shipped, signed binary;
@@ -351,6 +351,8 @@ for the e2e image), which is why NFR1 gates on the plain HTTP listener
 (D-l). The change affects every profile's build, not its assertions.
 
 ### D-h. The rollback scenarios
+
+*Amended 2026-12-12 (Story 12.13): both scenarios now roll back to 1.11.2 and are named `12.1-ac3-rollback-cold-1.11.2` and `12.1-ac3-rollback-hot-1.11.2` (`tests-e2e-docker/l4/scenarios.tsv` holds what they assert since). The text below is the 1.11.0 cycle's design against 1.10.7, and the dated run records further down keep the names they ran under.*
 
 **`12.1-ac3-rollback-cold-1.10.7`** (the scenario Story 12.1 handed,
 gating). On the `streams-single` node's data volume, after 1.11.0 has

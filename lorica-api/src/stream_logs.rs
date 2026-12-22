@@ -27,7 +27,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{Extension, Query};
+use axum::extract::Extension;
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -46,6 +46,7 @@ use strum::VariantArray as _;
 
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::QueryParams;
 use crate::log_store::{
     like_operand, pause_between_retention_chunks, LogStore, RetentionOutcome, RowCappedTable,
     LIKE_ESCAPE, LOG_RETENTION_CHUNK,
@@ -61,17 +62,33 @@ pub enum StreamLogEntryKind {
     /// The refusals one window of the refusal log held back, counted in
     /// [`StreamLogEntry::suppressed`].
     RefusalsSuppressed,
+    /// A connection or session a hot upgrade handed to the new worker
+    /// generation (Story 12.16), written by the generation it left. Not
+    /// an end: the generation that ends it writes the one `ended` row.
+    Transferred,
 }
 
 impl StreamLogEntryKind {
     /// Every kind, for the surfaces that publish the word list.
-    pub const ALL: [StreamLogEntryKind; 2] = [Self::Ended, Self::RefusalsSuppressed];
+    pub const ALL: [StreamLogEntryKind; 3] =
+        [Self::Ended, Self::RefusalsSuppressed, Self::Transferred];
 
     /// The snake_case word the row carries in `entry`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ended => "ended",
             Self::RefusalsSuppressed => "refusals_suppressed",
+            Self::Transferred => "transferred",
+        }
+    }
+
+    /// Whether a row of this kind records ends, one or a count of
+    /// held-back ones, and so carries an end reason an end-reason filter
+    /// selects by. A `transferred` row carries none.
+    pub fn records_ends(self) -> bool {
+        match self {
+            Self::Ended | Self::RefusalsSuppressed => true,
+            Self::Transferred => false,
         }
     }
 }
@@ -141,9 +158,12 @@ pub struct StreamLogEntry {
     /// client certificates; null when the stream does not verify. The
     /// subject is never logged, as on HTTP (Resolved 4).
     pub client_cert: Option<String>,
-    /// The protocol Phase 2 detection found; null until Story 12.15.
+    /// On a `detect` stream, the kind of the matcher that chose the
+    /// connection's rule (Story 12.15); null on any other stream and on
+    /// a connection nothing was detected for.
     pub detected_protocol: Option<String>,
-    /// A [`StreamEndKind`] word.
+    /// A [`StreamEndKind`] word; empty on a row that records no end
+    /// ([`StreamLogEntryKind::records_ends`]).
     pub end_reason: String,
     /// A [`StreamRefusal`] word when `end_reason` is `refused`, else
     /// empty.
@@ -180,7 +200,7 @@ fn client_certificate_word(outcome: ClientCertificateOutcome) -> &'static str {
 fn alpn_of(tls: &TlsRecord) -> String {
     let protocol = match tls.mode {
         StreamTlsMode::Terminate => tls.negotiated_alpn.as_deref(),
-        StreamTlsMode::Passthrough | StreamTlsMode::None => {
+        StreamTlsMode::Passthrough | StreamTlsMode::Detect | StreamTlsMode::None => {
             tls.offered_alpn.first().map(Vec::as_slice)
         }
     };
@@ -291,6 +311,19 @@ impl StreamLogEntry {
         if let StreamEndReason::Refused(refusal) = record.end_reason {
             row.refusal_reason = refusal_word(refusal).to_string();
         }
+        row
+    }
+
+    /// The row of a connection or session the outgoing generation handed
+    /// to the new one (Story 12.16): what it had forwarded when it left,
+    /// at `record.ended_at`, the handover. It records no end, so its
+    /// `end_reason` and `refusal_reason` are empty and no end-reason or
+    /// refusal filter selects it, on this node or in the fleet fan-in.
+    pub fn from_transfer(record: &ConnectionRecord) -> Self {
+        let mut row = Self::from_connection(record);
+        row.entry = StreamLogEntryKind::Transferred.as_str().to_string();
+        row.end_reason = String::new();
+        row.refusal_reason = String::new();
         row
     }
 
@@ -1071,8 +1104,8 @@ async fn node_stream_logs(
 pub async fn get_stream_logs(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(node): Query<crate::sla::NodeQuery>,
-    Query(params): Query<StreamLogsQuery>,
+    QueryParams(node): QueryParams<crate::sla::NodeQuery>,
+    QueryParams(params): QueryParams<StreamLogsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let filter = params.filter()?;
     if let Some(node) = node.node.filter(|node| !node.is_empty()) {
@@ -1159,7 +1192,7 @@ fn to_csv(entries: &[StreamLogEntry]) -> String {
 /// ceiling.
 pub async fn export_stream_logs(
     Extension(state): Extension<AppState>,
-    Query(params): Query<StreamLogExportQuery>,
+    QueryParams(params): QueryParams<StreamLogExportQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let format = params.format.as_deref().unwrap_or("csv").to_lowercase();
     if format != "csv" && format != "json" {
@@ -1417,6 +1450,44 @@ mod tests {
                 })
                 .expect("query by end reason");
             assert_eq!(filtered.1, 1, "{}", kind.as_str());
+        }
+    }
+
+    #[test]
+    fn a_transferred_row_is_kept_whole_and_selected_by_no_end_or_refusal_filter() {
+        let (store, _dir) = store();
+        let written: Vec<StreamLogEntry> = StreamEndKind::VARIANTS
+            .iter()
+            .map(|&kind| StreamLogEntry::from_transfer(&tcp_connection(reason_of(kind))))
+            .collect();
+        store.insert_stream_batch(&written).expect("insert");
+        let read = all_rows(&store);
+        assert_eq!(read.len(), written.len());
+        for (wrote, got) in written.iter().zip(&read) {
+            assert_eq!(
+                StreamLogEntry {
+                    id: 0,
+                    ..got.clone()
+                },
+                *wrote
+            );
+            assert_eq!(got.entry, StreamLogEntryKind::Transferred.as_str());
+            assert!(got.bytes_upload > 0, "the counters it left with");
+        }
+        let selected = |filter: StreamLogFilter| store.query_stream_logs(&filter).expect("query").1;
+        for kind in StreamEndKind::VARIANTS {
+            let by_end = StreamLogFilter {
+                end_reason: Some(kind.as_str().to_string()),
+                ..StreamLogFilter::default()
+            };
+            assert_eq!(selected(by_end), 0, "{}", kind.as_str());
+        }
+        for &refusal in StreamRefusal::VARIANTS {
+            let by_refusal = StreamLogFilter {
+                refusal_reason: Some(refusal_word(refusal).to_string()),
+                ..StreamLogFilter::default()
+            };
+            assert_eq!(selected(by_refusal), 0, "{}", refusal_word(refusal));
         }
     }
 
@@ -1788,8 +1859,12 @@ mod tests {
                 StreamLogEntryKind::RefusalsSuppressed => StreamLogEntry::from_suppressed(
                     &suppressed(StreamLogKey::Refused(StreamRefusal::NoMatch), 1),
                 ),
+                StreamLogEntryKind::Transferred => {
+                    StreamLogEntry::from_transfer(&tcp_connection(StreamEndReason::ClientClose))
+                }
             };
             assert_eq!(row.entry, kind.as_str());
+            assert_eq!(!row.end_reason.is_empty(), kind.records_ends(), "{kind:?}");
         }
     }
 

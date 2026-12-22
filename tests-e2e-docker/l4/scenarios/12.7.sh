@@ -25,19 +25,6 @@ l4g_template_backend() {
     l4s_create_backend "{\"address\":\"$1\",\"health_check_enabled\":true,\"health_check_interval_s\":${L4G_INTERVAL_S},\"health_check\":{\"kind\":\"tcp_template\",\"template\":\"$2\",\"timeout_ms\":${L4G_TIMEOUT_MS}}}"
 }
 
-l4g_delete_backend() {
-    l4s_client_script 'api DELETE "/api/v1/backends/$1" >/dev/null' "$1" >/dev/null 2>&1 || true
-}
-
-# The sum of lorica_backend_health_probe_failures_total for one backend
-# and reason (every reason when none is given); 0 when no series exists.
-l4g_probe_failures() {
-    l4_api GET /metrics | tr -d '\r' | awk -v id="backend_id=\"$1\"" -v r="${2:-}" '
-        index($0, "lorica_backend_health_probe_failures_total{") == 1 && index($0, id) \
-            && (r == "" || index($0, "reason=\"" r "\"")) { s += $NF }
-        END { print s + 0 }'
-}
-
 # Connections Redis has accepted since it started (INFO stats).
 l4g_redis_connections() {
     l4_compose exec -T redis redis-cli info stats | tr -d '\r' | awk -F: '$1 == "total_connections_received" {print $2}'
@@ -78,11 +65,6 @@ l4g_ping_tally() {
     l4_client python3 -c "$L4G_PING_TALLY" "$@" | tr -d '\r'
 }
 
-# The lines a service logged since <RFC 3339 time>.
-l4g_logs_since() {
-    l4_compose logs --no-color --no-log-prefix --since "$2" "$1" 2>/dev/null | tr -d '\r'
-}
-
 # ---- IV1 -------------------------------------------------------------
 
 # IV1, as Story 12.7 handed it: a real Redis behind a TCP stream, its
@@ -113,16 +95,16 @@ scenario_12_7_iv1_redis_paused_marked_down() {
     conns=$(l4g_redis_connections)
     sleep $(( L4G_FLIP_THRESHOLD * L4G_INTERVAL_S ))
     conns=$(( $(l4g_redis_connections) - conns ))
-    [ "$(l4g_probe_failures "$redis" response_timeout)" = 0 ] || fail "redis_ping probes failed against a running Redis"
+    [ "$(l4s_probe_failures "$redis" response_timeout)" = 0 ] || fail "redis_ping probes failed against a running Redis"
     before=$(l4g_ping_tally 7750 10)
     [ "$(l4s_count "$before" redis)" -ge 1 ] && [ "$(l4s_count "$before" tcp-backend-2)" -ge 1 ] \
         || fail "the stream does not balance over Redis and the second backend: ${before}"
-    redis_lines=$(l4g_logs_since redis "$since" | grep -c . || true)
+    redis_lines=$(l4s_logs_since redis "$since" | grep -c . || true)
 
     l4_compose pause redis >/dev/null || fail "docker pause of redis failed"
     down=$(l4s_wait_health "$redis" down "$L4G_FLIP_LIMIT_S") \
         || fail "the paused Redis was not marked down within ${L4G_FLIP_LIMIT_S} s: ${down}"
-    failures=$(l4g_probe_failures "$redis" response_timeout)
+    failures=$(l4s_probe_failures "$redis" response_timeout)
     [ "$failures" -ge "$L4G_FLIP_THRESHOLD" ] || fail "${failures} response_timeout probe failures counted for the paused Redis"
     during=$(l4g_ping_tally 7750 10)
     [ "$during" = "tcp-backend-2=10" ] || fail "the stream still selected the paused Redis: ${during}"
@@ -137,11 +119,11 @@ scenario_12_7_iv1_redis_paused_marked_down() {
     pg=$(l4g_template_backend "$(l4s_ip pg-1):5432" postgresql_ssl_request) || fail "backend: ${pg}"
     sleep $(( L4G_FLIP_THRESHOLD * L4G_INTERVAL_S + 2 ))
     pg_status=$(l4_api GET "/api/v1/backends/${pg}" | l4_client jq -r .data.health_status | tr -d '\r')
-    l4g_delete_backend "$pg"
-    pg_lines=$(l4g_logs_since pg-1 "$pg_since" | grep -c . || true)
-    [ "$pg_status" = healthy ] && [ "$(l4g_probe_failures "$pg" no_match)" = 0 ] \
+    l4s_delete_backend "$pg"
+    pg_lines=$(l4s_logs_since pg-1 "$pg_since" | grep -c . || true)
+    [ "$pg_status" = healthy ] && [ "$(l4s_probe_failures "$pg" no_match)" = 0 ] \
         || fail "the postgresql_ssl_request backend on pg-1 read ${pg_status}"
-    l4g_delete_backend "$redis"
+    l4s_delete_backend "$redis"
     pass "redis_ping on a running Redis: healthy, stream ${before}; paused: marked down in ${down} ms (limit ${L4G_FLIP_LIMIT_S} s: ${L4G_FLIP_THRESHOLD} x ${L4G_INTERVAL_S} s + ${L4G_TIMEOUT_MS} ms + ticks), ${failures} response_timeout probe failures, stream ${during}; unpaused: healthy in ${up} ms, stream ${after}; backend-side noise: Redis accepted ${conns} connection(s) in ${L4G_FLIP_THRESHOLD} intervals of its probe and logged ${redis_lines} line(s) since the backend was created, pg-1 ${pg_lines} line(s) over ${L4G_FLIP_THRESHOLD}+ postgresql_ssl_request probes"
 }
 
@@ -158,14 +140,14 @@ scenario_12_7_x_smtp_banner_template() {
     since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     banner=$(l4g_template_backend "$(l4s_ip smtp-banner):2525" smtp_banner) || fail "backend: ${banner}"
     silent=$(l4g_template_backend "$(l4s_ip smtp-silent):2525" smtp_banner) || fail "backend: ${silent}"
-    trap 'l4g_delete_backend '"$banner"'; l4g_delete_backend '"$silent" EXIT
+    trap 'l4s_delete_backend '"$banner"'; l4s_delete_backend '"$silent" EXIT
     down=$(l4s_wait_health "$silent" down "$L4G_FLIP_LIMIT_S") \
         || fail "the server that never writes was not marked down within ${L4G_FLIP_LIMIT_S} s of the create: ${down}"
     banner_status=$(l4_api GET "/api/v1/backends/${banner}" | l4_client jq -r .data.health_status | tr -d '\r')
-    banner_failures=$(l4g_probe_failures "$banner")
-    silent_failures=$(l4g_probe_failures "$silent" response_timeout)
+    banner_failures=$(l4s_probe_failures "$banner")
+    silent_failures=$(l4s_probe_failures "$silent" response_timeout)
     local seen ends
-    seen=$(l4g_logs_since smtp-banner "$since")
+    seen=$(l4s_logs_since smtp-banner "$since")
     probes=$(printf '%s\n' "$seen" | grep -c '^connection from [0-9.]*$' || true)
     sent=$(printf '%s\n' "$seen" | grep -c 'closed by the client after [1-9]' || true)
     ends=$(printf '%s\n' "$seen" | grep '^connection from .* \(closed\|ended\)' | sed 's/^connection from [0-9.]* //; s/after 0 bytes/with no byte sent/' | sort | uniq -c | awk '{n = $1; $1 = ""; printf "%s%s x%s", sep, substr($0, 2), n; sep = ", "}')

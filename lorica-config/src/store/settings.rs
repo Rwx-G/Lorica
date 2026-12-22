@@ -143,6 +143,16 @@ impl ConfigStore {
                         ))
                     })?;
                 }
+                "stream_transfer_on_upgrade" => {
+                    settings.stream_transfer_on_upgrade = value == "true" || value == "1";
+                }
+                "stream_transfer_timeout_ms" => {
+                    settings.stream_transfer_timeout_ms = value.parse().map_err(|e| {
+                        ConfigError::Corrupt(format!(
+                            "stored stream_transfer_timeout_ms {value:?} is not a number: {e}"
+                        ))
+                    })?;
+                }
                 "max_active_probes" => {
                     settings.max_active_probes = value.parse().map_err(|e| {
                         ConfigError::Corrupt(format!(
@@ -568,6 +578,14 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_listen_socket_cap', ?1)",
             params![settings.stream_listen_socket_cap.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_transfer_on_upgrade', ?1)",
+            params![settings.stream_transfer_on_upgrade.to_string()],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('stream_transfer_timeout_ms', ?1)",
+            params![settings.stream_transfer_timeout_ms.to_string()],
         )?;
         for (key, value) in [
             ("max_active_probes", settings.max_active_probes),
@@ -1142,10 +1160,17 @@ mod stream_settings_tests {
             settings.stream_listen_socket_cap,
             GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP
         );
+        assert!(settings.stream_transfer_on_upgrade);
+        assert_eq!(
+            settings.stream_transfer_timeout_ms,
+            GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS
+        );
 
         let mut updated = settings;
         updated.worker_drain_timeout_s = GlobalSettings::WORKER_DRAIN_TIMEOUT_MAX_S;
         updated.stream_listen_socket_cap = GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX;
+        updated.stream_transfer_on_upgrade = false;
+        updated.stream_transfer_timeout_ms = GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX;
         store.update_global_settings(&updated).expect("write");
 
         let fetched = store.get_global_settings().expect("settings");
@@ -1156,6 +1181,11 @@ mod stream_settings_tests {
         assert_eq!(
             fetched.stream_listen_socket_cap,
             GlobalSettings::STREAM_LISTEN_SOCKET_CAP_MAX
+        );
+        assert!(!fetched.stream_transfer_on_upgrade);
+        assert_eq!(
+            fetched.stream_transfer_timeout_ms,
+            GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX
         );
     }
 
@@ -1194,6 +1224,7 @@ mod stream_settings_tests {
         for key in [
             "worker_drain_timeout_s",
             "stream_listen_socket_cap",
+            "stream_transfer_timeout_ms",
             "stream_access_log_retention",
         ] {
             let store = ConfigStore::open_in_memory().expect("in-memory store");

@@ -88,6 +88,7 @@ use crate::cert_metadata::parse_cert_pem;
 use crate::certificates::cert_to_response;
 use crate::db::db_blocking;
 use crate::error::{json_data_with_status, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -298,7 +299,7 @@ pub async fn issue_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AdcsIssueRequest>,
+    JsonBody(body): JsonBody<AdcsIssueRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     refuse_on_follower(&state)?;
     let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);

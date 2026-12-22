@@ -53,15 +53,19 @@
 //!    It then waits for the old generation's [`DrainReport`] and records
 //!    the drain's metrics, which the old process's registry would lose.
 
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lorica_config::models::GlobalSettings;
 use lorica_core::server::Fds;
+use lorica_worker::transfer::{
+    BrokerPeer, Brokered, TransferBroker, TransferChannel, TransferChannelError,
+};
 
 use super::fd_transfer;
 
@@ -291,6 +295,190 @@ pub fn ready_sock_path(data_dir: &Path) -> PathBuf {
 /// the old supervisor's ack of its readiness signal (audit H3).
 pub fn ack_sock_path(data_dir: &Path) -> PathBuf {
     upgrade_dir(data_dir).join("ack.sock")
+}
+
+/// Path of the `SOCK_SEQPACKET` socket the old supervisor brokers the
+/// live-transfer channels on (Story 12.16), one per worker slot, apart
+/// from the listener table.
+pub fn xfer_sock_path(data_dir: &Path) -> PathBuf {
+    upgrade_dir(data_dir).join("xfer.sock")
+}
+
+/// How long one brokering exchange may take once both supervisors are
+/// on the socket.
+const XFER_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the outgoing supervisor's worker `k` may take, after the new
+/// worker `k`'s `HELLO`, to start sending: the new supervisor's start
+/// and readiness handshake, the outgoing one's steps before its drain,
+/// and the outgoing worker's park.
+const TRANSFER_FIRST_FRAME_MARGIN: Duration = Duration::from_secs(20);
+
+/// The bounds of the incoming side of a live transfer
+/// ([`lorica::stream_transfer::run_incoming`]): it cannot know the
+/// outgoing generation's `stream_transfer_timeout_ms`, so each wait
+/// takes the longest the setting allows.
+pub fn incoming_transfer_bounds() -> lorica::stream_transfer::IncomingBounds {
+    let longest = Duration::from_millis(u64::from(GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX));
+    lorica::stream_transfer::IncomingBounds {
+        first_frame: READY_ACK_DEADLINE + longest + TRANSFER_FIRST_FRAME_MARGIN,
+        step: longest,
+        decision: longest.saturating_mul(2),
+    }
+}
+
+/// The new supervisor's pull of its live-transfer channels (BLOCKING),
+/// one per worker of `workers`, in slot order. Empty when there is
+/// nothing to take, which a failure logs: the workers then adopt
+/// nothing, and every connection of the outgoing generation drains.
+pub fn pull_transfer_channels(data_dir: &Path, workers: usize) -> Vec<OwnedFd> {
+    let path = xfer_sock_path(data_dir);
+    match lorica_worker::transfer::pull_transfer_channels(
+        &path,
+        workers,
+        Instant::now() + XFER_IO_TIMEOUT,
+    ) {
+        Ok(Some(ends)) => ends,
+        Ok(None) => {
+            tracing::info!(
+                "hot upgrade: no live-transfer channel offered; the previous generation drains"
+            );
+            Vec::new()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "hot upgrade: the live-transfer channels could not be pulled; the previous generation drains");
+            Vec::new()
+        }
+    }
+}
+
+/// The outgoing supervisor's brokering of the live-transfer channels,
+/// running on a blocking thread from before the fork of the new
+/// supervisor until [`TransferBrokering::finish`].
+pub struct TransferBrokering {
+    give_up: Arc<AtomicBool>,
+    peer: BrokerPeer,
+    task: tokio::task::JoinHandle<Result<Brokered, TransferChannelError>>,
+}
+
+impl TransferBrokering {
+    /// Bind the broker socket and serve `slots` pairs on it, until the
+    /// new supervisor took them, refused them, or [`READY_DEADLINE`]
+    /// passed. `None` without workers (nothing could cross) or when the
+    /// socket cannot be bound: no transfer.
+    pub fn start(data_dir: &Path, slots: usize) -> Option<TransferBrokering> {
+        if slots == 0 {
+            return None;
+        }
+        let broker = match TransferBroker::bind(&xfer_sock_path(data_dir)) {
+            Ok(broker) => broker,
+            Err(e) => {
+                tracing::warn!(error = %e, "hot upgrade: the live-transfer broker socket did not bind; no transfer");
+                return None;
+            }
+        };
+        let give_up = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&give_up);
+        let peer = BrokerPeer::new();
+        let served = peer.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            broker.serve(
+                slots,
+                &served,
+                &stop,
+                Instant::now() + READY_DEADLINE,
+                XFER_IO_TIMEOUT,
+            )
+        });
+        Some(TransferBrokering {
+            give_up,
+            peer,
+            task,
+        })
+    }
+
+    /// The new supervisor was forked as `child`: the only process the
+    /// broker serves.
+    pub fn expect_peer(&self, child: lorica_worker::Pid) {
+        self.peer.expect(child);
+    }
+
+    /// Stop waiting for the new supervisor and say what the brokering
+    /// gave: this generation's channel ends, in slot order, when the new
+    /// supervisor took its own; `None` otherwise, every end closed.
+    pub async fn finish(self) -> Option<Vec<TransferChannel>> {
+        self.give_up.store(true, Ordering::Release);
+        match self.task.await {
+            Ok(Ok(Brokered::Taken(ends))) => Some(ends),
+            Ok(Ok(Brokered::Refused { asked })) => {
+                tracing::info!(
+                    new_workers = asked,
+                    "hot upgrade: the new generation runs another worker count; no live transfer"
+                );
+                None
+            }
+            Ok(Ok(Brokered::NotPulled)) => None,
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "hot upgrade: the live-transfer brokering failed; no transfer");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "hot upgrade: the live-transfer brokering task failed; no transfer");
+                None
+            }
+        }
+    }
+}
+
+/// The node's live-transfer switch and `stream_transfer_timeout_ms`
+/// (within its bounds) as stored, read once at the handoff (Story
+/// 12.16). An unreadable store reads as the switch off: draining is what
+/// every earlier generation did, and is always safe.
+pub fn stored_transfer_settings(store: &lorica_config::ConfigStore) -> (bool, u32) {
+    match store.get_global_settings() {
+        Ok(settings) => (
+            settings.stream_transfer_on_upgrade,
+            settings.stream_transfer_timeout_ms.clamp(
+                GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MIN,
+                GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX,
+            ),
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "hot upgrade: settings unreadable; no live transfer");
+            (false, GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS)
+        }
+    }
+}
+
+/// Whether a handoff transfers: the node switch `node_on`, and channels
+/// the new generation `pulled`. The node switch is named first: it
+/// decides whatever the new binary could do.
+pub fn decide_transfer(node_on: bool, pulled: bool, timeout_ms: u32) -> GenerationTransfer {
+    let skipped = if !node_on {
+        Some(TransferSkip::NodeSwitch)
+    } else if !pulled {
+        Some(TransferSkip::NotPulled)
+    } else {
+        None
+    };
+    GenerationTransfer {
+        applied: skipped.is_none(),
+        skipped,
+        timeout_ms,
+        ..GenerationTransfer::default()
+    }
+}
+
+/// The channel ends a handoff transfers on: `channels` when `transfer`
+/// applies, none otherwise. Ends not transferred on are closed here, not
+/// at the process exit after the drain: until its end closes, each new
+/// worker holds its UDP slot reads for the whole first-frame wait of
+/// [`incoming_transfer_bounds`].
+pub fn ends_to_transfer(
+    channels: Option<Vec<TransferChannel>>,
+    transfer: &GenerationTransfer,
+) -> Option<Vec<TransferChannel>> {
+    channels.filter(|_| transfer.applied)
 }
 
 /// Quarantine name for a staged binary whose handoff failed:
@@ -806,6 +994,9 @@ pub struct HandoffArgs {
     pub stream_fds: StreamHandoffFds,
     /// Full argv for the new binary, `argv[0]` first.
     pub child_argv: Vec<String>,
+    /// Worker slots to broker a live-transfer channel for (Story 12.16):
+    /// this generation's worker count.
+    pub transfer_slots: usize,
 }
 
 /// Result of the old-side handoff up to the readiness decision.
@@ -818,6 +1009,10 @@ pub struct HandoffRun {
     /// The blocking task serving the listener FDs. The caller aborts it
     /// on rollback; on success it has already completed (FDs pulled).
     pub serve_task: tokio::task::JoinHandle<Result<(), String>>,
+    /// The live-transfer brokering, `None` when its socket did not bind
+    /// or the handoff failed before the fork. The caller finishes it on
+    /// either decision.
+    pub transfer: Option<TransferBrokering>,
 }
 
 /// Drive the outgoing supervisor's side of the handoff: serve the
@@ -848,9 +1043,15 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
                 decision: HandoffDecision::Rollback(RollbackReason::ExecFailed),
                 child: None,
                 serve_task,
+                transfer: None,
             };
         }
     };
+
+    // Bound before the fork, as the readiness socket, so the new
+    // process's pull never meets a socket not bound yet and reads it as
+    // a generation without live transfer.
+    let transfer = TransferBrokering::start(&args.data_dir, args.transfer_slots);
 
     // Serve the listener FDs on the transfer socket (blocking; the new
     // process connects and pulls them).
@@ -883,6 +1084,7 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
                 decision: HandoffDecision::Rollback(RollbackReason::ExecFailed),
                 child: None,
                 serve_task,
+                transfer,
             };
         }
     };
@@ -890,6 +1092,9 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
         child_pid = child.as_raw(),
         "hot upgrade: forked new supervisor, awaiting readiness"
     );
+    if let Some(transfer) = &transfer {
+        transfer.expect_peer(child);
+    }
 
     let ack_target = ack_sock_path(&args.data_dir);
     let decision = wait_for_new_ready(&ready_listener, &ack_target, child, READY_DEADLINE).await;
@@ -901,6 +1106,7 @@ pub async fn run_old_side_handoff(args: HandoffArgs) -> HandoffRun {
         decision,
         child: Some(child),
         serve_task,
+        transfer,
     }
 }
 
@@ -936,70 +1142,11 @@ pub fn drain_report_path(data_dir: &Path, new_pid: u32) -> PathBuf {
     ))
 }
 
-/// How a generation's drain ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GenerationDrainEnd {
-    /// Every worker ran out of traffic before the deadline.
-    Idle,
-    /// A worker reached the deadline and closed what was left.
-    Deadline,
-    /// A worker outlived the deadline and its margin and was SIGKILLed.
-    Killed,
-}
-
-impl GenerationDrainEnd {
-    /// Whether the drain reached `worker_drain_timeout_s` with traffic
-    /// still open, which `lorica_hot_upgrade_total{outcome="drain_timeout"}`
-    /// counts.
-    pub fn reached_the_deadline(self) -> bool {
-        matches!(
-            self,
-            GenerationDrainEnd::Deadline | GenerationDrainEnd::Killed
-        )
-    }
-
-    /// The token the summary log line uses, the serialized form.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            GenerationDrainEnd::Idle => "idle",
-            GenerationDrainEnd::Deadline => "deadline",
-            GenerationDrainEnd::Killed => "killed",
-        }
-    }
-}
-
-/// One stream's counts in a drain report.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StreamDrainCounts {
-    /// Connections and sessions the upgrade ended, `drained_by_upgrade`.
-    pub closed: u64,
-    /// Those the upgrade marked draining that ended on their own.
-    pub finished: u64,
-}
-
-/// What an outgoing generation's drain did, as its supervisor writes it
-/// for the new one.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DrainReport {
-    /// The outgoing supervisor.
-    pub old_pid: u32,
-    /// The supervisor it handed over to, which the file is addressed to.
-    pub new_pid: u32,
-    /// `worker_drain_timeout_s` as read at the handoff.
-    pub drain_timeout_s: u64,
-    /// From the SIGTERM to the last worker's exit.
-    pub drain_secs: f64,
-    /// How the drain ended.
-    pub end: GenerationDrainEnd,
-    /// Workers that sent no `drained_end`: killed, crashed, or whose
-    /// channel was full. Their streams are counted from what they sent.
-    pub workers_unreported: u32,
-    /// HTTP requests in flight at the deadline, cut by the exits.
-    pub http_cut: u64,
-    /// Per stream id, summed over the workers.
-    pub streams: BTreeMap<String, StreamDrainCounts>,
-}
+// The report's types live with the API, which serves the last one
+// received (Story 12.16).
+pub use lorica_api::upgrade::{
+    DrainReport, GenerationDrainEnd, GenerationTransfer, StreamDrainCounts, TransferSkip,
+};
 
 /// Write `report` where its new supervisor reads it, 0600, through a
 /// temp file and a rename so the reader never sees half of it.
@@ -1093,13 +1240,15 @@ pub struct RecordedDrain {
 
 /// Record `report` in this process's registry, the new generation's:
 /// `lorica_hot_upgrade_stream_connections_total` for every stream `held`
-/// accepts, `lorica_hot_upgrade_drain_seconds`, and
+/// accepts, `lorica_hot_upgrade_stream_slot_overflow_total` for those of
+/// them whose replaced generation counted a drop,
+/// `lorica_hot_upgrade_drain_seconds`, and
 /// `lorica_hot_upgrade_total{outcome="drain_timeout"}` when the drain
 /// reached the deadline.
 pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) -> RecordedDrain {
     use lorica_api::metrics::{
         observe_hot_upgrade_drain, record_hot_upgrade, record_hot_upgrade_stream_connections,
-        HotUpgradeStreamOutcome,
+        record_hot_upgrade_stream_slot_overflow, HotUpgradeStreamOutcome,
     };
 
     let mut out = RecordedDrain::default();
@@ -1112,8 +1261,13 @@ pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) ->
             let connections = match outcome {
                 HotUpgradeStreamOutcome::Drained => counts.closed,
                 HotUpgradeStreamOutcome::Finished => counts.finished,
+                HotUpgradeStreamOutcome::Transferred => counts.transferred,
             };
             record_hot_upgrade_stream_connections(stream_id, outcome, connections);
+        }
+        // A TCP stream never overflows: no series for it.
+        if counts.slot_overflow > 0 {
+            record_hot_upgrade_stream_slot_overflow(stream_id, counts.slot_overflow);
         }
         out.recorded.push(stream_id.clone());
     }
@@ -1126,8 +1280,185 @@ pub fn record_drain_report(report: &DrainReport, held: impl Fn(&str) -> bool) ->
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::startup::fd_transfer::fixtures::{close_received, path_of, DescriptorFixture};
+
+    #[test]
+    fn the_incoming_side_outwaits_the_longest_transfer_the_setting_allows() {
+        let bounds = incoming_transfer_bounds();
+        let longest =
+            Duration::from_millis(u64::from(GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX));
+        assert!(bounds.step >= longest);
+        assert!(bounds.decision > longest);
+        assert!(bounds.first_frame > READY_ACK_DEADLINE + longest);
+    }
+
+    #[test]
+    fn the_node_switch_is_named_before_a_missing_pull() {
+        assert_eq!(
+            decide_transfer(false, false, 7).skipped,
+            Some(TransferSkip::NodeSwitch)
+        );
+        assert_eq!(
+            decide_transfer(false, true, 7).skipped,
+            Some(TransferSkip::NodeSwitch)
+        );
+        assert_eq!(
+            decide_transfer(true, false, 7).skipped,
+            Some(TransferSkip::NotPulled)
+        );
+        let applied = decide_transfer(true, true, 7);
+        assert_eq!(
+            (applied.applied, applied.skipped, applied.timeout_ms),
+            (true, None, 7)
+        );
+        for node_on in [false, true] {
+            for pulled in [false, true] {
+                let decided = decide_transfer(node_on, pulled, 7);
+                assert_eq!(decided.applied, decided.skipped.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_transfer_timeout_is_read_within_its_bounds() {
+        let store = lorica_config::ConfigStore::open_in_memory().expect("test store");
+        let mut settings = store.get_global_settings().expect("test settings");
+        settings.stream_transfer_on_upgrade = true;
+        settings.stream_transfer_timeout_ms = u32::MAX;
+        store
+            .update_global_settings(&settings)
+            .expect("test settings");
+        assert_eq!(
+            stored_transfer_settings(&store),
+            (true, GlobalSettings::STREAM_TRANSFER_TIMEOUT_MS_MAX)
+        );
+    }
+
+    #[test]
+    fn a_new_generation_finds_no_broker_and_does_not_wait() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let started = Instant::now();
+        assert!(pull_transfer_channels(data_dir.path(), 2).is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_brokering_nobody_pulls_ends_at_once_when_finished() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        assert!(TransferBrokering::start(data_dir.path(), 0).is_none());
+        let brokering = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        assert!(xfer_sock_path(data_dir.path()).exists());
+        let started = Instant::now();
+        assert!(brokering.finish().await.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!xfer_sock_path(data_dir.path()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_brokering_pulled_by_the_same_worker_count_gives_both_generations_their_ends() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let brokering = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        // This process plays the child the supervisor forked.
+        brokering.expect_peer(lorica_worker::Pid::this());
+        let path = data_dir.path().to_path_buf();
+        let theirs = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 2))
+            .await
+            .expect("the pull");
+        let ours = brokering.finish().await.expect("our ends");
+        assert_eq!((ours.len(), theirs.len()), (2, 2));
+
+        let refused = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        refused.expect_peer(lorica_worker::Pid::this());
+        let path = data_dir.path().to_path_buf();
+        let none = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 3))
+            .await
+            .expect("the pull");
+        assert!(none.is_empty());
+        assert!(refused.finish().await.is_none());
+    }
+
+    /// Never built: the incoming side builds its adoption at the first
+    /// item, and a closed channel carries none.
+    enum NeverAdopted {}
+
+    impl lorica::stream_transfer::IncomingAdoption for NeverAdopted {
+        type Committed = ();
+        fn offer(&mut self, _: &[u8], _: Vec<OwnedFd>) {
+            match *self {}
+        }
+        fn offer_failing(&mut self, _: &[u8], _: Vec<OwnedFd>) {
+            match *self {}
+        }
+        fn refuse_item(&mut self) {
+            match *self {}
+        }
+        fn items(&self) -> u32 {
+            match *self {}
+        }
+        fn ready_frame(&self) -> lorica_stream::transfer::Frame {
+            match *self {}
+        }
+        fn refusals(&self) -> BTreeMap<&'static str, u32> {
+            match *self {}
+        }
+        fn commit(self, _: Vec<lorica_stream::transfer::UdpSessionKey>) {
+            match self {}
+        }
+        fn abort(self) {
+            match self {}
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handoff_that_does_not_transfer_closes_the_new_workers_ends_at_once() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        let brokering = TransferBrokering::start(data_dir.path(), 2).expect("a broker");
+        brokering.expect_peer(lorica_worker::Pid::this());
+        let path = data_dir.path().to_path_buf();
+        let theirs = tokio::task::spawn_blocking(move || pull_transfer_channels(&path, 2))
+            .await
+            .expect("the pull");
+        let ours = brokering.finish().await;
+        assert!(ours.is_some());
+        // The node switch is off although the new generation pulled.
+        let transfer = decide_transfer(false, true, 7);
+        assert!(ends_to_transfer(ours, &transfer).is_none());
+
+        let bounds = incoming_transfer_bounds();
+        let started = Instant::now();
+        let outcomes = tokio::task::spawn_blocking(move || {
+            theirs
+                .into_iter()
+                .zip(0u32..)
+                .map(|(end, slot)| {
+                    let channel = TransferChannel::from(end);
+                    lorica::stream_transfer::run_incoming(
+                        &channel,
+                        slot,
+                        bounds,
+                        None,
+                        || -> NeverAdopted { unreachable!("a closed channel offers no item") },
+                        |_| {},
+                    )
+                    .0
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("the incoming sides");
+        assert_eq!(
+            outcomes,
+            vec![lorica::stream_transfer::IncomingOutcome::NoTransfer; 2]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn partition_routes_cluster_listeners_by_role_key() {
@@ -1715,6 +2046,8 @@ mod tests {
                     StreamDrainCounts {
                         closed: 2,
                         finished: 5,
+                        transferred: 9,
+                        slot_overflow: 11,
                     },
                 ),
                 (
@@ -1722,10 +2055,133 @@ mod tests {
                     StreamDrainCounts {
                         closed: 1,
                         finished: 0,
+                        transferred: 0,
+                        slot_overflow: 3,
                     },
                 ),
             ]),
+            transfer: Some(GenerationTransfer {
+                applied: true,
+                skipped: None,
+                timeout_ms: 1_000,
+                ..GenerationTransfer::default()
+            }),
         }
+    }
+
+    /// A drain report as a 1.11.2 generation writes it: no `transferred`
+    /// in any stream's counts.
+    const DRAIN_REPORT_AS_1_11_2_WRITES_IT: &str = r#"{
+        "old_pid": 100,
+        "new_pid": 4242,
+        "drain_timeout_s": 30,
+        "drain_secs": 12.5,
+        "end": "idle",
+        "workers_unreported": 0,
+        "http_cut": 0,
+        "streams": {
+            "s1211c-db": {"closed": 2, "finished": 5},
+            "s1211c-dns": {"closed": 0, "finished": 1}
+        }
+    }"#;
+
+    #[test]
+    fn a_report_a_1_11_2_generation_wrote_reads_with_nothing_transferred() {
+        let data_dir = tempfile::tempdir().expect("test data dir");
+        std::fs::create_dir(upgrade_dir(data_dir.path())).expect("test upgrade dir");
+        std::fs::write(
+            drain_report_path(data_dir.path(), 4242),
+            DRAIN_REPORT_AS_1_11_2_WRITES_IT,
+        )
+        .expect("test setup: the old generation's report");
+        let read = read_drain_report(data_dir.path(), 4242)
+            .expect("reads")
+            .expect("addressed to this process");
+        assert_eq!(read.end, GenerationDrainEnd::Idle);
+        assert_eq!(read.transfer, None, "a 1.11.2 generation never transfers");
+        assert_eq!(
+            read.streams,
+            BTreeMap::from([
+                (
+                    "s1211c-db".to_string(),
+                    StreamDrainCounts {
+                        closed: 2,
+                        finished: 5,
+                        ..StreamDrainCounts::default()
+                    },
+                ),
+                (
+                    "s1211c-dns".to_string(),
+                    StreamDrainCounts {
+                        finished: 1,
+                        ..StreamDrainCounts::default()
+                    },
+                ),
+            ])
+        );
+    }
+
+    /// A drain report as a generation written before the slot overflow
+    /// count writes it: `transferred` and `transfer`, no `slot_overflow`.
+    const DRAIN_REPORT_WITHOUT_SLOT_OVERFLOW: &str = r#"{
+        "old_pid": 100,
+        "new_pid": 4242,
+        "drain_timeout_s": 30,
+        "drain_secs": 2.5,
+        "end": "idle",
+        "workers_unreported": 0,
+        "http_cut": 0,
+        "streams": {
+            "s1216-dns": {"closed": 0, "finished": 1, "transferred": 6}
+        },
+        "transfer": {"applied": true, "skipped": null, "timeout_ms": 1000}
+    }"#;
+
+    #[test]
+    fn a_report_without_slot_overflow_reads_as_none_counted() {
+        let read: DrainReport =
+            serde_json::from_str(DRAIN_REPORT_WITHOUT_SLOT_OVERFLOW).expect("reads");
+        assert_eq!(
+            read.streams,
+            BTreeMap::from([(
+                "s1216-dns".to_string(),
+                StreamDrainCounts {
+                    finished: 1,
+                    transferred: 6,
+                    ..StreamDrainCounts::default()
+                },
+            )])
+        );
+        assert!(read.transfer.is_some_and(|t| t.applied));
+    }
+
+    #[test]
+    fn a_report_this_release_writes_carries_transferred_and_reads_back_whole() {
+        let sent = report(4242, GenerationDrainEnd::Idle);
+        let body = serde_json::to_value(&sent).expect("serialises");
+        assert_eq!(body["streams"]["s1211c-db"]["transferred"], 9);
+        assert_eq!(body["streams"]["s1211c-db"]["slot_overflow"], 11);
+        assert_eq!(body["transfer"]["applied"], true);
+        let read: DrainReport = serde_json::from_value(body.clone()).expect("reads back");
+        assert_eq!(read, sent);
+
+        // 1.11.2's `StreamDrainCounts`, derive and fields as it shipped:
+        // a hot rollback's new generation reads its two counts and skips
+        // the third.
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct StreamDrainCountsOf1_11_2 {
+            closed: u64,
+            finished: u64,
+        }
+        let older: BTreeMap<String, StreamDrainCountsOf1_11_2> =
+            serde_json::from_value(body["streams"].clone()).expect("1.11.2 reads it");
+        assert_eq!(
+            older["s1211c-db"],
+            StreamDrainCountsOf1_11_2 {
+                closed: 2,
+                finished: 5
+            }
+        );
     }
 
     #[test]
@@ -1820,7 +2276,10 @@ mod tests {
 
     #[test]
     fn a_report_records_its_streams_and_drain_timeout_follows_its_end() {
-        use lorica_api::metrics::{hot_upgrade_stream_connections_value, HotUpgradeStreamOutcome};
+        use lorica_api::metrics::{
+            hot_upgrade_stream_connections_value, hot_upgrade_stream_slot_overflow_value,
+            HotUpgradeStreamOutcome,
+        };
         // The only test of this binary that records `drain_timeout`: the
         // deltas below are this test's own.
         for (end, ticks) in [
@@ -1837,6 +2296,7 @@ mod tests {
                 HotUpgradeStreamOutcome::Finished,
             )
             .unwrap_or(0);
+            let overflow_before = hot_upgrade_stream_slot_overflow_value("s1211c-db").unwrap_or(0);
 
             let recorded = record_drain_report(&report(7, end), |id| id == "s1211c-db");
 
@@ -1855,6 +2315,16 @@ mod tests {
                 ),
                 Some(finished_before + 5),
                 "finished counts the report's finished"
+            );
+            assert_eq!(
+                hot_upgrade_stream_slot_overflow_value("s1211c-db"),
+                Some(overflow_before + 11),
+                "the slot overflow family counts the report's slot_overflow"
+            );
+            assert_eq!(
+                hot_upgrade_stream_slot_overflow_value("s1211c-gone"),
+                None,
+                "nor its slot overflow"
             );
             assert_eq!(
                 hot_upgrade_stream_connections_value(

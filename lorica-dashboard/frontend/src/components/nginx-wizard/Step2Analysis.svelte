@@ -4,6 +4,7 @@
     type NginxParseResult,
     type LoricaRouteImport,
   } from '../../lib/nginx-parser';
+  import type { NginxStreamImport, StreamLineAnnotation } from '../../lib/nginx-stream-import';
   import { LORICA_ANNOTATION } from './maps';
   import type { BackendCheck, CertEntry, ConfigLine, IncludeEntry } from './types';
 
@@ -11,6 +12,7 @@
     configText: string;
     parseResult: NginxParseResult | null;
     importRoutes: LoricaRouteImport[];
+    streamImport: NginxStreamImport | null;
     unresolvedIncludes: IncludeEntry[];
     certEntries: CertEntry[];
     backendChecks: BackendCheck[];
@@ -18,6 +20,8 @@
     tlsAddressesPreview: Set<string>;
     hasBlockingErrors: boolean;
     onReparse: () => void;
+    /** A backend's "Will be created" box changed: the stream drafts may reuse it, or no longer. */
+    onBackendPlanChange: () => void;
     onBack: () => void;
     onContinue: () => void;
   }
@@ -26,6 +30,7 @@
     configText,
     parseResult,
     importRoutes,
+    streamImport,
     unresolvedIncludes = $bindable(),
     certEntries = $bindable(),
     backendChecks = $bindable(),
@@ -33,12 +38,35 @@
     tlsAddressesPreview,
     hasBlockingErrors,
     onReparse,
+    onBackendPlanChange,
     onBack,
     onContinue,
   }: Props = $props();
 
   // Diagnostics grouped by level.
-  let diagnostics = $derived(parseResult?.diagnostics ?? []);
+  // The stream importer reports beside the parser, in line order.
+  let diagnostics = $derived(
+    [...(parseResult?.diagnostics ?? []), ...(streamImport?.diagnostics ?? [])].sort((a, b) => a.line - b.line),
+  );
+  let streamCount = $derived(streamImport?.streams.length ?? 0);
+
+  // A line inside `stream {}` is annotated by the stream importer only:
+  // the HTTP annotations read `listen` or `server` with their HTTP meaning.
+  let streamAnnotationByLine = $derived.by(() => {
+    const byLine: Record<number, StreamLineAnnotation[]> = {};
+    for (const a of streamImport?.annotations ?? []) (byLine[a.line] ??= []).push(a);
+    return byLine;
+  });
+
+  function streamAnnotation(lineNo: number): { text: string; type: 'mapped' | 'handled' | 'none' } | null {
+    if (!(parseResult?.streamBlocks ?? []).some((b) => lineNo >= b.first && lineNo <= b.last)) return null;
+    const found = streamAnnotationByLine[lineNo] ?? [];
+    if (found.length === 0) return { text: '', type: 'none' };
+    return {
+      text: found.map((a) => a.text).join('; '),
+      type: found.some((a) => a.kind === 'mapped') ? 'mapped' : 'handled',
+    };
+  }
   let errors = $derived(diagnostics.filter((d) => d.level === 'error' && d.directive !== 'include'));
   let warnings = $derived(diagnostics.filter((d) => d.level === 'warning'));
   let infos = $derived(diagnostics.filter((d) => d.level === 'info'));
@@ -75,12 +103,14 @@
     const lines = configText.split('\n');
     const result: ConfigLine[] = [];
 
-    function pushLine(text: string, kind: 'normal' | 'replaced' = 'normal') {
-      const ann = getAnnotation(text);
+    // `lineNo` is the line the parser numbered, absent for the pasted
+    // content of an include not parsed yet.
+    function pushLine(text: string, kind: 'normal' | 'replaced' = 'normal', lineNo?: number) {
+      const ann = (lineNo === undefined ? null : streamAnnotation(lineNo)) ?? getAnnotation(text);
       result.push({ text, annotation: ann.text, annotationType: ann.type, kind });
     }
 
-    for (const line of lines) {
+    for (const [index, line] of lines.entries()) {
       const includeMatch = line.match(/^\s*include\s+(.+?)\s*;/);
       if (includeMatch) {
         const path = includeMatch[1];
@@ -93,7 +123,7 @@
           continue;
         }
       }
-      pushLine(line);
+      pushLine(line, 'normal', index + 1);
     }
     return result;
   });
@@ -235,8 +265,9 @@
       <span>{parseResult?.servers.length ?? 0} server block(s)</span>
       <span>{parseResult?.upstreams.length ?? 0} upstream block(s)</span>
       <span>{importRoutes.length} route(s) to import</span>
+      <span>{streamCount} stream(s) to import</span>
     </div>
-    {#if importRoutes.length === 0 && errors.length === 0}
+    {#if importRoutes.length === 0 && streamCount === 0 && errors.length === 0}
       <p class="step-hint" style="margin-top: 0.75rem;">No routes were detected. The parser expects <code>server</code> blocks containing <code>server_name</code> and <code>proxy_pass</code> directives.</p>
     {/if}
   </div>
@@ -253,7 +284,14 @@
               <span class="badge badge-success">Exists in Lorica</span>
             {:else}
               <label class="backend-create-label">
-                <input type="checkbox" bind:checked={backendChecks[i].willCreate} />
+                <input
+                  type="checkbox"
+                  checked={check.willCreate}
+                  onchange={(e) => {
+                    backendChecks[i].willCreate = e.currentTarget.checked;
+                    onBackendPlanChange();
+                  }}
+                />
                 <span class="badge badge-create">Will be created</span>
               </label>
             {/if}
@@ -273,7 +311,7 @@
     <button class="btn btn-cancel" onclick={onBack}>Back</button>
     <button
       class="btn btn-primary"
-      disabled={hasBlockingErrors || importRoutes.length === 0}
+      disabled={hasBlockingErrors || (importRoutes.length === 0 && streamCount === 0)}
       onclick={onContinue}
     >Continue</button>
   </div>

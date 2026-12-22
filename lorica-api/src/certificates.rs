@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -17,6 +17,7 @@ use crate::cert_metadata::parse_cert_pem;
 use crate::cert_metadata::refresh_derived_metadata;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::middleware::rate_limit::RateLimiter;
 use crate::server::AppState;
@@ -524,7 +525,7 @@ pub async fn create_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(mut body): Json<CreateCertificateRequest>,
+    JsonBody(mut body): JsonBody<CreateCertificateRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     body.domain = certificate_domain(&body.domain)?;
     if body.cert_pem.is_empty() || body.key_pem.is_empty() {
@@ -597,7 +598,7 @@ pub async fn create_certificate(
 /// associated routes, and the last renewal attempt when one is recorded.
 pub async fn get_certificate(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (cert, associated_routes, last_renewal) = db_blocking(&state.store, move |store| {
         let cert = store
@@ -663,8 +664,8 @@ pub async fn update_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateCertificateRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateCertificateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let replaces_material: bool =
         body.domain.is_some() || body.cert_pem.is_some() || body.key_pem.is_some();
@@ -842,7 +843,7 @@ pub async fn delete_certificate(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let cert_id = id.clone();
     db_blocking(&state.store, move |store| {
@@ -905,7 +906,7 @@ pub async fn generate_self_signed(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(mut body): Json<GenerateSelfSignedRequest>,
+    JsonBody(mut body): JsonBody<GenerateSelfSignedRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     body.domain = certificate_domain(&body.domain)?;
 
@@ -1020,8 +1021,8 @@ pub async fn download_certificate(
     Extension(state): Extension<AppState>,
     Extension(rate_limiter): Extension<RateLimiter>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Query(q): Query<DownloadCertificateQuery>,
+    PathParams(id): PathParams<String>,
+    QueryParams(q): QueryParams<DownloadCertificateQuery>,
 ) -> Result<Response, ApiError> {
     let client_ip = connect_info
         .0

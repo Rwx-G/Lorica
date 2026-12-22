@@ -14,6 +14,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte';
   import Modal from '../Modal.svelte';
   import { isStagingIssuer } from './acme-staging';
+  import { settingsSectionHref } from '../../lib/settings-sections';
 
   let {
     dnsProviders,
@@ -404,7 +405,7 @@
           </select>
         </div>
       {:else}
-        <p class="hint">No DNS providers configured. <a href="#/settings">Add one in Settings</a> or enter credentials below.</p>
+        <p class="hint">No DNS providers configured. <a href={settingsSectionHref('dns_providers')}>Add one in Settings</a> or enter credentials below.</p>
       {/if}
 
       {#if !acmeDnsProviderId}

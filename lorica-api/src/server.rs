@@ -1277,6 +1277,11 @@ pub fn build_router(
             "/api/v1/system/upgrade/preview",
             get(crate::upgrade::get_upgrade_preview),
         )
+        // Story 12.16: what the last upgrade did, transfer included.
+        .route(
+            "/api/v1/system/upgrade/report",
+            get(crate::upgrade::get_upgrade_report),
+        )
         .route("/api/v1/workers", get(crate::workers::get_workers))
         .route("/api/v1/config/export", post(crate::config::export_config))
         .route(
@@ -1480,6 +1485,14 @@ pub fn build_router(
         .route(
             "/api/v1/notifications/history",
             get(crate::settings::notification_history),
+        )
+        .route(
+            "/api/v1/notifications/history/acknowledge",
+            post(crate::notification_acknowledgement::acknowledge_notification_history).layer(rl(
+                "destructive_cud",
+                RL_DESTRUCTIVE_CUD,
+                RL_WINDOW_S,
+            )),
         )
         .route(
             "/api/v1/notifications/deliveries",

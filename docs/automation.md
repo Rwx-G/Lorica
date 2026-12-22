@@ -824,7 +824,7 @@ nothing else:
 | `/automation/v1/certificates` | `certificates:read` | Certificate metadata: domain, SANs, fingerprint, issuer, validity, ACME settings. |
 | `/automation/v1/streams` | `streams:read` | Every stream (v1.11.0) as the management list answers it: its listen address and ports, protocol, backends, every setting, and this node's bind state. Filters `?group=`, `?protocol=tcp\|udp`, `?name=` (exact). |
 | `/automation/v1/streams/status` | `streams:read` | Every stream's bind state on this node, on a control plane its state on every active node that binds it, named, and this node's live counters. Same filters. |
-| `/automation/v1/stream-logs` | `streams:read` and `logs:read` | Stream log rows (one per connection or UDP session, and the refusal rows), newest first, with the management read's filters; `before_id` walks back by keyset as on `/logs`. |
+| `/automation/v1/stream-logs` | `streams:read` and `logs:read` | Stream log rows (one per connection or UDP session at its end, the refusal rows, and since 1.12.0 one per connection or session a hot upgrade handed to the new binary), newest first, with the management read's filters; `before_id` walks back by keyset as on `/logs`. |
 
 **Streams are read here and written nowhere on this plane (v1.11.0).**
 `streams:read` is the read tier's scope for them; there is no stream
@@ -839,6 +839,35 @@ gives up is creating streams from CI. What to know about the reads:
   trust list and its `allow_local_backend` flag are what a reviewer of
   a stream must see, and its two PEM fields are public CA certificates,
   as a route's `mtls.ca_cert_pem` is.
+- **Some fields widen what a stream admits; read them as flags.** A
+  `no_sni` rule admits clients naming no server and, since 1.12.0, a
+  `silent_client` rule clients that send nothing, each behind a source
+  allowlist or its acknowledgement (`no_sni_acknowledged`,
+  `silent_client_acknowledged`); `allow_local_backend` lets a stream
+  reach the node's own addresses, its HTTPS listener included on a TCP
+  stream leaving from the node's own loopback, that backend always
+  receiving a PROXY `v2` header (the [HTTPS hairpin](streams.md#the-https-hairpin));
+  `transparent` and `udp.unbounded_responses` are among the others. A
+  `tls_mode` of `detect` routes each client by the protocol its first
+  bytes open and refuses the bytes no rule recognises. A stream log
+  row's `detected_protocol` is the kind word of the matcher that chose
+  the rule, Lorica's own, not text the client sent.
+- **Some fields say what a hot upgrade does** (since 1.12.0).
+  `drains_on_upgrade` says a stream's connections drain whatever the
+  transfer settings say (TLS it terminates or originates);
+  `transfer_on_upgrade` false keeps a stream that could be handed to
+  the new binary draining too
+  ([hot-upgrade.md](hot-upgrade.md#live-transfer)). A stream log row's
+  `entry` says what kind of row it is (the words are
+  `StreamLogEntryKind` in `lorica-api/src/stream_logs.rs`, and the
+  `/automation/v1/stream-logs` description in
+  `openapi-automation.yaml` is pinned to them); since 1.12.0 one of
+  them is `transferred`, a connection or session a hot upgrade handed
+  to the new binary, with the counts it had then. A `transferred` row is not
+  an end: its `end_reason` is empty, so no `end_reason` filter selects
+  it, and the connection's one `ended` row, written by the generation
+  that ends it, carries the whole counts. Neither the transfer settings
+  nor `worker_drain_timeout_s` are writable from this plane.
 - **`streams:read` reveals node names.** The status read names the
   nodes that bind each stream without `cluster:read`, because a bind
   state per node means nothing without the node.
@@ -1107,9 +1136,12 @@ behind the write scope beside it:
 A backend's active check is `health_check` since v1.11.0, as on the
 management API: `{"kind": "http", "path": "/healthz"}`,
 `{"kind": "tcp_connect"}`, or a protocol template the release ships,
-`{"kind": "tcp_template", "template": "redis_ping"}` with an optional
+`{"kind": "tcp_template", "template": "redis_ping"}` or, since 1.12.0,
+`{"kind": "udp_template", "template": "dns"}`, with an optional
 `timeout_ms`, replaced whole by an update (`docs/health-checks.md` has
-the templates and what each kind does). The older
+the templates and what each kind does). `health_check_port` (since
+1.12.0) moves every probe to that port; a token sets it like any other
+backend field, and `null` on an update clears it. The older
 `health_check_path` is deprecated and still accepted: alone, a path is
 an `http` check and the empty string a `tcp_connect`; beside
 `health_check`, it must be the same path (empty for `tcp_connect`) or
@@ -1117,8 +1149,9 @@ the write is a `400` naming both fields. Every backend answer carries
 both. An unknown `kind` or template, an `http` check without a path, or
 a key the kind does not have is a `422`, and so is a `timeout_ms`
 outside its bounds or a template check on a backend with `tls_upstream`
-on. A custom send/expect check (`tcp_send_expect`) is the dashboard's:
-see "A custom health-check payload is set in the dashboard" below.
+on. A custom send/expect check (`tcp_send_expect` or `udp_send_expect`)
+is the dashboard's: see "A custom health-check payload is set in the
+dashboard" below.
 
 **A token does not reach a stream through its backends (v1.11.0).**
 Streams are read on this plane (`streams:read`, above) and never
@@ -1233,8 +1266,8 @@ in either shape: an `http` `health_check` whose `path`, or a
 put back to it; a marker in any other path, or on a create, is a `400`
 naming both fields, so a probe credential is never replaced by the
 marker. A custom check's `send`, read as `{"text": "[redacted]"}`,
-follows it too: a `tcp_send_expect` check sent back exactly as it was
-read, `expect` and `timeout_ms` included, keeps the stored check; the
+follows it too: a `tcp_send_expect` or `udp_send_expect` check sent
+back exactly as it was read, `expect` and `timeout_ms` included, keeps the stored check; the
 marker with anything else changed, or on a create, is a `400` naming
 `health_check.send`, and the marker is never stored. The dashboard reads the values and is not subject to any of
 this.
@@ -1252,17 +1285,19 @@ direction is a 403 naming the field and the rule. `docs/mcp.md`
 constants by a test, and what is deliberately outside it.
 
 **A custom health-check payload is set in the dashboard.** A
-`tcp_send_expect` check makes the node send bytes an operator chose to
-the backend's address on every probe (PRD D9), so a token never authors
-one: a backend create carrying one, and an update that would create one
-or change a stored one, is a 403 naming `health_check` and the rule,
-preview included, and nothing is written. A token may set
-`tcp_connect`, `http` or `tcp_template` freely, which also moves a
-backend away from a custom check, and a stored custom check survives a
+`tcp_send_expect` or `udp_send_expect` check makes the node send bytes
+an operator chose to the backend's host on every probe (PRD D9), so a
+token never authors one: a backend create carrying one, and an update
+that would create one or change a stored one, is a 403 naming
+`health_check` and the rule, preview included, and nothing is written.
+A token may set `tcp_connect`, `http`, `tcp_template` or `udp_template`
+freely, which also moves a backend away from a custom check, and the
+`health_check_port`, a port rather than a payload; a stored custom check survives a
 token's patch of other fields, or the check sent back as read (above),
-on the address it was written for: a patch that moves the backend to
-another address while the custom check stays is a 403 too, since it
-would send the operator's bytes to a host the token chose. The same
+on the address and the `health_check_port` it was written for: a patch
+that moves the backend to another address, or the check to another
+check port, while the custom check stays is a 403 too, since it would
+send the operator's bytes to a host or a port the token chose. The same
 move with the check turned into a template in the same write is the
 token's to make.
 The guard compares the check after the patch with the stored one and

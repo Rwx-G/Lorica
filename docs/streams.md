@@ -26,15 +26,24 @@ What a stream is not:
   through the management API and the dashboard only (see
   [Management plane only](#management-plane-only)).
 
-What is **not in 1.11.0** and is planned for 1.12.0 (PRD
-[Epic 12](prd/epic-12-v1.11.0.md), Phase 2): weighted power of two
-choices, transparent proxying from the client's address, active health
-checks for UDP backends, protocol detection on a shared TCP port with its
-"silent client" matcher, the **port 443 hairpin** that shares 443 between
-a stream and Lorica's own HTTPS listener (Story 12.15), live transfer of
-connections across a hot upgrade (Story 12.16), and import of nginx
-`stream {}` blocks into streams (Story 12.17; in 1.11.0 the importer
-reports each stream `server` as not imported, with its line).
+1.12.0 (PRD [Epic 12](prd/epic-12-v1.11.0.md), Phase 2) adds weighted
+power of two choices (`p2c`, see [Balancing](#balancing)) and
+transparent proxying from the client's address (`transparent`, see
+[Transparent proxying](#transparent-proxying)), Story 12.13; and active
+health checks for UDP backends, with a check port that also gives the
+backends of a port range a check (see [Active health
+checks](#active-health-checks)), Story 12.14; and protocol detection on
+a shared TCP port (`tls_mode: detect`) with its "silent client" matcher,
+and the **HTTPS hairpin** that lets a stream on 443 hand TLS to Lorica's
+own HTTPS listener with the client's address (Story 12.15, see
+[Protocol detection on a shared port](#protocol-detection-on-a-shared-port)
+and [The HTTPS hairpin](#the-https-hairpin)); and the live transfer of
+established TCP connections and UDP sessions to the new binary across a
+hot upgrade (Story 12.16, see [A hot upgrade](#a-hot-upgrade)); and the
+import of nginx `stream {}` blocks into streams and backends (Story
+12.17, see [Importing an nginx stream
+configuration](#importing-an-nginx-stream-configuration)), where 1.11.0
+reported each stream `server` as not imported.
 
 **How numbers are given here.** A range or a default is the value of a
 named constant in the code, and the constant is the authority. Where a
@@ -65,9 +74,12 @@ ranges and defaults to the constants, so it is the place to read them.
   `tls_sni`, `tls_skip_verify`) never apply to a stream; a stream's own
   upstream TLS lives on the stream.
 - **UDP-only backends.** A backend linked by a UDP stream belongs to UDP
-  streams only and keeps its active checks off; attaching it to a route
-  or a TCP stream, or turning its checks on, is refused naming the
-  stream. In 1.11.0 a UDP backend relies on passive failure detection.
+  streams only; attaching it to a route or a TCP stream is refused
+  naming the stream. Since 1.12.0 its active check, when enabled, must
+  be a UDP kind (`udp_template` or `udp_send_expect`), and a UDP kind is
+  refused on a backend of a route or a TCP stream ([Active health
+  checks](#active-health-checks)). Until an operator picks one, a UDP
+  backend relies on passive failure detection, as in 1.11.x.
 - **Backups.** A link is primary or backup; a backup is a candidate only
   when no primary is. A stream with links has at least one primary.
 - **Targeting.** A stream replicates across the fleet like a route and
@@ -101,70 +113,325 @@ caddy-l4 repository. A value the page does not state is written "not
 documented"; nothing here is filled from memory. HAProxy's community
 edition proxies TCP; general UDP load balancing is
 [HAProxy Enterprise only][hx-udp] (the community edition listens on UDP
-in `log-forward` sections only).
+in `log-forward` sections only, still so in the 3.4.10 and 3.5.1
+manuals read on 2026-12-19).
 
 ### Directive by directive
 
+Each row also says what the [nginx import](#importing-an-nginx-stream-configuration)
+makes of the directive: the Lorica fields it sets, or "not imported"
+followed by the diagnostic the import shows, word for word. The table
+is held to the importer's directive map (`NGINX_STREAM_DIRECTIVES` in
+`lorica-dashboard/frontend/src/lib/nginx-stream-map.ts`) both ways by
+`nginx-stream-map-docs.test.ts` beside it: every directive the import
+knows has a row, every directive a row links is one the import knows,
+and each row names the fields or carries the diagnostic of the
+directives it links.
+
 | nginx `stream` | HAProxy `mode tcp` | Lorica |
 |---|---|---|
-| [`listen`][n-listen] `<port>` | [`bind`][h-bind] `:<port>` | `listen_address`, `port_first` = `port_last` |
+| [`server`][n-core-server] `{ }` | a `frontend` or `listen` section | one stream per `listen` line, each `name` generated from the upstream or map it proxies to and unique among the streams |
+| [`listen`][n-listen] `<port>` | [`bind`][h-bind] `:<port>` | `listen_address`, `port_first` = `port_last`, one stream per `listen` line |
 | [`listen`][n-listen] `<a>-<b>` (port ranges, 1.15.10) | [`bind`][h-bind] `:<a>-<b>` with a [`server`][h-server] given no port ("the same port the client connected to") | `port_first`..`port_last`, backends without a port |
 | [`listen`][n-listen] `... udp` | Enterprise only | `protocol: udp` |
-| [`listen`][n-listen] `... proxy_protocol` + [`set_real_ip_from`][n-realip] | [`accept-proxy`][h-accept-proxy] on `bind` | `proxy_protocol_accept` + `proxy_protocol_trusted_cidrs` |
-| [`proxy_pass`][n-pass] to an [`upstream`][n-server] | [`default_backend`][h-default-backend], [`use_backend`][h-use-backend] | the stream's backend links |
-| [`server`][n-server] `... weight` | [`weight`][h-weight] | the backend's `weight` |
+| [`listen`][n-listen] `... proxy_protocol` + [`set_real_ip_from`][n-realip] | [`accept-proxy`][h-accept-proxy] on `bind` | `proxy_protocol_accept` + `proxy_protocol_trusted_cidrs` (TCP only) |
+| [`listen`][n-listen] `... ipv6only=` | [`v4v6`](https://docs.haproxy.org/3.4/configuration.html#5.1-v4v6), [`v6only`](https://docs.haproxy.org/3.4/configuration.html#5.1-v6only) on `bind` | not imported: Lorica binds `::` dual-stack. The IPv4 and IPv6 wildcards of one port become one stream on `::` |
+| [`listen`][n-listen] `... default_server` | not compared | not imported: a Lorica stream owns its address and ports; no server is chosen by name |
+| [`listen`][n-listen] `... backlog=`, `... rcvbuf=`, `... sndbuf=`, `... bind`, `... reuseport`, `... fastopen=`, `... so_keepalive=`, `... deferred`, `... setfib=`, `... accept_filter=`, `... multipath` | [`backlog`](https://docs.haproxy.org/3.4/configuration.html#5.1-backlog), [`tfo`](https://docs.haproxy.org/3.4/configuration.html#5.1-tfo), [`defer-accept`](https://docs.haproxy.org/3.4/configuration.html#5.1-defer-accept), [`interface`](https://docs.haproxy.org/3.4/configuration.html#5.1-interface) on `bind`; socket buffers for every frontend with [`tune.rcvbuf.client`](https://docs.haproxy.org/3.4/configuration.html#3.2-tune.rcvbuf.client) and [`tune.sndbuf.client`](https://docs.haproxy.org/3.4/configuration.html#3.2-tune.sndbuf.client); client keepalive with [`option clitcpka`](https://docs.haproxy.org/3.4/configuration.html#4.2-option%20clitcpka) | not imported: Lorica sets its listening sockets itself |
+| [`server_name`][n-server-name] | [`req.ssl_sni`][h-ssl-sni] in `use_backend` rules, or [`ssl_fc_sni`](https://docs.haproxy.org/3.4/configuration.html#7.3.4-ssl_fc_sni) once TLS is terminated | not imported: route on the client name with a passthrough or terminate stream and its rules |
+| [`proxy_protocol_timeout`][n-pp-timeout] | not documented: the manual lists a "Timeout while waiting for PROXY protocol header" error but names no setting for it | not imported: the PROXY header read has its own deadline in Lorica, `HEADER_READ_TIMEOUT` ([Defaults compared](#defaults-compared)) |
+| [`proxy_pass`][n-pass] to an address, or to an [`upstream`][n-upstream] of [`server`][n-server] lines | [`default_backend`][h-default-backend], [`use_backend`][h-use-backend] | the stream's backend links, `backend_ids` (on a TLS stream, those of each of its `match_rules`), balanced as the upstream says in `load_balancing` |
+| [`server`][n-server] `... weight=` | [`weight`][h-weight] | the backend's `weight`, brought within `BACKEND_WEIGHT_MIN` to `BACKEND_WEIGHT_MAX`; a reused backend keeps its own, and the import reports every list of backends whose shares of the connections then differ from nginx's |
 | [`server`][n-server] `... backup` | [`backup`][h-backup] | `backup_backend_ids` |
-| [`server`][n-server] `... max_conns` | [`maxconn`][h-server-maxconn] on a `server` (excess is queued) | `backend_max_active` (excess is refused, `backend_cap`) |
-| [`server`][n-server] `... max_fails`, `fail_timeout` | [`observe layer4`][h-observe] | the circuit breaker, per (stream, backend) |
-| [`server`][n-server] `... resolve` + [`resolver`][n-resolver] | [`resolvers`][h-resolvers] on a `server` | automatic for a backend given as a host name |
-| default (weighted round robin) | [`balance roundrobin`][h-balance] | `round_robin` |
-| [`hash $remote_addr consistent`][n-hash] | [`balance source`][h-balance] + [`hash-type consistent`][h-hash-type] | `consistent_hash` (on the client address) |
-| [`least_conn`][n-least-conn] | [`balance leastconn`][h-balance] | `least_conn` |
-| [`random`][n-random] | [`balance random`][h-balance] | `random` |
-| [`least_time connect`][n-least-time] | no equivalent | `peak_ewma` (connect latency) |
-| [`random two`][n-random] | [`balance random(2)`][h-balance] | not in 1.11.0 (weighted P2C is 1.12.0) |
-| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)) |
+| [`server`][n-server] `... max_conns=` | [`maxconn`][h-server-maxconn] on a `server` (excess is queued) | `backend_max_active` (excess is refused, `backend_cap`) |
+| [`server`][n-server] `... max_fails=`, `... fail_timeout=` | [`observe layer4`][h-observe] | not imported: Lorica's circuit breaker opens a (stream, backend) pair after 5 failures in a row and lets one probe through 10 seconds later, the same for every backend, not per server ([Passive failure detection](#passive-failure-detection-and-retries)) |
+| [`server`][n-server] `... resolve` + [`resolver`][n-resolver], [`resolver_timeout`][n-resolver-timeout] | [`resolvers`][h-resolvers] on a `server` | not imported: a backend given as a host name is resolved by the system resolver, again at its record's TTL clamped between 5 and 60 seconds ([DNS re-resolution](#dns-re-resolution)) |
+| [`server`][n-server] `... down` | [`disabled`](https://docs.haproxy.org/3.4/configuration.html#5.2-disabled) on a `server` | not imported: a server marked down is left out; add it as a backend when it returns |
+| [`server`][n-server] `... service=` | an SRV label as the address of a `server` or a [`server-template`](https://docs.haproxy.org/3.4/configuration.html#4.2-server-template) with [`resolvers`][h-resolvers] ([DNS resolution](https://docs.haproxy.org/3.4/configuration.html#5.3)) | not imported: Lorica does not read DNS SRV records; the server is left out |
+| [`server`][n-server] `... slow_start=` (commercial subscription) | [`slowstart`](https://docs.haproxy.org/3.4/configuration.html#5.2-slowstart) on a `server`, in the community edition | not imported: Lorica has no slow start |
+| [`zone`][n-zone] | not compared | not imported: Lorica shares backend state across its workers itself |
+| [`state`][n-state] (commercial subscription) | [`server-state-file`](https://docs.haproxy.org/3.4/configuration.html#3.1-server-state-file) + [`load-server-state-from-file`](https://docs.haproxy.org/3.4/configuration.html#4.2-load-server-state-from-file) | not imported: the servers of a state file are not read |
+| default (weighted round robin) | [`balance roundrobin`][h-balance] | `load_balancing: round_robin` |
+| [`hash $remote_addr consistent`][n-hash] | [`balance source`][h-balance] + [`hash-type consistent`][h-hash-type] | `load_balancing: consistent_hash` (on the client address; a `hash` on any other key is not imported) |
+| [`least_conn`][n-least-conn] | [`balance leastconn`][h-balance] | `load_balancing: least_conn` |
+| [`random`][n-random] | [`balance random`][h-balance] | `load_balancing: random` |
+| [`least_time connect`][n-least-time] | no equivalent | `load_balancing: peak_ewma` (connect latency; `first_byte` and `last_byte` are not imported) |
+| [`random two`][n-random] | [`balance random(2)`][h-balance] | `load_balancing: p2c` (weighted, fewer open connections wins; since 1.12.0; `random two least_time=` is not imported) |
+| [`health_check`][n-hc] (commercial subscription) | [`option tcp-check`][h-tcp-check], [`tcp-check send`][h-tcp-check-send], [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check` of kind `tcp_template` or `tcp_send_expect` ([health checks](health-checks.md)); not imported: give each backend its `health_check` (`tcp_template`, `tcp_send_expect`, `udp_template` or `udp_send_expect`) and `health_check_port` after import |
+| [`health_check udp`][n-hc] (commercial subscription) | Enterprise only | the backend's `health_check` of kind `udp_template` or `udp_send_expect` (since 1.12.0); not imported, as above |
+| [`health_check port=`][n-hc] (commercial subscription) | `port` on a [`server`][h-server] | the backend's `health_check_port` (since 1.12.0); not imported, as above |
+| [`health_check_timeout`][n-hc-timeout], [`match`][n-match] (commercial subscription) | [`timeout check`](https://docs.haproxy.org/3.4/configuration.html#4.2-timeout%20check), [`tcp-check expect`][h-tcp-check-expect] | the backend's `health_check`; not imported: set on the backend's `health_check` after import |
 | [`proxy_connect_timeout`][n-connect] | [`timeout connect`][h-t-connect] | `connect_timeout_ms` |
-| [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s` |
+| [`proxy_timeout`][n-timeout] | [`timeout client`][h-t-client] and [`timeout server`][h-t-server] (or [`timeout tunnel`][h-t-tunnel]) | `idle_timeout_s`, rounded up to whole seconds |
 | none | none | `total_timeout_s` |
-| [`proxy_next_upstream`][n-next], [`proxy_next_upstream_tries`][n-tries] | [`retries`][h-retries], [`option redispatch`][h-redispatch] | `max_connect_attempts` |
-| [`proxy_socket_keepalive`][n-ka] | [`option srvtcpka`][h-srvtcpka] | `backend_keepalive`, `backend_keepalive_idle_s` |
-| none | [`on-marked-down shutdown-sessions`][h-on-marked-down] | `close_on_backend_down` |
-| [`proxy_protocol`][n-pp] `on` / `v2` | [`send-proxy`][h-send-proxy] / [`send-proxy-v2`][h-send-proxy-v2] | `proxy_protocol_send` `v1` / `v2` |
+| [`proxy_next_upstream`][n-next], [`proxy_next_upstream_tries`][n-tries] | [`retries`][h-retries], [`option redispatch`][h-redispatch] | `max_connect_attempts` (`proxy_next_upstream off` imports as 1) |
+| [`proxy_next_upstream_timeout`][n-next-timeout] | not compared | not imported: Lorica bounds retries by `max_connect_attempts` and `connect_timeout_ms` |
+| [`proxy_socket_keepalive`][n-ka] | [`option srvtcpka`][h-srvtcpka] | `backend_keepalive`; the delay before the first probe keeps Lorica's default |
+| [`proxy_session_drop`][n-session-drop] (commercial subscription) | [`on-marked-down shutdown-sessions`][h-on-marked-down] | `close_on_backend_down`; not imported: set `close_on_backend_down` after import, which ends the connections of a backend its active check marks down |
+| [`proxy_protocol`][n-pp] `on` / `v2` | [`send-proxy`][h-send-proxy] / [`send-proxy-v2`][h-send-proxy-v2] | `proxy_protocol_send` `v1` / `v2` (`v1` on TCP only) |
 | [`proxy_bind`][n-bind] | [`source`][h-source] | `source_addresses` (a list) |
-| [`proxy_bind ... transparent`][n-bind] | [`source ... usesrc client`][h-source] | not in 1.11.0 (1.12.0) |
+| [`proxy_bind $remote_addr transparent`][n-bind] | [`source ... usesrc client`][h-source] | `transparent` (TCP only; since 1.12.0) |
+| [`proxy_bind_dynamic`][n-bind-dynamic] (commercial subscription) | not compared | not imported: Lorica binds the source address at each connection attempt |
 | [`proxy_upload_rate`][n-up], [`proxy_download_rate`][n-down] | the [bandwidth limitation filters][h-bwlim] | `upload_rate_bps`, `download_rate_bps` |
-| [`proxy_buffer_size`][n-buf] | [`tune.bufsize`][h-bufsize] | `FORWARD_BUFFER_SIZE`, a constant |
-| [`proxy_half_close`][n-half] | [`timeout client-fin`][h-t-client-fin] | half-close always forwarded |
-| [`ssl_preread on`][n-preread] + a [`map`][n-map] on `$ssl_preread_server_name` | [`tcp-request inspect-delay`][h-inspect-delay] + [`req.ssl_sni`][h-ssl-sni] in `use_backend` rules | `tls_mode: passthrough` + `match_rules` |
+| [`proxy_buffer_size`][n-buf] | [`tune.bufsize`][h-bufsize] | not imported: the forwarding buffer is a constant, `FORWARD_BUFFER_SIZE` |
+| [`proxy_socket_rcvbuf`][n-rcvbuf], [`proxy_socket_sndbuf`][n-sndbuf] | [`tune.rcvbuf.server`](https://docs.haproxy.org/3.4/configuration.html#3.2-tune.rcvbuf.server), [`tune.sndbuf.server`](https://docs.haproxy.org/3.4/configuration.html#3.2-tune.sndbuf.server), for every backend | not imported: Lorica sets its backend sockets itself |
+| [`proxy_half_close`][n-half] | [`timeout client-fin`][h-t-client-fin] | not imported: Lorica always forwards a half-close |
+| [`tcp_nodelay`][n-tcp-nodelay] | not compared | not imported: Lorica sets `TCP_NODELAY` on both sides of every connection |
+| [`ssl_preread on`][n-preread] + a [`map`][n-map] on `$ssl_preread_server_name` | [`tcp-request inspect-delay`][h-inspect-delay] + [`req.ssl_sni`][h-ssl-sni] in `use_backend` rules | `tls_mode: passthrough` + `match_rules`, one `tls` rule per target of the map holding every name mapped to it; a regular expression key is not imported |
+| [`map`][n-map] `... hostnames` | [`req.ssl_sni`][h-ssl-sni] matched with `-m end` or `-m dom` ([string matching](https://docs.haproxy.org/3.4/configuration.html#7.1.3)) | wildcard server names of `match_rules`: a `*.example.com` key as itself, `.example.com` as `example.com` and `*.example.com` |
+| [`map`][n-map] `... default` | [`default_backend`][h-default-backend] | not imported: Lorica has no default backend; a client naming no rule is closed ([Rules, and no default backend](#rules-and-no-default-backend)) |
+| [`map`][n-map] `... volatile` | not compared | not imported: Lorica does not cache rule matches |
 | `$ssl_preread_alpn_protocols` | [`req.ssl_alpn`][h-ssl-alpn] | `alpn` on a match rule |
 | [`preread_timeout`][n-preread-timeout] | [`tcp-request inspect-delay`][h-inspect-delay] | `clienthello_timeout_ms` |
-| [`preread_buffer_size`][n-preread-buf] | [`tune.bufsize`][h-bufsize] | `CLIENTHELLO_MAX_LEN`, a constant |
-| [`listen`][n-listen] `... ssl` + [`ssl_certificate`][n-ssl-cert] | [`ssl`][h-bind-ssl] + [`crt`][h-bind-crt] on `bind` | `tls_mode: terminate` + `tls_terminate.certificate_ids` |
-| [`ssl_handshake_timeout`][n-hs-timeout] | [`timeout client`][h-t-client] | `clienthello_timeout_ms`, which covers the handshake |
-| [`ssl_verify_client`][n-verify-client] + [`ssl_client_certificate`][n-client-cert] | [`verify`][h-bind-verify] + [`ca-file`][h-bind-ca-file] on `bind` | `tls_terminate.client_auth` |
-| [`proxy_ssl`][n-pssl], [`proxy_ssl_verify`][n-pssl-verify], [`proxy_ssl_trusted_certificate`][n-pssl-trusted] | [`ssl`][h-srv-ssl], [`verify`][h-srv-verify], [`ca-file`][h-srv-ca-file] on a `server` | `upstream_tls`, `ca_cert_pem`, `skip_verify` |
-| [`proxy_ssl_server_name`][n-pssl-sn], [`proxy_ssl_name`][n-pssl-name] | [`sni`][h-srv-sni] on a `server` | `upstream_tls.server_name` |
-| [`proxy_ssl_certificate`][n-pssl-cert] | [`crt`][h-srv-crt] on a `server` | `upstream_tls.client_certificate_id` |
-| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs` |
-| [`geoip_country`][n-geoip] | not documented | `geoip` |
-| [`limit_conn`][n-limit-conn] | [`src_conn_cur`][h-src-conn-cur] tracked in a stick table | `source_max_connections`, `udp.source_session_cap` |
+| [`preread_buffer_size`][n-preread-buf] | [`tune.bufsize`][h-bufsize] | not imported: the ClientHello read is bounded by a constant, `CLIENTHELLO_MAX_LEN` |
+| a [`map`][n-map] on [`$ssl_preread_protocol`][n-preread-protocol] whose empty value goes to SSH, the module's "ssh and https on the same port" example (TLS or not, no other protocol named) | [`tcp-request inspect-delay`][h-inspect-delay] + `use_backend` on [`req.payload`][h-req-payload], [`req.proto_http`][h-req-proto-http], [`req.ssl_hello_type`][h-ssl-hello-type] | `tls_mode: detect` + `match_rules` of protocol kinds (see [Protocol detection](#protocol-detection-on-a-shared-port)); not imported: the import reads only a map on `$ssl_preread_server_name`, so this one is set up after import |
+| [`listen`][n-listen] `... ssl` + [`ssl_certificate`][n-ssl-cert], [`ssl_certificate_key`][n-ssl-certificate-key] | [`ssl`][h-bind-ssl] + [`crt`][h-bind-crt] on `bind` | `tls_mode: terminate` + `tls_terminate.certificate_ids`, a stored certificate matched by the path, which the operator confirms in the preview; no file is read |
+| [`ssl_handshake_timeout`][n-hs-timeout] | [`timeout client-hs`](https://docs.haproxy.org/3.4/configuration.html#4.2-timeout%20client-hs), [`timeout client`][h-t-client] when it is not set | `clienthello_timeout_ms`, which covers the handshake |
+| [`ssl_verify_client`][n-verify-client] + [`ssl_client_certificate`][n-client-cert] | [`verify`][h-bind-verify] + [`ca-file`][h-bind-ca-file] on `bind` | `tls_terminate.client_auth` with a certificate required, and its `tls_terminate.client_auth.ca_cert_pem` pasted in the preview, which holds the stream back until it is given: the CA file is not read. nginx's `optional` admits a client that sends no certificate, which Lorica's optional mode cannot do without also admitting a certificate that does not chain, so the import requires one and reports it |
+| [`ssl_crl`][n-ssl-crl], [`proxy_ssl_crl`][n-pssl-crl] | [`crl-file`](https://docs.haproxy.org/3.4/configuration.html#5.1-crl-file) on `bind`, [`crl-file`](https://docs.haproxy.org/3.4/configuration.html#5.2-crl-file) on a `server` | not imported: Lorica reads no certificate revocation list; a stream that verifies certificates waits in the preview until that is acknowledged |
+| [`ssl_alpn`][n-ssl-alpn] | [`alpn`](https://docs.haproxy.org/3.4/configuration.html#5.1-alpn) on `bind` | `alpn` on a match rule; not imported: a terminating stream negotiates the `alpn` of its rules; set it on the rule after import |
+| [`ssl_ech_file`][n-ssl-ech-file] | [`ech`](https://docs.haproxy.org/3.4/configuration.html#5.1-ech) on `bind`, experimental | not imported: Lorica does not decrypt Encrypted Client Hello; a stream routes on the outer name ([Reading the ClientHello](#reading-the-clienthello)) |
+| [`ssl_protocols`][n-ssl-protocols], [`ssl_ciphers`][n-ssl-ciphers], [`ssl_prefer_server_ciphers`][n-ssl-prefer-server-ciphers], [`ssl_session_cache`][n-ssl-session-cache], [`ssl_session_timeout`][n-ssl-session-timeout], [`ssl_session_tickets`][n-ssl-session-tickets], [`ssl_session_ticket_key`][n-ssl-session-ticket-key], [`ssl_dhparam`][n-ssl-dhparam], [`ssl_ecdh_curve`][n-ssl-ecdh-curve], [`ssl_conf_command`][n-ssl-conf-command], [`ssl_password_file`][n-ssl-password-file], [`ssl_trusted_certificate`][n-ssl-trusted-certificate], [`ssl_verify_depth`][n-ssl-verify-depth], [`ssl_ocsp`][n-ssl-ocsp], [`ssl_ocsp_cache`][n-ssl-ocsp-cache], [`ssl_ocsp_responder`][n-ssl-ocsp-responder], [`ssl_stapling`][n-ssl-stapling], [`ssl_stapling_file`][n-ssl-stapling-file], [`ssl_stapling_responder`][n-ssl-stapling-responder], [`ssl_stapling_verify`][n-ssl-stapling-verify], [`ssl_reject_handshake`][n-ssl-reject-handshake], [`ssl_certificate_cache`][n-ssl-certificate-cache], [`ssl_certificate_compression`][n-ssl-certificate-compression], [`ssl_key_log`][n-ssl-key-log] | the SSL options of `bind` ([`ssl-min-ver`](https://docs.haproxy.org/3.4/configuration.html#5.1-ssl-min-ver), [`ciphers`](https://docs.haproxy.org/3.4/configuration.html#5.1-ciphers), [`curves`](https://docs.haproxy.org/3.4/configuration.html#5.1-curves), [`tls-ticket-keys`](https://docs.haproxy.org/3.4/configuration.html#5.1-tls-ticket-keys), ...) and their global defaults ([`ssl-default-bind-ciphers`](https://docs.haproxy.org/3.4/configuration.html#3.1-ssl-default-bind-ciphers), ...) | not imported: Lorica sets the protocol versions, ciphers, sessions and stapling of the TLS it terminates itself ([Termination](#termination)) |
+| [`proxy_ssl`][n-pssl], [`proxy_ssl_verify`][n-pssl-verify] | [`ssl`][h-srv-ssl], [`verify`][h-srv-verify] on a `server` | `upstream_tls`, `upstream_tls.skip_verify`: `proxy_ssl_verify off`, nginx's default, imports as `skip_verify: true` with the "unverified upstream" badge; `on` keeps verification, and the preview holds the stream back until the CA is given |
+| [`proxy_ssl_trusted_certificate`][n-pssl-trusted] | [`ca-file`][h-srv-ca-file] on a `server` | `upstream_tls.ca_cert_pem`, pasted in the preview, which asks for it whenever `proxy_ssl_verify` is on: the file is not read, and the public roots would trust more |
+| [`proxy_ssl_server_name`][n-pssl-sn], [`proxy_ssl_name`][n-pssl-name] | [`sni`][h-srv-sni] on a `server` | `upstream_tls.server_name`, the name nginx verifies kept: `backend_address` when it is the host of `proxy_pass`, `fixed` for another name (an upstream's own name included), `client` for `$ssl_server_name`. Lorica sends the name it verifies, where nginx sends it only with `proxy_ssl_server_name on`; a name Lorica cannot hold holds a verifying stream back until the operator gives one |
+| [`proxy_ssl_certificate`][n-pssl-cert], [`proxy_ssl_certificate_key`][n-pssl-certificate-key] | [`crt`][h-srv-crt] on a `server` | `upstream_tls.client_certificate_id`, a stored certificate matched by the path |
+| [`proxy_ssl_alpn`][n-pssl-alpn] | [`alpn`](https://docs.haproxy.org/3.4/configuration.html#5.2-alpn) on a `server` | `upstream_tls.alpn`; not imported: set `upstream_tls.alpn` after import |
+| [`proxy_ssl_protocols`][n-pssl-protocols], [`proxy_ssl_ciphers`][n-pssl-ciphers], [`proxy_ssl_session_reuse`][n-pssl-session-reuse], [`proxy_ssl_conf_command`][n-pssl-conf-command], [`proxy_ssl_password_file`][n-pssl-password-file], [`proxy_ssl_verify_depth`][n-pssl-verify-depth], [`proxy_ssl_key_log`][n-pssl-key-log], [`proxy_ssl_certificate_cache`][n-pssl-certificate-cache] | the SSL options of a `server` ([`ssl-min-ver`](https://docs.haproxy.org/3.4/configuration.html#5.2-ssl-min-ver), [`ciphers`](https://docs.haproxy.org/3.4/configuration.html#5.2-ciphers), [`no-ssl-reuse`](https://docs.haproxy.org/3.4/configuration.html#5.2-no-ssl-reuse), ...) | not imported: TLS towards backends follows Lorica's one outbound TLS policy |
+| [`allow`][n-allow], [`deny`][n-deny] | [`tcp-request connection`][h-tcp-req-conn] `reject` on a `src` ACL | `source_allow_cidrs`, `source_deny_cidrs`; a deny entry always wins, and the import reports every rule nginx's first-match order decides differently. An entry Lorica refuses, whose loss would admit clients nginx refuses, holds the stream back until an allowlist, or a deny list covering what the deny entries named, is given; behind a `deny all` with no allow left, the stream is imported disabled |
+| [`geoip_country`][n-geoip] | no GeoIP database in the community edition: a list of address ranges the operator supplies, read with the [`map_ip`](https://docs.haproxy.org/3.4/configuration.html#7.3.1-map) converter on `src` | `geoip`; not imported: set the stream `geoip` (mode and countries) after import; Lorica uses its own database |
+| [`geoip_city`][n-geoip-city], [`geoip_org`][n-geoip-org] | as for `geoip_country`, a list the operator supplies read with `map_ip` | not imported: a stream `geoip` reads the country only |
+| [`limit_conn`][n-limit-conn] + [`limit_conn_zone`][n-limit-conn-zone] on the client address | [`src_conn_cur`][h-src-conn-cur] tracked in a stick table | `source_max_connections`, `udp.source_session_cap`; a zone keyed on anything but `$remote_addr` or `$binary_remote_addr` is not imported |
+| [`limit_conn_log_level`][n-limit-conn-log-level] | not compared | not imported: every refusal is counted and logged, rate-limited |
+| [`limit_conn_dry_run`][n-limit-conn-dry-run] | not compared | not imported: Lorica has no dry run of a source cap |
 | no new-connection rate limit in the stream modules ([index][n-index]) | [`rate-limit sessions`][h-rate-limit], [`src_conn_rate`][h-src-conn-rate] | `open_rate`, `source_open_rate` |
 | none | [`maxconn`][h-fe-maxconn] on a frontend | `max_connections` (TCP), `udp.max_sessions` (UDP) |
 | [`proxy_responses`][n-responses] | Enterprise only | `udp.responses_per_request` |
-| [`proxy_requests`][n-requests] | Enterprise only | `udp.requests_per_session` |
-| [`access_log`][n-log] | [`option tcplog`][h-tcplog] | the stream access log, always on (see [Observability](#observability)) |
+| [`proxy_requests`][n-requests] | Enterprise only | `udp.requests_per_session` (`proxy_requests 0`, no bound, is not imported) |
+| [`access_log`][n-log], [`log_format`][n-log-format], [`open_log_file_cache`][n-open-log-file-cache], [`error_log`][n-error-log] | [`option tcplog`][h-tcplog] | not imported: the stream access log is always on, in its own format (see [Observability](#observability)) |
+| [`variables_hash_bucket_size`][n-variables-hash-bucket-size], [`variables_hash_max_size`][n-variables-hash-max-size], [`map_hash_bucket_size`][n-map-hash-bucket-size], [`map_hash_max_size`][n-map-hash-max-size] | not compared | not imported: Lorica has no variables |
+| [`server_names_hash_bucket_size`][n-server-names-hash-bucket-size], [`server_names_hash_max_size`][n-server-names-hash-max-size] | not compared | not imported: Lorica chooses no server by name |
 
-What has no row on purpose: hashing on an arbitrary key (`hash
-$variable`; layer 4 has no variables beyond the addresses Lorica already
-hashes on), HAProxy's generic stick tables, agent checks and payload
-inspection (`tcp-request content` on payload bytes). These are refused
-in writing in the PRD, not deferred.
+The protocol detection row was read on 2026-12-12, from the same pages
+(the HAProxy 3.4 manual's section 7.3.5). The rows added on 2026-12-19,
+so that the table names every directive the import knows, were read
+that day from the nginx pages linked and from the HAProxy 3.4 manual as
+published that day (3.4.10), which also corrected the
+`ssl_handshake_timeout` row. A HAProxy cell that still reads "not
+compared" is a directive for which that manual names no counterpart;
+absence from a manual proves nothing, so the cell is not written
+"none". A statement inside `stream {}` that no row names (`js_*`, `geo`,
+`split_clients`, `return`, ...) is reported by the import as a
+directive it does not know, with its line.
+
+What Lorica does not offer, on purpose: hashing on an arbitrary key
+(`hash $variable`; layer 4 has no variables beyond the addresses Lorica
+already hashes on), HAProxy's generic stick tables, agent checks,
+payload inspection beyond the closed set of protocols a `detect` stream
+knows (`tcp-request content` on arbitrary payload bytes), PROXY protocol
+accept on UDP streams, and Unix domain sockets as backends (nginx's
+`server unix:`). These are refused in writing in the PRD, not deferred.
+Not offered either, and not refused: DNS SRV records (nginx's
+`service=`, open source since 1.27.3, and HAProxy's SRV labels) and
+slow start (HAProxy's `slowstart`, in its community edition).
+
+### Importing an nginx stream configuration
+
+**Import from Nginx**, on the Routes page, reads the `stream {}` blocks
+of a pasted configuration beside its `http {}` ones (since 1.12.0). It
+applies the table above: every statement inside `stream {}`, at its top
+or in a `server`, an `upstream` or a `map`, becomes the Lorica fields
+its row names, or is reported with its line. Nothing is dropped
+silently. An `include` anywhere in `stream {}` (at its top, in a
+`server`, an `upstream` or a `map`) is asked for as an HTTP one is: the
+analysis step holds the import until the file it names is pasted and
+the configuration parsed again. The analysis step annotates each stream line, the preview
+lists every stream and backend the import would create before anything
+is applied, and the HTTP side of the import is unchanged.
+
+What it makes:
+
+- **One stream per `listen` line.** A `server` with several `listen`
+  lines becomes several streams, shown as such, except the IPv4 and IPv6
+  wildcards of one port (`listen 80; listen [::]:80;`), which become one
+  stream on `::`, which Lorica binds dual-stack; an information line
+  says so. Two such wildcards that differ in `ssl` or `proxy_protocol`,
+  or sit in two `server` blocks, stay two streams and are reported: they
+  would share one socket, so the second is refused when applied. A stream is named from its upstream or map and its ports
+  (`pg-5432`, `dns-53-udp`), in the stream name alphabet and unique
+  against the streams that exist.
+- **Backends from each `upstream`**, one per `server` line, with its
+  weight when any server of the upstream sets one, its backup and
+  `max_conns` links, and the upstream's balancing. An upstream server
+  given without a port is reached on the listen port of a single-port
+  stream, as nginx does, and becomes a portless backend of a port-range
+  stream; a server with a port is not linked to a range stream. The
+  backends of a UDP stream are never shared with a TCP stream, and they
+  and every portless backend are created with their active check off:
+  nginx's own checks are passive, and a check is chosen per backend after
+  import ([Active health checks](#active-health-checks)).
+- **Existing backends.** One at the same address (the same host and
+  port: an IP literal compared in its canonical form, so
+  `[2001:db8::1]:80` and `[2001:0db8:0:0::1]:80` are one address, and
+  the port as a number) is reused only when
+  the attachment rule allows every link the import would give it,
+  beside the routes and streams it already serves (a UDP stream's
+  backends, the check kind, ported against portless, a backend an
+  automation environment manages); otherwise a new backend is created at
+  the same address and the preview says why. The rule is the server's
+  `check_backend_attachments`, replayed from vectors it renders
+  (`STREAM_ATTACHMENT_VECTORS` in `stream-vocabulary.generated.ts`),
+  never copied. When the stored streams or routes cannot be read, the
+  rule cannot be judged against a stored backend: no stored backend is
+  reused, and each stream that links one at an address where a backend
+  exists is blocked until the import is reloaded with the lists readable
+  (or the stream is left out). The preview says so on the stream. At an
+  address where no backend is stored, a backend the HTTP side of the
+  import creates is still judged, against what the import holds. A weight that differs from a reused backend's is reported and
+  the existing weight stays: the weight belongs to the backend, which
+  routes and other streams share.
+- **One address, both sides of the import.** A backend the HTTP side of
+  the same import creates is a candidate too, after the stored ones, so
+  an address both sides use is created once. The same rule decides,
+  counting the links the imported routes will give it and those they
+  give a stored backend: a UDP stream's backend still never serves a
+  route, and an HTTP backend is created with its active check on, which
+  a UDP stream refuses. Unticking "Will be created" for a backend on the
+  analysis step plans the streams again: the stream side then creates
+  its own.
+- **TLS rules.** `ssl_preread on` with a `map` on
+  `$ssl_preread_server_name` makes a passthrough stream with one `tls`
+  rule per target of the map, holding every name mapped to it, since a
+  backend serves one rule of a stream. `listen ... ssl` makes a
+  terminating stream with one `tls` rule for the names its certificates
+  serve: a client naming another, or sending no name, is closed. A map
+  key the server would refuse in a rule is reported and left out: an
+  address, the empty key (clients sending no name), or a name another
+  value of the map already claims (the first is kept). A rule holding
+  more names than one rule takes holds the stream back.
+- **Certificates, by path.** The domain and file name in an
+  `ssl_certificate` or `proxy_ssl_certificate` path are compared with
+  the domain and SANs of each stored certificate
+  (`/etc/letsencrypt/live/example.com/fullchain.pem` names
+  `example.com`). A single match is preselected; the operator confirms
+  it or picks another in the preview. No file is read, so a certificate
+  Lorica does not hold yet is added before the import.
+- **Upstream TLS, as nginx had it.** `proxy_ssl_verify off`, nginx's
+  default, becomes `upstream_tls.skip_verify: true`, shown with the
+  "unverified upstream" badge. `proxy_ssl_verify on` keeps verification,
+  and the stream waits in the preview for the CA of
+  `proxy_ssl_trusted_certificate` (the file is not read, and the public
+  roots would trust more). The name verified is the one nginx verifies
+  (`proxy_ssl_name`, or the host of `proxy_pass`), and a stream whose
+  name Lorica cannot hold waits for the operator's. A client
+  certificate presented to a backend not verified is refused by the
+  server, so that stream waits for the backends' CA, or for the client
+  certificate to be dropped.
+- **Client certificates.** `ssl_verify_client on` or `optional` makes
+  the terminating stream require a client certificate, and the stream
+  waits in the preview for the CA of `ssl_client_certificate`. An
+  `ssl_crl` or `proxy_ssl_crl` beside a verification holds the stream
+  back until the operator acknowledges that Lorica reads no revocation
+  list.
+- **Local backends.** A backend on a loopback, unspecified or
+  link-local address, a `localhost` name or a cloud instance metadata
+  address needs the stream's `allow_local_backend`, which the operator
+  acknowledges in the preview (below); the addresses are judged by the
+  server's rule, replayed from `STREAM_LOCAL_BACKEND_HOST_VECTORS`.
+- **Access rules.** nginx takes the first `allow` or `deny` that matches
+  and admits a client none matches; Lorica refuses a denied source
+  whatever its allowlist says, and a non-empty allowlist admits only
+  itself. The import reads the rules up to the first `allow all` or
+  `deny all` and reports every case the two orders decide differently:
+  `allow` rules with no `deny all` after them (imported as the
+  allowlist), a `deny` an earlier `allow` overlaps, a rule after `all`.
+  An entry the server would refuse is reported on its line and not
+  imported: a `/0`, an IPv4-mapped IPv6 network, and a spelling nginx
+  reads but Lorica does not, such as an IPv4 octet with a leading zero.
+  A `unix:` entry names the clients of a Unix socket listener, which a
+  stream never has, and is dropped with a note. `deny all` with no
+  `allow` before it that the import carries imports the stream
+  disabled, refused `allow` entries included: never open where nginx
+  is closed. Where losing an entry would admit clients nginx refuses (a
+  `deny` entry) or refuse clients it admits (an `allow` beside one that
+  is carried, before a `deny all`), the stream waits in the preview for
+  a source allowlist. A refused `deny` entry naming a network is also
+  settled by a deny list covering that network, as a client is judged
+  in it (an IPv4-mapped network is its IPv4 one), and every deny entry
+  imported beside it; an empty or partial deny list settles nothing.
+  Which entries those are is replayed from vectors the server's own
+  parsing and validation render (`STREAM_CIDR_VECTORS` in
+  `stream-vocabulary.generated.ts`), never copied; the same goes for each
+  `set_real_ip_from` entry, against the PROXY trust list's rule.
+- **Caps.** `limit_conn` on a zone keyed by the client address
+  (`$remote_addr`, `$binary_remote_addr`) becomes
+  `source_max_connections` on TCP and `udp.source_session_cap` on UDP,
+  the smallest when several apply.
+- **PROXY protocol.** `listen ... proxy_protocol` becomes
+  `proxy_protocol_accept`, trusting the `set_real_ip_from` addresses;
+  `proxy_protocol on` sends v1 and `proxy_protocol v2` sends v2, and v1
+  on a UDP stream is reported, since Lorica sends v1 over TCP only.
+
+The preview holds back a stream, and asks for what it lacks, when it
+is:
+
+- a UDP stream on an exposed address with neither a source allowlist
+  nor a per-source session cap at most
+  `UDP_EXPOSED_SOURCE_SESSION_CAP_MAX` ([The listen-address
+  rule](#the-listen-address-rule)). Which addresses are exposed is
+  replayed from vectors the server's rule renders
+  (`STREAM_UDP_LISTEN_ADDRESS_VECTORS` in
+  `stream-vocabulary.generated.ts`), never copied;
+- a terminating stream with no certificate chosen;
+- a stream accepting PROXY headers with no trusted peer;
+- a stream reaching a local backend, until the operator acknowledges it,
+  which sets `allow_local_backend`;
+- a stream that verifies client certificates or its backends, until the
+  CA is pasted, and one beside a revocation list, until that is
+  acknowledged;
+- a stream whose access rules lost an entry Lorica refuses, as above;
+- a stream that reads an `include` not pasted yet (the HTTP side is not
+  held back by it);
+- a stream the server would refuse as it stands: a TLS mode with no
+  rule, more server names than a rule or a stream takes, a client
+  certificate presented to an unverified backend, or a listener a
+  stored stream, or one before it in the import, already binds;
+- any stream, while the stored streams could not be read, and a stream
+  linking a backend, while the stored backends, or the streams or
+  routes beside a backend at its address, could not be read.
+
+An answer the server would refuse (a CIDR, a session cap outside its
+range, a PEM bundle with no certificate) is not applied, and the stream
+stays held back with the reason.
+
+Each stream of the preview is a card: its listen address and ports, the
+settings the import sets, its backends (per rule on a TLS stream),
+each marked as reused or created, and the answer each blocker asks
+for, given there. A stream can also be left out, with the backends only
+it links. The import is applied once no stream kept is blocked. A link
+the attachment rule would still refuse (a backup with no primary, a
+backend of the other address family than `proxy_bind`) is shown on the
+card; that stream fails when applied, with the server's message.
+
+An import never creates a default backend, never allows `/0` and never
+lifts a UDP bound (`proxy_requests 0` keeps the server's default, and is
+reported). A value outside a field's range is brought to the nearest
+bound and reported, the ranges rendered from the server's constants
+(`STREAM_FIELD_RANGES`). Applying runs the HTTP side first (its
+backends, security presets, certificates and routes), then creates the
+backends of the streams kept that reuse none, stored or created by the
+HTTP side, then the streams, and reports each item: a stream the server
+refuses fails alone, and the others are applied; a stream one of whose
+backends could not be created, on either side, is not sent. A backend
+the stream side created that no stream created links (each stream
+linking it failed or was not sent) is deleted again, and the results
+say so; a backend reused, or created by the HTTP side, is never
+deleted.
 
 ### Defaults compared
 
-Lorica's value is the constant's in 1.11.0 (the constant is the
-authority); every other value is the documented default, with the page
+Lorica's value is the constant's in 1.12.0, unchanged since 1.11.0
+(the constant is the authority); every other value is the documented default, with the page
 it was read from.
 
 | Setting | Lorica | nginx `stream` | HAProxy `mode tcp` | Envoy | Traefik |
@@ -239,6 +506,7 @@ not rely on it.
 [n-pssl-name]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_name
 [n-pssl-cert]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_certificate
 [n-server]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#server
+[n-core-server]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#server
 [n-hash]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#hash
 [n-least-conn]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#least_conn
 [n-random]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#random
@@ -246,6 +514,7 @@ not rely on it.
 [n-resolver]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#resolver
 [n-hc]: https://nginx.org/en/docs/stream/ngx_stream_upstream_hc_module.html#health_check
 [n-preread]: https://nginx.org/en/docs/stream/ngx_stream_ssl_preread_module.html#ssl_preread
+[n-preread-protocol]: https://nginx.org/en/docs/stream/ngx_stream_ssl_preread_module.html#var_ssl_preread_protocol
 [n-map]: https://nginx.org/en/docs/stream/ngx_stream_map_module.html#map
 [n-ssl-cert]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_certificate
 [n-hs-timeout]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_handshake_timeout
@@ -257,6 +526,72 @@ not rely on it.
 [n-limit-conn]: https://nginx.org/en/docs/stream/ngx_stream_limit_conn_module.html#limit_conn
 [n-log]: https://nginx.org/en/docs/stream/ngx_stream_log_module.html#access_log
 [n-index]: https://nginx.org/en/docs/
+[n-server-name]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#server_name
+[n-tcp-nodelay]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#tcp_nodelay
+[n-variables-hash-bucket-size]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#variables_hash_bucket_size
+[n-variables-hash-max-size]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#variables_hash_max_size
+[n-server-names-hash-bucket-size]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#server_names_hash_bucket_size
+[n-server-names-hash-max-size]: https://nginx.org/en/docs/stream/ngx_stream_core_module.html#server_names_hash_max_size
+[n-next-timeout]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_next_upstream_timeout
+[n-bind-dynamic]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_bind_dynamic
+[n-session-drop]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_session_drop
+[n-rcvbuf]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_socket_rcvbuf
+[n-sndbuf]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_socket_sndbuf
+[n-pssl-certificate-key]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_certificate_key
+[n-pssl-alpn]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_alpn
+[n-pssl-protocols]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_protocols
+[n-pssl-ciphers]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_ciphers
+[n-pssl-session-reuse]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_session_reuse
+[n-pssl-conf-command]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_conf_command
+[n-pssl-crl]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_crl
+[n-pssl-password-file]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_password_file
+[n-pssl-verify-depth]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_verify_depth
+[n-pssl-key-log]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_key_log
+[n-pssl-certificate-cache]: https://nginx.org/en/docs/stream/ngx_stream_proxy_module.html#proxy_ssl_certificate_cache
+[n-upstream]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#upstream
+[n-zone]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#zone
+[n-state]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#state
+[n-resolver-timeout]: https://nginx.org/en/docs/stream/ngx_stream_upstream_module.html#resolver_timeout
+[n-hc-timeout]: https://nginx.org/en/docs/stream/ngx_stream_upstream_hc_module.html#health_check_timeout
+[n-match]: https://nginx.org/en/docs/stream/ngx_stream_upstream_hc_module.html#match
+[n-ssl-certificate-key]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_certificate_key
+[n-ssl-alpn]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_alpn
+[n-ssl-ech-file]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ech_file
+[n-ssl-protocols]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_protocols
+[n-ssl-ciphers]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ciphers
+[n-ssl-prefer-server-ciphers]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_prefer_server_ciphers
+[n-ssl-session-cache]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_session_cache
+[n-ssl-session-timeout]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_session_timeout
+[n-ssl-session-tickets]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_session_tickets
+[n-ssl-session-ticket-key]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_session_ticket_key
+[n-ssl-dhparam]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_dhparam
+[n-ssl-ecdh-curve]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ecdh_curve
+[n-ssl-conf-command]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_conf_command
+[n-ssl-password-file]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_password_file
+[n-ssl-crl]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_crl
+[n-ssl-trusted-certificate]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_trusted_certificate
+[n-ssl-verify-depth]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_verify_depth
+[n-ssl-ocsp]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ocsp
+[n-ssl-ocsp-cache]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ocsp_cache
+[n-ssl-ocsp-responder]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_ocsp_responder
+[n-ssl-stapling]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_stapling
+[n-ssl-stapling-file]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_stapling_file
+[n-ssl-stapling-responder]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_stapling_responder
+[n-ssl-stapling-verify]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_stapling_verify
+[n-ssl-reject-handshake]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_reject_handshake
+[n-ssl-certificate-cache]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_certificate_cache
+[n-ssl-certificate-compression]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_certificate_compression
+[n-ssl-key-log]: https://nginx.org/en/docs/stream/ngx_stream_ssl_module.html#ssl_key_log
+[n-geoip-city]: https://nginx.org/en/docs/stream/ngx_stream_geoip_module.html#geoip_city
+[n-geoip-org]: https://nginx.org/en/docs/stream/ngx_stream_geoip_module.html#geoip_org
+[n-limit-conn-zone]: https://nginx.org/en/docs/stream/ngx_stream_limit_conn_module.html#limit_conn_zone
+[n-limit-conn-log-level]: https://nginx.org/en/docs/stream/ngx_stream_limit_conn_module.html#limit_conn_log_level
+[n-limit-conn-dry-run]: https://nginx.org/en/docs/stream/ngx_stream_limit_conn_module.html#limit_conn_dry_run
+[n-log-format]: https://nginx.org/en/docs/stream/ngx_stream_log_module.html#log_format
+[n-open-log-file-cache]: https://nginx.org/en/docs/stream/ngx_stream_log_module.html#open_log_file_cache
+[n-map-hash-bucket-size]: https://nginx.org/en/docs/stream/ngx_stream_map_module.html#map_hash_bucket_size
+[n-map-hash-max-size]: https://nginx.org/en/docs/stream/ngx_stream_map_module.html#map_hash_max_size
+[n-error-log]: https://nginx.org/en/docs/ngx_core_module.html#error_log
 [h-bind]: https://docs.haproxy.org/3.4/configuration.html#4.2-bind
 [h-server]: https://docs.haproxy.org/3.4/configuration.html#4.2-server
 [h-accept-proxy]: https://docs.haproxy.org/3.4/configuration.html#5.1-accept-proxy
@@ -290,6 +625,9 @@ not rely on it.
 [h-inspect-delay]: https://docs.haproxy.org/3.4/configuration.html#4.2-tcp-request%20inspect-delay
 [h-ssl-sni]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_sni
 [h-ssl-alpn]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_alpn
+[h-req-payload]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.payload
+[h-req-proto-http]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.proto_http
+[h-ssl-hello-type]: https://docs.haproxy.org/3.4/configuration.html#7.3.5-req.ssl_hello_type
 [h-bind-ssl]: https://docs.haproxy.org/3.4/configuration.html#5.1-ssl
 [h-bind-crt]: https://docs.haproxy.org/3.4/configuration.html#5.1-crt
 [h-bind-verify]: https://docs.haproxy.org/3.4/configuration.html#5.1-verify
@@ -348,21 +686,23 @@ worker process counts on its own.
 | `node_selector` | both | fleet | Empty is fleet-wide, the control plane included; a non-empty selector is never bound on the control plane. |
 | `backend_ids`, `backup_backend_ids` | both | | Empty on a TLS stream, whose links are per rule. |
 | `backend_max_active` | both | per node | The cap of each capped link (nginx `max_conns`); HTTP routes sharing the backend do not count against it. Range `Stream::MAX_ACTIVE_RANGE`. |
+| `transfer_on_upgrade` | both | | On by default (since 1.12.0). Off, a hot upgrade drains the stream's connections or sessions instead of handing them to the new binary ([A hot upgrade](#a-hot-upgrade)). Accepted on every stream; it changes nothing on one that drains on upgrade, nor while the node's `stream_transfer_on_upgrade` is off. |
 
 ### The engine (Story 12.3)
 
 | Field | Applies to | Scope | Default and range |
 |---|---|---|---|
-| `load_balancing` | both (`peak_ewma` TCP only) | per worker for `least_conn`, `peak_ewma` | `round_robin` |
+| `load_balancing` | both (`peak_ewma` TCP only) | per worker for `least_conn`, `p2c`, `peak_ewma` | `round_robin` |
 | `connect_timeout_ms` | TCP | per attempt | `DEFAULT_CONNECT_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS_RANGE` |
 | `idle_timeout_s` | both | per connection or session | TCP: `DEFAULT_TCP_IDLE_TIMEOUT_S`, `TCP_IDLE_TIMEOUT_S_RANGE`; UDP: `DEFAULT_UDP_IDLE_TIMEOUT_S`, `UDP_IDLE_TIMEOUT_S_RANGE` |
 | `total_timeout_s` | both | per connection or session | off; `TOTAL_TIMEOUT_S_RANGE` |
 | `max_connect_attempts` | TCP | per connection | `DEFAULT_MAX_CONNECT_ATTEMPTS`, `MAX_CONNECT_ATTEMPTS_RANGE` |
 | `backend_keepalive`, `backend_keepalive_idle_s` | TCP | per backend socket | on; `DEFAULT_BACKEND_KEEPALIVE_IDLE_S`, `BACKEND_KEEPALIVE_IDLE_S_RANGE` |
-| `close_on_backend_down` | TCP (UDP from Story 12.14) | | off |
-| `proxy_protocol_send` | both (`v1` TCP only) | | `off` |
+| `close_on_backend_down` | both (UDP since 1.12.0) | | off; on a port range, every linked backend needs an enabled check (`422` otherwise) |
+| `proxy_protocol_send` | both (`v1` TCP only) | | `off`; the [HTTPS hairpin](#the-https-hairpin) backend gets `v2` whatever it says |
 | `proxy_protocol_accept`, `proxy_protocol_trusted_cidrs` | TCP only, for good | | off; at most `PROXY_PROTOCOL_TRUSTED_CIDRS_MAX` entries |
 | `source_addresses` | both | per attempt (TCP), per session (UDP) | empty; at most `SOURCE_ADDRESSES_MAX` |
+| `transparent` | TCP only | per connection | off; exclusive with `source_addresses` (`422`) |
 | `allow_local_backend` | both | | off |
 | `upload_rate_bps`, `download_rate_bps` | TCP | per connection | off; `RATE_BPS_RANGE` |
 | `max_connections` | TCP | per node | `DEFAULT_MAX_CONNECTIONS`, `MAX_CONNECTIONS_RANGE` |
@@ -395,19 +735,22 @@ ranges are the `DEFAULT_*` and `*_RANGE` constants of `UdpSettings`.
 
 ### TLS (Story 12.4), TCP only
 
-| Field | `none` | `passthrough` | `terminate` |
-|---|---|---|---|
-| `tls_mode` | default | | |
-| `match_rules` | refused | at least one | at least one |
-| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same |
-| `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same |
-| `tls_terminate` | refused | refused | required |
-| `upstream_tls` | optional (origination) | refused | optional (re-encryption) |
-| `drains_on_upgrade` | read-only: true when `upstream_tls` is set | false | true |
+| Field | `none` | `passthrough` | `terminate` | `detect` (since 1.12.0) |
+|---|---|---|---|---|
+| `tls_mode` | default | | | |
+| `match_rules` | refused | at least one, `tls` and `no_sni` kinds only | same | at least one, any kind, each protocol kind in one rule at most |
+| `no_sni_acknowledged` | refused | required with a `no_sni` rule and no source allowlist, accepted with any `no_sni` rule, refused without one | same | same |
+| `silent_client_acknowledged` | refused | refused | refused | required with a `silent_client` rule and no source allowlist, accepted with any `silent_client` rule, refused without one |
+| `clienthello_timeout_ms` | refused | optional, `CLIENTHELLO_TIMEOUT_MS_RANGE`, default `DEFAULT_CLIENTHELLO_TIMEOUT_MS` | same | same, the one deadline of detection |
+| `tls_terminate` | refused | refused | required | refused |
+| `upstream_tls` | optional (origination) | refused | optional (re-encryption) | refused |
+| `drains_on_upgrade` | read-only: true when `upstream_tls` is set | false | true | false |
 
 A field the chosen mode does not take is refused with `422` naming the
-field and the mode, never ignored. A UDP stream refuses every TLS field:
-there is no DTLS.
+field and the mode, never ignored, and so is a matcher kind the mode
+does not take (`StreamTlsMode::accepts_matcher`). A UDP stream refuses
+every TLS field, `detect` included: there is no DTLS, and no detection
+on UDP.
 
 ---
 
@@ -437,13 +780,21 @@ in `lorica-stream/src/state.rs`, per stream and per node):
 
 `bind` is `null` on a node that does not bind the stream.
 
-The failure kinds are `StreamBindFailureKind` in `openapi.yaml`. A port
+The failure kinds are `StreamBindFailureKind` in `openapi.yaml`
+(`BindFailureKind` in `lorica-worker/src/stream_sockets.rs`). A port
 held by another process (`address_in_use`) or an address not on the node
 (`address_not_available`) is retried every
 `STREAM_BIND_RETRY_INTERVAL` (`lorica/src/startup/stream_plane/mod.rs`,
-10 s in 1.11.0); the others
-(`permission_denied`, `reserved_port`, `fd_budget`, `source_ports`,
-`other`) wait for the next configuration change. A failed bind is a
+10 s in 1.11.0); every other kind waits for the next configuration
+change (`retryable` in `lorica/src/startup/stream_plane/bind.rs`).
+`transparent_capability` (since 1.12.0) is a `transparent` stream on a
+node whose processes may not set `IP_TRANSPARENT`; only a restart with
+the capability clears it (see
+[Transparent proxying](#transparent-proxying)). `hairpin_untrusted`
+(since 1.12.0) is a stream whose backend is this node's HTTPS listener
+while that listener does not trust PROXY headers from loopback; the
+next configuration change judges it again (see
+[The HTTPS hairpin](#the-https-hairpin)). A failed bind is a
 configuration error, not a crash: every other listener keeps serving. It
 is reported on the stream in the API and the dashboard (a "failed bind"
 badge naming each node), in the audit chain (`stream.bind_failed`, once
@@ -587,7 +938,7 @@ One task per accepted connection, in five phases
    before a byte is read.
 2. **Pre-forwarding reads**, each bounded in bytes and time and counted
    from accept: a trusted peer's PROXY header, then on a TLS stream the
-   ClientHello. Bytes read past what a step needs are kept and replayed
+   ClientHello, or on a `detect` stream the client's first bytes. Bytes read past what a step needs are kept and replayed
    to the backend first, unchanged. On a terminating stream this phase
    ends with the TLS handshake, and the bytes it read go to the TLS
    layer, not to the backend.
@@ -610,13 +961,29 @@ sides (`shutdown`), never a reset.
 routes:
 
 - `round_robin` (weighted) and `consistent_hash` (weighted, on the
-  client address, `lorica-ketama`) honour the backends' `weight`; the
-  others ignore it. A stream hashes over resolved `ip:port`, so a
+  client address, `lorica-ketama`) honour the backends' `weight`, as
+  `p2c` does (below); `random`, `least_conn` and `peak_ewma` ignore
+  it. A stream hashes over resolved `ip:port`, so a
   backend given as a host name takes part.
 - `random` is uniform.
 - `least_conn` counts open connections, and `peak_ewma` is fed backend
   connect latency; **both are counted per worker process**, not per
   node.
+- `p2c` (weighted power of two choices, since 1.12.0, nginx's `random
+  two least_conn`, HAProxy's `balance random(2)`) draws two distinct
+  candidates, each with a probability proportional to its `weight`,
+  and keeps the one with fewer open connections, the first draw on a
+  tie; a single candidate is chosen as is. Like `least_conn` it reads
+  the worker's own connection counts, so it too is **per worker
+  process**. Both draws come from the one seed a selection carries
+  (`power_of_two_choices` in `lorica/src/proxy_wiring/lb.rs`, shared
+  with HTTP routes). `p2c` serves UDP streams too, a session counting
+  as a connection.
+
+A connection is counted from the moment its backend connect succeeds,
+so connects still in flight are not counted by `least_conn` or `p2c`:
+a burst of new connections arriving faster than backends accept them
+is spread on the counts of the established ones.
 
 A candidate is a linked backend whose health is not `down`, whose
 lifecycle is `normal` (not `closing` or `closed`), whose name resolves, whose
@@ -636,8 +1003,8 @@ Lorica makes itself (a local address, a name that does not resolve, a
 source address that cannot be bound) does not. While the breaker is
 open the backend is skipped (`lorica_stream_breaker_denied_total`).
 Active health checks feed the same backend state as for routes
-([health checks](health-checks.md)); a confirmed health change reaches every
-worker's table at once.
+([Active health checks](#active-health-checks)); a confirmed health
+change reaches every worker's table at once.
 
 **No supervisor round trip on a connect, except to arbitrate a probe.**
 With workers, the breaker's state machine lives in the supervisor, and
@@ -697,6 +1064,67 @@ attempt failed. A client waits about `max_connect_attempts x
 connect_timeout_ms` before that, plus the on-demand resolution of a
 name never resolved before.
 
+### Active health checks
+
+A stream's backends carry the active checks of [health
+checks](health-checks.md), with one health state per backend shared by
+every route and stream that links it. The check's kind follows the
+stream's protocol, and a write that mismatches them is refused (`422`,
+naming the stream and the backend) while checks are enabled:
+
+- a backend of a **TCP stream** takes any kind but the UDP ones,
+  usually `tcp_connect`, a TCP template or a TCP send/expect check;
+- a backend of a **UDP stream** (since 1.12.0) takes `udp_template` (a
+  template of the release's UDP catalogue, such as `dns`) or
+  `udp_send_expect` (a datagram of the operator's own and the answers
+  that count, any datagram back when none is listed). Templates are
+  offered, never applied: a UDP backend has no check until an operator
+  picks one, and the dashboard suggests the template that matches a
+  stream port it knows.
+
+**How a UDP backend is found down.** A probe sends one datagram from a
+connected UDP socket and waits for an answer within the check's
+`timeout_ms`; `HEALTH_FLIP_THRESHOLD` (`lorica/src/health.rs`) failed
+probes in a row, at the backend's `health_check_interval_s`, mark it
+down. A failed UDP probe reports one of the reasons TCP probes use
+(`ProbeFailure` in `lorica/src/health.rs`, whose doc comments say what
+each means for a UDP check), which the metric
+`lorica_backend_health_probe_failures_total` and the "backend marked
+down by its health check" log line carry. The ones a UDP backend
+causes:
+
+- `connect_failed`: the backend's host answered with an ICMP port
+  unreachable, which fails the probe at once;
+- `read_failed`: another ICMP error came back, a host or network
+  unreachable;
+- `response_timeout`: nothing came back before the deadline, the case of
+  a paused or hung service that sends no ICMP, which the circuit breaker
+  never sees ([Sessions](#sessions));
+- `no_match`: datagrams came back and none matched what the check
+  expects.
+
+The log line names the address probed (`probed=`, since 1.12.0) beside
+the backend's address, since the two differ when a check port is set.
+
+**Probes run in the health loop, not in the stream engine.** They leave
+the supervisor (or the single process) from the node's own address,
+whatever the stream's `source_addresses` say; they send no PROXY header
+whatever `proxy_protocol_send` says; and the engine's connect-time
+check of [local backends](#local-backends) does not run on them. A
+probe is not a stream connection: it counts against no cap and writes
+no access-log row.
+
+**The check port.** `health_check_port` on a backend (since 1.12.0)
+moves every probe of it, whatever the kind, to the host of its address
+on that port, while traffic keeps its own port. It is the only way to
+check a **portless backend of a port-range stream**: Lorica never picks
+a port for it, and a portless backend with checks enabled and no check
+port is refused (`422`). The check then proves one port for the whole
+range, as one circuit breaker covers every port of such a backend. On a
+local backend, the check port is held to rule B like a traffic port
+([Local backends](#local-backends)). A token with `backends:write` and
+the MCP config tier may set it: a port is not a payload.
+
 ### Timeouts and keepalive
 
 - `connect_timeout_ms` bounds each attempt (on a stream with upstream
@@ -717,21 +1145,29 @@ name never resolved before.
 **When a backend goes down**, it stops receiving new connections and
 established ones are left alone, unless the stream sets
 `close_on_backend_down` (HAProxy's `on-marked-down shutdown-sessions`):
-then the connections it serves end at once with `backend_down`. The
-setting is read from the snapshot each connection was accepted with.
-"Goes down" means marked down by an active health check, so the
-setting acts only on backends that have one: on a range stream, whose
-backends carry no port and so no active check, it is accepted and never
-fires. A UDP stream refuses it (`422`) until UDP backends get active
-checks in Story 12.14, since nothing marks a UDP backend down before
-then.
+then the connections it serves, or on a UDP stream its sessions, end at
+once with `backend_down`. The setting is read from the snapshot each
+connection was accepted with. "Goes down" means marked down by an
+active health check, so the setting acts only on backends that have
+one ([Active health checks](#active-health-checks)). Since 1.12.0 a UDP
+stream accepts it, its backends being checkable. A port-range stream
+accepts it only while every backend it links has an enabled check,
+which on a portless backend means a `health_check_port`: otherwise the
+write is refused (`422`, naming the stream and the backend), and so is
+a later write that disables the check of a backend the stream links. A
+range stream 1.11.x saved with the setting and unchecked backends keeps
+it after the upgrade: the replica apply and the import do not run this
+rule, so it replicates and imports, and stays as inert as it was. The
+next management write to that stream or to one of its backends is
+refused until the setting is switched off or those backends carry a
+check ([cluster](cluster.md), "From 1.11.x to 1.12.0").
 
 ### Forwarding, buffers and half-close
 
 Each connection forwards through two fixed buffers of
 `FORWARD_BUFFER_SIZE` (one per direction), allocated once and never
 grown; the upload one is as large as the replayed preamble when that is
-larger (up to `CLIENTHELLO_BUFFER` on a passthrough stream). A direction reads only into an empty buffer, so a slow reader on
+larger (up to `CLIENTHELLO_BUFFER` on a passthrough or `detect` stream). A direction reads only into an empty buffer, so a slow reader on
 one side stops Lorica reading the other: the kernel's receive buffer
 fills and TCP flow control pushes back on the sender. Memory per
 connection is the two buffers, whatever the peers do. `TCP_NODELAY` is
@@ -757,6 +1193,9 @@ It carries the client address (the one a trusted PROXY header carried,
 when one was accepted) and the address the client connected to. When
 the two are not of the same family, `v1` sends `PROXY UNKNOWN` and `v2`
 an `AF_UNSPEC` header. The header is not counted in the byte counters.
+One backend ignores the setting: the
+[HTTPS hairpin](#the-https-hairpin) always receives a `v2` header,
+while the stream's other backends follow `proxy_protocol_send`.
 
 ### PROXY protocol from a load balancer
 
@@ -769,12 +1208,14 @@ must not be empty and refuses `/0`:
   (`lorica-core/src/protocols/proxy_protocol.rs`), or the connection
   ends `proxy_header_invalid` before a backend is chosen (on a TLS
   stream whose `clienthello_timeout_ms` falls first,
-  `clienthello_timeout`);
+  `clienthello_timeout`, and `detection_timeout` on a `detect` stream);
 - a peer outside the list is a direct client. It is not made to wait
   for a header, but if its first bytes are a PROXY signature the
   connection ends `proxy_header_invalid` before any of its bytes reach
   the backend, so a client cannot claim another address (on a stream
-  without TLS the backend connection is already open by then);
+  whose `tls_mode` is `none`, which reads nothing first, and for a
+  client a `detect` stream's `silent_client` rule routed before it sent
+  a byte, the backend connection is already open by then);
 - there is no `optional` mode on streams in 1.11.0: a trusted peer that
   sends no header is refused;
 - the address the header carries is the client for every source control
@@ -808,6 +1249,76 @@ this node) fails the attempt; both are counted in
 against the breaker. A list that shares no family with an IP-literal
 backend is refused at validation.
 
+### Transparent proxying
+
+`transparent` (since 1.12.0, off by default) is nginx's `proxy_bind
+$remote_addr transparent` and HAProxy's `source 0.0.0.0 usesrc
+client`: backend connections leave from the **client's own address**,
+so the backend sees the client as its TCP peer.
+
+- **The address** is the connection's client: the address a trusted
+  peer's PROXY header carried when `proxy_protocol_accept` supplied one,
+  the socket peer otherwise, an IPv4-mapped IPv6 address taken as the
+  IPv4 address it maps. A PROXY `LOCAL` header, or one carrying no TCP
+  addresses (a load balancer's health check), carries no client, and an
+  unspecified, loopback, multicast, IPv4 broadcast or IPv6 link-local
+  client is no address a connection can leave from (a link-local one
+  needs an interface the record does not carry). A connection to a
+  loopback backend cannot leave from the client either: the backend's
+  answer to that address would never come back through loopback. Such a
+  connection leaves from the node's own address instead of being
+  refused, and is counted on
+  `lorica_stream_transparent_fallback_total{stream_id}`. Any other
+  address a trusted peer carries is used as is: that peer chooses the
+  source address of the connection, within unicast.
+- **The connect.** The backend socket sets `IP_TRANSPARENT`
+  (`IPV6_TRANSPARENT` for an IPv6 client) and binds `(client, 0)` with
+  `IP_BIND_ADDRESS_NO_PORT`, so the source port is the kernel's choice
+  per destination, never the client's own port. A backend of the other
+  family than the client is passed over for that connection
+  (`lorica_stream_candidates_skipped_total{reason="source_family_mismatch"}`);
+  a socket the kernel will not let set the option, or will not bind, fails the attempt
+  (`reason="source_bind_failed"`), which the breaker does not count.
+- **TCP only, and not with `source_addresses`.** A UDP stream refuses
+  it (`422` naming the field): one source address per client would
+  break the source-port budget UDP sessions are sized on. A stream
+  setting both `transparent` and `source_addresses` is refused (`422`):
+  the source is the client's. Switching a stream to UDP on an edit
+  resets `transparent` to off with the other TCP-only fields.
+- **The capability.** Setting `IP_TRANSPARENT` needs `CAP_NET_RAW` or
+  `CAP_NET_ADMIN` (Linux 3.2 and later accept `CAP_NET_RAW`), which the
+  packaged unit does not grant. The process that binds streams (the
+  supervisor, or the single process with `--workers 0`) asks the kernel
+  once, at start, by setting the option on a throwaway socket
+  (`probe_transparent_capability` in
+  `lorica-worker/src/stream_sockets.rs`); workers are started by it and
+  hold what it holds. On a node without it, a transparent stream is
+  `failed` with the kind `transparent_capability` before any bind, with
+  the `stream.bind_failed` audit row and the `stream_bind_failed`
+  notification, and every other stream and HTTP keep serving. A stream
+  already bound that an edit turns transparent is released (a
+  `stream.release` row with the cause `rebind`) and failed the same way
+  on the same configuration pass, since the edit does not change its
+  bind key. A hot upgrade inherits the capabilities of the process it
+  replaces, so only a restart after the drop-in changes the answer. The
+  drop-in is in the [hardening
+  guide](security/hardening-guide.md#transparent-streams-the-capability-drop-in),
+  with what the capability costs and how Lorica takes back the part of
+  it no stream needs.
+- **Routing, outside Lorica.** The backend answers the client's address,
+  so its replies must come back through the node, and the node must
+  deliver them to its own socket instead of forwarding them. Lorica
+  configures neither. One way, on Linux: on each backend a route for the
+  clients' addresses via the node, and on the node a policy rule that
+  looks the backends' replies up in a table with a `local` default
+  route (`ip rule add from <backend> lookup 100`, `ip route add local
+  0.0.0.0/0 dev lo table 100`), which is what the L4 e2e scenario sets
+  up. A backend that answers the client by another path breaks the
+  connection.
+- **What it widens.** The stream carries an orange "transparent"
+  badge. Like every other stream field it is written from the management
+  plane only; the automation and MCP reads return it.
+
 ### Local backends
 
 A backend is **local** when it is a loopback, unspecified or link-local
@@ -831,7 +1342,11 @@ Two rules hold, at validation and again at every connect:
   that binds the stream (management, HTTP, HTTPS, cluster, enrollment,
   automation) or a listen port of any stream that node binds, this one
   included, **flag or not** (`409`, `stream_local_backend`). This is
-  also what keeps a stream from forwarding to itself.
+  also what keeps a stream from forwarding to itself. Since 1.12.0 the
+  rule covers the backend's `health_check_port` too, which every probe
+  reaches on the same host; it is checked at validation only, since
+  probes run in the health loop and not through the connect-time check.
+  Since 1.12.0 one shape is let through: the HTTPS hairpin, below.
 
 What validation cannot see, and the connect-time check catches: a host
 name is not resolved at validation, and a control plane does not know a
@@ -842,13 +1357,108 @@ skipped and counted
 **A host name that re-resolves to a local address** is excluded from
 that stream only, never marked down in the backend's shared health
 (routes keep using it); the move into that state logs one warning and
-counts once in `lorica_stream_backend_dns_local_excluded_total`, per
-stream and backend, and re-arms once an allowed address appears. A name
+counts once in `lorica_stream_backend_dns_local_excluded_total`, and
+re-arms once an allowed address appears. The exclusion is held per
+stream and backend, but the counter's only label is `backend_id`: a
+backend excluded from two streams counts two, under one series. A name
 whose addresses are partly local keeps its other addresses, and the
 refused ones are dropped without a count.
 
 Forwarding loops through another node are not detected; they are
 bounded by the caps of each stream.
+
+### The HTTPS hairpin
+
+Since 1.12.0 a TCP stream may forward to the node's own HTTPS listener,
+so one port (443, typically) serves both a stream and Lorica's HTTPS
+routes: the stream reads the client's first bytes, sends TLS clients to
+the HTTPS listener over loopback with a PROXY v2 header, and the HTTPS
+routes see the client's real address in it (their access log, WAF, rate
+limits and bans). It is the one carve-out of rule B, and it holds only
+in this shape (`is_https_hairpin` in `lorica-config/src/listen_ports.rs`):
+
+- the stream is TCP and leaves from the node's own loopback: no
+  `source_addresses`, not `transparent`. The connection must arrive from
+  the loopback address the HTTPS listener is asked to trust, and a
+  connection to `127.0.0.1` cannot leave from a client's or another
+  interface's address;
+- the backend's host is a loopback IP literal (`127.0.0.0/8`, `::1`,
+  or the IPv4-mapped form). `localhost` is not the hairpin: what a name
+  resolves to is the node's business, so it stays under rule B;
+- the backend's port is the node's HTTPS listener port, and no other
+  reserved port.
+
+**The hairpin backend always receives a PROXY v2 header, whatever the
+stream's `proxy_protocol_send`.** That setting keeps deciding for the
+stream's other backends: with it `off`, a stock `sshd` beside the
+hairpin on 443 receives no header, while the HTTPS listener still learns
+the client's address. No connection reaches the HTTPS port without a
+PROXY v2 header.
+
+Rule A still applies: the stream needs `allow_local_backend`, as for any
+loopback backend (`422` otherwise). A loopback backend on the HTTPS port
+of a stream with `source_addresses` or `transparent` is no hairpin and
+stays refused (`409`, `stream_local_backend`). **Health checks** carry
+no PROXY header, so they never reach the HTTPS port: a hairpin backend
+whose checks are on is probed on its `health_check_port` or, without
+one, on its own port, and when that is the HTTPS port the backend is no
+hairpin (`409`, `stream_local_backend`). Turn the backend's checks off
+(the target is Lorica's own listener, whose health is the node's), or
+point `health_check_port` at another port rule B permits. A stream
+listening on the HTTPS port is still a port conflict. The hairpin works
+on any TCP stream, but it is what
+[protocol detection](#protocol-detection-on-a-shared-port) is for: a
+`detect` stream with a `tls` rule to the hairpin and rules for the other
+protocols that share the port.
+
+**Step by step**, on every node that binds the stream:
+
+1. **Move the HTTPS listener off the shared port.** It is the
+   `--https-port` option (default `DEFAULT_HTTPS_PORT` in
+   `lorica/src/cli.rs`), set in the unit's drop-in
+   ([installation](installation.md)), and takes a restart. The check
+   reads each node's own HTTPS port, so a node whose HTTPS listener is
+   on another port than the one the backend names sees no hairpin there:
+   keep the port the same on every node the stream targets.
+2. **Make the HTTPS listener read PROXY headers from loopback.** In
+   Settings, `proxy_protocol_https` to `optional` (or `required`) and the
+   loopback address in `proxy_protocol_trusted_cidrs`. These settings are
+   node-local and never replicated, so set them on each node. The address
+   to trust is the one the connection arrives from, the loopback address
+   of the backend's family whatever literal it names (`hairpin_source` in
+   `lorica-stream/src/local.rs`): `127.0.0.1` for an IPv4 backend,
+   `127.0.0.2` included, and `::1` for `[::1]`. What trusting loopback
+   costs is in [security.md](security.md#client-address-from-a-proxy-header-v1110):
+   any local process may then present any client address to that
+   listener, so `optional` keeps local tools that send no header working
+   as the loopback client they are.
+3. **Create the stream** on the shared port, `tls_mode: detect`,
+   `allow_local_backend: true`, no `source_addresses` and `transparent`
+   off, with a backend `127.0.0.1:<HTTPS port>`, its health checks off,
+   serving a `tls` rule that names the HTTPS hostnames (or a `no_sni`
+   rule), and the other protocols' rules beside it. Leave
+   `proxy_protocol_send` `off` unless those other backends read PROXY
+   headers: the hairpin backend gets its v2 header either way.
+
+**Each node checks the trust itself**, since the PROXY settings are its
+own. At every bind pass, a stream linking a hairpin backend that this
+node's HTTPS listener does not trust (its PROXY mode `off`, or the
+loopback source outside its trust list,
+`ProxyProtocolGate::trusts`) is held `failed` with the kind
+`hairpin_untrusted` before any bind, its detail naming the backend and
+the address to trust, with the `stream.bind_failed` audit row and the
+`stream_bind_failed` notification; every other stream binds. The retry
+tick does not clear it: the next configuration change, saving the PROXY
+settings included, judges it again. A stream already bound when the
+trust goes away keeps its port, and **every connect checks again**: the
+hairpin destination is refused when this node's HTTPS listener does not
+trust its source, the backend is excluded from that stream with one
+warning naming the rule `hairpin_untrusted` (counted in
+`lorica_stream_candidates_skipped_total{reason="local_destination"}`,
+and once per exclusion in
+`lorica_stream_backend_dns_local_excluded_total`), and a connection
+with no other candidate ends `no_healthy_backend`. So no PROXY header is
+sent to a listener that would not read it.
 
 ### DNS re-resolution
 
@@ -887,7 +1497,10 @@ sixteenth is refused on `worker_fds`
 
 ## TLS at layer 4
 
-A TCP stream treats TLS in one of three modes (`tls_mode`):
+A TCP stream treats TLS in one of three modes (`tls_mode`), and since
+1.12.0 a fourth, `detect`, routes TLS clients as `passthrough` does
+beside other protocols (see
+[Protocol detection on a shared port](#protocol-detection-on-a-shared-port)):
 
 - **`none`**: bytes are forwarded as they come; nothing is read first.
   With `upstream_tls`, Lorica opens TLS towards the backend
@@ -907,7 +1520,9 @@ Which fields each mode takes is the table under
 A TLS stream routes by `match_rules`, each a name, a matcher, and the
 backends serving it (`backend_ids`, `backup_backend_ids`,
 `backend_max_active` per rule; a backend serves at most one rule of a
-stream). Two matchers exist in 1.11.0:
+stream). Two matchers read a ClientHello, and they are the only kinds a
+`passthrough` or `terminate` stream takes (the protocol kinds of a
+`detect` stream are refused there with `422`):
 
 - **`tls`**: a ClientHello naming one of `server_names`, exact or
   wildcard, optionally restricted to `alpn` protocols;
@@ -984,8 +1599,10 @@ that never comes, and the connection ends `clienthello_timeout`.
 `sslmode=require` opens with an 8-byte SSLRequest, which is not a TLS
 record, and is refused `invalid_client_hello`. PostgreSQL 17's direct
 TLS (`sslnegotiation=direct`) sends a real ClientHello with ALPN
-`postgresql` and is served by a rule. Matching on a protocol's own
-opening bytes is the protocol detection of 1.12.0.
+`postgresql` and is served by a rule. A `detect` stream serves both
+cases: its `postgresql` matcher reads the SSLRequest, and its
+`silent_client` matcher sends one server-first protocol to its backend
+(see [Protocol detection on a shared port](#protocol-detection-on-a-shared-port)).
 
 **Encrypted Client Hello (ECH).** With ECH the real server name is
 encrypted, and the ClientHello Lorica reads carries the outer, public
@@ -1089,11 +1706,163 @@ the two sides. The PROXY header sent to a backend is never counted.
 
 A TLS session Lorica terminates or originates holds keys no other
 process can take over, so these streams carry `drains_on_upgrade: true`
-and a "drains on upgrade" badge. In 1.11.0 a hot upgrade drains **every**
-stream, TLS or not (see
-[Configuration changes, stops and upgrades](#configuration-changes-stops-and-upgrades));
-the flag names the streams that will keep draining once a later release
-transfers the others. It promises nothing more in 1.11.0.
+and a "drains on upgrade" badge: a hot upgrade drains their connections
+whatever the transfer settings say, while it hands those of a
+passthrough or plain stream to the new binary (see
+[A hot upgrade](#a-hot-upgrade) and
+[Live transfer](hot-upgrade.md#live-transfer)). A passthrough stream's
+connections cross once their ClientHello is read and their backend
+connected; one still reading its ClientHello drains.
+
+---
+
+## Protocol detection on a shared port
+
+Since 1.12.0 a TCP stream with `tls_mode: detect` serves several
+protocols on one port: it reads the client's first bytes, recognises
+the protocol they open, routes the connection by the rule of that
+protocol, and forwards the bytes it read unchanged before splicing the
+rest. It is sslh's job, and HAProxy's payload ACLs', with a closed set
+of protocols and no default backend. Nothing is terminated: a TLS
+client is routed by its ClientHello exactly as on a `passthrough`
+stream, and HTTP detected on a stream is forwarded as bytes, with none
+of a route's WAF, bot challenge or headers. Which fields the mode takes
+is the table under [The fields](#tls-story-124-tcp-only).
+
+### The matchers
+
+A rule of a `detect` stream carries one matcher of `StreamMatcherKind`
+(`lorica-config/src/models/stream.rs`), the closed set every surface
+derives its list from; the signatures are in
+`lorica-stream/src/detect.rs`, each with its byte vectors in the unit
+tests beside it. The two TLS kinds behave as on a passthrough stream,
+with their ambiguity rule; every other kind appears in at most one rule
+of a stream (`422` for a second), and no signature is configurable.
+
+| Kind | What the client's first bytes must be |
+|---|---|
+| `tls`, `no_sni` | A TLS ClientHello, read by the passthrough reader (`tls::client_hello::parse`) and matched by its server name and ALPN as on a passthrough stream (`tls::matcher::select`). A ClientHello no TLS rule matches is refused. PostgreSQL 17's direct TLS (`sslnegotiation=direct`) is a ClientHello with ALPN `postgresql`, so a `tls` rule naming the server and that ALPN serves it; a client connecting by IP address sends no SNI and reaches only a `no_sni` rule. |
+| `http1` | A request line: one of the methods of `HTTP1_METHODS`, upper case as sent, followed by one space, as the very first bytes. A method outside that set (WebDAV's `PROPFIND` or `MKCOL`, any extension method) and a request preceded by an empty line, which RFC 9112 lets a server skip, are refused `no_match`. |
+| `http2` | The whole HTTP/2 client connection preface, `HTTP2_PREFACE` (RFC 9113 section 3.4): cleartext HTTP/2 with prior knowledge. HTTP/2 over TLS is a ClientHello with ALPN `h2`, for a `tls` rule. |
+| `ssh` | `SSH_PREFIX`, the opening of the identification string a client sends (RFC 4253 section 4.2). |
+| `postgresql` | An 8-byte header, a big-endian length then a code: an SSLRequest (`POSTGRESQL_SSL_REQUEST`) or a GSSENCRequest (`POSTGRESQL_GSSENC_REQUEST`) of length `POSTGRESQL_REQUEST_LEN`, a CancelRequest (`POSTGRESQL_CANCEL_REQUEST`) of length `POSTGRESQL_CANCEL_MIN_LEN` (protocol 3.0) to `POSTGRESQL_CANCEL_MAX_LEN` (protocol 3.2 of PostgreSQL 18, whose secret key is longer), or a StartupMessage whose protocol major version is `POSTGRESQL_PROTOCOL_MAJOR` (any minor) and whose length is above `POSTGRESQL_REQUEST_LEN` and at most `POSTGRESQL_MAX_STARTUP_LEN`, the server's own limit. The header decides; the rest of the message is forwarded, not read. |
+| `rdp` | A TPKT header (version `TPKT_VERSION`, a zero reserved byte, a length from `RDP_MIN_TPKT_LEN` to `RDP_MAX_TPKT_LEN`, the most a one-byte X.224 length indicator allows) whose X.224 length indicator is at least a Connection Request's fixed part and fits within the TPKT length, and whose TPDU code is a Connection Request (`X224_CONNECTION_REQUEST`). |
+| `openvpn` | A 2-byte length from `OPENVPN_MIN_RESET_LEN` to `OPENVPN_MAX_RESET_LEN`, below any length two printable ASCII bytes spell, so no text line reads as one, then the opcode byte of a client hard reset (`OPENVPN_HARD_RESET_CLIENT_V2` or `OPENVPN_HARD_RESET_CLIENT_V3`) on key id 0, which is how an OpenVPN-over-TCP client opens its session. A server's reset does not match. |
+| `silent_client` | No byte at all: see [The silent client](#the-silent-client). |
+
+**The signatures are disjoint, so the order of the rules never decides
+anything.** TLS opens with a handshake record, RDP with its TPKT version,
+PostgreSQL with a length whose two high bytes are zero, OpenVPN with a
+length below any printable pair and an opcode no other signature has
+third (RDP's third byte, the high byte of a length at most
+`RDP_MAX_TPKT_LEN`, is never one), SSH with
+`SSH_PREFIX`, HTTP/2 with `HTTP2_PREFACE`, whose first word is no method
+of `HTTP1_METHODS`, and HTTP/1.x with one of those methods. The bounds
+that keep RDP, OpenVPN and text apart are compile-time assertions in
+`lorica-stream/src/detect.rs`, and a unit test holds every matcher's
+positive vectors against every other matcher
+(`no_vector_of_one_kind_matches_another_kind`).
+
+### How detection reads, and how it ends
+
+A connection to a `detect` stream is pending from accept, like one that
+reads a ClientHello, and holds one of the stream's pending slots and a
+read buffer of `CLIENTHELLO_BUFFER` bytes until a backend is being
+chosen (see [Pending connections](#pending-connections)). Everything
+below happens before any backend connection is opened, and before any
+byte is forwarded:
+
+1. **A trusted peer's PROXY header first**, when the stream accepts
+   them, under the same deadline as detection. A peer outside the trust
+   list whose first bytes are a PROXY signature ends
+   `proxy_header_invalid`, as on every stream.
+2. **Then the client's first bytes**, from the same buffer (bytes read
+   past the PROXY header count). After each read, the bytes are put to
+   the signatures of the kinds the stream has rules for, the ClientHello
+   reader first when it has a TLS rule. Detection ends with the first of:
+   - **a match**: the connection is routed by that rule's links, the
+     bytes read are replayed to the backend unchanged (after the PROXY
+     header the stream sends, if any), the access-log row's
+     `detected_protocol` holds the matcher's kind word, and the rule's
+     match is counted (`lorica_stream_rule_matched_total{stream_id,
+     rule}`, which on a detect stream counts TLS, detected and silent
+     matches alike). A TLS client also gets its SNI, ALPN and ECH in the
+     row, counts as a parsed ClientHello
+     (`lorica_stream_clienthello_total{outcome="parsed"}`), and, without
+     SNI, on `lorica_stream_no_sni_matched_total`. `parsed` is the only
+     ClientHello outcome a detect stream counts: bytes that are not a
+     valid ClientHello are judged by the other signatures and end
+     `no_match`, not `invalid_client_hello`;
+   - **no rule of the stream can match any more**: `refused` with
+     `no_match`, counted on `lorica_stream_refused_total`, as soon as the
+     bytes read rule out every rule, with no default backend (D7). Only
+     the kinds the stream has rules for are read, so a protocol it has
+     no rule for is refused like random bytes;
+   - **the buffer full while some rule could still match**: `refused`
+     with `no_match` too, so a client cannot hold the read open with a
+     prefix that never resolves;
+   - **the read deadline**: `clienthello_timeout_ms` after accept (the
+     one deadline of the stream, PROXY header included, default
+     `DEFAULT_CLIENTHELLO_TIMEOUT_MS`), then `detection_timeout`;
+   - **the client closing or resetting first**: `client_close`.
+
+`refused(no_match)` and `detection_timeout` rows go through the refusal
+log limiter like every pre-forwarding end
+([Refusals are counted](#refusals-are-counted-and-their-log-rows-are-rate-limited)).
+
+### The silent client
+
+Some protocols wait for the server to speak first (SMTP, FTP, MySQL): a
+client sends nothing until it reads the banner. A `silent_client {
+after_ms }` rule is the D7 way to serve one of them on a shared port,
+as `no_sni` is for TLS clients without SNI:
+
+- it routes a client that has sent **no byte at all** for `after_ms` to
+  its rule's backend, which then speaks first; a client that sent any
+  byte is judged by the other rules. The wait starts when detection
+  begins reading the client's bytes, past any trusted peer's PROXY
+  header, so a balancer slow to send its header never makes a client
+  look silent; the read deadline still runs from accept and bounds the
+  wait, ending the connection `detection_timeout` if it comes first. A stream without such a rule
+  ends a silent client `detection_timeout`;
+- `after_ms` is at least `Stream::SILENT_CLIENT_AFTER_MS_MIN` and below
+  the stream's read deadline (`422` otherwise), default
+  `Stream::DEFAULT_SILENT_CLIENT_AFTER_MS`, so a slow TLS or PostgreSQL
+  client still has time to send its opening;
+- its rule is served by **exactly one primary backend and no backup**
+  (`422` for a second backend or a backup link). A rule with no link is
+  accepted, as any rule is, and its clients end `no_healthy_backend`;
+- it is refused beside a kind whose clients may wait before sending
+  (the kinds for which `StreamMatcherKind::clients_may_wait` holds, in
+  `lorica-config/src/models/stream.rs`), whose clients it would take for
+  silent ones (`422`);
+- it needs a source allowlist (`source_allow_cidrs`) or
+  `silent_client_acknowledged: true`, and the acknowledgement is refused
+  without the rule;
+- it carries a permanent orange "silent client" badge (with
+  "allowlisted" or "acknowledged"), every client it routes is counted on
+  `lorica_stream_silent_client_matched_total{stream_id}`, its rows carry
+  `detected_protocol` `silent_client`, and the MCP and automation stream
+  reads name it among the flags to read.
+
+A silent client holds its pending slot for `after_ms`; the pending caps
+bound how many may wait at once.
+
+### Upgrades and rollbacks
+
+A `detect` stream terminates no TLS, so `drains_on_upgrade` is false: a
+hot upgrade hands its connections to the new binary once detection has
+chosen their backend and they forward, with the protocol it recognised
+(`detected_protocol`); a connection still being detected drains
+([Live transfer](hot-upgrade.md#live-transfer)). A connection to the
+HTTPS hairpin backend drains too, with the HTTP connection it feeds.
+A node rolled
+back to 1.11.x does not know the
+mode: the stream binds there and ends every connection
+`no_healthy_backend` ([hot upgrade](hot-upgrade.md), "From 1.12.0 back
+to 1.11.x", has what a 1.11.x edit does to it, and
+[cluster](cluster.md), "From 1.11.x to 1.12.0", what it does to
+replication).
 
 ---
 
@@ -1117,12 +1886,11 @@ session lives in its worker: if the worker dies, its sessions are lost
 with no access-log row.
 
 The algorithms are those of TCP except `peak_ewma` (a session has no
-connect latency); `least_conn` counts sessions. Backups, the circuit
+connect latency); `least_conn` and `p2c` count sessions. Backups, the circuit
 breaker, `total_timeout_s`, `source_addresses` and
-`allow_local_backend` apply per session, with the same meaning.
-`close_on_backend_down` is refused on UDP until Story 12.14 gives UDP
-backends active checks: a UDP stream's backends carry none, so nothing
-would ever mark one down.
+`allow_local_backend` apply per session, with the same meaning, and so
+does `close_on_backend_down` since 1.12.0: a backend its UDP check marks
+down ends its tracked sessions with `backend_down`.
 **The breaker judges a UDP backend by ICMP errors only** (port, host or
 network unreachable before any response). A session that receives
 nothing before its idle timeout, while it was owed a response, counts as
@@ -1135,7 +1903,9 @@ a DNS server rate-limiting its answers), so counting silence would let
 five spoofed datagrams open the circuit for every client. An unanswered
 half-open probe closes the circuit, since it drew no ICMP error. A
 backend that goes silent without sending ICMP is therefore not detected
-passively; the UDP active checks of Story 12.14 are what will detect it.
+passively; a UDP active check is what detects it, as `response_timeout`
+([Active health checks](#active-health-checks)), and a UDP backend
+without one stays in the pool while silent.
 
 ### How a session ends
 
@@ -1161,7 +1931,11 @@ With `R` = `requests_per_session`, `K` = `responses_per_request` and the
 - otherwise it ends at `idle_timeout_s` with no datagram either way
   (`idle_timeout`), at `total_timeout_s` from its first datagram, or on
   an ICMP error from the backend (`connect_failed` before any response,
-  `backend_close` after).
+  `backend_close` after). A path MTU report (ICMP "fragmentation
+  needed", which Linux leaves on the socket as `EMSGSIZE`) ends nothing:
+  the datagram too large for the path is lost, counted on
+  `lorica_stream_datagrams_dropped_total{reason="send_failed"}`, and the
+  session goes on.
 
 **`unbounded_responses`** lifts both response bounds, for protocols
 whose backend speaks without being asked (games, VoIP signalling): the
@@ -1180,9 +1954,15 @@ bound shortens a session's life, it bounds no reflection.
 The defaults, ranges and survey notes are on `UdpSettings`
 (`lorica-config/src/models/stream.rs`); the values that have a
 counterpart elsewhere are compared under
-[Defaults compared](#defaults-compared). No surveyed product bounds
-response bytes, rates per source, or the session count per listener by
-default.
+[Defaults compared](#defaults-compared). By default no surveyed product
+bounds the response bytes a backend may return or rates new sessions per
+source address. The session count is capped by default per listener in
+caddy-l4 (its flow table) and Sozu 2.3.8 (`max_flows`, derived from the
+file-descriptor limit), and only indirectly elsewhere: per upstream
+cluster in Envoy (its connection circuit breaker), per worker process in
+nginx (`worker_connections`, shared with every other connection), and
+not at all in Traefik; HAProxy Enterprise documents a `udp-lb` `maxconn`
+without stating its default (checked on 2026-12-19).
 
 - **`response_bytes_ratio` and DNS.** A DNSSEC or large TXT answer (DKIM
   keys) to a query of about 50 bytes, inside the 1,232-byte EDNS buffer
@@ -1318,8 +2098,15 @@ that would open a session is dropped (`binding_draining`), and each
 worker closes its socket at its last session or at the drain deadline.
 **Cost:** an edit that rebinds a UDP stream on the same port (a new
 listen address, same port) leaves it unserved for new clients for up to
-`worker_drain_timeout_s` plus the 10 s bind retry, and the stream shows
+`worker_drain_timeout_s` plus one bind retry interval
+(`STREAM_BIND_RETRY_INTERVAL`, see [Listeners and
+binding](#listeners-and-binding)), and the stream shows
 `pending` meanwhile. Where UDP rebinds are common, keep the drain short.
+
+A hot upgrade is not this drain: the stream's sockets are handed to the
+new generation, which serves new clients at once, and its sessions are
+handed over with them or drained by the upgrade's own rules
+([A hot upgrade](#a-hot-upgrade)).
 
 ---
 
@@ -1389,7 +2176,7 @@ every client outside it. `/0` is refused in both (to refuse everyone,
 disable the stream), as are blank entries and IPv4-mapped networks.
 
 **What counts as a source allowlist** (for the UDP listen-address rule
-and the `no_sni` acknowledgement): any non-empty `source_allow_cidrs`,
+and the `no_sni` and `silent_client` acknowledgements): any non-empty `source_allow_cidrs`,
 however wide. A GeoIP allowlist does not count (a country is not an
 address range, and an unknown country passes), nor does the PROXY trust
 list (it names who may speak for a client, not which clients may
@@ -1448,8 +2235,9 @@ that job, per node where the HTTP cap is per process.
 
 A TCP connection is **pending** from accept while it still has a
 pre-forwarding read to finish (a trusted peer's PROXY header, a
-ClientHello), and gives its pending slot back once a backend is being
-chosen. A plain TCP stream with neither reads nothing first and never
+ClientHello, or on a `detect` stream the bytes detection reads, a
+silent client's wait included), and gives its pending slot back once a
+backend is being chosen. A plain TCP stream with neither reads nothing first and never
 holds one. The stream holds at most `min(max_pending_connections,
 max_connections)` pending connections on a node, and one source at most
 that over `PENDING_SOURCE_SHARE_DIVISOR` (at least one), so filling the
@@ -1457,7 +2245,7 @@ pending slots takes that many sources. Pending connections count within
 `max_connections`, so the setting adds nothing to the fd budget; it
 bounds the read buffers that wait on slow clients. At the defaults, a
 stream's pending ClientHello buffers take about 4.3 MiB per node at
-most (`CLIENTHELLO_BUFFER` each).
+most (`CLIENTHELLO_BUFFER` each); a detection buffer is the same size.
 
 ### Rates
 
@@ -1501,8 +2289,9 @@ axis that could confine a listen address or a port. So:
 - the settings that open a hole are refused on every automation and MCP
   surface: lifting the UDP response bounds, PROXY accept and its trusted
   CIDRs, local backends, and custom health-check payloads (a token with
-  `backends:write` may pick a named template, never write a payload; see
-  [health checks](health-checks.md));
+  `backends:write` may pick a named template, TCP or UDP, and set a
+  `health_check_port`, never write a payload; see [health
+  checks](health-checks.md));
 - a token may not change the address of a backend any stream links
   (`403`), whether or not the stream sets `allow_local_backend`, and may
   not delete one (`409`); both refusals name the streams only to a token
@@ -1533,11 +2322,13 @@ Each variant's doc comment says when it is used. The families, briefly:
   timeout fired, no backend could be connected (`connect_failed`) or none
   was a candidate (`no_healthy_backend`).
 - **Refused before any byte was forwarded**: `refused`, with the
-  `StreamRefusal` word: no matching TLS rule (`no_match`, the D7 rule
-  below), a cap, a rate, a source filter, a TLS handshake that failed.
+  `StreamRefusal` word: no matching rule (`no_match`, the D7 rule of
+  [Rules, and no default backend](#rules-and-no-default-backend), and on
+  a `detect` stream bytes no rule recognises), a cap, a rate, a source
+  filter, a TLS handshake that failed.
 - **Pre-forwarding reads that did not complete**: `clienthello_timeout`,
-  `proxy_header_invalid` (and `detection_timeout`, reserved for the
-  protocol detection of 1.12.0).
+  `proxy_header_invalid`, and `detection_timeout` (since 1.12.0, a
+  `detect` stream whose read deadline passed before its rules decided).
 - **UDP session bounds**: `request_bound_reached`,
   `response_bound_reached` (see [UDP streams](#udp-streams)).
 - **Closed by Lorica**: `backend_down` (with `close_on_backend_down`),
@@ -1564,7 +2355,15 @@ address actually connected, the connect attempts, bytes each way (and
 datagrams each way on UDP), the duration and the time to connect, the
 TLS mode, SNI and ALPN, whether a client certificate was verified (never
 its subject), the end reason and, for a refusal, the refusal word.
-`detected_protocol` stays empty until the protocol detection of 1.12.0.
+`detected_protocol` (since 1.12.0) is the kind word of the matcher that
+chose the rule on a `detect` stream (for example `ssh`, `no_sni` or
+`silent_client`),
+Lorica's own word rather than anything the client sent, and null on
+every other stream and on a connection detection refused. `entry` says
+what the row records (`StreamLogEntryKind`, same file): an end, the
+`refusals_suppressed` count of the limit above, or, since 1.12.0, a
+`transferred` handover at a hot upgrade, which carries no end reason
+([A hot upgrade](#a-hot-upgrade)).
 
 - **Stored** in its own table of the access-log database, kept to
   `stream_access_log_retention` rows (`0` for no limit; default
@@ -1594,9 +2393,12 @@ are defined. They cover, per stream: listener up, active and pending
 connections or sessions, accepted, ended by end reason, refused by
 refusal word, datagrams dropped by reason, bytes and datagrams each way,
 connect attempts, retries, breaker denials and skipped candidates; the
-PROXY header, ClientHello and handshake outcomes, the `no_sni`, ECH and
-SNI-mismatch counts and the matches per rule, UDP ceiling hits and
-unknown GeoIP lookups; and per (stream, backend):
+PROXY header, ClientHello and handshake outcomes, the `no_sni`, silent
+client (since 1.12.0), ECH and SNI-mismatch counts and the matches per
+rule (TLS and detected alike), UDP ceiling hits, the UDP slot socket
+receive buffer in force (since 1.12.0, see [A hot
+upgrade](#a-hot-upgrade)), unknown GeoIP lookups and transparent
+fallbacks; and per (stream, backend):
 active connections, connects, bytes, connect failures by kind, connect
 latency as a histogram, upstream TLS failures; per backend, DNS failures
 and local exclusions. Examples:
@@ -1709,9 +2511,16 @@ each corresponds to a setting or a state described on this page (a
 failed bind's tooltip names each failing node, its kind, port, OS error
 and since when; the unbounded-responses and `no_sni` badges say
 "allowlisted" when the stream has a source allowlist, and the `no_sni`
-one "acknowledged" otherwise when `no_sni_acknowledged` is set). 1.11.0
-has no silent-client or transparent-mode
-badge, since neither feature is in this release.
+one "acknowledged" otherwise when `no_sni_acknowledged` is set). A
+`transparent_capability` failure's tooltip also says what to do: grant
+the capability with the hardening guide's drop-in and restart, and a
+`hairpin_untrusted` one, since the hairpin always sends PROXY v2, to
+trust loopback for PROXY on that node's HTTPS listener in Settings
+(`proxy_protocol_https` and `proxy_protocol_trusted_cidrs`); the
+remedies are `BIND_FAILURE_REMEDY` in the same file. The silent-client
+badge (since 1.12.0) says "allowlisted" or "acknowledged" as the
+`no_sni` one does, and a `detect` stream's mode shows as "Detect" beside
+its protocol.
 
 **Live counters are this node's.** The page polls `GET
 /api/v1/streams/status`, whose counters are the answering node's own
@@ -1790,58 +2599,105 @@ cover both.
 
 ### A hot upgrade
 
-In 1.11.0, **every stream drains on a hot upgrade**: no connection or
-session is handed to the new binary. The old generation stops accepting
-at the handoff, while the new one listens on the same ports (a TCP
-listener is passed to it; a UDP stream's sockets are handed over socket
-by socket, so the kernel keeps each client on the same slot), and the old
-generation serves what it holds for `worker_drain_timeout_s`, read at
-the handoff, then closes what is left with `drained_by_upgrade`. HTTP
-gets the same delay. What happens to a stream's connections is
-`Stream::upgrade_policy` (`lorica-config/src/models/stream.rs`), shown
-per stream in the preview as `on_upgrade`:
+The old generation stops accepting at the handoff, while the new one
+listens on the same ports (a TCP listener is passed to it; a UDP
+stream's sockets are handed over socket by socket, so the kernel keeps
+each client on the same slot). Since 1.12.0, in workers mode, the old
+generation then **hands its established connections and sessions to
+the new binary** wherever it can (live transfer): a TCP connection in
+its forwarding loop moves with both its sockets and the bytes its
+buffers held, a UDP session with its upstream socket, so the backend
+sees the same source port, and neither side sees a reconnect. What
+does not move, the old generation serves for `worker_drain_timeout_s`,
+read at the handoff, then closes with `drained_by_upgrade`. HTTP gets
+the same delay. [Live transfer](hot-upgrade.md#live-transfer) has what
+moves and what drains, why, the protocol and its fallbacks. On a
+`proxy_protocol_accept` stream whose `tls_mode` is `none`, a direct
+client whose first bytes are still being checked against a PROXY
+signature crosses too, and the new generation finishes the check; on a
+stream that reads before choosing, that check is part of the first
+reads, which drain.
+
+Live transfer needs both binaries to have it: **an upgrade from 1.11.x
+to 1.12.0, and a hot rollback from 1.12.0 to 1.11.x, drain every
+stream** as 1.11.x did. It also needs the same worker count on both
+sides, the node's `stream_transfer_on_upgrade` (Settings, on by
+default) and the stream's own `transfer_on_upgrade` (on by default), and
+a stream that neither terminates nor originates TLS.
+
+What happens to a stream's connections is `Stream::upgrade_policy`
+(`lorica-config/src/models/stream.rs`), shown per stream in the preview
+as `on_upgrade`:
 
 | Stream | `on_upgrade` | What the old generation does |
 |---|---|---|
-| TCP, any TLS mode | `drain` | Keeps forwarding each connection until it ends or the deadline closes it (`drained_by_upgrade`). |
-| UDP owed responses (bounded, at least one response per request) | `relay_in_flight` | Takes no new request, relays the responses its sessions are still owed; a session ends on its bound with its own reason, or at the earlier of its idle timeout and the deadline with `drained_by_upgrade`. The client's next request reaches the new generation. |
-| UDP owed none (one-way, or `unbounded_responses`) | `close` | Ends every session at once with `drained_by_upgrade`: none is owed a response, and the client's next datagram reaches the new generation. |
+| TCP or UDP that transfers: no TLS terminated or originated, `transfer_on_upgrade` and the node's switch on | `transfer` | Hands each connection in its forwarding loop, and each open UDP session, to the new generation. What cannot cross (a connection still in its first reads, an item the new generation refuses) drains as the rows below say for its protocol; a UDP session the old generation keeps goes on receiving its client's datagrams through the new one until it ends, and the new one never opens a second backend session for that client. |
+| TCP that does not transfer | `drain` | Keeps forwarding each connection until it ends or the deadline closes it (`drained_by_upgrade`). |
+| UDP that does not transfer, owed responses (bounded, at least one response per request) | `relay_in_flight` | Takes no new request, relays the responses its sessions are still owed; a session ends on its bound with its own reason, or at the earlier of its idle timeout and the deadline with `drained_by_upgrade`. The client's next request reaches the new generation. |
+| UDP that does not transfer, owed none (one-way, or `unbounded_responses`) | `close` | Ends every session at once with `drained_by_upgrade`: none is owed a response, and the client's next datagram reaches the new generation. |
 
-**Why UDP is not drained like TCP.** A stream's UDP sockets are handed
-to the new generation, which reads every datagram from the handoff on;
-the group keeps its size, so no client is moved to another worker and no
-datagram meets an unbound port. The old generation stops reading and
-keeps each session's socket only to send back what that session is
-still owed. A UDP session with nothing owed (one-way, or unbounded
-responses, where a backend speaks unasked) would otherwise answer a
-client whose next datagrams already open a session in the new
-generation: one client flow served by two generations. So it closes at
-once. Each client datagram is read by exactly one generation, and its
-responses come back through that one. During the overlap the two
-generations count in their own caps, so a stream may hold up to twice
-`udp.max_sessions` on the node for the drain, and ephemeral ports can
-run short, which shows as `connect_failed`.
+**Why a UDP stream that does not transfer is not drained like TCP.** A
+stream's UDP sockets are handed to the new generation, which reads
+every datagram from its start on; the group keeps its size, so no
+client is moved to another worker and no datagram meets an unbound
+port. The old generation stops reading and keeps each session's socket
+only to send back what that session is still owed. A UDP session with
+nothing owed (one-way, or unbounded responses, where a backend speaks
+unasked) would otherwise answer a client whose next datagrams already
+open a session in the new generation: one client flow served by two
+generations. So it closes at once. Each client datagram is read by
+exactly one generation, and its responses come back through that one.
+During the overlap the two generations count in their own caps, so a
+stream may hold up to twice `udp.max_sessions` on the node for the
+drain, and ephemeral ports can run short, which shows as
+`connect_failed`.
+
+**A UDP stream that transfers has no overlap.** A datagram the new
+generation read before its client's session crossed would open a second
+session on the backend, so the new workers hold their reads of the
+stream's sockets until their transfer is over, and the old workers stop
+reading them before they hand their sessions over. Datagrams that
+arrive meanwhile wait in the socket's receive queue, sized by
+`SO_RCVBUF` and capped by the host's `net.core.rmem_max` (the size in
+force is `lorica_stream_udp_slot_rcvbuf_bytes`); what the kernel drops
+on a full queue is counted `slot_overflow` on
+`lorica_stream_datagrams_dropped_total`, by one generation at a time
+when the transfer reaches the park.
+[Live transfer](hot-upgrade.md#udp-slot-reads-overflow-and-kept-sessions)
+says when to raise `net.core.rmem_max`, and how a session the old
+generation keeps goes on being served.
 
 **Before upgrading,** `GET /api/v1/system/upgrade/preview` (SuperAdmin)
 answers, for the node it is asked on: the drain delay that will apply,
 whether the upload starts a live handoff (not in single-process mode),
 whether an earlier generation is still draining, and per bound stream
-its established connections or sessions, its `on_upgrade` and its
-`drains_on_upgrade`. `lorica upgrade` prints it before uploading
-(`--preview` prints it and exits), and the dashboard's binary upgrade
-confirmation shows it.
+its established connections or sessions split into those a transfer
+would hand over now (`transfer_eligible`) and those the old generation
+would drain (`draining`), its `on_upgrade`, the switch that decided
+whether it transfers (`transfer`) and its `drains_on_upgrade`.
+`lorica upgrade` prints it before uploading (`--preview` prints it,
+then the last upgrade's report, and exits), and the dashboard's binary
+upgrade confirmation shows it.
 
 **After the upgrade,** the new generation reports per stream how many
-connections the old one closed at the deadline and how many finished on
-their own, in `lorica_hot_upgrade_stream_connections_total{stream_id,
-outcome}` (`drained`, `finished`), beside the unchanged
-`lorica_hot_upgrade_total`. [Hot binary upgrade](hot-upgrade.md#what-the-drain-does) describes the whole
-sequence, the report and chained upgrades.
+connections were handed to it, how many the old one closed at the
+deadline and how many finished on their own, in
+`lorica_hot_upgrade_stream_connections_total{stream_id, outcome}`
+(`transferred`, `drained`, `finished`), beside the unchanged
+`lorica_hot_upgrade_total`, and serves the whole report, with whether
+the transfer ran, at `GET /api/v1/system/upgrade/report`. Each
+connection or session that crossed has a `transferred` row in the
+stream log, written at the handover by the old generation: an event,
+not an end, with an empty end reason, so no end-reason filter, SLA
+window or end counter takes it in. Its one `ended` row comes from the
+generation that ends it, with the counts since accept.
+[Hot binary upgrade](hot-upgrade.md#the-drain-report) describes the
+whole sequence, the report and chained upgrades.
 
-`drains_on_upgrade` and its badge name the streams that will keep
-draining once a later release transfers TCP passthrough connections and
-UDP sessions to the new binary (Story 12.16, planned for 1.12.0 after a
-feasibility spike): those whose TLS Lorica terminates or originates.
+`drains_on_upgrade` and its badge name the streams whose connections
+always drain on a hot upgrade: those whose TLS Lorica terminates or
+originates. The same badge, suffixed "opted out", marks a stream that
+could transfer but has `transfer_on_upgrade` off.
 
 ### A crash of the stream runtime
 
@@ -2016,8 +2872,10 @@ phase of record ran on `6e1cf980`.
 The other three PARTIALs are outside the matrix and planned so: binding
 port 853 with the capability the systemd unit grants (the unit is not
 booted in e2e), the pre-existing suite unchanged with PROXY accept off
-(the review of the test diff since 1.10.7), and the dashboard's stream
-form (its request body, not a click).
+(at 1.11.0, the review of the test diff since 1.10.7; since 1.12.0 a
+mechanical check against the 1.11.2 harness, in which a difference
+passes only on a reviewed entry, so the row is full), and the
+dashboard's stream form (its request body, not a click).
 
 Against nginx `stream`, on the larger layout (proxy on 2 CPUs with 2
 workers):

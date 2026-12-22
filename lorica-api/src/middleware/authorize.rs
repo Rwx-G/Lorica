@@ -179,7 +179,9 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     // The upgrade preview (Story 12.11 D-f) sits at the upload's floor:
     // it is the first step of the upgrade, and it names the node's
     // drain delay and the streams holding connections.
-    if path == "/api/v1/system/upgrade/preview" {
+    // The report of the last upgrade (Story 12.16) sits beside it, at
+    // the same floor: it names the same streams and counts.
+    if path == "/api/v1/system/upgrade/preview" || path == "/api/v1/system/upgrade/report" {
         return Role::SuperAdmin;
     }
 
@@ -211,6 +213,15 @@ pub fn required_role(method: &http::Method, path: &str) -> Role {
     // configuration. It must precede the overlay below, whose
     // `/api/v1/adcs/` prefix would otherwise capture it.
     if method == http::Method::POST && path == "/api/v1/adcs/authority/test" {
+        return Role::Operator;
+    }
+
+    // Acknowledging the problem alerts of the notification history is
+    // Operator: the operator on call is the one who deals with an alert,
+    // and the acknowledgement changes no channel, only which alerts the
+    // Overview still counts. It must precede the overlay below, whose
+    // `/api/v1/notifications/` prefix would otherwise capture it.
+    if method == http::Method::POST && path == "/api/v1/notifications/history/acknowledge" {
         return Role::Operator;
     }
 
@@ -288,8 +299,9 @@ pub async fn authorize(req: Request, next: Next) -> Result<Response, ApiError> {
 /// and account management, the audit log, the cluster commands the
 /// follower itself owns (leave, break-glass, status), validation and
 /// test endpoints that mutate nothing, config export and import
-/// preview, load-test start / abort (a probe, not configuration) and
-/// lifting one of the node's own bans.
+/// preview, load-test start / abort (a probe, not configuration),
+/// lifting one of the node's own bans and acknowledging its own problem
+/// alerts.
 /// Everything else that is not GET / HEAD is a configuration mutation
 /// owned by the control plane.
 pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
@@ -331,6 +343,9 @@ pub fn follower_local_request(method: &http::Method, path: &str) -> bool {
         "/api/v1/config/import/preview",
         "/api/v1/loadtest/abort",
         "/api/v1/acme/provision-dns-manual/check",
+        // The node's own notification history, never replicated: its
+        // problem alerts are acknowledged where they were raised.
+        "/api/v1/notifications/history/acknowledge",
     ];
     // The connectivity probes, spelled out rather than matched by a
     // `/test` suffix. This gate must fail closed by default, and an
@@ -521,6 +536,12 @@ mod tests {
                 "Cluster.svelte",
             ),
             (Method::POST, "/api/v1/cluster/leave", "Cluster.svelte"),
+            // routes/Overview.svelte, `$canWriteRole` on Acknowledge
+            (
+                Method::POST,
+                "/api/v1/notifications/history/acknowledge",
+                "Overview.svelte",
+            ),
         ] {
             assert!(
                 follower_local_request(&method, path),
@@ -822,10 +843,45 @@ mod tests {
     }
 
     #[test]
+    fn acknowledging_problem_alerts_is_operator_beside_super_admin_channel_writes() {
+        // Carved out of the notifications overlay: the channels stay
+        // SuperAdmin, the history read stays Viewer.
+        for (method, path, expected) in [
+            (
+                Method::POST,
+                "/api/v1/notifications/history/acknowledge",
+                Role::Operator,
+            ),
+            (
+                Method::PUT,
+                "/api/v1/notifications/history/acknowledge",
+                Role::SuperAdmin,
+            ),
+            (Method::GET, "/api/v1/notifications/history", Role::Viewer),
+            (Method::POST, "/api/v1/notifications", Role::SuperAdmin),
+            (
+                Method::POST,
+                "/api/v1/notifications/n1/test",
+                Role::SuperAdmin,
+            ),
+        ] {
+            assert_eq!(required_role(&method, path), expected, "{method} {path}");
+        }
+    }
+
+    #[test]
     fn the_upgrade_preview_sits_at_the_uploads_floor() {
         assert_eq!(
             required_role(&Method::GET, "/api/v1/system/upgrade/preview"),
             required_role(&Method::POST, "/api/v1/system/upgrade")
+        );
+    }
+
+    #[test]
+    fn the_upgrade_report_sits_beside_the_preview() {
+        assert_eq!(
+            required_role(&Method::GET, "/api/v1/system/upgrade/report"),
+            required_role(&Method::GET, "/api/v1/system/upgrade/preview")
         );
     }
 

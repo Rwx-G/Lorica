@@ -83,7 +83,16 @@ pub trait BackendSelector: Send + Sync + 'static {
         connect_latency: Duration,
     );
 
-    /// A connection [`BackendSelector::connected`] reported has ended.
+    /// A connection to `backend` at `address` that the previous
+    /// generation established and transferred (Story 12.16) forwards
+    /// here now: counted as [`BackendSelector::connected`] counts one,
+    /// with no latency sample, since this process connected nothing.
+    /// [`BackendSelector::closed`] reports its end.
+    fn adopted(&self, stream_id: &str, backend: &Backend, address: SocketAddr);
+
+    /// A connection [`BackendSelector::connected`] or
+    /// [`BackendSelector::adopted`] reported has ended, or was
+    /// transferred to the next generation.
     fn closed(&self, stream_id: &str, backend: &Backend, address: SocketAddr);
 
     /// Told after every table load: drop the state of streams the
@@ -175,4 +184,12 @@ pub trait SourceGate: Send + Sync + 'static {
     /// `None` when it is unknown (no database on this node, or no entry
     /// for the address). Called only for a stream with a `geoip` list.
     fn country(&self, client: IpAddr) -> Option<[u8; 2]>;
+
+    /// Whether this node's HTTPS proxy listener reads a PROXY header from
+    /// a connection arriving from `peer` (its PROXY mode is not off and
+    /// its trust list holds `peer`): what the connect-time check of an
+    /// HTTPS hairpin asks (Story 12.15), with `peer` the loopback address
+    /// the hairpin arrives from. The node's own settings, never
+    /// replicated, read live so a change reaches the next connect.
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool;
 }

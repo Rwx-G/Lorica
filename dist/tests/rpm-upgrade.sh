@@ -25,7 +25,9 @@
 # stopped and disabled is upgraded: it must stay stopped and disabled,
 # although the old preun disables it on the way out whatever its state.
 #
-# `clean` installs the new package on a host that never had lorica.
+# `clean` installs the new package on a host that never had lorica, then
+# applies the transparent-stream capability drop-in
+# (transparent-drop-in.sh).
 #
 # The new package is always installed with dnf, never `rpm -i`/`-U`: it
 # requires krb5-libs, which dnf resolves from the repositories the way
@@ -44,6 +46,8 @@ fail() {
 
 # shellcheck source=persistence.sh
 . "$(dirname "$0")/persistence.sh"
+# shellcheck source=transparent-drop-in.sh
+. "$(dirname "$0")/transparent-drop-in.sh"
 
 wait_active() {
     for _ in $(seq 1 60); do
@@ -183,6 +187,7 @@ clean() {
     wait_active || fail "not active, or no served certificate"
     [ "$(systemctl is-enabled lorica.service)" = enabled ] || fail "not enabled"
     echo "active and enabled, $SERVED_CERT written"
+    transparent_drop_in
 }
 
 case "${1:-}" in

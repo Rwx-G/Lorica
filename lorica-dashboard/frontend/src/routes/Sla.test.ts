@@ -5,6 +5,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { api, type SlaSummary } from '../lib/api';
 import { auth } from '../lib/auth';
 import { clusterStatus, type ClusterNodeResponse, type ClusterStatus } from '../lib/cluster';
+import { routeSlaHref } from '../lib/route-links';
+import { hash } from '../lib/router';
 import { toasts } from '../lib/toast';
 import Sla from './Sla.svelte';
 
@@ -160,6 +162,28 @@ describe('Sla page', () => {
     expect(api.getSlaOverview).toHaveBeenLastCalledWith(undefined);
     expect(api.getStreamSlaOverview).toHaveBeenLastCalledWith(undefined);
     expect(screen.queryByRole('combobox', { name: 'Filter by node' })).toBeNull();
+  });
+});
+
+describe('Sla page opened from a link', () => {
+  afterEach(() => {
+    hash.set('/');
+  });
+
+  it('opens on the route a Routes page link names, its figures read', async () => {
+    hash.set(routeSlaHref(ROUTE_ID).slice(1));
+    render(Sla);
+    expect(await screen.findByText('Passive SLA (Real Traffic)')).toBeInTheDocument();
+    expect(api.getRouteSla).toHaveBeenCalledWith(ROUTE_ID, undefined);
+    expect(screen.getByRole('button', { name: /^route-1/ })).toHaveClass('selected');
+  });
+
+  it('opens on no route when the link names none', async () => {
+    hash.set('/sla');
+    render(Sla);
+    await screen.findByText(ROUTE_ID);
+    expect(api.getRouteSla).not.toHaveBeenCalled();
+    expect(screen.queryByText('Passive SLA (Real Traffic)')).toBeNull();
   });
 });
 

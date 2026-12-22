@@ -5,32 +5,48 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 
-import type { StreamProtocol, StreamResponse, StreamTlsMode } from './api';
+import type { StreamMatcher, StreamMatcherKind, StreamProtocol, StreamResponse, StreamTlsMode } from './api';
 import {
   FIELD_TAB,
+  MATCHER_KIND_LABELS,
   SCALAR_SPECS,
   UDP_SPECS,
   buildBody,
   buildCreateBody,
   draftChips,
+  draftDrainsOnUpgrade,
+  draftFields,
   draftOf,
   draftPreview,
   editDraftError,
   fieldTab,
   fieldsFor,
   labelOf,
+  matcherKindsOf,
   newDraft,
+  emptyRule,
   pairRows,
   refusedFieldId,
   riskyDraftChanges,
   scalarRows,
+  shapeOf,
+  silentClientConflict,
   tabsFor,
+  type RuleDraft,
   type ScalarField,
   type ScalarSpec,
   type UdpField,
   type StreamField,
 } from './stream-form';
 import iv1Create from './stream-iv1-create.json';
+import {
+  STREAM_FIELDS_APPLYING_ON_UDP,
+  STREAM_FIELDS_DEFAULT_ON_UDP,
+  STREAM_MATCHER_KINDS,
+  STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT,
+  STREAM_TLS_MODES,
+  STREAM_UPGRADE_DRAIN_VECTORS,
+} from './stream-vocabulary.generated';
 import { stream, udpSettings } from '../test-stream-fixtures';
 
 /** A stream of each (protocol, TLS mode) pair, every field it takes set, a port range so `port_last` is sent. */
@@ -47,23 +63,31 @@ function storedFor(protocol: StreamProtocol, tlsMode: StreamTlsMode): StreamResp
     : tls;
 }
 
+/** Every TLS mode Rust renders on TCP, and UDP, which takes none. */
 const PAIRS: [StreamProtocol, StreamTlsMode][] = [
-  ['tcp', 'none'],
-  ['tcp', 'passthrough'],
-  ['tcp', 'terminate'],
+  ...STREAM_TLS_MODES.map((mode): [StreamProtocol, StreamTlsMode] => ['tcp', mode]),
   ['udp', 'none'],
 ];
 
 /**
  * Fields the server refuses for each pair, as `openapi.yaml` words its
- * rules: the TCP-only settings and every TLS field on UDP, the
- * stream-level links and `upstream_tls` in passthrough, the rule fields
- * on a stream that does not route on TLS.
+ * rules: the TCP-only settings (rendered from the Rust `OnUdp` rule)
+ * and every TLS field on UDP, the stream-level links and `upstream_tls`
+ * in passthrough, the rule fields on a stream that does not route on TLS.
  */
 const REFUSED: Record<string, StreamField[]> = {
-  'tcp/none': ['udp', 'match_rules', 'clienthello_timeout_ms', 'tls_terminate', 'no_sni_acknowledged'],
-  'tcp/passthrough': ['udp', 'backend_ids', 'backup_backend_ids', 'backend_max_active', 'tls_terminate', 'upstream_tls'],
-  'tcp/terminate': ['udp', 'backend_ids', 'backup_backend_ids', 'backend_max_active'],
+  'tcp/none': ['udp', 'match_rules', 'clienthello_timeout_ms', 'tls_terminate', 'no_sni_acknowledged', 'silent_client_acknowledged'],
+  'tcp/passthrough': [
+    'udp',
+    'backend_ids',
+    'backup_backend_ids',
+    'backend_max_active',
+    'tls_terminate',
+    'upstream_tls',
+    'silent_client_acknowledged',
+  ],
+  'tcp/terminate': ['udp', 'backend_ids', 'backup_backend_ids', 'backend_max_active', 'silent_client_acknowledged'],
+  'tcp/detect': ['udp', 'backend_ids', 'backup_backend_ids', 'backend_max_active', 'tls_terminate', 'upstream_tls'],
   'udp/none': [
     'tls_mode',
     'match_rules',
@@ -71,30 +95,49 @@ const REFUSED: Record<string, StreamField[]> = {
     'upstream_tls',
     'clienthello_timeout_ms',
     'no_sni_acknowledged',
-    'proxy_protocol_accept',
-    'proxy_protocol_trusted_cidrs',
-    'max_connections',
-    'connect_timeout_ms',
-    'max_connect_attempts',
-    'backend_keepalive',
-    'backend_keepalive_idle_s',
-    'close_on_backend_down',
-    'upload_rate_bps',
-    'download_rate_bps',
-    'source_max_connections',
-    'max_pending_connections',
+    'silent_client_acknowledged',
+    ...STREAM_FIELDS_DEFAULT_ON_UDP,
   ],
 };
 
 describe('fieldsFor and the body an edit sends', () => {
   it.each(PAIRS)('sends exactly the fields it shows for %s/%s', (protocol, tlsMode) => {
-    const body = buildBody(draftOf(storedFor(protocol, tlsMode)), 'edit');
-    expect(new Set(Object.keys(body))).toEqual(new Set(fieldsFor(protocol, tlsMode)));
+    const draft = draftOf(storedFor(protocol, tlsMode));
+    const body = buildBody(draft, 'edit');
+    expect(new Set(Object.keys(body))).toEqual(new Set(draftFields(draft)));
+  });
+
+  it.each(PAIRS)('shows for %s/%s no field its shape does not take', (protocol, tlsMode) => {
+    const shown = draftFields(draftOf(storedFor(protocol, tlsMode)));
+    const taken = fieldsFor(protocol, tlsMode);
+    for (const field of shown) expect(taken.has(field), field).toBe(true);
   });
 
   it.each(PAIRS)('never shows a field the server refuses for %s/%s', (protocol, tlsMode) => {
     const shown = fieldsFor(protocol, tlsMode);
-    for (const field of REFUSED[`${protocol}/${tlsMode}`]) expect(shown.has(field), field).toBe(false);
+    const refused = REFUSED[`${protocol}/${tlsMode}`];
+    expect(refused, `the refusals of ${protocol}/${tlsMode} are listed`).toBeDefined();
+    for (const field of refused) expect(shown.has(field), field).toBe(false);
+  });
+
+  it('takes the acknowledgement of a kind exactly where the mode takes that kind', () => {
+    for (const mode of STREAM_TLS_MODES) {
+      const shown = fieldsFor('tcp', mode);
+      const kinds = matcherKindsOf(mode);
+      expect(shown.has('no_sni_acknowledged'), mode).toBe(kinds.includes('no_sni'));
+      expect(shown.has('silent_client_acknowledged'), mode).toBe(kinds.includes('silent_client'));
+      expect(shown.has('match_rules'), mode).toBe(kinds.length > 0);
+    }
+  });
+
+  it('reads every TLS mode Rust renders back from a draft, and none on UDP', () => {
+    for (const mode of STREAM_TLS_MODES) {
+      const draft = newDraft();
+      draft.scalars.tls_mode = mode;
+      expect(shapeOf(draft).tlsMode).toBe(mode);
+      draft.scalars.protocol = 'udp';
+      expect(shapeOf(draft).tlsMode).toBe('none');
+    }
   });
 
   it('places every writable field on a tab, and shows only tabs holding one', () => {
@@ -107,6 +150,66 @@ describe('fieldsFor and the body an edit sends', () => {
     expect(tabsFor('tcp', 'none')).not.toContain('udp');
     // A TLS stream links its backends per rule, on the Backends tab.
     expect(tabsFor('tcp', 'passthrough')).toContain('backends');
+  });
+
+  it('shows on a UDP stream every setting the Rust rule gives a UDP meaning', () => {
+    const shown = fieldsFor('udp', 'none');
+    for (const field of STREAM_FIELDS_APPLYING_ON_UDP) expect(shown.has(field), field).toBe(true);
+  });
+});
+
+describe('the transfer toggle (Story 12.16)', () => {
+  // Each shape the server accepts with what `Stream::drains_on_upgrade`
+  // answers for it, rendered from Rust: the form agrees on every one.
+  it.each(STREAM_UPGRADE_DRAIN_VECTORS)(
+    'is shown and sent on $protocol/$tls_mode, upstream TLS $upstream_tls, exactly when the stream does not drain on upgrade',
+    ({ protocol, tls_mode, upstream_tls, drains }) => {
+      const stored = storedFor(protocol, tls_mode);
+      const draft = draftOf({ ...stored, upstream_tls: upstream_tls ? { skip_verify: false, alpn: [] } : null });
+      expect(draftDrainsOnUpgrade(draft)).toBe(drains);
+      expect(draftFields(draft).has('transfer_on_upgrade')).toBe(!drains);
+      expect('transfer_on_upgrade' in buildBody(draft, 'edit')).toBe(!drains);
+    },
+  );
+
+  it('holds a drain vector for every shape the form edits', () => {
+    for (const [protocol, tlsMode] of PAIRS) {
+      const held = STREAM_UPGRADE_DRAIN_VECTORS.some((v) => v.protocol === protocol && v.tls_mode === tlsMode);
+      expect(held, `${protocol}/${tlsMode}`).toBe(true);
+    }
+  });
+
+  it('follows the TLS fields the draft holds, not the stored stream', () => {
+    const draft = draftOf(stream());
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(true);
+    draft.upstreamTls = true;
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(false);
+    // A UDP stream takes no upstream TLS, so a leftover tick decides nothing.
+    draft.scalars.protocol = 'udp';
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(true);
+    draft.scalars.protocol = 'tcp';
+    draft.upstreamTls = false;
+    draft.scalars.tls_mode = 'terminate';
+    expect(draftFields(draft).has('transfer_on_upgrade')).toBe(false);
+  });
+
+  it('reads the stored setting, sends it on an edit, and only once set on a create', () => {
+    const edit = draftOf(stream({ transfer_on_upgrade: false }));
+    expect(edit.scalars.transfer_on_upgrade).toBe(false);
+    expect(buildBody(edit, 'edit').transfer_on_upgrade).toBe(false);
+    const create = newDraft();
+    create.scalars.name = 'ssh';
+    create.scalars.port_first = 2222;
+    expect('transfer_on_upgrade' in buildCreateBody(create)).toBe(false);
+    create.scalars.transfer_on_upgrade = false;
+    expect(buildCreateBody(create).transfer_on_upgrade).toBe(false);
+  });
+
+  it('sits in the Hot upgrade section of the Connection tab, on TCP and UDP alike', () => {
+    for (const protocol of ['tcp', 'udp'] as const) {
+      const draft = draftOf(stream({ protocol, udp: protocol === 'udp' ? udpSettings() : null }));
+      expect(scalarRows('connection', 'upgrade', draftFields(draft), false)).toEqual([['transfer_on_upgrade']]);
+    }
   });
 });
 
@@ -134,6 +237,16 @@ describe('the body a create sends', () => {
     const edit = draftOf(stream());
     edit.scalars.connect_timeout_ms = null;
     expect('connect_timeout_ms' in buildBody(edit, 'edit')).toBe(false);
+  });
+
+  it('sends transparent as stored on an edit, and only once set on a create', () => {
+    expect(buildBody(draftOf(stream({ transparent: true })), 'edit').transparent).toBe(true);
+    const create = newDraft();
+    create.scalars.name = 'pg';
+    create.scalars.port_first = 5432;
+    expect('transparent' in buildCreateBody(create)).toBe(false);
+    create.scalars.transparent = true;
+    expect(buildCreateBody(create).transparent).toBe(true);
   });
 
   it('sends a single port by leaving port_last out', () => {
@@ -240,6 +353,8 @@ describe('the drawer header', () => {
     draft.scalars.protocol = 'tcp';
     draft.scalars.tls_mode = 'terminate';
     expect(draftChips(draft).map((c) => c.label)).toContain('TLS terminate');
+    draft.scalars.tls_mode = 'detect';
+    expect(draftChips(draft).map((c) => c.label)).toContain('Detect');
   });
 });
 
@@ -363,6 +478,14 @@ describe('fieldTab', () => {
   it('falls back to General when no field is named', () => {
     expect(fieldTab('stream port conflict on host01')).toBe('general');
   });
+
+  it("puts a refusal naming a rule and no field on the TLS tab, a rule's backend on the Backends tab", () => {
+    expect(fieldTab('stream `edge`: rules `ssh` and `ssh-again` are both ssh rules; a protocol matcher appears in one rule at most')).toBe('tls');
+    expect(fieldTab('stream `edge`: the silent_client rule `banner` is refused beside the ssh rule `ssh`')).toBe('tls');
+    expect(
+      fieldTab('backend 192.0.2.10:25 serves the silent_client rule `banner` of stream `edge`, which is served by exactly one backend, a primary'),
+    ).toBe('backends');
+  });
 });
 
 describe('refusedFieldId', () => {
@@ -437,5 +560,63 @@ describe('every cap is labelled per node (12.6 D-k)', () => {
 
   it('flags as perNode exactly the UDP settings the API documents per node', () => {
     expect(new Set<string>(perNodeSpecs(UDP_SPECS))).toEqual(perNodeInContract('StreamUdpSettings'));
+  });
+});
+
+/** A matcher of `kind` with every field it carries set off its default. */
+function matcherFor(kind: StreamMatcherKind): StreamMatcher {
+  switch (kind) {
+    case 'tls':
+      return { kind, server_names: ['db.example.com'], alpn: ['h2'] };
+    case 'no_sni':
+      return { kind, alpn: ['postgresql'] };
+    case 'silent_client':
+      return { kind, after_ms: 1500 };
+    default:
+      return { kind };
+  }
+}
+
+function ruleDraft(kind: StreamMatcherKind, name = kind.replace('_', '-')): RuleDraft {
+  return { ...emptyRule(), name, kind };
+}
+
+describe('the rules of a detecting stream (Story 12.15)', () => {
+  it('offers on each mode the kinds Rust renders for it, a passthrough kind on detect too, each with a label', () => {
+    for (const mode of STREAM_TLS_MODES) {
+      for (const kind of matcherKindsOf(mode)) expect(STREAM_MATCHER_KINDS).toContain(kind);
+    }
+    for (const kind of matcherKindsOf('passthrough')) expect(matcherKindsOf('detect')).toContain(kind);
+    for (const kind of STREAM_MATCHER_KINDS) expect(MATCHER_KIND_LABELS[kind].length, kind).toBeGreaterThan(0);
+  });
+
+  it.each([...STREAM_MATCHER_KINDS])('writes a %s rule with its own fields, as it reads it', (kind) => {
+    const rule = { name: 'only', matcher: matcherFor(kind), backend_ids: ['b1'], backup_backend_ids: [], backend_max_active: {} };
+    const saved = { ...storedFor('tcp', 'detect'), match_rules: [rule] };
+    const body = buildBody(draftOf(saved), 'edit');
+    expect(body.match_rules).toEqual([rule]);
+  });
+
+  it('leaves an empty silent delay to the server', () => {
+    const draft = draftOf(storedFor('tcp', 'detect'));
+    draft.rules = [ruleDraft('silent_client', 'banner')];
+    expect(buildBody(draft, 'edit').match_rules?.[0].matcher).toEqual({ kind: 'silent_client' });
+  });
+
+  it('sends no TLS field of a rule turned into a protocol rule', () => {
+    const draft = draftOf(storedFor('tcp', 'detect'));
+    draft.rules[0].kind = 'ssh';
+    expect(buildBody(draft, 'edit').match_rules?.[0].matcher).toEqual({ kind: 'ssh' });
+  });
+
+  it('names each kind a silent client is refused beside, from the list Rust renders, and no other', () => {
+    const waiting: readonly StreamMatcherKind[] = STREAM_MATCHER_KINDS_CLIENTS_MAY_WAIT;
+    expect(silentClientConflict([ruleDraft('silent_client')])).toBeNull();
+    for (const kind of STREAM_MATCHER_KINDS.filter((k) => k !== 'silent_client')) {
+      const conflict = silentClientConflict([ruleDraft('silent_client'), ruleDraft(kind)]);
+      if (waiting.includes(kind)) expect(conflict, kind).toContain(MATCHER_KIND_LABELS[kind]);
+      else expect(conflict, kind).toBeNull();
+      expect(silentClientConflict([ruleDraft(kind)]), kind).toBeNull();
+    }
   });
 });

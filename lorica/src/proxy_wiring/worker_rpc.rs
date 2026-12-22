@@ -108,6 +108,7 @@ impl LoricaProxy {
                             worker_id,
                             &store,
                             &cert_resolver,
+                            &metrics_ctx,
                         )
                         .await;
                     }
@@ -202,7 +203,7 @@ impl WorkerMetricsCtx {
     pub fn build_report(&self, worker_id: u32) -> lorica_command::MetricsReport {
         use lorica_command::{
             BackendConnEntry, BanReportEntry, EwmaReportEntry, MetricsReport, RequestCountEntry,
-            WafCountEntry,
+            RequestLatencyEntry, RequestLatencyReport, WafCountEntry,
         };
 
         let ban_entries: Vec<BanReportEntry> = self
@@ -280,6 +281,19 @@ impl WorkerMetricsCtx {
         report.backend_conn_entries = backend_conn_entries;
         report.request_entries = request_entries;
         report.waf_entries = waf_entries;
+        // The latency histogram is this process's registry, as the
+        // proxy's request path records it; the supervisor times no
+        // request of its own.
+        let routes: Vec<RequestLatencyEntry> = lorica_api::metrics::snapshot_request_latency()
+            .into_iter()
+            .map(|latency| RequestLatencyEntry {
+                route_id: latency.route_id,
+                cumulative_counts: latency.cumulative_counts,
+                sum_seconds: latency.sum_seconds,
+                count: latency.count,
+            })
+            .collect();
+        report.request_latency = Some(Box::new(RequestLatencyReport { routes }));
         // Traffic-capture gauges (Story 10.1 AC #9 follow-up). Both are
         // published from worker-side code - the config compile for the
         // rule count, the request path's budget for the in-flight bytes
@@ -335,6 +349,37 @@ impl WorkerMetricsCtx {
         report.stream_counters = crate::stream_report::worker_report().map(Box::new);
 
         report
+    }
+
+    /// Forget the request counts of every route `config` does not serve,
+    /// so the report carries the routes of the configuration rather than
+    /// every route this worker ever answered for. The latency histogram
+    /// is the registry's, which the commit itself prunes
+    /// (`reload::commit_prepared_reload`). Keeping the served set rather
+    /// than removing the routes one reload dropped also forgets, at the
+    /// next commit, a count a request still in flight recreated after its
+    /// route left.
+    pub(crate) fn retain_served_request_counts(&self, config: &ProxyConfig) {
+        let served = config.route_ids();
+        self.request_counts.retain(|(route_id, _), _| {
+            route_id == lorica_api::metrics::UNMATCHED_ROUTE_LABEL
+                || served.contains(route_id.as_str())
+        });
+    }
+
+    /// A context whose per-worker counters are all empty.
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self::new(
+            Arc::new(lorica_api::ban::BanMap::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(BackendConnections::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        )
     }
 }
 
@@ -503,7 +548,9 @@ async fn handle_config_reload_abort(
 /// Worker-side handler for `ConfigReloadCommit`. Pops the pending
 /// slot, verifies the generation, and atomically ArcSwaps. A commit
 /// with no pending entry or a mismatched generation replies Error so
-/// the supervisor's coordinator can decide whether to retry.
+/// the supervisor's coordinator can decide whether to retry. A commit
+/// that swapped also forgets the request counts of every route the new
+/// config does not serve ([`WorkerMetricsCtx::retain_served_request_counts`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_config_reload_commit(
     inc: lorica_command::IncomingCommand,
@@ -514,6 +561,7 @@ pub(crate) async fn handle_config_reload_commit(
     worker_id: u32,
     store: &Arc<tokio::sync::Mutex<lorica_config::ConfigStore>>,
     cert_resolver: &Arc<lorica_tls::cert_resolver::CertResolver>,
+    metrics_ctx: &WorkerMetricsCtx,
 ) {
     let commit = match inc.command().payload.clone() {
         Some(lorica_command::command::Payload::ConfigReloadCommit(c)) => c,
@@ -595,6 +643,7 @@ pub(crate) async fn handle_config_reload_commit(
             // has the same order: `reload_proxy_config_with_mtls`, then
             // `reload_cert_resolver`.
             let _ = inc.reply(lorica_command::Response::ok(0)).await;
+            metrics_ctx.retain_served_request_counts(&proxy_config.load());
             // Reload the TLS cert resolver so uploaded / ACME-issued
             // certificates become visible on the worker without a
             // restart. Previously only the supervisor's single-process
@@ -622,19 +671,173 @@ mod tests {
     /// are serialized against each other.
     static CAPTURE_GAUGE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A context whose only meaningful content is the process-global
-    /// state `build_report` reads: every per-worker Arc is empty.
-    fn empty_ctx() -> WorkerMetricsCtx {
-        WorkerMetricsCtx::new(
-            Arc::new(lorica_api::ban::BanMap::new()),
-            Arc::new(DashMap::new()),
-            Arc::new(BackendConnections::new()),
-            Arc::new(DashMap::new()),
-            Arc::new(DashMap::new()),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
+    fn report_routes(report: &lorica_command::MetricsReport) -> (Vec<&str>, Vec<&str>) {
+        let counted = report
+            .request_entries
+            .iter()
+            .map(|entry| entry.route_id.as_str())
+            .collect();
+        let timed = report
+            .request_latency
+            .as_deref()
+            .map(|latency| {
+                latency
+                    .routes
+                    .iter()
+                    .map(|entry| entry.route_id.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (counted, timed)
+    }
+
+    /// A route a committed reload left out is gone from the next
+    /// report, from the request counts and the latency histogram alike;
+    /// the route the new config serves is still there.
+    #[tokio::test]
+    async fn a_route_a_commit_removes_leaves_the_metrics_report() {
+        use crate::reload::PreparedReload;
+        use lorica_command::{command, Command, CommandType, ConfigReloadCommit};
+
+        // A commit rebuilds the process-wide AI-crawler registry, which
+        // another test in this binary writes and reads back.
+        let _commits = super::super::ai_bot_merged::TEST_HANDLE_WRITERS
+            .lock()
+            .await;
+        let served = lorica_config::store::new_id();
+        let removed = lorica_config::store::new_id();
+        let ctx = WorkerMetricsCtx::empty();
+        for route_id in [&served, &removed] {
+            lorica_api::metrics::record_request(route_id, 200, 0.01);
+            ctx.request_counts
+                .insert((route_id.clone(), 200), AtomicU64::new(1));
+        }
+        let report = ctx.build_report(0);
+        let (counted, timed) = report_routes(&report);
+        assert!(counted.contains(&removed.as_str()) && timed.contains(&removed.as_str()));
+
+        let store = Arc::new(tokio::sync::Mutex::new(
+            lorica_config::ConfigStore::open_in_memory().expect("in-memory store"),
+        ));
+        let serving = |route_ids: &[&String]| {
+            ProxyConfig::from_store(
+                route_ids
+                    .iter()
+                    .map(|route_id| {
+                        super::super::tests::make_route(
+                            route_id,
+                            &format!("{route_id}.example.com"),
+                            "/",
+                            true,
+                        )
+                    })
+                    .collect(),
+                vec![],
+                vec![],
+                vec![],
+                super::super::ProxyConfigGlobals::default(),
+            )
+        };
+        let proxy_config = Arc::new(ArcSwap::from_pointee(serving(&[&served, &removed])));
+        let pending = Arc::new(parking_lot::Mutex::new(Some(PendingProxyConfig {
+            generation: 1,
+            prepared: PreparedReload {
+                config: serving(&[&served]),
+                connection_allow_cidrs: vec![],
+                connection_deny_cidrs: vec![],
+                connection_limits_per_ip: None,
+                proxy_protocol: None,
+                mtls_fingerprint_drift: None,
+            },
+        })));
+        let (tx_out, mut rx_out) = tokio::sync::mpsc::channel(8);
+        let inc = lorica_command::IncomingCommand::for_test(
+            Command::rpc(
+                1,
+                CommandType::ConfigReloadCommit,
+                command::Payload::ConfigReloadCommit(ConfigReloadCommit { generation: 1 }),
+            ),
+            tx_out,
+        );
+        handle_config_reload_commit(
+            inc,
+            &proxy_config,
+            &pending,
+            None,
+            &Arc::new(lorica_command::GenerationGate::new()),
+            0,
+            &store,
+            &Arc::new(lorica_tls::cert_resolver::CertResolver::new()),
+            &ctx,
         )
+        .await;
+        rx_out.recv().await.expect("the commit replies");
+
+        let report = ctx.build_report(0);
+        let (counted, timed) = report_routes(&report);
+        for (part, routes) in [("request counts", &counted), ("latency", &timed)] {
+            assert!(
+                !routes.contains(&removed.as_str()),
+                "{part}: the removed route is still reported: {routes:?}"
+            );
+            assert!(
+                routes.contains(&served.as_str()),
+                "{part}: the served route is gone: {routes:?}"
+            );
+        }
+    }
+
+    /// The report of a worker serving many routes fits its frame with
+    /// room to spare: a thousand routes, each answered with four status
+    /// codes, take less than half the command channel's frame cap.
+    #[test]
+    fn a_report_for_a_thousand_routes_takes_under_half_the_frame_cap() {
+        const ROUTES: usize = 1_000;
+        const STATUSES: [u16; 4] = [200, 301, 404, 502];
+        let frame_cap = lorica_command::channel::MAX_MESSAGE_SIZE;
+
+        let ctx = WorkerMetricsCtx::empty();
+        let route_ids: std::collections::HashSet<String> = (0..ROUTES)
+            .map(|_| lorica_config::store::new_id())
+            .collect();
+        for route_id in &route_ids {
+            for status in STATUSES {
+                lorica_api::metrics::record_request(route_id, status, 0.01);
+                ctx.request_counts
+                    .insert((route_id.clone(), status), AtomicU64::new(u64::MAX));
+            }
+        }
+        let mut report = ctx.build_report(0);
+        // The registry holds a handful of observations per route; a
+        // long-lived worker's counts take the widest varints.
+        for latency in &mut report
+            .request_latency
+            .as_mut()
+            .expect("the report carries the latency histogram")
+            .routes
+        {
+            latency.cumulative_counts.fill(u64::MAX);
+            latency.count = u64::MAX;
+        }
+        // Through the `Frame` bound, whose `prost::Message` supertrait
+        // this crate does not depend on by name.
+        fn encoded_len<F: lorica_command::Frame>(frame: &F) -> u64 {
+            frame.encoded_len() as u64
+        }
+        let frame_len = encoded_len(
+            &<lorica_command::Envelope as lorica_command::Frame>::from_response(
+                lorica_command::Response::ok_with(
+                    u64::MAX,
+                    lorica_command::response::Payload::MetricsReport(report),
+                ),
+            ),
+        );
+        lorica_api::metrics::retain_route_series(|route_id| !route_ids.contains(route_id));
+
+        assert!(
+            frame_len < frame_cap / 2,
+            "{ROUTES} routes take {frame_len} bytes of a {frame_cap} byte frame"
+        );
     }
 
     #[test]
@@ -649,7 +852,7 @@ mod tests {
         lorica_api::metrics::set_capture_inflight_bytes(65_536);
         lorica_api::metrics::set_waf_body_scan_inflight_bytes(16_384);
 
-        let report = empty_ctx().build_report(3);
+        let report = WorkerMetricsCtx::empty().build_report(3);
 
         assert_eq!(report.capture_rules_active, 6);
         assert_eq!(report.capture_inflight_bytes, 65_536);
@@ -665,7 +868,7 @@ mod tests {
         lorica_api::metrics::set_capture_inflight_bytes(0);
         lorica_api::metrics::set_waf_body_scan_inflight_bytes(0);
 
-        let report = empty_ctx().build_report(3);
+        let report = WorkerMetricsCtx::empty().build_report(3);
 
         assert_eq!(report.capture_rules_active, 0);
         assert_eq!(report.capture_inflight_bytes, 0);

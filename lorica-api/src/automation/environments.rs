@@ -62,7 +62,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -86,6 +86,7 @@ use crate::audit::{AuditContext, ClientConnectInfo};
 use crate::cluster::ClusterRuntime;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::log_store::LogStore;
 use crate::server::AppState;
 
@@ -900,6 +901,7 @@ fn environment_backend(
         health_status: HealthStatus::Unknown,
         health_check_enabled: true,
         health_check_interval_s,
+        health_check_port: None,
         health_check_path: None,
         health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
@@ -1479,8 +1481,8 @@ pub async fn put_environment(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(name): Path<String>,
-    Json(body): Json<EnvironmentRequest>,
+    PathParams(name): PathParams<String>,
+    JsonBody(body): JsonBody<EnvironmentRequest>,
 ) -> Result<Response, ApiError> {
     let op: &'static str = if environment_exists(&state, &name).await {
         "update"
@@ -1619,7 +1621,7 @@ async fn put_environment_inner(
 pub async fn list_environments(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(query): Query<ListEnvironmentsQuery>,
+    QueryParams(query): QueryParams<ListEnvironmentsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let label: Option<(String, String)> = match query.label.as_deref() {
         Some(raw) => Some(
@@ -1695,7 +1697,7 @@ pub async fn get_environment(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(name): Path<String>,
+    PathParams(name): PathParams<String>,
 ) -> Result<Response, ApiError> {
     ensure_environment_binding(&name, &principal)?;
     let caller = principal.as_owner();
@@ -1754,7 +1756,7 @@ pub async fn delete_environment(
     connect_info: ClientConnectInfo,
     headers: HeaderMap,
     Extension(state): Extension<AppState>,
-    Path(name): Path<String>,
+    PathParams(name): PathParams<String>,
 ) -> Result<StatusCode, ApiError> {
     let result = delete_environment_inner(principal, connect_info, headers, &state, &name).await;
     let outcome: &'static str = match &result {

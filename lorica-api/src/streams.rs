@@ -14,16 +14,21 @@
 //! is local without resolution (loopback, unspecified, link-local,
 //! `localhost`) may not reach a reserved port or a stream listen port of
 //! such a node, `allow_local_backend` or not: refused `409` too
-//! ([`STREAM_LOCAL_BACKEND_CODE`]). A create or an update is then
+//! ([`STREAM_LOCAL_BACKEND_CODE`]). The one exception is the HTTPS
+//! hairpin of Story 12.15: a TCP stream leaving from the node's own
+//! loopback may reach the node's HTTPS listener on a loopback address
+//! (`lorica_config::listen_ports::is_https_hairpin`), still under
+//! `allow_local_backend`. A create or an update is then
 //! checked against the fd budget of each node that would bind it
 //! (Story 12.2 D-e, [`crate::stream_budget`]), and the reads carry this
 //! node's bind state of each stream.
 //!
-//! A TLS stream (Story 12.4) routes by its `match_rules`, and its links
-//! travel inside each rule as `backend_ids` and `backup_backend_ids`;
-//! the stream-level lists are then empty, and the reverse on a stream
-//! that reads no ClientHello. Its PEM bundles and the certificates it
-//! names are checked by [`tls_checks`] on every write.
+//! A stream that reads before choosing (a TLS stream of Story 12.4, a
+//! detecting one of Story 12.15) routes by its `match_rules`, and its
+//! links travel inside each rule as `backend_ids` and
+//! `backup_backend_ids`; the stream-level lists are then empty, and the
+//! reverse on a stream that reads nothing first. Its PEM bundles and the
+//! certificates it names are checked by [`tls_checks`] on every write.
 //!
 //! The source controls of Story 12.6 (the CIDR lists, GeoIP, the
 //! per-source and pending caps, the open rates) are stream fields like
@@ -51,7 +56,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -70,6 +75,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::routes::crud::{selector_roster, validate_group_name, validate_node_selector};
 use crate::server::AppState;
@@ -153,6 +159,8 @@ pub struct StreamResponse {
     /// Mirror of `Stream.source_addresses`, each in its canonical text
     /// form.
     pub source_addresses: Vec<IpAddr>,
+    /// Mirror of `Stream.transparent` (Story 12.13).
+    pub transparent: bool,
     /// Mirror of `Stream.allow_local_backend`.
     pub allow_local_backend: bool,
     /// Mirror of `Stream.upload_rate_bps`; `null` for no limit.
@@ -180,14 +188,16 @@ pub struct StreamResponse {
     /// Mirror of `Stream.udp`: the settings of a UDP stream, `null` on a
     /// TCP stream, which carries none (Story 12.5 D-l).
     pub udp: Option<StreamUdpResponse>,
-    /// Mirror of `Stream.tls_mode` (`none`, `passthrough` or
-    /// `terminate`).
+    /// Mirror of `Stream.tls_mode`.
     pub tls_mode: StreamTlsMode,
     /// Mirror of `Stream.match_rules`, each with the backends that
-    /// serve it.
+    /// serve it: TLS rules, and on a detecting stream the protocol and
+    /// silent-client rules of Story 12.15.
     pub match_rules: Vec<StreamMatchRuleResponse>,
     /// Mirror of `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: bool,
+    /// Mirror of `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: bool,
     /// Mirror of `Stream.clienthello_timeout_ms`; `null` for the
     /// default.
     pub clienthello_timeout_ms: Option<u32>,
@@ -197,18 +207,23 @@ pub struct StreamResponse {
     /// Mirror of `Stream.upstream_tls`; `null` when the stream opens no
     /// TLS towards its backends.
     pub upstream_tls: Option<StreamUpstreamTlsResponse>,
+    /// Mirror of `Stream.transfer_on_upgrade` (Story 12.16).
+    pub transfer_on_upgrade: bool,
     /// `Stream::drains_on_upgrade`: a hot upgrade drains this stream's
-    /// connections even once live transfer exists (D8). Read-only.
+    /// connections whatever the transfer settings say (D8). Read-only.
     pub drains_on_upgrade: bool,
     /// IDs of the primary backends linked through `stream_backends`,
-    /// sorted; empty on a TLS stream, whose links are per rule.
+    /// sorted; empty on a stream that routes by rules, whose links are
+    /// per rule.
     pub backend_ids: Vec<String>,
     /// IDs of the backup backends, sorted: candidates only when no
-    /// primary is (Story 12.3 D-f); empty on a TLS stream.
+    /// primary is (Story 12.3 D-f); empty on a stream that routes by
+    /// rules.
     pub backup_backend_ids: Vec<String>,
     /// The cap of each link in `backend_ids` and `backup_backend_ids`
     /// that has one (`StreamBackend.max_active`), by backend id; a link
-    /// absent from it is uncapped. Empty on a TLS stream.
+    /// absent from it is uncapped. Empty on a stream that routes by
+    /// rules.
     pub backend_max_active: BTreeMap<String, u32>,
     /// RFC 3339 creation timestamp.
     pub created_at: String,
@@ -216,8 +231,8 @@ pub struct StreamResponse {
     pub updated_at: String,
 }
 
-/// One rule of a TLS stream's view (Story 12.4 D-d): the model's rule
-/// and the backends linked to serve it.
+/// One rule of a stream's view (Story 12.4 D-d, Story 12.15): the
+/// model's rule and the backends linked to serve it.
 #[derive(Debug, Serialize)]
 pub struct StreamMatchRuleResponse {
     /// Mirror of `StreamMatchRule.name`.
@@ -565,6 +580,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
         proxy_protocol_accept: stream.proxy_protocol_accept,
         proxy_protocol_trusted_cidrs: stream.proxy_protocol_trusted_cidrs.clone(),
         source_addresses: stream.source_addresses.clone(),
+        transparent: stream.transparent,
         allow_local_backend: stream.allow_local_backend,
         upload_rate_bps: stream.upload_rate_bps,
         download_rate_bps: stream.download_rate_bps,
@@ -580,6 +596,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
         tls_mode: stream.tls_mode,
         match_rules,
         no_sni_acknowledged: stream.no_sni_acknowledged,
+        silent_client_acknowledged: stream.silent_client_acknowledged,
         clienthello_timeout_ms: stream.clienthello_timeout_ms,
         tls_terminate: stream
             .tls_terminate
@@ -589,6 +606,7 @@ pub(crate) fn stream_to_response(stream: &Stream, links: StreamLinks) -> StreamR
             .upstream_tls
             .as_ref()
             .map(StreamUpstreamTlsResponse::of),
+        transfer_on_upgrade: stream.transfer_on_upgrade,
         drains_on_upgrade: stream.drains_on_upgrade(),
         backend_ids: primaries,
         backup_backend_ids: backups,
@@ -656,6 +674,9 @@ pub struct CreateStreamRequest {
     pub proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     /// `Stream.source_addresses`.
     pub source_addresses: Option<Vec<IpAddr>>,
+    /// `Stream.transparent` (Story 12.13): TCP only, exclusive with
+    /// `source_addresses`.
+    pub transparent: Option<bool>,
     /// `Stream.allow_local_backend`.
     pub allow_local_backend: Option<bool>,
     /// `Stream.upload_rate_bps`; absent or `null` for no limit.
@@ -695,6 +716,8 @@ pub struct CreateStreamRequest {
     pub match_rules: Option<Vec<StreamMatchRuleRequest>>,
     /// `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: Option<bool>,
+    /// `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: Option<bool>,
     /// `Stream.clienthello_timeout_ms`; absent or `null` for the
     /// default.
     #[serde(default, deserialize_with = "nullable")]
@@ -705,6 +728,9 @@ pub struct CreateStreamRequest {
     /// `Stream.upstream_tls`; absent or `null` for none.
     #[serde(default, deserialize_with = "nullable")]
     pub upstream_tls: Option<Option<StreamUpstreamTls>>,
+    /// `Stream.transfer_on_upgrade`; absent is on. Accepted on every
+    /// stream, without effect on one that drains on upgrade.
+    pub transfer_on_upgrade: Option<bool>,
     /// Primary backends the stream forwards to; absent is none. Empty
     /// on a TLS stream, whose backends are listed per rule.
     pub backend_ids: Option<Vec<String>>,
@@ -800,6 +826,8 @@ pub struct UpdateStreamRequest {
     pub proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     /// New `Stream.source_addresses`, replacing the list.
     pub source_addresses: Option<Vec<IpAddr>>,
+    /// New `Stream.transparent`.
+    pub transparent: Option<bool>,
     /// New `Stream.allow_local_backend`.
     pub allow_local_backend: Option<bool>,
     /// New `Stream.upload_rate_bps`; `null` removes the limit.
@@ -839,6 +867,8 @@ pub struct UpdateStreamRequest {
     pub match_rules: Option<Vec<StreamMatchRuleRequest>>,
     /// New `Stream.no_sni_acknowledged`.
     pub no_sni_acknowledged: Option<bool>,
+    /// New `Stream.silent_client_acknowledged`.
+    pub silent_client_acknowledged: Option<bool>,
     /// New `Stream.clienthello_timeout_ms`; `null` restores the default.
     #[serde(default, deserialize_with = "nullable")]
     pub clienthello_timeout_ms: Option<Option<u32>>,
@@ -850,6 +880,8 @@ pub struct UpdateStreamRequest {
     /// it.
     #[serde(default, deserialize_with = "nullable")]
     pub upstream_tls: Option<Option<StreamUpstreamTls>>,
+    /// New `Stream.transfer_on_upgrade`.
+    pub transfer_on_upgrade: Option<bool>,
     /// New primaries, replacing the stored ones; empty on a TLS stream.
     pub backend_ids: Option<Vec<String>>,
     /// New backups, replacing the stored ones; empty on a TLS stream.
@@ -941,11 +973,13 @@ struct EngineSettings {
     proxy_protocol_accept: Option<bool>,
     proxy_protocol_trusted_cidrs: Option<Vec<String>>,
     source_addresses: Option<Vec<IpAddr>>,
+    transparent: Option<bool>,
     allow_local_backend: Option<bool>,
     upload_rate_bps: Option<Option<u64>>,
     download_rate_bps: Option<Option<u64>>,
     max_connections: Option<u32>,
     udp: Option<UdpSettingsRequest>,
+    transfer_on_upgrade: Option<bool>,
 }
 
 impl EngineSettings {
@@ -988,6 +1022,9 @@ impl EngineSettings {
         if let Some(v) = self.source_addresses {
             stream.source_addresses = v;
         }
+        if let Some(v) = self.transparent {
+            stream.transparent = v;
+        }
         if let Some(v) = self.allow_local_backend {
             stream.allow_local_backend = v;
         }
@@ -1002,6 +1039,9 @@ impl EngineSettings {
         }
         if let Some(udp) = self.udp {
             udp.apply(stream);
+        }
+        if let Some(v) = self.transfer_on_upgrade {
+            stream.transfer_on_upgrade = v;
         }
     }
 }
@@ -1056,6 +1096,7 @@ struct TlsSettings {
     tls_mode: Option<StreamTlsMode>,
     match_rules: Option<Vec<StreamMatchRuleRequest>>,
     no_sni_acknowledged: Option<bool>,
+    silent_client_acknowledged: Option<bool>,
     clienthello_timeout_ms: Option<Option<u32>>,
     tls_terminate: Option<Option<StreamTlsTerminate>>,
     upstream_tls: Option<Option<StreamUpstreamTls>>,
@@ -1071,6 +1112,9 @@ impl TlsSettings {
         }
         if let Some(v) = self.no_sni_acknowledged {
             stream.no_sni_acknowledged = v;
+        }
+        if let Some(v) = self.silent_client_acknowledged {
+            stream.silent_client_acknowledged = v;
         }
         if let Some(v) = self.clienthello_timeout_ms {
             stream.clienthello_timeout_ms = v;
@@ -1107,7 +1151,7 @@ impl TlsSettings {
 
 /// The links a write of `stream` sets, `None` when it keeps `stored`.
 ///
-/// On a stream that reads a ClientHello the links are the rules':
+/// On a stream that reads before choosing the links are the rules':
 /// `rules` when the body sent `match_rules`, and the stream-level lists
 /// and caps must be absent or empty. On any other stream they are the
 /// stream-level lists, a list left out keeping its `stored` half, and
@@ -1115,8 +1159,8 @@ impl TlsSettings {
 ///
 /// # Errors
 ///
-/// `422` naming the field and the mode when a TLS stream's body carries
-/// a stream-level backend or cap.
+/// `422` naming the field and the mode when the body of a stream that
+/// reads before choosing carries a stream-level backend or cap.
 fn written_links(
     stream: &Stream,
     backend_ids: Option<Vec<String>>,
@@ -1125,7 +1169,7 @@ fn written_links(
     rules: Option<BTreeMap<String, RuleLinks>>,
     stored: &StreamLinks,
 ) -> Result<Option<StreamLinks>, ApiError> {
-    if stream.tls_mode.reads_client_hello() {
+    if stream.tls_mode.reads_before_choosing() {
         for (field, given) in [
             (
                 "backend_ids",
@@ -1567,7 +1611,7 @@ pub async fn list_streams(
 /// GET /api/v1/streams/{id} - one stream with its backend ids.
 pub async fn get_stream(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let response = db_blocking(&state.store, move |store| {
         let stream = store
@@ -1586,7 +1630,7 @@ pub async fn create_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateStreamRequest>,
+    JsonBody(body): JsonBody<CreateStreamRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     create_stream_as(&state, &audit_ctx, body).await
@@ -1623,6 +1667,7 @@ pub(crate) async fn create_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
@@ -1638,9 +1683,11 @@ pub(crate) async fn create_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
+        transfer_on_upgrade,
         backend_ids,
         backup_backend_ids,
         backend_max_active,
@@ -1678,11 +1725,13 @@ pub(crate) async fn create_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
         max_connections,
         udp,
+        transfer_on_upgrade,
     }
     .apply(&mut stream);
     SourceControls {
@@ -1699,6 +1748,7 @@ pub(crate) async fn create_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
@@ -1773,8 +1823,8 @@ pub async fn update_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateStreamRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateStreamRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     update_stream_as(&state, &audit_ctx, id, body).await
@@ -1810,6 +1860,7 @@ pub(crate) async fn update_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
@@ -1825,9 +1876,11 @@ pub(crate) async fn update_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
+        transfer_on_upgrade,
         backend_ids,
         backup_backend_ids,
         backend_max_active,
@@ -1853,11 +1906,13 @@ pub(crate) async fn update_stream_as(
         proxy_protocol_accept,
         proxy_protocol_trusted_cidrs,
         source_addresses,
+        transparent,
         allow_local_backend,
         upload_rate_bps,
         download_rate_bps,
         max_connections,
         udp,
+        transfer_on_upgrade,
     };
     let controls = SourceControls {
         source_max_connections,
@@ -1872,6 +1927,7 @@ pub(crate) async fn update_stream_as(
         tls_mode,
         match_rules,
         no_sni_acknowledged,
+        silent_client_acknowledged,
         clienthello_timeout_ms,
         tls_terminate,
         upstream_tls,
@@ -2002,7 +2058,7 @@ pub async fn delete_stream(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     delete_stream_as(&state, &audit_ctx, id).await

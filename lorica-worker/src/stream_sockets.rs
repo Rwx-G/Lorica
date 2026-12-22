@@ -26,7 +26,11 @@
 //!   keeps every slot for the binding's life so the group size, and with
 //!   it the kernel's 4-tuple hash, never changes when a worker dies. On
 //!   the unspecified address each slot also reports every datagram's
-//!   destination address, so a reply can leave from it.
+//!   destination address, so a reply can leave from it. Each slot asks
+//!   for [`SLOT_RECEIVE_BUFFER`] and reports the kernel's overflow count
+//!   with every datagram (`SO_RXQ_OVFL`), so a datagram lost on a full
+//!   queue is counted, during a live transfer's held reads (Story 12.16)
+//!   as at any other time ([`apply_slot_options`]).
 //! - **IPv6:** `IPV6_V6ONLY` is set explicitly on every IPv6 socket, never
 //!   left to `net.ipv6.bindv6only`: off for the unspecified address `[::]`,
 //!   which then takes IPv4 too, on for every other IPv6 literal.
@@ -37,13 +41,22 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 
 use nix::errno::Errno;
 use nix::sys::resource::{getrlimit, Resource};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use crate::fd_passing::StreamProto;
+
+/// `SO_RCVBUF` asked for on each UDP slot socket. The queue must hold
+/// what clients send while no worker reads the slot: a live transfer
+/// holds the new generation's reads until its decision, up to
+/// `stream_transfer_timeout_ms` (Story 12.16). The kernel doubles the
+/// figure for its bookkeeping and clamps the request to
+/// `net.core.rmem_max` without an error, so the size in force is read
+/// back with [`receive_buffer_size`] rather than assumed.
+pub const SLOT_RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
 
 /// Listen backlog of a TCP stream listener, the HTTP listeners' figure;
 /// the kernel clamps it to `net.core.somaxconn`.
@@ -51,8 +64,8 @@ pub const TCP_STREAM_BACKLOG: i32 = 65535;
 
 /// Why a stream binding failed, as reported on the stream (API, audit,
 /// alert). The errno-backed kinds come from [`Self::from_io_error`];
-/// `ReservedPort`, `FdBudget` and `SourcePorts` are the node-side checks
-/// run before any bind.
+/// every other kind but `Other` is a node-side check run before any
+/// bind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindFailureKind {
     /// `EADDRINUSE`: another socket holds the address and port.
@@ -69,19 +82,30 @@ pub enum BindFailureKind {
     /// The binding's UDP sessions would commit more ephemeral source ports
     /// than a source address has usable ([`usable_udp_source_ports`]).
     SourcePorts,
+    /// The stream is `transparent` and this process may not set
+    /// `IP_TRANSPARENT` ([`probe_transparent_capability`]): its workers
+    /// could not connect from the client's address.
+    TransparentCapability,
+    /// The stream forwards to this node's HTTPS listener over loopback,
+    /// always with PROXY v2 (the HTTPS hairpin, Story 12.15), and that listener
+    /// does not trust PROXY headers from loopback on this node: its
+    /// header would not be read.
+    HairpinUntrusted,
     /// Any other error.
     Other,
 }
 
 impl BindFailureKind {
     /// Every kind, in declaration order.
-    pub const ALL: [BindFailureKind; 7] = [
+    pub const ALL: [BindFailureKind; 9] = [
         BindFailureKind::AddressInUse,
         BindFailureKind::PermissionDenied,
         BindFailureKind::AddressNotAvailable,
         BindFailureKind::ReservedPort,
         BindFailureKind::FdBudget,
         BindFailureKind::SourcePorts,
+        BindFailureKind::TransparentCapability,
+        BindFailureKind::HairpinUntrusted,
         BindFailureKind::Other,
     ];
 
@@ -111,6 +135,8 @@ impl BindFailureKind {
             BindFailureKind::ReservedPort => "reserved_port",
             BindFailureKind::FdBudget => "fd_budget",
             BindFailureKind::SourcePorts => "source_ports",
+            BindFailureKind::TransparentCapability => "transparent_capability",
+            BindFailureKind::HairpinUntrusted => "hairpin_untrusted",
             BindFailureKind::Other => "other",
         }
     }
@@ -204,10 +230,34 @@ fn apply_pktinfo_rule(socket: &Socket, addr: &SocketAddr) -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
+/// Ask for [`SLOT_RECEIVE_BUFFER`] and turn `SO_RXQ_OVFL` on, on a UDP
+/// slot socket.
+///
+/// A worker applies them again to every slot it is attached, because a
+/// slot inherited across a hot upgrade keeps the options of the
+/// generation that bound it, and a 1.11 generation set neither. Doing so
+/// on a socket that generation still reads, or hands a rollback back to,
+/// is safe: its receive path reads no control message on a slot bound to
+/// a specific address, and on a wildcard slot its control buffer, sized
+/// for one packet-info message of either family, still has room for the
+/// overflow count beside the packet info, so nothing it reads is
+/// truncated. `a_1_11_receive_path_reads_a_slot_with_the_options_on`
+/// replays that buffer against a slot with both options on.
+///
+/// # Errors
+///
+/// The `setsockopt` failure.
+pub fn apply_slot_options(socket: &impl AsFd) -> io::Result<()> {
+    use nix::sys::socket::{setsockopt, sockopt};
+    SockRef::from(socket).set_recv_buffer_size(SLOT_RECEIVE_BUFFER)?;
+    setsockopt(socket, sockopt::RxqOvfl, &1).map_err(io::Error::from)
+}
+
 /// Bind a UDP `SO_REUSEPORT` group of `slots` sockets on `addr`, one per
 /// worker slot, all or none: a failure closes the slots already bound.
 /// On the unspecified address every slot also reports each datagram's
-/// destination address ([`apply_pktinfo_rule`]).
+/// destination address ([`apply_pktinfo_rule`]). Every slot gets
+/// [`apply_slot_options`] before `bind`.
 pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, BindError> {
     let fail = |e: io::Error| BindError::new(StreamProto::Udp, addr, e);
     let mut group = Vec::with_capacity(slots);
@@ -217,10 +267,23 @@ pub fn bind_udp_group(addr: SocketAddr, slots: usize) -> Result<Vec<OwnedFd>, Bi
         socket.set_reuse_port(true).map_err(fail)?;
         apply_v6_rule(&socket, &addr).map_err(fail)?;
         apply_pktinfo_rule(&socket, &addr).map_err(fail)?;
+        apply_slot_options(&socket).map_err(fail)?;
         socket.bind(&addr.into()).map_err(fail)?;
         group.push(OwnedFd::from(socket));
     }
     Ok(group)
+}
+
+/// The receive buffer in force on `socket`, as the kernel reports it:
+/// twice what was granted of the request, the request being clamped to
+/// `net.core.rmem_max`. A UDP slot holding less than twice
+/// [`SLOT_RECEIVE_BUFFER`] was clamped.
+///
+/// # Errors
+///
+/// The `getsockopt` failure.
+pub fn receive_buffer_size(socket: &impl AsFd) -> io::Result<usize> {
+    SockRef::from(socket).recv_buffer_size()
 }
 
 /// Bind every port of `ports` on `ip`, all or none. TCP binds one
@@ -424,6 +487,22 @@ pub fn set_bind_address_no_port(socket: &impl std::os::fd::AsFd) -> Result<(), n
     )
 }
 
+/// Whether this process may set `IP_TRANSPARENT`, asked of the kernel
+/// itself by setting it on a throwaway socket (Story 12.13): the kernel
+/// grants it to `CAP_NET_RAW` or `CAP_NET_ADMIN` in the socket's network
+/// namespace (`do_ip_setsockopt`, `net/ipv4/ip_sockglue.c`), which is a
+/// rule no reading of `/proc` would reproduce exactly. Workers are forked
+/// from the process that asks, so they hold what it holds.
+///
+/// # Errors
+///
+/// The refusal, `EPERM` when the capability is missing, or the error of
+/// a socket that could not be created, which says nothing about the
+/// capability.
+pub fn probe_transparent_capability() -> io::Result<()> {
+    Socket::new(Domain::IPV4, Type::STREAM, None)?.set_ip_transparent_v4(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +541,11 @@ mod tests {
             (BindFailureKind::ReservedPort, "reserved_port"),
             (BindFailureKind::FdBudget, "fd_budget"),
             (BindFailureKind::SourcePorts, "source_ports"),
+            (
+                BindFailureKind::TransparentCapability,
+                "transparent_capability",
+            ),
+            (BindFailureKind::HairpinUntrusted, "hairpin_untrusted"),
             (BindFailureKind::Other, "other"),
         ];
         for (kind, spelling) in contract {
@@ -568,6 +652,153 @@ mod tests {
         let addresses = interface_addresses().expect("getifaddrs");
         assert!(addresses.contains(&IpAddr::from([127, 0, 0, 1])));
         assert!(addresses.iter().all(|ip| *ip == ip.to_canonical()));
+    }
+
+    /// The probe is the kernel's own answer: when it says the capability
+    /// is held, a socket can leave from an address no interface carries
+    /// (the transparent bind), and when it says not, the very option the
+    /// stream engine sets is refused the same way. Which branch runs
+    /// depends on the test process (a root container holds `CAP_NET_RAW`,
+    /// a CI runner user does not); both are real assertions.
+    #[test]
+    fn the_transparent_probe_is_the_kernels_rule() {
+        let foreign: SocketAddr = "192.0.2.10:0".parse().unwrap();
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        set_bind_address_no_port(&socket).expect("setsockopt");
+        let plain = socket.bind(&foreign.into());
+        assert_eq!(
+            plain.map_err(|e| e.raw_os_error()),
+            Err(Some(Errno::EADDRNOTAVAIL as i32)),
+            "an address no interface carries is refused without IP_TRANSPARENT"
+        );
+
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        match probe_transparent_capability() {
+            Ok(()) => {
+                socket.set_ip_transparent_v4(true).expect("IP_TRANSPARENT");
+                set_bind_address_no_port(&socket).expect("setsockopt");
+                socket
+                    .bind(&foreign.into())
+                    .expect("a transparent socket binds the client's address");
+            }
+            Err(probe) => {
+                assert_eq!(probe.raw_os_error(), Some(Errno::EPERM as i32), "{probe}");
+                let refused = socket.set_ip_transparent_v4(true).unwrap_err();
+                assert_eq!(refused.raw_os_error(), Some(Errno::EPERM as i32));
+            }
+        }
+    }
+
+    /// Every slot of a group reports its overflow count, and its receive
+    /// buffer is the one asked for (doubled by the kernel) unless
+    /// `net.core.rmem_max` clamped it.
+    #[test]
+    fn udp_slots_count_overflow_and_ask_for_their_receive_buffer() {
+        use nix::sys::socket::{getsockopt, sockopt::RxqOvfl};
+        let group = bind_udp_group("127.0.0.1:0".parse().unwrap(), 2).expect("bind");
+        assert_eq!(group.len(), 2);
+        let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .expect("rmem_max")
+            .trim()
+            .parse()
+            .expect("a size");
+        for slot in &group {
+            assert_eq!(getsockopt(slot, RxqOvfl).expect("getsockopt"), 1);
+            assert_eq!(
+                receive_buffer_size(slot).expect("getsockopt"),
+                2 * SLOT_RECEIVE_BUFFER.min(rmem_max)
+            );
+        }
+    }
+
+    /// A slot inherited from a 1.11 generation: bound with that version's
+    /// options (the packet-info rule only), then given the slot options
+    /// as a worker of this version does at attach.
+    fn inherited_slot(addr: SocketAddr) -> Socket {
+        let socket =
+            Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        apply_v6_rule(&socket, &addr).unwrap();
+        apply_pktinfo_rule(&socket, &addr).unwrap();
+        socket.bind(&addr.into()).unwrap();
+        apply_slot_options(&socket).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    }
+
+    /// Read every datagram queued on `socket`.
+    fn drain(socket: &Socket) {
+        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
+        while socket.recv(&mut buf).is_ok() {}
+    }
+
+    /// The control buffer of the 1.11 receive path, as every 1.11 tag
+    /// sizes it (`lorica-stream/src/listener.rs`), against a wildcard slot
+    /// with the slot options on whose queue overflowed: the overflow
+    /// count arrives beside the packet info, and nothing is truncated.
+    #[test]
+    fn a_1_11_receive_path_reads_a_slot_with_the_options_on() {
+        use nix::sys::socket::{recvmsg, ControlMessageOwned, MsgFlags, SockaddrStorage};
+        use std::io::IoSliceMut;
+        use std::os::fd::AsRawFd;
+
+        let cases: [(SocketAddr, SocketAddr); 2] = [
+            ("0.0.0.0:0".parse().unwrap(), "127.0.0.1:0".parse().unwrap()),
+            ("[::]:0".parse().unwrap(), "127.0.0.1:0".parse().unwrap()),
+        ];
+        for (wildcard, client_addr) in cases {
+            let slot = inherited_slot(wildcard);
+            let port = slot.local_addr().unwrap().as_socket().unwrap().port();
+            // A queue small enough to overflow at once.
+            slot.set_recv_buffer_size(4096).unwrap();
+            let client = std::net::UdpSocket::bind(client_addr).unwrap();
+            let target = SocketAddr::new(client_addr.ip(), port);
+            for _ in 0..64 {
+                client.send_to(&[0x5A; 512], target).unwrap();
+            }
+            drain(&slot);
+            client.send_to(b"after", target).unwrap();
+
+            let mut payload = [0u8; 64];
+            let mut iov = [IoSliceMut::new(&mut payload)];
+            let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::in_pktinfo);
+            let msg = recvmsg::<SockaddrStorage>(
+                slot.as_raw_fd(),
+                &mut iov,
+                Some(&mut cmsg),
+                MsgFlags::empty(),
+            )
+            .unwrap();
+            assert!(!msg.flags.contains(MsgFlags::MSG_CTRUNC), "{wildcard}");
+            let (mut overflow, mut packet_info) = (None, false);
+            for c in msg.cmsgs().unwrap() {
+                match c {
+                    ControlMessageOwned::RxqOvfl(count) => overflow = Some(count),
+                    ControlMessageOwned::Ipv4PacketInfo(_)
+                    | ControlMessageOwned::Ipv6PacketInfo(_) => packet_info = true,
+                    _ => {}
+                }
+            }
+            assert!(packet_info, "{wildcard}: the destination still read");
+            assert!(
+                overflow.is_some_and(|count| count > 0),
+                "{wildcard}: the overflow count carried"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inherited_slot_gets_the_slot_options() {
+        use nix::sys::socket::{getsockopt, sockopt::RxqOvfl};
+        let slot = inherited_slot("127.0.0.1:0".parse().unwrap());
+        assert_eq!(getsockopt(&slot, RxqOvfl).unwrap(), 1);
+        let rmem_max: usize = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(SLOT_RECEIVE_BUFFER);
+        assert_eq!(
+            receive_buffer_size(&slot).unwrap(),
+            2 * SLOT_RECEIVE_BUFFER.min(rmem_max)
+        );
     }
 
     #[test]

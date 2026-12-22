@@ -308,6 +308,7 @@ SESSION="$SESSION" bash "$SCRIPT_DIR/run-proxy-protocol-smoke.sh" geoip || fail 
 # --- Summary ---------------------------------------------------------------
 log "=== GeoIP smoke: summary ==="
 echo "Tests: $TOTAL | Passed: $PASS | Failed: $FAIL"
+e2e_result_line
 if [ "$FAIL" -gt 0 ]; then
     exit 1
 fi

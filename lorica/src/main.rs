@@ -28,14 +28,22 @@ use crate::cli::{
 };
 
 fn main() {
+    let cli = Cli::parse();
+
+    // First, while the process is still single-threaded (Story 12.13):
+    // the filter is installed with `prctl`, which covers only the calling
+    // thread and the threads it starts later, and the install refuses to
+    // run once a second thread exists. Every child, workers and
+    // hot-upgrade successors included, inherits it and installs it again
+    // here. Logging is not up yet; the outcome is logged once it is.
+    let seccomp = startup::install_seccomp_filter();
+
     // Explicitly set aws-lc-rs as the default TLS crypto provider. Ignore the
     // error if a provider was already installed (e.g. by a linked library),
     // since that is also valid.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before any HTTP client is built, workers and every subcommand included.
     lorica_tls::http_client::set_user_agent(lorica::OUTBOUND_USER_AGENT);
-
-    let cli = Cli::parse();
 
     // Every Kerberos context MIT krb5 creates in this process reads the
     // `krb5.conf` Lorica generates, never the host's (Epic 13 D3). It is
@@ -69,6 +77,7 @@ fn main() {
             reserved_ports,
         }) => {
             init_logging(&log_level, &log_format, log_file.as_deref());
+            startup::log_seccomp_filter(seccomp, "worker");
             startup::worker::run_worker(
                 id,
                 cmd_fd,
@@ -288,6 +297,14 @@ fn main() {
         None => {
             init_logging(&cli.log_level, &cli.log_format, cli.log_file.as_deref());
             startup_banner(&cli);
+            startup::log_seccomp_filter(
+                seccomp,
+                if cli.workers.is_multi_process() {
+                    "supervisor"
+                } else {
+                    "single-process"
+                },
+            );
 
             if cli.workers.is_multi_process() {
                 startup::supervisor::run_supervisor(cli);

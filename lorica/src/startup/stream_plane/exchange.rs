@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use lorica_stream::BindState;
-use lorica_worker::stream_ctl::{NackReason, StreamCtlMsg};
+use lorica_worker::stream_ctl::{NackReason, StreamCtlMsg, TransferEnd};
 use tracing::{debug, warn};
 
 use super::{LinkError, StreamPlane, WorkerLink};
@@ -53,8 +53,14 @@ impl Pending {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Answer {
-    Ack,
+pub(super) enum Answer {
+    /// Acknowledged, with the count the worker applied.
+    Ack(u32),
+    /// A `transfer` is over: what crossed, and how it ended.
+    Transferred {
+        count: u32,
+        end: TransferEnd,
+    },
     Nack(NackReason),
     Timeout,
     Lost,
@@ -80,7 +86,7 @@ struct SlotRun {
 /// message of any other kind is dropped on receipt, closing the fds it
 /// carries.
 #[derive(Debug)]
-enum Stale {
+pub(super) enum Stale {
     /// A late `ack` (`acked`) or `nack`.
     Answer { seq: u64, acked: bool },
     /// A drain report message.
@@ -121,7 +127,7 @@ impl<L: WorkerLink> WorkerSlot<L> {
         run
     }
 
-    async fn exchange(
+    pub(super) async fn exchange(
         &mut self,
         worker: u32,
         msg: StreamCtlMsg,
@@ -149,11 +155,26 @@ impl<L: WorkerLink> WorkerSlot<L> {
             let received = tokio::time::timeout_at(deadline, link.recv()).await;
             match received {
                 Err(_) => return Answer::Timeout,
-                Ok(Ok(StreamCtlMsg::Ack { seq: s, .. })) if s == seq => return Answer::Ack,
+                Ok(Ok(StreamCtlMsg::Ack { seq: s, count })) if s == seq => {
+                    return Answer::Ack(count)
+                }
+                Ok(Ok(StreamCtlMsg::Transferred {
+                    seq: s,
+                    transferred,
+                    end,
+                })) if s == seq => {
+                    return Answer::Transferred {
+                        count: transferred,
+                        end,
+                    }
+                }
                 Ok(Ok(StreamCtlMsg::Nack { seq: s, reason })) if s == seq => {
                     return Answer::Nack(reason)
                 }
-                Ok(Ok(StreamCtlMsg::Ack { seq: late, .. })) => stale.push(Stale::Answer {
+                Ok(Ok(
+                    StreamCtlMsg::Ack { seq: late, .. }
+                    | StreamCtlMsg::Transferred { seq: late, .. },
+                )) => stale.push(Stale::Answer {
                     seq: late,
                     acked: true,
                 }),
@@ -206,7 +227,9 @@ impl<L: WorkerLink> StreamPlane<L> {
             }
             for sent in run.sent {
                 match sent.answer {
-                    Answer::Ack => self.credit(worker, &sent.pending),
+                    Answer::Ack(_) | Answer::Transferred { .. } => {
+                        self.credit(worker, &sent.pending)
+                    }
                     Answer::Nack(reason) => {
                         self.caps_not_adopted(worker, &sent.pending);
                         if let Pending::Caps { stream_id } = &sent.pending {
@@ -278,7 +301,7 @@ impl<L: WorkerLink> StreamPlane<L> {
         }
     }
 
-    fn late_answer(&mut self, worker: u32, stale: Stale) {
+    pub(super) fn late_answer(&mut self, worker: u32, stale: Stale) {
         let (seq, acked) = match stale {
             Stale::Answer { seq, acked } => (seq, acked),
             // A drain report read while another answer was awaited: kept
@@ -416,7 +439,7 @@ mod tests {
             )
             .await;
 
-        assert_eq!(answer, Answer::Ack);
+        assert_eq!(answer, Answer::Ack(1));
         peer.set_nonblocking(true).unwrap();
         let read = (&peer).read(&mut [0u8; 1]);
         assert!(

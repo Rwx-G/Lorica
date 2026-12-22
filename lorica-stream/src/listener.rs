@@ -25,6 +25,19 @@
 //! allocation (Story 12.5 D-h). It keeps serving while its binding
 //! drains (D-m) and stops only when told to.
 //!
+//! A UDP loop reads nothing while its stream's slot reads are held
+//! (Story 12.16 AC #9, [`crate::transfer::SlotReadHold`]): the check
+//! runs before each read, on the runtime's thread. It reads the kernel's
+//! overflow count (`SO_RXQ_OVFL`) with every datagram and counts what
+//! the count moved by (`slot_overflow`). Each datagram carries the count
+//! as it stood when the datagram was queued, so drops during a held read
+//! are counted once a datagram queued after them is read. Across a hot
+//! upgrade one generation counts a slot socket at a time, the count
+//! handed over at the park (the rule is in `transfer::slots`). Before
+//! the engine, a datagram whose client has a session the previous
+//! generation kept goes to that session's queue
+//! ([`crate::transfer::KeptSessions`]), never to a new session (AC #10).
+//!
 //! A loop that panics, which on UDP includes a panic of the engine it
 //! runs inline, or that ends without being told to, raises the runtime's
 //! [`StreamDeath`] (Story 12.2 D-b).
@@ -46,6 +59,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
+use lorica_config::models::DatagramDropReason;
 use lorica_worker::fd_passing::StreamProto;
 
 use crate::caps::CapsRegistry;
@@ -54,6 +68,8 @@ use crate::local::BoundPorts;
 use crate::runtime::{panic_message, DeathSignal, StreamDeath};
 use crate::table::SharedTable;
 use crate::tracker::ConnectionTracker;
+use crate::transfer::{KeptRegistry, Routed, SlotHolds, SlotOverflow, SlotWatch};
+use crate::udp::SessionKey;
 
 /// Pause after an accept or receive error, so a full fd table
 /// (`EMFILE`) does not spin the loop while it lasts.
@@ -107,6 +123,23 @@ pub(crate) struct LoopContext {
     pub(crate) bound_ports: BoundPorts,
     pub(crate) caps: CapsRegistry,
     pub(crate) death: DeathSignal,
+    /// Whose slot reads are held (Story 12.16).
+    pub(crate) holds: SlotHolds,
+    /// The sessions the previous generation kept (Story 12.16 AC #10).
+    pub(crate) kept: KeptRegistry,
+}
+
+impl LoopContext {
+    /// Whether this loop's slot reads are held now. A hold of every
+    /// transferring stream reads the stream's current snapshot.
+    fn held(&self, holds: &mut SlotWatch) -> bool {
+        holds.is_held(&self.stream_id, || {
+            self.table
+                .current()
+                .stream(&self.stream_id)
+                .is_some_and(|stream| stream.transfers_on_upgrade(true))
+        })
+    }
 }
 
 /// How a loop ended.
@@ -175,8 +208,15 @@ pub(crate) fn adopt(proto: StreamProto, fd: OwnedFd) -> io::Result<AdoptedSocket
 /// Serve `socket` until `mode` stops it or its sender goes away. The
 /// socket is closed when this returns. A panic of the loop is caught
 /// here, at the loop, so that it and an end nobody asked for raise the
-/// runtime's death rather than leave the socket unread.
-pub(crate) async fn run(socket: AdoptedSocket, ctx: LoopContext, mode: watch::Receiver<LoopMode>) {
+/// runtime's death rather than leave the socket unread. A UDP socket's
+/// overflow count is followed in `overflow`, shared with the runtime's
+/// slot registry for the transfer's hand-over.
+pub(crate) async fn run(
+    socket: AdoptedSocket,
+    ctx: LoopContext,
+    mode: watch::Receiver<LoopMode>,
+    overflow: Option<Arc<SlotOverflow>>,
+) {
     let proto = socket.proto();
     let death = ctx.death.clone();
     let stream_id = ctx.stream_id.clone();
@@ -184,7 +224,9 @@ pub(crate) async fn run(socket: AdoptedSocket, ctx: LoopContext, mode: watch::Re
     let mut serving = Box::pin(async move {
         match socket {
             AdoptedSocket::Tcp(listener) => accept_loop(listener, ctx, mode).await,
-            AdoptedSocket::Udp(socket) => receive_loop(socket, ctx, mode).await,
+            AdoptedSocket::Udp(socket) => {
+                receive_loop(socket, ctx, mode, overflow.unwrap_or_default()).await
+            }
         }
     });
     let end = std::future::poll_fn(|cx| {
@@ -267,6 +309,7 @@ async fn receive_loop(
     socket: Arc<UdpSocket>,
     ctx: LoopContext,
     mut mode: watch::Receiver<LoopMode>,
+    overflow: Arc<SlotOverflow>,
 ) -> LoopEnd {
     let bound = match socket.local_addr() {
         Ok(addr) => addr,
@@ -275,10 +318,20 @@ async fn receive_loop(
     // Only a wildcard socket asked for the destination (Lot A sets
     // `IP_PKTINFO` / `IPV6_RECVPKTINFO` on unspecified addresses only).
     let wildcard = bound.ip().is_unspecified();
+    let mut holds = ctx.holds.watch();
+    let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::in_pktinfo, u32);
     loop {
+        if ctx.held(&mut holds) {
+            tokio::select! {
+                biased;
+                _ = reached(&mut mode, |m| *m == LoopMode::Stopped) => return LoopEnd::Asked,
+                _ = holds.changed() => continue,
+            }
+        }
         let ready = tokio::select! {
             biased;
             _ = reached(&mut mode, |m| *m == LoopMode::Stopped) => return LoopEnd::Asked,
+            _ = holds.changed() => continue,
             ready = socket.readable() => ready,
         };
         if let Err(e) = ready {
@@ -287,15 +340,28 @@ async fn receive_loop(
             tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
             continue;
         }
+        // Again right before the read: a hold placed meanwhile stops it.
+        if ctx.held(&mut holds) {
+            continue;
+        }
         let draining = *mode.borrow() == LoopMode::Draining;
         let received = with_receive_buffer(|buf| {
-            let (len, source, local) = receive(&socket, wildcard, bound, buf)?;
+            let received = socket.try_io(Interest::READABLE, || {
+                receive(&socket, wildcard, bound, buf, &mut cmsg)
+            })?;
+            let dropped = overflow.observe(received.dropped, holds.counting());
+            if dropped > 0 {
+                ctx.engines
+                    .counters
+                    .stream(&ctx.stream_id)
+                    .dropped_many(DatagramDropReason::SlotOverflow, u64::from(dropped));
+            }
             deliver(
                 &ctx,
                 &socket,
-                &buf[..len],
-                source,
-                local,
+                &buf[..received.len],
+                received.source,
+                received.local,
                 wildcard,
                 draining,
             );
@@ -322,60 +388,62 @@ async fn receive_loop(
     }
 }
 
-/// Read one datagram into `buf` without waiting: its length, its source,
-/// and the local address it reached (`bound` itself unless the socket is
-/// a wildcard one, which reads the destination from the packet info).
+/// One datagram read from a slot socket.
+struct Received {
+    len: usize,
+    source: SocketAddr,
+    /// The local address it reached.
+    local: SocketAddr,
+    /// The socket's overflow count as it stood when the datagram was
+    /// queued: 0 when the kernel attached none, which it does until the
+    /// first drop.
+    dropped: u32,
+}
+
+/// Read one datagram into `buf` without waiting, with its control
+/// messages in `cmsg`: its length, its source, the local address it
+/// reached (`bound` itself unless the socket is a wildcard one, which
+/// reads the destination from the packet info) and the overflow count.
 fn receive(
     socket: &UdpSocket,
     wildcard: bool,
     bound: SocketAddr,
     buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, SocketAddr)> {
-    if !wildcard {
-        let (len, source) = socket.try_recv_from(buf)?;
-        return Ok((len, source, bound));
-    }
-    socket.try_io(Interest::READABLE, || {
-        recv_with_destination(socket, bound, buf)
-    })
-}
-
-fn recv_with_destination(
-    socket: &UdpSocket,
-    bound: SocketAddr,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, SocketAddr)> {
+    cmsg: &mut [u8],
+) -> io::Result<Received> {
     let mut iov = [IoSliceMut::new(buf)];
-    let mut cmsg = nix::cmsg_space!(nix::libc::in6_pktinfo, nix::libc::in_pktinfo);
-    let msg = recvmsg::<SockaddrStorage>(
-        socket.as_raw_fd(),
-        &mut iov,
-        Some(&mut cmsg),
-        MsgFlags::empty(),
-    )?;
+    let msg =
+        recvmsg::<SockaddrStorage>(socket.as_raw_fd(), &mut iov, Some(cmsg), MsgFlags::empty())?;
     let source = msg
         .address
         .as_ref()
         .and_then(socket_addr_of)
         .ok_or_else(|| io::Error::other("datagram without an IP source address"))?;
     let mut destination = None;
+    let mut dropped = 0;
     for c in msg.cmsgs()? {
         match c {
-            ControlMessageOwned::Ipv4PacketInfo(info) => {
+            ControlMessageOwned::Ipv4PacketInfo(info) if wildcard => {
                 destination = Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
                     info.ipi_addr.s_addr,
                 ))));
             }
-            ControlMessageOwned::Ipv6PacketInfo(info) => {
+            ControlMessageOwned::Ipv6PacketInfo(info) if wildcard => {
                 destination = Some(IpAddr::V6(Ipv6Addr::from(info.ipi6_addr.s6_addr)));
             }
+            ControlMessageOwned::RxqOvfl(count) => dropped = count,
             _ => {}
         }
     }
     // Without the packet info the reply leaves from the routing table's
     // choice, which is what the socket would do anyway.
     let local = SocketAddr::new(destination.unwrap_or(bound.ip()), bound.port());
-    Ok((msg.bytes, source, local))
+    Ok(Received {
+        len: msg.bytes,
+        source,
+        local,
+        dropped,
+    })
 }
 
 fn socket_addr_of(addr: &SockaddrStorage) -> Option<SocketAddr> {
@@ -386,8 +454,9 @@ fn socket_addr_of(addr: &SockaddrStorage) -> Option<SocketAddr> {
         .map(|v6| SocketAddr::V6((*v6).into()))
 }
 
-/// Hand one received datagram to the UDP engine, or drop it at debug
-/// when there is none or its stream left the table.
+/// Hand one received datagram to the session the previous generation
+/// kept for its client, or else to the UDP engine; drop it at debug when
+/// there is no engine or its stream left the table.
 fn deliver(
     ctx: &LoopContext,
     socket: &Arc<UdpSocket>,
@@ -397,6 +466,22 @@ fn deliver(
     wildcard: bool,
     draining: bool,
 ) {
+    let key = SessionKey {
+        bind_gen: ctx.bind_gen,
+        local: crate::canonical(local),
+        client: crate::canonical(source),
+    };
+    match ctx.kept.route(&key, payload) {
+        Routed::NotKept => {}
+        Routed::Queued => return,
+        Routed::Full => {
+            ctx.engines
+                .counters
+                .stream(&ctx.stream_id)
+                .dropped(DatagramDropReason::ForwardQueueFull);
+            return;
+        }
+    }
     let Some(handler) = ctx.engines.udp.as_ref() else {
         debug!(stream_id = %ctx.stream_id, %source,
                "no UDP stream engine installed: datagram dropped");

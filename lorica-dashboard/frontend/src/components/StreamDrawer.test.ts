@@ -23,6 +23,7 @@ const BACKEND: BackendResponse = {
   health_check_enabled: false,
   health_check_interval_s: 10,
   health_check: { kind: 'tcp_connect' },
+  health_check_port: null,
   health_check_path: null,
   tls_upstream: false,
   tls_skip_verify: false,
@@ -211,6 +212,9 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     expect(accept.textContent).toContain('pose as any client');
     const local = screen.getByLabelText('Allow a local backend').closest('.form-group') as HTMLElement;
     expect(local.textContent).toContain('local address');
+    // The HTTPS hairpin (Story 12.15): v2 whatever the stream sends, from the node's own loopback.
+    expect(local.textContent).toContain('always receives a PROXY v2 header');
+    expect(local.textContent).toContain('needs no source address and no transparent mode');
   });
 
   it('shows the stream badges in its header', () => {
@@ -280,6 +284,34 @@ describe('StreamDrawer (Story 12.10 Lot D2)', () => {
     await fireEvent.click(tab('Connection'));
     expect(screen.queryByRole('heading', { name: 'Keepalive' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Timeouts' })).toBeInTheDocument();
+  });
+
+  it('offers the transfer toggle on a stream that can transfer, and saves it (Story 12.16)', async () => {
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream({ transfer_on_upgrade: false }) });
+    render(StreamDrawer, { props: props({ editing: stream({ transfer_on_upgrade: true }) }) });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByRole('heading', { name: 'Hot upgrade' })).toBeInTheDocument();
+    const toggle = screen.getByLabelText('Transfer connections on a hot upgrade') as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect((toggle.closest('.form-group') as HTMLElement).textContent).toContain('node-wide setting');
+    expect(screen.queryByTestId('stream-drains-on-upgrade')).toBeNull();
+    await fireEvent.click(toggle);
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledWith('pg-id', expect.objectContaining({ transfer_on_upgrade: false }));
+  });
+
+  it('hides the toggle on a stream that drains for TLS, says why, and sends nothing for it', async () => {
+    const update = vi.spyOn(api, 'updateStream').mockResolvedValue({ data: stream() });
+    render(StreamDrawer, {
+      props: props({ editing: stream({ upstream_tls: { skip_verify: false, alpn: [] }, drains_on_upgrade: true }) }),
+    });
+    await fireEvent.click(tab('Connection'));
+    expect(screen.getByRole('heading', { name: 'Hot upgrade' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Transfer connections on a hot upgrade')).toBeNull();
+    expect(screen.getByTestId('stream-drains-on-upgrade')).toHaveTextContent('terminates or originates TLS');
+    await fireEvent.click(screen.getByRole('button', { name: 'Update' }));
+    expect(update).toHaveBeenCalledTimes(1);
+    expect('transfer_on_upgrade' in update.mock.calls[0][1]).toBe(false);
   });
 
   it('previews a new stream from its draft and chips what it arms', async () => {

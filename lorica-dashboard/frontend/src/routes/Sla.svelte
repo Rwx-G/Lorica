@@ -12,6 +12,7 @@
   import StreamSlaSection from '../components/StreamSlaSection.svelte';
   import { get } from 'svelte/store';
   import { downloadFrom } from '../lib/download';
+  import { routeOf } from '../lib/route-links';
   import { currentQuery } from '../lib/router';
   import { streamOf } from '../lib/stream-links';
   import { showToast } from '../lib/toast';
@@ -26,6 +27,8 @@
 
   /** The stream a link from the Streams page opened the page on. */
   const linkedStream = streamOf(get(currentQuery));
+  /** The route a link from the Routes page opened the page on, read with its figures on the first load. */
+  const linkedRoute = routeOf(get(currentQuery));
 
   // Story 9.7 AC #5: on a control plane the page shows ONE node at a
   // time. `''` is this node; a follower's id asks the control plane to
@@ -45,7 +48,7 @@
   let error = $state('');
   let loading = $state(true);
 
-  let selectedRouteId = $state('');
+  let selectedRouteId = $state(linkedRoute);
   let passiveSla: SlaSummary[] = $state([]);
   let activeSla: SlaSummary[] = $state([]);
   let slaConfig: SlaConfigResponse | null = $state(null);

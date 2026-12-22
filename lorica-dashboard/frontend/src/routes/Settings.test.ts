@@ -1,10 +1,12 @@
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
 
 import { api, type GlobalSettingsResponse } from '../lib/api';
 import { auth } from '../lib/auth';
 import { clusterStatus, type ClusterStatus } from '../lib/cluster';
 import { nodeLocalSettings } from '../lib/settings-access';
+import { hash } from '../lib/router';
+import { SETTINGS_SECTIONS } from '../lib/settings-sections';
 import { settingsDocument } from '../test-settings-fixtures';
 import Settings from './Settings.svelte';
 
@@ -30,7 +32,7 @@ function answerPageLoad(settings: GlobalSettingsResponse = settingsDocument()): 
   vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({ data: {} });
   vi.spyOn(api, 'listNotifications').mockResolvedValue({ data: { notifications: [] } });
   vi.spyOn(api, 'listPreferences').mockResolvedValue({ data: { preferences: [] } });
-  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0, acknowledgement: null } });
   vi.spyOn(api, 'listDnsProviders').mockResolvedValue({ data: { dns_providers: [] } });
 }
 
@@ -315,5 +317,75 @@ describe('Settings load', () => {
     expect(trusted.isConnected).toBe(true);
     expect(trusted.value).toBe('192.0.2.0/24');
     expect(listAcls.mock.calls.length).toBe(aclReadsBefore);
+  });
+});
+
+describe('Settings section links', () => {
+  const STATES_KEY = 'lorica_settings_sections';
+  const stored = () => JSON.parse(localStorage.getItem(STATES_KEY) ?? '{}');
+  let scrolled: Mock<(arg?: boolean | ScrollIntoViewOptions) => void>;
+
+  beforeEach(() => {
+    // jsdom lays nothing out and has neither scrollIntoView nor matchMedia.
+    scrolled = vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>();
+    Element.prototype.scrollIntoView = scrolled;
+    vi.stubGlobal('matchMedia', vi.fn().mockReturnValue({ matches: false }));
+    answerPageLoad();
+  });
+
+  afterEach(() => {
+    hash.set('/');
+    vi.unstubAllGlobals();
+  });
+
+  it('opens the section a link names, brings it into view and flashes it, without storing it open', async () => {
+    localStorage.setItem(STATES_KEY, JSON.stringify({ history: false, notifications: false }));
+    hash.set('/settings?section=history');
+    render(Settings);
+
+    const header = await screen.findByRole('button', { name: /notification history/i });
+    expect(header).toHaveAttribute('aria-expanded', 'true');
+    await waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
+    expect(header).toHaveFocus();
+    expect(header.closest('[data-settings-section]')).toHaveClass('field-flash');
+    expect(screen.getByRole('button', { name: /notification channels/i })).toHaveAttribute('aria-expanded', 'false');
+
+    // The link opened it for this visit: what the operator chose stays stored.
+    expect(stored()).toEqual({ history: false, notifications: false });
+    await fireEvent.click(screen.getByRole('button', { name: /^network$/i }));
+    expect(stored()).toEqual({ history: false, notifications: false, network: false });
+  });
+
+  it('opens a section a link names while the page is already open', async () => {
+    localStorage.setItem(STATES_KEY, JSON.stringify({ notifications: false }));
+    hash.set('/settings');
+    render(Settings);
+    const header = await screen.findByRole('button', { name: /notification channels/i });
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+
+    hash.set('/settings?section=notifications');
+
+    await waitFor(() => expect(header).toHaveAttribute('aria-expanded', 'true'));
+    await waitFor(() => expect(scrolled).toHaveBeenCalledOnce());
+    expect(stored()).toEqual({ notifications: false });
+  });
+
+  it('ignores a section the page does not have', async () => {
+    localStorage.setItem(STATES_KEY, JSON.stringify({ history: false }));
+    hash.set('/settings?section=nope');
+    render(Settings);
+
+    const header = await screen.findByRole('button', { name: /notification history/i });
+    expect(header).toHaveAttribute('aria-expanded', 'false');
+    expect(scrolled).not.toHaveBeenCalled();
+    expect(document.querySelector('.field-flash')).toBeNull();
+  });
+
+  it('gives every section it shows a name a link can use, and shows every name', async () => {
+    render(Settings);
+    await screen.findByRole('button', { name: /users & access/i });
+
+    const anchors = [...document.querySelectorAll('[data-settings-section]')].map((el) => el.getAttribute('data-settings-section'));
+    expect(anchors.sort()).toEqual([...SETTINGS_SECTIONS].sort());
   });
 });

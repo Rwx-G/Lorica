@@ -15,6 +15,8 @@
   import { managedEditHint } from '../lib/managed-by';
   import { showToast } from '../lib/toast';
   import { canWrite } from '../lib/auth';
+  import { navAccess, pageOffered } from '../lib/nav';
+  import { routeHostFilter, routeLogsHref, routeSlaHref } from '../lib/route-links';
   import Icon from '../components/Icon.svelte';
   import SortHeader from '../components/SortHeader.svelte';
   import RefreshControl from '../components/RefreshControl.svelte';
@@ -33,6 +35,11 @@
   // a follower) opens a route to read it: the drawer locks itself.
   let showDrawer = $state(false);
   let editingRoute: RouteResponse | null = $state(null);
+
+  // A route's access log and SLA links, for the sessions the sidebar
+  // offers those pages to.
+  const logsOffered = $derived(pageOffered('/logs', $navAccess));
+  const slaOffered = $derived(pageOffered('/sla', $navAccess));
 
   // Nginx import wizard state
   let showImportWizard = $state(false);
@@ -322,6 +329,32 @@
                     >
                       <Icon name="edit" />
                     </button>
+                  {:else}
+                    <button
+                      class="btn-icon"
+                      title="View"
+                      aria-label="View {route.hostname}{route.path_prefix}"
+                      onclick={() => openViewForm(route)}
+                    >
+                      <Icon name="eye" />
+                    </button>
+                  {/if}
+                  {#if logsOffered}
+                    <a
+                      class="btn-icon"
+                      href={routeLogsHref(route.hostname)}
+                      title="Access log of {routeHostFilter(route.hostname)}"
+                      aria-label="Access log of {route.hostname}{route.path_prefix}"
+                    >
+                      <Icon name="list" />
+                    </a>
+                  {/if}
+                  {#if slaOffered}
+                    <a class="btn-icon" href={routeSlaHref(route.id)} title="SLA" aria-label="SLA of {route.hostname}{route.path_prefix}">
+                      <Icon name="activity" />
+                    </a>
+                  {/if}
+                  {#if $canWrite}
                     <button
                       class="btn-icon btn-icon-maintenance"
                       title={route.managed_by ? managedEditHint(route.managed_by) : route.maintenance_mode ? 'Disable maintenance mode' : 'Enable maintenance mode (returns 503 to all requests)'}
@@ -334,15 +367,6 @@
                     </button>
                     <button class="btn-icon btn-icon-danger" title="Delete" aria-label="Delete {route.hostname}{route.path_prefix}" onclick={() => { deletingRoute = route; }}>
                       <Icon name="trash" />
-                    </button>
-                  {:else}
-                    <button
-                      class="btn-icon"
-                      title="View"
-                      aria-label="View {route.hostname}{route.path_prefix}"
-                      onclick={() => openViewForm(route)}
-                    >
-                      <Icon name="eye" />
                     </button>
                   {/if}
                 </div>

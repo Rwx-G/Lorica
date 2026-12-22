@@ -187,6 +187,13 @@ impl ConnectionObserver for StreamLogObserver {
         }
         self.write(StreamLogEntry::from_connection(&record));
     }
+
+    /// The `transferred` row (Story 12.16). No SLA verdict: the
+    /// connection did not end, and the generation that ends it judges
+    /// it.
+    fn transferred(&self, record: &ConnectionRecord) {
+        self.write(StreamLogEntry::from_transfer(record));
+    }
 }
 
 impl StreamLogObserver {
@@ -319,6 +326,44 @@ mod tests {
             observer.end_verdict("dns", udp, StreamEndReason::IdleTimeout),
             None
         );
+    }
+
+    /// A `transferred` row is no end (Story 12.16): it records no SLA
+    /// verdict, even for a session of a stream owing no response, which
+    /// is judged at its end; the same session's `ended` row then records
+    /// exactly one.
+    #[test]
+    fn a_transferred_row_records_no_sla_verdict_and_the_end_records_one() {
+        let syslog = udp_stream("syslog", 0);
+        let observer = observer_over(vec![syslog.clone()]);
+        let mut record = ConnectionRecord::accepted(
+            &syslog,
+            StreamProtocol::Udp,
+            1,
+            "192.0.2.7:5140".parse().expect("an address"),
+            "127.0.0.1:5353".parse().expect("an address"),
+            Utc::now(),
+        );
+        record.end_reason = StreamEndReason::IdleTimeout;
+        let store = lorica_config::ConfigStore::open_in_memory().expect("a store");
+        let judged = || -> i64 {
+            observer.sla.flush_all(&store);
+            let day = chrono::Duration::days(1);
+            let exported = store
+                .export_stream_sla_data("syslog", &(Utc::now() - day), &(Utc::now() + day))
+                .expect("the stream's buckets");
+            exported["buckets"]
+                .as_array()
+                .expect("a bucket list")
+                .iter()
+                .map(|bucket| bucket["judged_count"].as_i64().expect("a count"))
+                .sum()
+        };
+
+        observer.transferred(&record);
+        assert_eq!(judged(), 0, "the transfer judged nothing");
+        observer.observe(record);
+        assert_eq!(judged(), 1, "the end judged the session once");
     }
 
     #[test]

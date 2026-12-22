@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::{Session, SessionStore};
 use crate::server::AppState;
 
@@ -357,7 +358,7 @@ pub async fn import_config(
     Extension(state): Extension<AppState>,
     Extension(session_store): Extension<SessionStore>,
     Extension(session): Extension<Session>,
-    Json(body): Json<ImportRequest>,
+    JsonBody(body): JsonBody<ImportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if body.toml_content.len() > MAX_IMPORT_SIZE {
         return Err(ApiError::BadRequest(format!(
@@ -459,7 +460,7 @@ pub async fn import_config(
 /// POST /api/v1/config/import/preview - parse a TOML payload and return its diff without applying it.
 pub async fn import_preview(
     Extension(state): Extension<AppState>,
-    Json(body): Json<ImportRequest>,
+    JsonBody(body): JsonBody<ImportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if body.toml_content.len() > MAX_IMPORT_SIZE {
         return Err(ApiError::BadRequest(format!(

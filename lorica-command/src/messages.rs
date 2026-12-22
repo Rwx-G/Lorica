@@ -440,6 +440,26 @@ pub struct RequestCountEntry {
     pub count: u64,
 }
 
+/// One route's request latency histogram in a metrics report,
+/// cumulative since the worker started.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestLatencyEntry {
+    #[prost(string, tag = "1")]
+    pub route_id: String,
+    /// The count of requests at or under each bucket bound, in the
+    /// order of the bounds the exporter registers the histogram with.
+    /// Worker and supervisor are the same binary, so the bounds
+    /// themselves do not travel.
+    #[prost(uint64, repeated, tag = "2")]
+    pub cumulative_counts: Vec<u64>,
+    /// The sum of every observed latency, in seconds.
+    #[prost(double, tag = "3")]
+    pub sum_seconds: f64,
+    /// Every observed request.
+    #[prost(uint64, tag = "4")]
+    pub count: u64,
+}
+
 /// Per-category/action WAF event count entry.
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct WafCountEntry {
@@ -554,6 +574,22 @@ pub struct MetricsReport {
     /// every other variant.
     #[prost(message, optional, boxed, tag = "16")]
     pub stream_counters: Option<Box<StreamCountersReport>>,
+    /// Per-route request latency histograms
+    /// (`lorica_http_request_duration_seconds`), cumulative. The
+    /// requests are timed in the workers, so without this field the
+    /// supervisor's `/metrics` carries no latency at all. Boxed, as
+    /// `stream_counters` is: a bare list would widen `Response`'s
+    /// payload enum for every other variant.
+    #[prost(message, optional, boxed, tag = "17")]
+    pub request_latency: Option<Box<RequestLatencyReport>>,
+}
+
+/// A worker's request latency histograms on the wire, one entry per
+/// route.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestLatencyReport {
+    #[prost(message, repeated, tag = "1")]
+    pub routes: Vec<RequestLatencyEntry>,
 }
 
 /// A process's stream counters on the wire: `lorica_stream::CountersSnapshot`
@@ -630,6 +666,21 @@ pub struct StreamCountersEntry {
     pub pending: u64,
     #[prost(uint64, tag = "25")]
     pub geoip_unknown: u64,
+    #[prost(uint64, tag = "26")]
+    pub transparent_fallback: u64,
+    #[prost(uint64, tag = "27")]
+    pub silent_client_matched: u64,
+    /// A gauge, not a counter: connections a live transfer could park
+    /// now, in a forwarding loop over two plain sockets and not draining
+    /// (Story 12.16), the upgrade preview's eligible count. Read from the
+    /// worker's tracker, not its counters.
+    #[prost(uint64, tag = "28")]
+    pub transfer_eligible: u64,
+    /// A gauge: the receive buffer in force on the stream's UDP slot
+    /// sockets in the reporting process, the least of them, in bytes as
+    /// the kernel reports it; 0 when it holds none.
+    #[prost(uint64, tag = "29")]
+    pub udp_slot_rcvbuf_bytes: u64,
 }
 
 /// One (stream, backend)'s counters, the connect latency histogram
@@ -726,6 +777,7 @@ impl MetricsReport {
             capture_inflight_bytes: 0,
             waf_body_scan_inflight_bytes: 0,
             stream_counters: None,
+            request_latency: None,
         }
     }
 }
@@ -1194,6 +1246,14 @@ mod tests {
             capture_inflight_bytes: 4096,
             waf_body_scan_inflight_bytes: 8192,
             stream_counters: None,
+            request_latency: Some(Box::new(RequestLatencyReport {
+                routes: vec![RequestLatencyEntry {
+                    route_id: "route-a".into(),
+                    cumulative_counts: vec![1, 3, 3, 4],
+                    sum_seconds: 0.125,
+                    count: 5,
+                }],
+            })),
         };
         let encoded = report.encode_to_vec();
         let decoded = MetricsReport::decode(&encoded[..]).expect("decode failed");
@@ -1204,6 +1264,8 @@ mod tests {
         assert_eq!(decoded.capture_rules_active, 3);
         assert_eq!(decoded.capture_inflight_bytes, 4096);
         assert_eq!(decoded.waf_body_scan_inflight_bytes, 8192);
+        let latency = decoded.request_latency.as_deref().expect("latency");
+        assert_eq!(latency.routes[0].cumulative_counts, [1, 3, 3, 4]);
     }
 
     /// Every map and list of the stream counters non-empty, each value
@@ -1243,6 +1305,10 @@ mod tests {
                 sni_mismatch: 28,
                 pending: 29,
                 geoip_unknown: 30,
+                transparent_fallback: 47,
+                silent_client_matched: 48,
+                transfer_eligible: 49,
+                udp_slot_rcvbuf_bytes: 50,
             }],
             links: vec![StreamLinkCountersEntry {
                 stream_id: "s1".into(),

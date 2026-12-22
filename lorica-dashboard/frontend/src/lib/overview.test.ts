@@ -44,6 +44,9 @@ import {
   type AttentionInputs,
   type AttentionKind,
 } from './overview';
+import { splitHash } from './router';
+import { settingsSectionHref, settingsSectionOf, type SettingsSection } from './settings-sections';
+import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
 
@@ -364,7 +367,7 @@ const RAISES: Record<AttentionKind, Omit<AttentionInputs, 'now'>> = {
     deliveries: deliveries([failingChannel, channelDeliveries({ id: 'n2', last_success_at: iso(-60_000) })]),
   },
   tokens_expiring: { tokens: [token(DAY_MS)] },
-  problem_alerts: { alerts: [{ alert_type: problemType, timestamp: iso(-HOUR_MS) }] },
+  problem_alerts: { alerts: [{ alert_type: problemType, timestamp: iso(-HOUR_MS), acknowledged: false }] },
   stream_budget_over: { streamBudget: { nodes: [{ node_name: null, over_ceiling: true } as NodeStreamBudget] } },
   probes_not_running: { probes: [probe({ running: false })] },
   geo_database_stale: {
@@ -389,6 +392,30 @@ describe('needsAttention', () => {
     });
   }
 
+  it('opens the Settings section a line is about, never the bare page', () => {
+    for (const kind of Object.keys(ATTENTION_KINDS) as AttentionKind[]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      const { path, query } = splitHash(line.href.replace(/^#/, ''));
+      if (path === '/settings') expect(settingsSectionOf(query), kind).not.toBeNull();
+    }
+  });
+
+  it('sends each Settings line to the section that holds its cause', () => {
+    const sections: Partial<Record<AttentionKind, SettingsSection>> = {
+      problem_alerts: 'history',
+      no_alert_channel: 'notifications',
+      alert_delivery_failing: 'notifications',
+      alert_delivery_down: 'notifications',
+      tokens_expiring: 'automation_tokens',
+      flood_defence_active: 'global',
+      geo_database_stale: 'network',
+    };
+    for (const [kind, section] of Object.entries(sections) as [AttentionKind, SettingsSection][]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      expect(line.href, kind).toBe(settingsSectionHref(section));
+    }
+  });
+
   it('lists every red line before any orange one', () => {
     const everything = Object.assign({ now: NOW }, ...Object.values(RAISES)) as AttentionInputs;
     const levels = needsAttention(everything).map((line) => line.level);
@@ -406,8 +433,9 @@ describe('needsAttention', () => {
       certificates: [certificate(90 * DAY_MS)],
       cluster: cluster({ role: 'follower', connection_state: 'connected' }),
       alerts: [
-        { alert_type: problemType, timestamp: iso(-(PROBLEM_ALERT_WINDOW_HOURS + 1) * HOUR_MS) },
-        { alert_type: infoType, timestamp: iso(-HOUR_MS) },
+        { alert_type: problemType, timestamp: iso(-(PROBLEM_ALERT_WINDOW_HOURS + 1) * HOUR_MS), acknowledged: false },
+        { alert_type: problemType, timestamp: iso(-HOUR_MS), acknowledged: true },
+        { alert_type: infoType, timestamp: iso(-HOUR_MS), acknowledged: false },
       ],
       captures: [capture(true, -HOUR_MS), capture(false, HOUR_MS)],
       tokens: [token((TOKEN_EXPIRY_NOTICE_DAYS + 1) * DAY_MS), token(DAY_MS, iso(-HOUR_MS)), token(-HOUR_MS)],
@@ -480,6 +508,15 @@ describe('needsAttention', () => {
     expect(bind.detail).toContain('address_in_use');
     const [sla] = needsAttention({ now: NOW, ...RAISES.stream_sla_breach });
     expect(sla.href).toBe(streamSlaHref('s1'));
+  });
+
+  it('links one route SLA breach to that route, and several to the SLA page', () => {
+    const [one] = needsAttention({ now: NOW, ...RAISES.route_sla_breach });
+    expect(one.href).toBe(routeSlaHref('r1'));
+    const base = RAISES.route_sla_breach.routeSla![0];
+    const [two] = needsAttention({ now: NOW, routeSla: [base, { ...base, route_id: 'r2' }] });
+    expect(two.text).toBe('2 routes below the SLA target over the last hour');
+    expect(two.href).toBe('#/sla');
   });
 
   it('counts the data disk once when it is the root one', () => {
@@ -568,7 +605,7 @@ describe('figures', () => {
     expect(hour.successPct).toBeCloseTo((1000 / 1010) * 100);
     expect(hour.avgLatencyMs).toBeCloseTo(20, 0);
     expect(hour.routes).toBe(2);
-    expect(hour.breaches).toBe(1);
+    expect(hour.breaches.map((s) => s.route_id)).toEqual(['quiet']);
   });
 
   it('lists the certificate sources by their labels, only those present', () => {
@@ -598,5 +635,36 @@ describe('figures', () => {
     expect(summedStreamRates(first, second)).toEqual({ acceptedPerS: 2, bytesPerS: 200 });
     const restarted = streamSamples([streamStatus({ counters: counters(3, 10) })], NOW + 20_000);
     expect(summedStreamRates(second, restarted)).toEqual({ acceptedPerS: null, bytesPerS: null });
+  });
+});
+
+describe('the acknowledgement of the problem alerts', () => {
+  const problem = (offsetMs: number, acknowledged = false) => ({ alert_type: problemType, timestamp: iso(offsetMs), acknowledged });
+  const problemLine = (alerts: AttentionInputs['alerts']) =>
+    needsAttention({ now: NOW, alerts }).find((line) => line.kind === 'problem_alerts');
+
+  it('counts only the problem alerts the acknowledgement does not cover', () => {
+    const line = problemLine([problem(-HOUR_MS), problem(-2 * HOUR_MS, true), problem(-3 * HOUR_MS, true)]);
+    expect(line?.text).toBe(`1 problem alert in the last ${PROBLEM_ALERT_WINDOW_HOURS} hours`);
+    expect(line?.acknowledge).toEqual({ upTo: iso(-HOUR_MS), count: 1 });
+  });
+
+  it('drops the line once every problem alert is acknowledged, and a new one brings it back', () => {
+    const acknowledged = [problem(-2 * HOUR_MS, true), problem(-3 * HOUR_MS, true)];
+    expect(problemLine(acknowledged)).toBeUndefined();
+    const raisedSince = problemLine([problem(-60_000), ...acknowledged]);
+    expect(raisedSince?.acknowledge).toEqual({ upTo: iso(-60_000), count: 1 });
+  });
+
+  it('acknowledges up to the newest problem alert the line counted, whatever the order read', () => {
+    const line = problemLine([problem(-3 * HOUR_MS), problem(-HOUR_MS), problem(-2 * HOUR_MS)]);
+    expect(line?.acknowledge).toEqual({ upTo: iso(-HOUR_MS), count: 3 });
+  });
+
+  it('offers it on the event line alone: a state line clears when its cause is fixed', () => {
+    for (const kind of Object.keys(ATTENTION_KINDS) as AttentionKind[]) {
+      const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
+      expect(line.acknowledge !== undefined, kind).toBe(kind === 'problem_alerts');
+    }
   });
 });

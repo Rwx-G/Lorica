@@ -19,7 +19,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lorica_config::models::{Stream, StreamBackend};
+use lorica::connection_filter::ProxyProtocolSettings;
+use lorica_config::models::{Backend, Stream, StreamBackend};
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -32,6 +33,47 @@ use super::{
 };
 use crate::startup::drain::WORKER_KILL_MARGIN;
 use crate::startup::hot_upgrade::StreamHandoffFds;
+
+/// What one pass reads from the store, in one lock: the streams, the
+/// pass settings and the node's PROXY settings, and for a bind pass the
+/// links and the backends an HTTPS hairpin is judged by (Story 12.15).
+struct PassInputs {
+    streams: Vec<Stream>,
+    links: Vec<StreamBackend>,
+    backends: Vec<Backend>,
+    pass: PassSettings,
+    proxy_protocol: ProxyProtocolSettings,
+}
+
+/// Whether a pass reads the links and the backends. Only a bind pass
+/// uses them: a release or a replay that read them would fail on one
+/// backend row that does not read, and leave a respawned worker with no
+/// binding replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkReads {
+    Skipped,
+    Read,
+}
+
+impl PassInputs {
+    fn read(
+        store: &ConfigStore,
+        link_reads: LinkReads,
+    ) -> Result<PassInputs, lorica_config::ConfigError> {
+        let settings = store.get_global_settings()?;
+        let (links, backends) = match link_reads {
+            LinkReads::Read => (store.list_stream_backends()?, store.list_backends()?),
+            LinkReads::Skipped => (Vec::new(), Vec::new()),
+        };
+        Ok(PassInputs {
+            streams: store.list_streams()?,
+            links,
+            backends,
+            pass: PassSettings::of(&settings),
+            proxy_protocol: ProxyProtocolSettings::from_global(&settings),
+        })
+    }
+}
 
 /// A [`StreamPlane`] shared by the reload path, the retry tick, the
 /// worker monitor and the stop path, with what each pass reads (the
@@ -147,16 +189,11 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
         );
     }
 
-    async fn inputs(&self) -> Option<(Vec<Stream>, Vec<StreamBackend>, PassSettings)> {
+    async fn inputs(&self, link_reads: LinkReads) -> Option<PassInputs> {
         let store = self.store.lock().await;
-        let streams = store.list_streams();
-        let links = store.list_stream_backends();
-        let settings = store.get_global_settings();
-        match (streams, links, settings) {
-            (Ok(streams), Ok(links), Ok(settings)) => {
-                Some((streams, links, PassSettings::of(&settings)))
-            }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+        match PassInputs::read(&store, link_reads) {
+            Ok(inputs) => Some(inputs),
+            Err(e) => {
                 warn!(error = %e, "stream plane: configuration unreadable; bindings left as they are");
                 None
             }
@@ -165,7 +202,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
 
     /// D-d step 1: before the workers commit a change.
     pub(crate) async fn before_commit(&self) {
-        let Some((streams, _, pass)) = self.inputs().await else {
+        let Some(PassInputs { streams, pass, .. }) = self.inputs(LinkReads::Skipped).await else {
             return;
         };
         let events = self
@@ -185,15 +222,23 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
     }
 
     async fn bind_pass(&self, trigger: Trigger) {
-        let Some((streams, links, pass)) = self.inputs().await else {
+        let Some(PassInputs {
+            streams,
+            links,
+            backends,
+            pass,
+            proxy_protocol,
+        }) = self.inputs(LinkReads::Read).await
+        else {
             return;
         };
-        let events = self
-            .plane
-            .lock()
-            .await
-            .bind_desired(&streams, &links, self.role().as_node_role(), pass, trigger)
-            .await;
+        let events = {
+            let mut plane = self.plane.lock().await;
+            plane.judge_hairpins(&streams, &links, &backends, &proxy_protocol);
+            plane
+                .bind_desired(&streams, &links, self.role().as_node_role(), pass, trigger)
+                .await
+        };
         self.record(events).await;
         self.publish_table().await;
     }
@@ -275,7 +320,7 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
 
     /// A worker came back: replay the live bindings to it.
     pub(crate) async fn replay(&self, worker: u32, link: L) {
-        let Some((_, _, pass)) = self.inputs().await else {
+        let Some(PassInputs { pass, .. }) = self.inputs(LinkReads::Skipped).await else {
             return;
         };
         self.plane
@@ -299,6 +344,22 @@ impl<L: WorkerLink + 'static> StreamPlaneHandle<L> {
             tcp: plane.tcp_handoff_fds(),
             udp: plane.udp_handoff_fds(),
         }
+    }
+
+    /// Story 12.16, a hot upgrade's old side before the quiesce: have
+    /// each worker hand what it can over its channel to the new
+    /// generation ([`StreamPlane::transfer_for_upgrade`]). Returns how
+    /// each worker pair ended.
+    pub(crate) async fn transfer_for_upgrade(
+        &self,
+        channels: Vec<std::os::fd::OwnedFd>,
+        timeout: Duration,
+    ) -> Vec<lorica_api::upgrade::PairEnd> {
+        self.plane
+            .lock()
+            .await
+            .transfer_for_upgrade(channels, timeout)
+            .await
     }
 
     /// D-b steps 4 to 6 of a hot upgrade's old side (Story 12.11): quiesce

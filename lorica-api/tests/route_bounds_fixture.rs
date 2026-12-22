@@ -19,14 +19,16 @@
 //! table and the table of the nested configurations' bounds), from the
 //! route model's defaults (`lorica_config::models::ROUTE_NUMERIC_DEFAULTS`,
 //! `ROUTE_FLAG_DEFAULTS`, `ROUTE_TEXT_DEFAULTS` and the `Default` of the
-//! route's enums) and from
+//! route's enums), from `LoadBalancing::VARIANTS`, the one algorithm
+//! list of routes and streams, and from
 //! `lorica_waf::SEVERITY_SCALE` and `DEFAULT_CUSTOM_RULE_SEVERITY`, and
 //! compared with the committed file
-//! byte for byte. A bound or a default moved in Rust turns this red
-//! until the file says the same. Nothing is auto-written.
+//! byte for byte. A bound, a default or a variant moved in Rust turns
+//! this red until the file says the same. Nothing is auto-written.
 //!
 //! It also holds the defaults `openapi.yaml` states on the route schemas
-//! to the same constants.
+//! to the same constants, and each `load_balancing` enum it states to
+//! the variant list.
 
 use std::collections::BTreeSet;
 
@@ -40,6 +42,7 @@ use lorica_config::validation::route::{
 };
 use lorica_config::validation::settings::ABSOLUTE_PATH_MAX_LEN;
 use serde_json::Value;
+use strum::VariantArray as _;
 
 /// The generated module, read through `include_str!` so a rename or a
 /// move is a compile error naming the path.
@@ -78,8 +81,8 @@ const ROUTE_MODEL_SOURCE: &str = include_str!(concat!(
 fn rendered_module() -> String {
     let mut out = String::new();
     out.push_str(
-        "// Rendered from lorica-config's `validation::route` bounds and route model\n\
-         // defaults and lorica-waf's `SEVERITY_SCALE` by\n\
+        "// Rendered from lorica-config's `validation::route` bounds, route model\n\
+         // defaults and `LoadBalancing` variants and lorica-waf's `SEVERITY_SCALE` by\n\
          // lorica-api/tests/route_bounds_fixture.rs, which prints the whole file as it\n\
          // must read when the committed one differs. Replace the file with that output;\n\
          // never edit it by hand.\n\n",
@@ -151,6 +154,16 @@ fn rendered_module() -> String {
              export const {name} = {value};\n\n"
         ));
     }
+    out.push_str(&format!(
+        "/** Every balancing algorithm, routes and streams alike, in the order of \
+         lorica-config's `LoadBalancing::VARIANTS`. */\n\
+         export const LOAD_BALANCING_VALUES = [{}] as const;\n\n",
+        load_balancing_words()
+            .iter()
+            .map(|word| format!("'{word}'"))
+            .collect::<Vec<String>>()
+            .join(", ")
+    ));
     out.push_str(
         "/** The WAF severity scale every rule is scored on (`lorica_waf::SEVERITY_SCALE`). */\n",
     );
@@ -190,6 +203,36 @@ fn enum_defaults() -> [(&'static str, &'static str, String); 3] {
             spelled(serde_json::to_value(RateLimitScope::default()).expect("serialises")),
         ),
     ]
+}
+
+/// Every `LoadBalancing` variant as the API spells it, in declaration
+/// order.
+fn load_balancing_words() -> Vec<&'static str> {
+    LoadBalancing::VARIANTS
+        .iter()
+        .map(LoadBalancing::as_str)
+        .collect()
+}
+
+/// Each `load_balancing` enum `openapi.yaml` states, on the three route
+/// schemas and the stream view the stream requests point at, is the
+/// variant list.
+#[test]
+fn every_openapi_load_balancing_enum_is_the_variant_list() {
+    let expected = format!("enum: [{}]", load_balancing_words().join(", "));
+    for schema in ROUTE_SCHEMAS.iter().chain(&["StreamResponse"]) {
+        let lines = property_lines(schema, "load_balancing");
+        let stated: Vec<&str> = lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| line.starts_with("enum:"))
+            .collect();
+        assert_eq!(
+            stated,
+            [expected.as_str()],
+            "{schema}.load_balancing in openapi.yaml"
+        );
+    }
 }
 
 #[test]

@@ -43,6 +43,26 @@
 //! reason, keeps a `pending` gauge of the connections in their
 //! pre-forwarding reads, and counts `geoip_unknown`: clients a stream's
 //! GeoIP list could not place, which pass.
+//!
+//! A UDP stream also reports, as a gauge, the receive buffer in force on
+//! its slot sockets in this process (`slot_receive_buffer`, Story 12.16):
+//! the kernel clamps the size asked for to `net.core.rmem_max` without an
+//! error, and the queue is what holds a client's datagrams while a live
+//! transfer holds the reads.
+//!
+//! A transparent stream (Story 12.13) counts `transparent_fallback`: its
+//! connections that left from the node's own address because their PROXY
+//! header carried no client, their client is no address a connection can
+//! leave from, or their backend is on loopback. A failed transparent bind
+//! is a `source_bind_failed`, as any other source bind.
+//!
+//! A detect stream (Story 12.15) counts each rule it routes by in the
+//! per-rule `matched`; of the ClientHello counters, a complete ClientHello
+//! it parsed (`clienthello` `parsed`), `ech_offered` and `no_sni_matched`,
+//! while bytes that are no valid ClientHello are another protocol's or a
+//! `no_match` refusal, never a `clienthello` outcome; and
+//! `silent_client_matched`: clients a `silent_client` rule routed for
+//! having sent nothing.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -318,10 +338,14 @@ impl<K> Default for Keyed<K> {
 
 impl<K: Counted> Keyed<K> {
     fn add(&self, key: K) {
+        self.add_n(key, 1);
+    }
+
+    fn add_n(&self, key: K, n: u64) {
         match self.slots.get(key.slot()) {
             Some(slot) => {
                 slot.key.get_or_init(|| key);
-                bump(&slot.count);
+                slot.count.fetch_add(n, Ordering::Relaxed);
             }
             None => {
                 *self
@@ -329,7 +353,7 @@ impl<K: Counted> Keyed<K> {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(key)
-                    .or_default() += 1;
+                    .or_default() += n;
             }
         }
     }
@@ -374,6 +398,7 @@ pub struct StreamStats {
     local_destination_refused: AtomicU64,
     source_family_mismatch: AtomicU64,
     source_bind_failed: AtomicU64,
+    transparent_fallback: AtomicU64,
     datagrams_upload: AtomicU64,
     datagrams_download: AtomicU64,
     dropped: Keyed<DatagramDropReason>,
@@ -383,11 +408,13 @@ pub struct StreamStats {
     ceiling_raised: AtomicBool,
     clienthello: Keyed<ClientHelloOutcome>,
     no_sni_matched: AtomicU64,
+    silent_client_matched: AtomicU64,
     ech_offered: AtomicU64,
     handshakes: Keyed<HandshakeOutcome>,
     sni_mismatch: AtomicU64,
     pending: Arc<AtomicU64>,
     geoip_unknown: AtomicU64,
+    slot_receive_buffer: AtomicU64,
 }
 
 impl StreamStats {
@@ -395,6 +422,13 @@ impl StreamStats {
     /// drops.
     pub fn accept(&self) -> ActiveGuard {
         bump(&self.accepted);
+        ActiveGuard::new(&self.active)
+    }
+
+    /// Count a connection the previous generation transferred (Story
+    /// 12.16) active until the guard drops. It is no accept: the
+    /// generation that accepted it counted that.
+    pub(crate) fn adopted(&self) -> ActiveGuard {
         ActiveGuard::new(&self.active)
     }
 
@@ -453,6 +487,15 @@ impl StreamStats {
         bump(&self.source_bind_failed);
     }
 
+    /// Count a connection of a transparent stream that connects from the
+    /// node's own address: its trusted peer's PROXY header (`LOCAL`, or
+    /// no TCP addresses) carried no client to connect from, its client is
+    /// no address a connection can leave from, or its backend is on
+    /// loopback.
+    pub fn transparent_fallback(&self) {
+        bump(&self.transparent_fallback);
+    }
+
     /// Count one client datagram of `bytes` bytes forwarded to a backend
     /// (the PROXY header excluded).
     pub fn datagram_upload(&self, bytes: u64) {
@@ -469,6 +512,15 @@ impl StreamStats {
     /// Count a datagram dropped for `reason`.
     pub fn dropped(&self, reason: DatagramDropReason) {
         self.dropped.add(reason);
+    }
+
+    /// Count `n` datagrams dropped for `reason` at once: the kernel's
+    /// overflow count of a slot socket moves by more than one between
+    /// two reads.
+    pub fn dropped_many(&self, reason: DatagramDropReason, n: u64) {
+        if n > 0 {
+            self.dropped.add_n(reason, n);
+        }
     }
 
     /// A `session_cap` refusal: raises the "ceiling reached" edge unless
@@ -497,6 +549,12 @@ impl StreamStats {
     /// Count a client without SNI that a `no_sni` rule admitted.
     pub fn no_sni_matched(&self) {
         bump(&self.no_sni_matched);
+    }
+
+    /// Count a client that sent nothing, routed by a `silent_client`
+    /// rule (Story 12.15).
+    pub fn silent_client_matched(&self) {
+        bump(&self.silent_client_matched);
     }
 
     /// Count a ClientHello carrying an `encrypted_client_hello`
@@ -528,10 +586,18 @@ impl StreamStats {
         bump(&self.geoip_unknown);
     }
 
+    /// The receive buffer in force on the stream's UDP slot sockets in
+    /// this process, the least of them, as the kernel reports it (twice
+    /// the size granted).
+    pub fn slot_receive_buffer(&self, bytes: u64) {
+        self.slot_receive_buffer.store(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> StreamCountersSnapshot {
         StreamCountersSnapshot {
             clienthello: self.clienthello.snapshot(),
             no_sni_matched: get(&self.no_sni_matched),
+            silent_client_matched: get(&self.silent_client_matched),
             ech_offered: get(&self.ech_offered),
             handshakes: self.handshakes.snapshot(),
             sni_mismatch: get(&self.sni_mismatch),
@@ -548,12 +614,14 @@ impl StreamStats {
             local_destination_refused: get(&self.local_destination_refused),
             source_family_mismatch: get(&self.source_family_mismatch),
             source_bind_failed: get(&self.source_bind_failed),
+            transparent_fallback: get(&self.transparent_fallback),
             datagrams_upload: get(&self.datagrams_upload),
             datagrams_download: get(&self.datagrams_download),
             dropped: self.dropped.snapshot(),
             ceiling_reached: get(&self.ceiling_reached),
             pending: get(&self.pending),
             geoip_unknown: get(&self.geoip_unknown),
+            slot_receive_buffer: get(&self.slot_receive_buffer),
         }
     }
 }
@@ -659,6 +727,13 @@ impl LinkStats {
     pub fn connected(&self, latency: Duration) -> ActiveGuard {
         bump(&self.connects);
         self.connect_latency.observe(latency);
+        ActiveGuard::new(&self.active)
+    }
+
+    /// Count a transferred connection (Story 12.16) active on the link
+    /// until the guard drops. No connect and no latency: the previous
+    /// generation counted both.
+    pub(crate) fn adopted(&self) -> ActiveGuard {
         ActiveGuard::new(&self.active)
     }
 
@@ -935,8 +1010,12 @@ pub struct StreamCountersSnapshot {
     pub local_destination_refused: u64,
     /// Candidates skipped for want of a source address of their family.
     pub source_family_mismatch: u64,
-    /// Failed source binds.
+    /// Failed source binds, the transparent bind to the client's address
+    /// included.
     pub source_bind_failed: u64,
+    /// TCP: connections of a transparent stream that connected from the
+    /// node's own address, their PROXY header having carried no client.
+    pub transparent_fallback: u64,
     /// UDP: client datagrams forwarded to a backend.
     pub datagrams_upload: u64,
     /// UDP: backend datagrams forwarded to a client.
@@ -952,6 +1031,9 @@ pub struct StreamCountersSnapshot {
     pub clienthello: HashMap<ClientHelloOutcome, u64>,
     /// TLS: clients without SNI a `no_sni` rule admitted.
     pub no_sni_matched: u64,
+    /// Detection: clients that sent nothing, routed by a
+    /// `silent_client` rule.
+    pub silent_client_matched: u64,
     /// TLS: ClientHellos carrying an `encrypted_client_hello` extension.
     pub ech_offered: u64,
     /// TLS: how terminating handshakes ended, per outcome.
@@ -964,6 +1046,10 @@ pub struct StreamCountersSnapshot {
     pub pending: u64,
     /// Clients the stream's GeoIP list could not place, let through.
     pub geoip_unknown: u64,
+    /// UDP: the receive buffer in force on the stream's slot sockets in
+    /// this process, the least of them, in bytes as the kernel reports
+    /// it (a gauge); 0 before any is attached.
+    pub slot_receive_buffer: u64,
 }
 
 /// The cumulative counts of a latency histogram.

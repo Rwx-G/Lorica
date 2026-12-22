@@ -61,12 +61,13 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts, Query};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts};
 use axum::http::request::Parts;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
+use crate::extract::QueryParams;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -708,7 +709,7 @@ pub struct AuditListParams {
 pub async fn list_audit(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Query(params): Query<AuditListParams>,
+    QueryParams(params): QueryParams<AuditListParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     // On a control plane the table aggregates every follower's
     // operators, roles, addresses and user agents (Story 9.9), and
@@ -801,7 +802,7 @@ impl NodeVerifyResult {
 /// a caller that only reads that field still gets a correct answer.
 pub async fn verify_audit(
     Extension(state): Extension<AppState>,
-    Query(params): Query<AuditVerifyParams>,
+    QueryParams(params): QueryParams<AuditVerifyParams>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(log_store) = state.log_store.clone() else {
         return Ok(json_data(serde_json::json!({

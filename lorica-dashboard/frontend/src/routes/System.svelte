@@ -105,7 +105,7 @@
       <Card title="Version" value={system.proxy.version} />
       <Card title="Uptime" value={formatUptime(system.proxy.uptime_seconds)} />
       <Card
-        title="HTTP Requests In Flight"
+        title="Requests In Flight"
         value={system.proxy.active_connections}
         tooltip="HTTP requests being forwarded to a backend right now, on this node"
       />

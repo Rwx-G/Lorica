@@ -28,14 +28,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lorica_config::listen_ports::ReservedPorts;
+use lorica_config::listen_ports::{is_https_hairpin, ReservedPorts};
 use lorica_config::models::{backend_address_port, HealthStatus, LifecycleState, Stream};
 use tracing::warn;
 
 use crate::counters::{StreamCounters, StreamStats};
-use crate::local::{BoundPorts, LocalRefusal, NodeLocality};
+use crate::local::{hairpin_source, BoundPorts, HttpsHairpin, LocalRefusal, NodeLocality};
 use crate::resolver::{LocalExclusions, ResolverCache};
-use crate::seams::{BackendSelector, Candidate, SelectionRequest};
+use crate::seams::{BackendSelector, Candidate, SelectionRequest, SourceGate};
 use crate::table::{LinkedBackend, StreamTable};
 
 /// One candidate of a selection: a link, the addresses its backend has
@@ -144,11 +144,32 @@ impl Rotation {
     /// the same family for, and those source addresses starting from the
     /// stream's next in turn (12.3 D-f). Empty sources when the stream
     /// sets none; `None` when no destination has a source of its family.
+    ///
+    /// `transparent_client` is the client address a transparent stream
+    /// connects from (Story 12.13), the stream's one source address then:
+    /// a destination of the other family is passed over as any other
+    /// source would make it be. A loopback destination takes no source
+    /// at all, so the connection leaves from the node: the backend's
+    /// answer to the client's address would be routed away from loopback
+    /// and never reach the socket. `None` on every other stream, and on a
+    /// transparent one whose client is unknown, which connects from the
+    /// node's own address.
     pub(crate) fn sources(
         &self,
         stream: &Stream,
+        transparent_client: Option<IpAddr>,
         destinations: &[SocketAddr],
     ) -> Option<(SocketAddr, Vec<IpAddr>)> {
+        if let Some(client) = transparent_client {
+            return destinations.iter().find_map(|destination| {
+                if destination.ip().to_canonical().is_loopback() {
+                    Some((*destination, Vec::new()))
+                } else {
+                    (destination.is_ipv4() == client.is_ipv4())
+                        .then(|| (*destination, vec![client]))
+                }
+            });
+        }
         if stream.source_addresses.is_empty() {
             return destinations.first().map(|d| (*d, Vec::new()));
         }
@@ -171,13 +192,16 @@ impl Rotation {
 
 /// What the local check of a chosen backend reads (12.3 D-m): the
 /// node's interfaces and reserved ports, the process's exclusion
-/// register and counters, and the address rotation.
+/// register and counters, the address rotation, and (Story 12.15) the
+/// node's HTTPS PROXY trust, which an HTTPS hairpin needs: `None` on the
+/// UDP engine, where no backend is a hairpin.
 pub(crate) struct LocalCheck<'a> {
     pub(crate) resolver: &'a ResolverCache,
     pub(crate) reserved: Option<&'a ReservedPorts>,
     pub(crate) exclusions: &'a LocalExclusions,
     pub(crate) counters: &'a StreamCounters,
     pub(crate) rotation: &'a Rotation,
+    pub(crate) https_trust: Option<&'a dyn SourceGate>,
 }
 
 impl LocalCheck<'_> {
@@ -199,30 +223,56 @@ impl LocalCheck<'_> {
             bound,
         };
         let backend = &chosen.link.backend;
+        // The hairpin's shape is the configuration's (a loopback literal,
+        // so its one address is the literal); the trust is this node's.
+        let hairpin_trust = self.https_trust.filter(|_| {
+            self.reserved
+                .is_some_and(|reserved| is_https_hairpin(stream, &backend.address, reserved.https))
+        });
+        let hairpin = |destination: &SocketAddr| match hairpin_trust {
+            None => HttpsHairpin::None,
+            Some(gate) if gate.https_listener_trusts(hairpin_source(destination.ip())) => {
+                HttpsHairpin::Trusted
+            }
+            Some(_) => HttpsHairpin::Untrusted,
+        };
         let count = chosen.addresses.len();
         let offset = self.rotation.next_address();
         let mut refusal: Option<LocalRefusal> = None;
         let allowed: Vec<SocketAddr> = (0..count)
             .map(|i| SocketAddr::new(chosen.addresses[(offset + i) % count], chosen.port))
-            .filter(
-                |destination| match node.check(*destination, stream.allow_local_backend) {
+            .filter(|destination| {
+                match node.check(
+                    *destination,
+                    stream.allow_local_backend,
+                    hairpin(destination),
+                ) {
                     Ok(()) => true,
                     Err(r) => {
                         refusal = Some(r);
                         false
                     }
-                },
-            )
+                }
+            })
             .collect();
         if allowed.is_empty() {
             stats.local_destination_refused();
             if self.exclusions.set(&stream.id, &backend.id, true) {
                 self.counters.backend(&backend.id).dns_local_excluded();
-                warn!(stream_id = %stream.id, stream = %stream.name,
-                      backend_id = %backend.id, backend = %backend.name,
-                      addresses = ?chosen.addresses,
-                      rule = refusal.map_or("", |r| r.as_str()),
-                      "stream backend resolves to a refused local address: excluded from the stream");
+                if refusal == Some(LocalRefusal::HairpinUntrusted) {
+                    warn!(stream_id = %stream.id, stream = %stream.name,
+                          backend_id = %backend.id, backend = %backend.name,
+                          address = %backend.address,
+                          rule = LocalRefusal::HairpinUntrusted.as_str(),
+                          "stream backend is the HTTPS hairpin but this node's HTTPS listener \
+                           does not trust PROXY headers from loopback: excluded from the stream");
+                } else {
+                    warn!(stream_id = %stream.id, stream = %stream.name,
+                          backend_id = %backend.id, backend = %backend.name,
+                          addresses = ?chosen.addresses,
+                          rule = refusal.map_or("", |r| r.as_str()),
+                          "stream backend resolves to a refused local address: excluded from the stream");
+                }
             }
             return None;
         }
@@ -261,7 +311,7 @@ mod tests {
         let s = stream(&["192.0.2.1", "2001:db8::1", "192.0.2.2", "192.0.2.3"]);
         let v4 = [at("198.51.100.1:5432")];
         let firsts: Vec<IpAddr> = (0..4)
-            .map(|_| rotation.sources(&s, &v4).unwrap().1[0])
+            .map(|_| rotation.sources(&s, None, &v4).unwrap().1[0])
             .collect();
         let ip = |a: &str| a.parse::<IpAddr>().unwrap();
         assert_eq!(
@@ -273,7 +323,7 @@ mod tests {
                 ip("192.0.2.1")
             ]
         );
-        let (_, ordered) = rotation.sources(&s, &v4).unwrap();
+        let (_, ordered) = rotation.sources(&s, None, &v4).unwrap();
         assert_eq!(
             ordered,
             [ip("192.0.2.2"), ip("192.0.2.3"), ip("192.0.2.1")],
@@ -285,16 +335,69 @@ mod tests {
     fn a_destination_without_a_source_of_its_family_is_passed_over() {
         let rotation = Rotation::default();
         let s = stream(&["2001:db8::1"]);
-        assert_eq!(rotation.sources(&s, &[at("198.51.100.1:5432")]), None);
+        assert_eq!(rotation.sources(&s, None, &[at("198.51.100.1:5432")]), None);
         let mixed = [at("198.51.100.1:5432"), at("[2001:db8::9]:5432")];
         assert_eq!(
-            rotation.sources(&s, &mixed),
+            rotation.sources(&s, None, &mixed),
             Some((mixed[1], vec!["2001:db8::1".parse().unwrap()]))
         );
         let unset = stream(&[]);
         assert_eq!(
-            rotation.sources(&unset, &mixed),
+            rotation.sources(&unset, None, &mixed),
             Some((mixed[0], Vec::new()))
+        );
+    }
+
+    #[test]
+    fn a_transparent_stream_leaves_from_its_client_on_a_destination_of_its_family() {
+        let rotation = Rotation::default();
+        let mut s = stream(&[]);
+        s.transparent = true;
+        let mixed = [at("[2001:db8::9]:5432"), at("198.51.100.1:5432")];
+        let v4_client: IpAddr = "192.0.2.10".parse().unwrap();
+        let v6_client: IpAddr = "2001:db8::10".parse().unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                rotation.sources(&s, Some(v4_client), &mixed),
+                Some((mixed[1], vec![v4_client])),
+                "the client, never a rotation"
+            );
+        }
+        assert_eq!(
+            rotation.sources(&s, Some(v6_client), &mixed),
+            Some((mixed[0], vec![v6_client]))
+        );
+        assert_eq!(
+            rotation.sources(&s, Some(v6_client), &mixed[1..]),
+            None,
+            "an IPv6 client cannot reach an IPv4-only backend: the candidate is passed over"
+        );
+        assert_eq!(
+            rotation.sources(&s, None, &mixed),
+            Some((mixed[0], Vec::new())),
+            "a client unknown to a transparent stream connects from the node"
+        );
+    }
+
+    #[test]
+    fn a_transparent_stream_leaves_from_the_node_toward_a_loopback_destination() {
+        let rotation = Rotation::default();
+        let mut s = stream(&[]);
+        s.transparent = true;
+        let v4_client: IpAddr = "192.0.2.10".parse().unwrap();
+        for loopback in ["127.0.0.1:5432", "[::1]:5432", "[::ffff:127.0.0.1]:5432"] {
+            let destination = at(loopback);
+            assert_eq!(
+                rotation.sources(&s, Some(v4_client), &[destination]),
+                Some((destination, Vec::new())),
+                "{loopback}: whatever the client's family"
+            );
+        }
+        let off_node = at("198.51.100.1:5432");
+        assert_eq!(
+            rotation.sources(&s, Some(v4_client), &[off_node, at("127.0.0.1:5432")]),
+            Some((off_node, vec![v4_client])),
+            "the first usable destination keeps the client"
         );
     }
 }

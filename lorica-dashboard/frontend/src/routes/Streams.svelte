@@ -13,6 +13,7 @@
   import { canWrite } from '../lib/auth';
   import { nodeRole } from '../lib/cluster';
   import { formatBytes } from '../lib/format';
+  import { navAccess, pageOffered } from '../lib/nav';
   import { streamLogsHref, streamSlaHref } from '../lib/stream-links';
   import {
     BIND_STATE_BADGE,
@@ -24,6 +25,7 @@
     streamBackendCounts,
     streamBadges,
     streamEndpoint,
+    tlsModeBadge,
     type CounterSample,
     type StreamRates,
   } from '../lib/streams';
@@ -52,6 +54,11 @@
   let loading = $state(true);
   /** When the bind states and counters on screen were read. */
   let lastRefresh: Date | null = $state(null);
+
+  // A stream's access log and SLA links, for the sessions the sidebar
+  // offers those pages to.
+  const logsOffered = $derived(pageOffered('/logs', $navAccess));
+  const slaOffered = $derived(pageOffered('/sla', $navAccess));
 
   let searchQuery = $state('');
   let groupFilter = $state('');
@@ -195,10 +202,11 @@
       : 'Enable';
   }
 
-  /** The tooltip of a TLS stream's badge in the Protocol column. */
+  /** The tooltip of the badge in the Protocol column of a stream that reads before choosing. */
   const TLS_MODE_HELP: Record<Exclude<StreamTlsMode, 'none'>, string> = {
     terminate: 'Lorica terminates TLS with a stored certificate',
     passthrough: 'TLS passes through untouched, routed on the SNI the client sends',
+    detect: "Each client is routed by the protocol its first bytes open, which pass through untouched; bytes no rule recognises are refused",
   };
 
   function endpointOf(s: StreamReadResponse): string {
@@ -343,7 +351,7 @@
               <td>
                 <span>{stream.protocol.toUpperCase()}</span>
                 {#if stream.tls_mode !== 'none'}
-                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>TLS {stream.tls_mode}</span>
+                  <span class="badge badge-green" title={TLS_MODE_HELP[stream.tls_mode]}>{tlsModeBadge(stream.tls_mode)}</span>
                 {/if}
               </td>
               <td class="mono">{endpointOf(stream)}</td>
@@ -397,12 +405,16 @@
                   >
                     <Icon name={$canWrite ? 'edit' : 'eye'} />
                   </button>
-                  <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
-                    <Icon name="list" />
-                  </a>
-                  <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
-                    <Icon name="activity" />
-                  </a>
+                  {#if logsOffered}
+                    <a class="btn-icon" href={streamLogsHref(stream.id)} title="Access log" aria-label="Access log of {stream.name}">
+                      <Icon name="list" />
+                    </a>
+                  {/if}
+                  {#if slaOffered}
+                    <a class="btn-icon" href={streamSlaHref(stream.id)} title="SLA" aria-label="SLA of {stream.name}">
+                      <Icon name="activity" />
+                    </a>
+                  {/if}
                   {#if $canWrite}
                     <button
                       class="btn-icon btn-icon-power"

@@ -62,6 +62,12 @@ pub(super) enum Seen {
         slot: u32,
         total: u64,
     },
+    /// The channel end it carried is dropped on receipt, as a worker
+    /// with nothing to hand over closes it.
+    Transfer {
+        slot: u32,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -180,10 +186,20 @@ impl WorkerLink for FakeLink {
                     total: region.total(),
                 }
             }
+            StreamCtlMsg::Transfer {
+                slot, timeout_ms, ..
+            } => Seen::Transfer { slot, timeout_ms },
             other => panic!("a driver never sends {other:?}"),
         };
+        let answer = match seen {
+            Seen::Transfer { .. } => StreamCtlMsg::Transferred {
+                seq,
+                transferred: 1,
+                end: lorica_worker::stream_ctl::TransferEnd::Committed,
+            },
+            _ => StreamCtlMsg::Ack { seq, count: 1 },
+        };
         self.seen.lock().unwrap().push(seen);
-        let answer = StreamCtlMsg::Ack { seq, count: 1 };
         match self.script.pop_front().unwrap_or(Reply::Ack) {
             Reply::Ack => self.outbox.push_back(answer),
             Reply::Silent => {}
@@ -248,7 +264,10 @@ pub(super) fn plane(links: Vec<FakeLink>) -> (StreamPlane<FakeLink>, StreamBindS
         states.clone(),
         TEST_ACK_TIMEOUT,
     )
-    .with_source_ports(Box::new(|| Some(DEFAULT_RANGE_USABLE_PORTS)));
+    .with_source_ports(Box::new(|| Some(DEFAULT_RANGE_USABLE_PORTS)))
+    // Whatever the test process holds: a test of the missing capability
+    // says so.
+    .with_transparent_capability(Ok(()));
     (plane, states)
 }
 

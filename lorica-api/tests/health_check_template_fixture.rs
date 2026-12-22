@@ -12,20 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The guard on the two places the TCP health-check templates and the
-//! limits of a custom check are read outside Rust (Story 12.7, D-12):
-//! the dashboard's `health-check-templates.generated.ts` and the marked
-//! section of `docs/health-checks.md`.
+//! The guard on the two places the health-check templates and the
+//! limits of a custom check are read outside Rust (Story 12.7, D-12,
+//! and the UDP catalogue of Story 12.14): the dashboard's
+//! `health-check-templates.generated.ts` and the marked section of
+//! `docs/health-checks.md`.
 //!
-//! Both are rendered here from `TCP_CHECK_TEMPLATES`
-//! (`lorica-automation-policy`) and the limit constants of
+//! Both are rendered here from `TCP_CHECK_TEMPLATES` and
+//! `UDP_CHECK_TEMPLATES` (`lorica-automation-policy`) and the limit
+//! constants of
 //! `lorica-config`, and compared with the committed text byte for byte,
 //! the way `adcs_vocabulary_fixture.rs` holds its file: a template added
 //! or corrected in Rust, or a limit moved, turns this red until the
 //! file, or the section, is replaced with what the failure prints.
 //! Nothing is auto-written.
 
-use lorica_automation_policy::{CheckTemplate, MatchAnchor, TCP_CHECK_TEMPLATES};
+use lorica_automation_policy::{
+    CheckTemplate, MatchAnchor, TCP_CHECK_TEMPLATES, UDP_CHECK_TEMPLATES,
+};
 use lorica_config::models::{
     EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES, PROBE_READ_MAX_BYTES, PROBE_TIMEOUT_MS_DEFAULT,
     PROBE_TIMEOUT_MS_MAX, PROBE_TIMEOUT_MS_MIN, SEND_MAX_BYTES,
@@ -79,7 +83,8 @@ fn limits() -> Vec<(&'static str, &'static str, String)> {
         ),
         (
             "PROBE_READ_MAX_BYTES",
-            "most bytes one probe reads, whatever the check says",
+            "most bytes one TCP probe reads, whatever the check says (a UDP probe matches each \
+             datagram whole)",
             PROBE_READ_MAX_BYTES.to_string(),
         ),
         (
@@ -164,6 +169,34 @@ fn ts(text: &str) -> String {
     out
 }
 
+/// One catalogue as both renderings name it: the check kind that
+/// references its templates, the TypeScript type of their names, the
+/// Rust constant holding them, and the templates.
+struct Catalogue {
+    kind: &'static str,
+    name_type: &'static str,
+    constant: &'static str,
+    templates: &'static [CheckTemplate],
+}
+
+/// Both catalogues, TCP first.
+fn catalogues() -> [Catalogue; 2] {
+    [
+        Catalogue {
+            kind: "tcp_template",
+            name_type: "TcpCheckTemplateName",
+            constant: "TCP_CHECK_TEMPLATES",
+            templates: TCP_CHECK_TEMPLATES,
+        },
+        Catalogue {
+            kind: "udp_template",
+            name_type: "UdpCheckTemplateName",
+            constant: "UDP_CHECK_TEMPLATES",
+            templates: UDP_CHECK_TEMPLATES,
+        },
+    ]
+}
+
 /// `bytes` as a `TemplateBytes` object literal.
 fn ts_bytes(bytes: &[u8]) -> String {
     format!(
@@ -203,41 +236,75 @@ fn rendered_module() -> String {
          export interface TemplateExpectation {\n  readonly match: MatchAnchor;\n  \
          readonly bytes: TemplateBytes;\n}\n\n",
     );
+    let catalogues = catalogues();
+    for catalogue in &catalogues {
+        out.push_str(&format!(
+            "/** The name a `{}` check stores. */\nexport type {} = {};\n\n",
+            catalogue.kind,
+            catalogue.name_type,
+            catalogue
+                .templates
+                .iter()
+                .map(|template| ts(template.name))
+                .collect::<Vec<String>>()
+                .join(" | ")
+        ));
+    }
     out.push_str(&format!(
-        "/** The name a `tcp_template` check stores. */\nexport type TcpCheckTemplateName = {};\n\n",
-        TCP_CHECK_TEMPLATES
+        "/** A check the release ships, referenced by name (`CheckTemplate`). */\n\
+         export interface CheckTemplate<Name extends string = {}> {{\n  readonly name: Name;\n  \
+         readonly summary: string;\n  readonly send: TemplateBytes | null;\n  \
+         readonly expect: readonly TemplateExpectation[];\n  \
+         /** The port the dashboard suggests the template for, `null` for none. */\n  \
+         readonly wellKnownPort: number | null;\n  \
+         /**\n   * The bytes of `send` each probe draws afresh and every answer must carry\n   \
+         * back at the same place, which the template holds as zeros; `null` for none.\n   \
+         */\n  \
+         readonly nonce: {{ readonly offset: number; readonly length: number }} | null;\n}}\n\n",
+        catalogues
             .iter()
-            .map(|template| ts(template.name))
-            .collect::<Vec<String>>()
+            .map(|catalogue| catalogue.name_type)
+            .collect::<Vec<&str>>()
             .join(" | ")
     ));
-    out.push_str(
-        "/** A TCP check the release ships, referenced by name (`CheckTemplate`). */\n\
-         export interface CheckTemplate {\n  readonly name: TcpCheckTemplateName;\n  \
-         readonly summary: string;\n  readonly send: TemplateBytes | null;\n  \
-         readonly expect: readonly TemplateExpectation[];\n}\n\n",
-    );
-    out.push_str("/** Every template, in `TCP_CHECK_TEMPLATES` order. */\n");
-    out.push_str("export const TCP_CHECK_TEMPLATES: readonly CheckTemplate[] = [\n");
-    for template in TCP_CHECK_TEMPLATES {
-        out.push_str("  {\n");
-        out.push_str(&format!("    name: {},\n", ts(template.name)));
-        out.push_str(&format!("    summary: {},\n", ts(template.summary)));
+    for catalogue in &catalogues {
         out.push_str(&format!(
-            "    send: {},\n",
-            template.send.map_or_else(|| "null".to_string(), ts_bytes)
+            "/** Every `{}` template, in `{}` order. */\n",
+            catalogue.kind, catalogue.constant
         ));
-        out.push_str("    expect: [\n");
-        for expectation in template.expect {
+        out.push_str(&format!(
+            "export const {}: readonly CheckTemplate<{}>[] = [\n",
+            catalogue.constant, catalogue.name_type
+        ));
+        for template in catalogue.templates {
+            out.push_str("  {\n");
+            out.push_str(&format!("    name: {},\n", ts(template.name)));
+            out.push_str(&format!("    summary: {},\n", ts(template.summary)));
             out.push_str(&format!(
-                "      {{ match: {}, bytes: {} }},\n",
-                ts(&anchor_word(expectation.anchor)),
-                ts_bytes(expectation.bytes)
+                "    send: {},\n",
+                template.send.map_or_else(|| "null".to_string(), ts_bytes)
+            ));
+            out.push_str("    expect: [\n");
+            for expectation in template.expect {
+                out.push_str(&format!(
+                    "      {{ match: {}, bytes: {} }},\n",
+                    ts(&anchor_word(expectation.anchor)),
+                    ts_bytes(expectation.bytes)
+                ));
+            }
+            out.push_str(&format!(
+                "    ],\n    wellKnownPort: {},\n    nonce: {},\n  }},\n",
+                template
+                    .well_known_port
+                    .map_or_else(|| "null".to_string(), |port| port.to_string()),
+                template.nonce.map_or_else(
+                    || "null".to_string(),
+                    |nonce| format!("{{ offset: {}, length: {} }}", nonce.offset, nonce.len)
+                )
             ));
         }
-        out.push_str("    ],\n  },\n");
+        out.push_str("];\n\n");
     }
-    out.push_str("];\n\n");
     out.push_str(
         "// The limits a custom send/expect check is held to when written, by their Rust names.\n",
     );
@@ -270,18 +337,33 @@ fn expected_answers(template: &CheckTemplate) -> String {
 /// both excluded.
 fn rendered_section() -> String {
     let mut out = String::new();
-    out.push_str("\n| Template | Sends | Expects, any of | What it proves |\n|---|---|---|---|\n");
-    for template in TCP_CHECK_TEMPLATES {
-        let sends = template.send.map_or_else(
-            || "nothing".to_string(),
-            |bytes| format!("`{}` (hex `{}`)", shown(bytes), hex(bytes)),
-        );
+    for catalogue in catalogues() {
         out.push_str(&format!(
-            "| `{}` | {sends} | {} | {} |\n",
-            template.name,
-            expected_answers(template),
-            template.summary
+            "\n`{}` (`{}`):\n\n| Template | Sends | Expects, any of | What it proves | \
+             Suggested for port |\n|---|---|---|---|---|\n",
+            catalogue.kind, catalogue.constant
         ));
+        for template in catalogue.templates {
+            let sends = template.send.map_or_else(
+                || "nothing".to_string(),
+                |bytes| format!("`{}` (hex `{}`)", shown(bytes), hex(bytes)),
+            ) + &template.nonce.map_or_else(String::new, |nonce| {
+                format!(
+                    ", bytes {} to {} drawn afresh by each probe and expected back in the answer",
+                    nonce.offset,
+                    nonce.offset + nonce.len - 1
+                )
+            });
+            let suggested = template
+                .well_known_port
+                .map_or_else(|| "none".to_string(), |port| port.to_string());
+            out.push_str(&format!(
+                "| `{}` | {sends} | {} | {} | {suggested} |\n",
+                template.name,
+                expected_answers(template),
+                template.summary
+            ));
+        }
     }
     out.push_str("\n| Limit | Meaning | Value |\n|---|---|---|\n");
     for (name, bounds, value) in limits() {
@@ -371,12 +453,27 @@ fn both_renderings_name_every_template_every_answer_and_every_limit() {
     // entry while still comparing equal to its own output.
     let module = rendered_module();
     let section = rendered_section();
-    for template in TCP_CHECK_TEMPLATES {
+    for catalogue in catalogues() {
+        assert!(module.contains(&format!("export const {}:", catalogue.constant)));
+        assert!(section.contains(&format!("`{}`", catalogue.constant)));
+    }
+    for template in TCP_CHECK_TEMPLATES.iter().chain(UDP_CHECK_TEMPLATES) {
         assert!(module.contains(&format!("name: '{}'", template.name)));
         assert!(section.contains(&format!("| `{}` |", template.name)));
         for expectation in template.expect {
             assert!(module.contains(&format!("hex: '{}'", hex(expectation.bytes))));
             assert!(section.contains(&format!("`{}`", shown(expectation.bytes))));
+        }
+        if let Some(port) = template.well_known_port {
+            assert!(module.contains(&format!("wellKnownPort: {port},")));
+            assert!(section.contains(&format!("| {port} |")));
+        }
+        if let Some(nonce) = template.nonce {
+            assert!(module.contains(&format!(
+                "nonce: {{ offset: {}, length: {} }},",
+                nonce.offset, nonce.len
+            )));
+            assert!(section.contains(&format!("bytes {} to ", nonce.offset)));
         }
     }
     for (name, _, value) in limits() {

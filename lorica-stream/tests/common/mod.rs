@@ -77,6 +77,7 @@ pub fn backend(id: &str, address: impl ToString) -> Backend {
         health_status: HealthStatus::Healthy,
         health_check_enabled: false,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: HealthCheck::default(),
         lifecycle_state: LifecycleState::Normal,
@@ -105,12 +106,13 @@ pub enum Pick {
 }
 
 /// Picks as told, and records the clients it was asked for and the
-/// backends the engine reports connected and closed.
+/// backends the engine reports connected, adopted and closed.
 pub struct Selector {
     pick: Pick,
     pub clients: Mutex<Vec<IpAddr>>,
     sessions: Mutex<HashMap<String, i64>>,
     pub connected: Mutex<Vec<String>>,
+    pub adopted: Mutex<Vec<String>>,
     pub closed: Mutex<Vec<String>>,
 }
 
@@ -121,6 +123,7 @@ impl Selector {
             clients: Mutex::default(),
             sessions: Mutex::default(),
             connected: Mutex::default(),
+            adopted: Mutex::default(),
             closed: Mutex::default(),
         }
     }
@@ -128,6 +131,17 @@ impl Selector {
     /// A selector that always takes the first candidate.
     pub fn first() -> Self {
         Selector::new(Pick::First)
+    }
+
+    /// Connections or sessions open on `backend_id` as reported:
+    /// connected and adopted, less closed.
+    pub fn open_on(&self, backend_id: &str) -> i64 {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(backend_id)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -163,6 +177,16 @@ impl BackendSelector for Selector {
             .entry(backend.id.clone())
             .or_default() += 1;
         self.connected.lock().unwrap().push(backend.id.clone());
+    }
+
+    fn adopted(&self, _stream_id: &str, backend: &Backend, _: SocketAddr) {
+        *self
+            .sessions
+            .lock()
+            .unwrap()
+            .entry(backend.id.clone())
+            .or_default() += 1;
+        self.adopted.lock().unwrap().push(backend.id.clone());
     }
 
     fn closed(&self, _stream_id: &str, backend: &Backend, _: SocketAddr) {
@@ -293,13 +317,15 @@ impl Resolve for Dns {
 
 // ---- the node's source controls ------------------------------------------
 
-/// Refuses the addresses it holds; knows the countries it is told. A
-/// default gate refuses nobody and places nobody.
+/// Refuses the addresses it holds; knows the countries it is told; its
+/// HTTPS listener trusts the PROXY peers it is told. A default gate
+/// refuses nobody, places nobody and trusts nobody.
 #[derive(Default)]
 pub struct Gate {
     pub filtered: Mutex<HashSet<IpAddr>>,
     pub blocked: Mutex<HashSet<IpAddr>>,
     pub countries: Mutex<HashMap<IpAddr, [u8; 2]>>,
+    pub https_trusted: Mutex<HashSet<IpAddr>>,
 }
 
 impl SourceGate for Gate {
@@ -316,6 +342,10 @@ impl SourceGate for Gate {
     fn country(&self, client: IpAddr) -> Option<[u8; 2]> {
         self.countries.lock().unwrap().get(&client).copied()
     }
+
+    fn https_listener_trusts(&self, peer: IpAddr) -> bool {
+        self.https_trusted.lock().unwrap().contains(&peer)
+    }
 }
 
 // ---- the observer --------------------------------------------------------
@@ -324,11 +354,13 @@ impl SourceGate for Gate {
 pub type Outcome = (String, StreamProtocol, ConnectOutcome);
 
 /// The observer an engine is built with: it hands each record, refusal,
-/// suppressed count and connect outcome to its [`Observed`], and notes
+/// suppressed count, transferred record and connect outcome to its
+/// [`Observed`], and notes
 /// the tracker's entry count at each record and refusal once the tracker
 /// is known.
 pub struct Records {
     ended: mpsc::UnboundedSender<ConnectionRecord>,
+    transferred: mpsc::UnboundedSender<ConnectionRecord>,
     refused: mpsc::UnboundedSender<RefusalRecord>,
     suppressed: mpsc::UnboundedSender<SuppressedRecord>,
     outcomes: Arc<Mutex<Vec<Outcome>>>,
@@ -339,6 +371,7 @@ pub struct Records {
 /// What a [`Records`] observer heard, for the test to read.
 pub struct Observed {
     pub records: mpsc::UnboundedReceiver<ConnectionRecord>,
+    pub transferred: mpsc::UnboundedReceiver<ConnectionRecord>,
     pub refusals: mpsc::UnboundedReceiver<RefusalRecord>,
     pub suppressed: mpsc::UnboundedReceiver<SuppressedRecord>,
     pub outcomes: Arc<Mutex<Vec<Outcome>>>,
@@ -352,6 +385,7 @@ pub struct Observed {
 /// An observer and what it hears.
 pub fn observer() -> (Arc<Records>, Observed) {
     let (ended, records) = mpsc::unbounded_channel();
+    let (handed_over, transferred) = mpsc::unbounded_channel();
     let (refused, refusals) = mpsc::unbounded_channel();
     let (held_back, suppressed) = mpsc::unbounded_channel();
     let outcomes: Arc<Mutex<Vec<Outcome>>> = Arc::default();
@@ -359,6 +393,7 @@ pub fn observer() -> (Arc<Records>, Observed) {
     let tracked_at_report: Arc<Mutex<Vec<usize>>> = Arc::default();
     let observer = Records {
         ended,
+        transferred: handed_over,
         refused,
         suppressed: held_back,
         outcomes: Arc::clone(&outcomes),
@@ -367,6 +402,7 @@ pub fn observer() -> (Arc<Records>, Observed) {
     };
     let observed = Observed {
         records,
+        transferred,
         refusals,
         suppressed,
         outcomes,
@@ -404,6 +440,10 @@ impl ConnectionObserver for Records {
 
     fn refusals_suppressed(&self, record: SuppressedRecord) {
         let _ = self.suppressed.send(record);
+    }
+
+    fn transferred(&self, record: &ConnectionRecord) {
+        let _ = self.transferred.send(record.clone());
     }
 }
 

@@ -161,6 +161,11 @@ pub struct WorkerManager {
     /// steal connections from the workers; their only purpose is to keep
     /// the file descriptions alive and transferable at upgrade time.
     handoff_fds: Vec<(String, OwnedFd)>,
+    /// Per worker id, the incoming end of a live-transfer channel pulled
+    /// from the outgoing generation (Story 12.16), sent to that worker in
+    /// its fork bundle once: a worker respawned later has nothing to
+    /// adopt from a generation that is gone.
+    inbound_transfers: Vec<Option<OwnedFd>>,
 }
 
 impl WorkerManager {
@@ -173,7 +178,16 @@ impl WorkerManager {
             listen_addrs: Vec::new(),
             shmem_fd: None,
             handoff_fds: Vec::new(),
+            inbound_transfers: Vec::new(),
         }
+    }
+
+    /// Give worker `k` the incoming end of live-transfer channel `k`
+    /// (Story 12.16), pulled from the outgoing supervisor. Call before
+    /// the workers start; each end crosses in its worker's first fork
+    /// bundle only. Ends past the worker count are closed.
+    pub fn set_inbound_transfer_channels(&mut self, channels: Vec<OwnedFd>) {
+        self.inbound_transfers = channels.into_iter().map(Some).collect();
     }
 
     /// Attach a memfd that will be sent to every worker as the
@@ -235,6 +249,7 @@ impl WorkerManager {
         for id in 0..self.config.worker_count {
             self.spawn_worker(id as u32, base_restart_count)?;
         }
+        self.inbound_transfers.clear();
 
         // Close the supervisor's copies of the listening sockets. With
         // SO_REUSEPORT, the kernel would otherwise distribute connections
@@ -329,12 +344,23 @@ impl WorkerManager {
                         kind: FdKind::Listener { addr: addr.clone() },
                     });
                 }
+                let inbound_transfer = usize::try_from(id)
+                    .ok()
+                    .and_then(|slot| self.inbound_transfers.get_mut(slot))
+                    .and_then(Option::take);
+                if let Some(channel) = &inbound_transfer {
+                    entries.push(FdEntry {
+                        fd: channel.as_raw_fd(),
+                        kind: FdKind::StreamTransfer,
+                    });
+                }
                 fd_passing::send_worker_fds(supervisor_cmd.as_raw_fd(), &entries)?;
                 // Supervisor no longer needs its copies of the worker's
                 // ends - they were duplicated into the worker's table via
                 // SCM_RIGHTS.
                 drop(worker_rpc);
                 drop(worker_stream_ctl);
+                drop(inbound_transfer);
 
                 info!(worker_id = id, pid = child.as_raw(), "worker spawned");
 

@@ -9,7 +9,8 @@
     type CertificateResponse,
   } from '../../lib/api';
   import { ROUTE_DEFAULTS } from '../../lib/route-form';
-  import { LOAD_BALANCING_LABELS } from '../../lib/proxy-wording';
+  import { LOAD_BALANCING_HELP, LOAD_BALANCING_LABELS, type LoadBalancing } from '../../lib/proxy-wording';
+  import { LOAD_BALANCING_DEFAULT } from '../../lib/route-bounds.generated';
   import { findUncoveredHostnames } from '../../lib/cert-san-match';
   import {
     adcsIpHostnameNotice,
@@ -42,7 +43,8 @@
 
   let { form = $bindable(), backends, certificates = $bindable(), importedFields }: Props = $props();
 
-  const loadBalancingOptions = Object.entries(LOAD_BALANCING_LABELS).map(([value, label]) => ({ value, label }));
+  const loadBalancingAlgorithms = Object.keys(LOAD_BALANCING_LABELS) as LoadBalancing[];
+  const loadBalancingOptions = loadBalancingAlgorithms.map((value) => ({ value, label: LOAD_BALANCING_LABELS[value] }));
 
   let activeHelp = $state<
     | null
@@ -543,29 +545,12 @@
   <HelpModal title="Load Balancing" onclose={() => { activeHelp = null; }}>
     <p>Algorithm used to pick one backend per request:</p>
     <ul>
-      <li>
-        <strong>{LOAD_BALANCING_LABELS.round_robin}</strong> (default) - rotates through
-        backends respecting their weight. Simple, fair, predictable.
-      </li>
-      <li>
-        <strong>{LOAD_BALANCING_LABELS.consistent_hash}</strong> - hashes client IP (or a custom
-        header) and maps to the same backend. Good when backends hold
-        per-client state and sticky-cookie is not usable.
-      </li>
-      <li>
-        <strong>{LOAD_BALANCING_LABELS.random}</strong> - uniformly random pick. Useful under
-        heavy load when state-of-art LB matters less than lock contention.
-      </li>
-      <li>
-        <strong>{LOAD_BALANCING_LABELS.peak_ewma}</strong> - picks the backend with the lowest
-        exponentially-weighted moving average of response time. Adapts to
-        backend latency drift.
-      </li>
-      <li>
-        <strong>{LOAD_BALANCING_LABELS.least_conn}</strong> - sends the next request to the
-        backend with the fewest in-flight requests. Good for long-lived
-        connections (WebSockets, streaming).
-      </li>
+      {#each loadBalancingAlgorithms as algorithm (algorithm)}
+        <li>
+          <strong>{LOAD_BALANCING_LABELS[algorithm]}</strong>{algorithm === LOAD_BALANCING_DEFAULT ? ' (default)' : ''}
+          - {LOAD_BALANCING_HELP[algorithm]}
+        </li>
+      {/each}
     </ul>
     <p>
       Changing this on a live route with <strong>Sticky sessions</strong>

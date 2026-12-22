@@ -526,6 +526,8 @@ mod tests {
 
         incoming.global_settings.worker_drain_timeout_s = 120;
         incoming.global_settings.stream_listen_socket_cap = 64;
+        incoming.global_settings.stream_transfer_on_upgrade = false;
+        incoming.global_settings.stream_transfer_timeout_ms = 2500;
         let diff = compute_diff(&store, &incoming).expect("diff");
         let changed: Vec<(&str, &str, &str)> = diff
             .global_settings
@@ -535,11 +537,18 @@ mod tests {
             .collect();
         let drain_default = GlobalSettings::DEFAULT_WORKER_DRAIN_TIMEOUT_S.to_string();
         let cap_default = GlobalSettings::DEFAULT_STREAM_LISTEN_SOCKET_CAP.to_string();
+        let transfer_default = GlobalSettings::DEFAULT_STREAM_TRANSFER_TIMEOUT_MS.to_string();
         // In the serialised document's order.
         assert_eq!(
             changed,
             vec![
                 ("stream_listen_socket_cap", cap_default.as_str(), "64"),
+                ("stream_transfer_on_upgrade", "true", "false"),
+                (
+                    "stream_transfer_timeout_ms",
+                    transfer_default.as_str(),
+                    "2500"
+                ),
                 ("worker_drain_timeout_s", drain_default.as_str(), "120"),
             ]
         );
@@ -646,6 +655,126 @@ mod tests {
             diff.stream_backends.modified,
             vec![format!("{} -> b-1", sid("s-1"))]
         );
+    }
+
+    /// The preview reports a change of algorithm, `p2c` against the
+    /// `least_conn` stored beside it included, and a change of
+    /// `transparent`.
+    #[test]
+    fn compute_diff_reports_a_changed_algorithm_and_transparent() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "p2c",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a p2c route");
+        store.create_route(&route).expect("test setup: route");
+        let mut pg = sample_stream("s-1", "pg", StreamProtocol::Tcp, 5432);
+        pg.load_balancing = LoadBalancing::P2c;
+        store.create_stream(&pg).expect("test setup: stream");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.routes[0].load_balancing = LoadBalancing::LeastConn;
+        incoming.streams[0].load_balancing = LoadBalancing::LeastConn;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(
+            diff.routes.modified,
+            vec!["app.example.com (r1)".to_string()]
+        );
+        assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].transparent = true;
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert!(diff.routes.is_empty());
+        assert_eq!(diff.streams.modified, vec![format!("pg ({})", sid("s-1"))]);
+    }
+
+    /// Story 12.15: a detect stream read back through the store's
+    /// columns is unchanged against its own export, and the preview
+    /// reports a changed mode, matcher and silent acknowledgement.
+    #[test]
+    fn compute_diff_reports_a_changed_detect_stream() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        store
+            .create_stream(&crate::models::sample_detect_stream(
+                "s-1", "edge", 443, true,
+            ))
+            .expect("test setup: stream");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let modified = vec![format!("edge ({})", sid("s-1"))];
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].silent_client_acknowledged = false;
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        for rule in &mut incoming.streams[0].match_rules {
+            if let StreamMatcher::SilentClient { after_ms } = &mut rule.matcher {
+                *after_ms += 1;
+            }
+        }
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.streams[0].tls_mode = StreamTlsMode::None;
+        assert_eq!(
+            compute_diff(&store, &incoming)
+                .expect("diff")
+                .streams
+                .modified,
+            modified
+        );
+    }
+
+    /// Story 12.14: the preview reports a changed check port and a
+    /// changed UDP check, and a UDP-checked backend read back through the
+    /// stored pair (`health_check_enabled = 0`, `ext = 1`) is unchanged.
+    #[test]
+    fn compute_diff_reports_a_changed_check_port_and_udp_check() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut dns = sample_stream_backend("b-1", "192.0.2.53:53");
+        dns.health_check_enabled = true;
+        dns.set_health_check(crate::models::HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        store.create_backend(&dns).expect("test setup: backend");
+        let exported = export_to_toml(&store).expect("export");
+        let unchanged = parse_toml_for_preview(&exported).expect("the export parses");
+        assert!(compute_diff(&store, &unchanged).expect("diff").is_empty());
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.backends[0].health_check_port = Some(5353);
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.backends.modified.len(), 1, "{diff:?}");
+
+        let mut incoming = parse_toml_for_preview(&exported).expect("the export parses");
+        incoming.backends[0].set_health_check(crate::models::HealthCheck::UdpSendExpect {
+            send: crate::models::Payload::Text("ping".to_string()),
+            expect: Vec::new(),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        let diff = compute_diff(&store, &incoming).expect("diff");
+        assert_eq!(diff.backends.modified.len(), 1, "{diff:?}");
     }
 
     #[test]

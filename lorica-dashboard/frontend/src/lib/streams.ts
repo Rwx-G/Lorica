@@ -14,6 +14,7 @@ import type {
   StreamReasonCount,
   StreamResponse,
   StreamStatus,
+  StreamTlsMode,
 } from './api';
 
 /** The shared badge class each bind state renders with. */
@@ -32,6 +33,11 @@ export function streamEndpoint(listenAddress: string, portFirst: number, portLas
   const host = listenAddress.includes(':') ? `[${listenAddress}]` : listenAddress;
   const ports = portFirst === portLast ? `${portFirst}` : `${portFirst}-${portLast}`;
   return `${host}:${ports}`;
+}
+
+/** How a list row and the drawer header name a mode that reads before choosing: `TLS passthrough`, `Detect`. */
+export function tlsModeBadge(tlsMode: Exclude<StreamTlsMode, 'none'>): string {
+  return tlsMode === 'detect' ? 'Detect' : `TLS ${tlsMode}`;
 }
 
 /** One stream of a node, with its bind state there. */
@@ -102,18 +108,18 @@ export function unboundCounts(
 }
 
 /**
- * The badges a stream can carry in 1.11.0, each derived from fields the
- * API returns (Story 12.10 D-c). Silent client (Story 12.15) and
- * transparent mode (Story 12.13) are not here: their fields do not
- * exist yet, so their badge could never render. Each of those stories
- * adds its kind to this union, which `STREAM_BADGES` and the `switch` in
- * `deriveBadge` then refuse to compile without.
+ * The badges a stream can carry, each derived from fields the API
+ * returns (Story 12.10 D-c). A kind added here is refused by
+ * `STREAM_BADGES` and the `switch` in `deriveBadge` until both say
+ * what it is.
  */
 export type StreamBadgeKind =
   | 'failed_bind'
   | 'unbounded_responses'
   | 'no_sni'
+  | 'silent_client'
   | 'local_backend'
+  | 'transparent'
   | 'drains_on_upgrade'
   | 'unverified_upstream';
 
@@ -136,15 +142,25 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
     tone: 'orange',
     help: 'A rule admits clients that name no server.',
   },
+  silent_client: {
+    label: 'silent client',
+    tone: 'orange',
+    help: 'A rule admits clients that send nothing, routed to its one backend once its delay passes.',
+  },
   local_backend: {
     label: 'local backend',
     tone: 'orange',
     help: 'The stream may forward to a local address of the node (loopback, link-local, localhost or one of its own).',
   },
+  transparent: {
+    label: 'transparent',
+    tone: 'orange',
+    help: "Backend connections leave from the client's own address, which needs CAP_NET_RAW or CAP_NET_ADMIN in every worker of the nodes binding the stream and policy routing outside Lorica.",
+  },
   drains_on_upgrade: {
     label: 'drains on upgrade',
     tone: 'blue',
-    help: 'Lorica holds TLS keys for these connections, so a hot upgrade drains them. In 1.11.0 a hot upgrade drains every stream; this names the ones that keep draining once a later release transfers the others.',
+    help: 'Lorica holds TLS keys for these connections, which no other process can take over, so a hot upgrade drains them rather than handing them to the new process.',
   },
   unverified_upstream: {
     label: 'unverified upstream',
@@ -152,6 +168,15 @@ export const STREAM_BADGES: Record<StreamBadgeKind, { label: string; tone: Strea
     help: 'Upstream TLS accepts any backend certificate.',
   },
 };
+
+/**
+ * How the drains-on-upgrade badge names a stream that could transfer
+ * across a hot upgrade but has its own `transfer_on_upgrade` off.
+ */
+export const STREAM_OPTED_OUT_OF_TRANSFER = {
+  suffix: 'opted out',
+  help: 'Transfer on hot upgrade is off for this stream: an upgrade drains its connections rather than handing them to the new process, even where the node transfers the others.',
+} as const;
 
 /** One badge as the list row and the drawer header render it. */
 export interface StreamBadge {
@@ -189,12 +214,34 @@ export function bindFailures(status: StreamStatus | null): BindFailure[] {
   return failures;
 }
 
-/** One line per failure: node, kind, port, OS error, since. */
+/**
+ * What an operator does about each failure kind, `null` where the kind
+ * word and the error text it carries already say it. Keyed by every kind,
+ * so a kind added in Rust does not compile here until it is given a
+ * remedy or a deliberate `null`.
+ */
+export const BIND_FAILURE_REMEDY: Readonly<Record<StreamBindFailureKind, string | null>> = {
+  address_in_use: null,
+  permission_denied: null,
+  address_not_available: null,
+  reserved_port: null,
+  fd_budget: null,
+  source_ports: null,
+  transparent_capability:
+    "the node's workers hold neither CAP_NET_RAW nor CAP_NET_ADMIN, one of which a transparent stream needs: grant CAP_NET_RAW with the hardening guide's drop-in and restart Lorica (a hot upgrade keeps the old capabilities)",
+  hairpin_untrusted:
+    "the stream forwards to this node's HTTPS listener over loopback (the HTTPS hairpin), which always sends a PROXY v2 header, and that listener does not trust it: on this node, in Settings, Network, PROXY protocol, set HTTPS listener to required or optional and add the loopback address (127.0.0.1 or ::1) to PROXY protocol trusted peers (CIDR)",
+  other: null,
+};
+
+/** One line per failure: node, kind, port, OS error, since, and the remedy a kind names. */
 export function describeBindFailure(f: BindFailure): string {
   const parts = [f.node, f.kind ?? 'failed'];
   if (f.port !== undefined) parts.push(`port ${f.port}`);
   if (f.os_error) parts.push(f.os_error);
   if (f.since) parts.push(`since ${f.since}`);
+  const remedy = f.kind ? BIND_FAILURE_REMEDY[f.kind] : undefined;
+  if (remedy) parts.push(remedy);
   return parts.join(', ');
 }
 
@@ -222,10 +269,19 @@ function deriveBadge(kind: StreamBadgeKind, stream: StreamResponse, status: Stre
     case 'no_sni':
       if (!stream.match_rules.some((rule) => rule.matcher.kind === 'no_sni')) return null;
       return badge(kind, allowlisted ? 'allowlisted' : stream.no_sni_acknowledged ? 'acknowledged' : null);
+    case 'silent_client':
+      if (!stream.match_rules.some((rule) => rule.matcher.kind === 'silent_client')) return null;
+      return badge(kind, allowlisted ? 'allowlisted' : stream.silent_client_acknowledged ? 'acknowledged' : null);
     case 'local_backend':
       return stream.allow_local_backend ? badge(kind, null) : null;
+    case 'transparent':
+      return stream.transparent ? badge(kind, null) : null;
     case 'drains_on_upgrade':
-      return stream.drains_on_upgrade ? badge(kind, null) : null;
+      // TLS decides first: a stream that drains for it drains whatever
+      // its transfer setting says, so that setting is no reason to name.
+      if (stream.drains_on_upgrade) return badge(kind, null);
+      if (stream.transfer_on_upgrade) return null;
+      return badge(kind, STREAM_OPTED_OUT_OF_TRANSFER.suffix, STREAM_OPTED_OUT_OF_TRANSFER.help);
     case 'unverified_upstream':
       return stream.upstream_tls?.skip_verify ? badge(kind, null) : null;
     default: {
@@ -242,7 +298,7 @@ export function streamBadges(stream: StreamResponse, status: StreamStatus | null
     .filter((b): b is StreamBadge => b !== null);
 }
 
-/** A stream's backends: primaries and backups, a TLS stream's summed over its rules. */
+/** A stream's backends: primaries and backups, a stream routing by rules summed over them. */
 export function streamBackendCounts(stream: StreamResponse): { primaries: number; backups: number } {
   if (stream.match_rules.length > 0) {
     return stream.match_rules.reduce(
@@ -256,7 +312,7 @@ export function streamBackendCounts(stream: StreamResponse): { primaries: number
   return { primaries: stream.backend_ids.length, backups: stream.backup_backend_ids.length };
 }
 
-/** Every backend id a stream links, a TLS stream's through its rules. */
+/** Every backend id a stream links, a stream routing by rules through them. */
 export function streamBackendIds(stream: StreamResponse): string[] {
   const ids = [...stream.backend_ids, ...stream.backup_backend_ids];
   for (const rule of stream.match_rules) {

@@ -82,6 +82,11 @@ impl Bounds {
         }
     }
 
+    /// The largest client datagram a session takes.
+    pub(crate) fn max_datagram(&self) -> usize {
+        self.max_datagram
+    }
+
     /// Whether a session must hear back: a silent backend is then a
     /// `no_response` failure of its link at the idle timeout, never a
     /// breaker failure (D-i as amended). The settings' own
@@ -123,6 +128,30 @@ pub(crate) fn icmp_kind(error: &io::Error) -> Option<ConnectFailureKind> {
     }
 }
 
+/// What an error read on a session's connected upstream socket means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpstreamError {
+    /// An ICMP error from the backend (D-i): the session ends.
+    Icmp(ConnectFailureKind),
+    /// `EMSGSIZE`, which a path MTU report leaves pending on the socket:
+    /// a datagram already sent did not fit the path to the backend. Only
+    /// that datagram is lost, counted as a failed send; the backend still
+    /// answers and the kernel now knows the path's MTU, so the session
+    /// goes on.
+    PathMtu,
+    /// Anything else, which the session cannot go on from: it ends as
+    /// the backend's close.
+    Fatal,
+}
+
+/// What `error`, read on a session's upstream socket, means.
+pub(crate) fn upstream_error(error: &io::Error) -> UpstreamError {
+    if error.raw_os_error() == Some(libc::EMSGSIZE) {
+        return UpstreamError::PathMtu;
+    }
+    icmp_kind(error).map_or(UpstreamError::Fatal, UpstreamError::Icmp)
+}
+
 /// How a session ends when something other than its own task decided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ending {
@@ -138,6 +167,10 @@ enum Phase {
     Opening(Vec<Box<[u8]>>),
     /// Datagrams go out on the upstream socket.
     Open(Arc<UdpSocket>),
+    /// The task handed the upstream socket over for a transfer (Story
+    /// 12.16); a client datagram waits here, as while opening, until the
+    /// socket comes back.
+    Parked(Vec<Box<[u8]>>),
     /// The task has ended the session: a datagram of its key opens a new
     /// one.
     Ended,
@@ -185,6 +218,23 @@ pub(crate) struct Response {
     pub(crate) end: Option<StreamEndReason>,
 }
 
+/// What a session counted so far, as it crosses a transfer (Story
+/// 12.16): its bounds read these, so the next generation goes on from
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Carried {
+    /// Client datagrams taken, forwarded or not.
+    pub(crate) taken: u64,
+    /// Backend datagrams received, forwarded or not.
+    pub(crate) received: u64,
+    /// What it forwarded each way.
+    pub(crate) forwarded: Forwarded,
+    /// It took its last request.
+    pub(crate) retired: bool,
+    /// Its last activity.
+    pub(crate) last_activity: Instant,
+}
+
 /// What a session forwarded, for its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Forwarded {
@@ -197,6 +247,8 @@ pub(crate) struct Forwarded {
 /// One session, shared by the receive loop and its task.
 #[derive(Debug)]
 pub(crate) struct Session {
+    /// The stream it serves.
+    pub(crate) stream_id: String,
     pub(crate) key: SessionKey,
     bounds: Bounds,
     /// The PROXY v2 header, encoded once (D-j).
@@ -217,6 +269,7 @@ impl Session {
     /// already charged and admitted.
     #[allow(clippy::too_many_arguments)] // one call site, each argument a distinct part of D-a
     pub(crate) fn new(
+        stream_id: String,
         key: SessionKey,
         bounds: Bounds,
         header: Option<Box<[u8]>>,
@@ -231,6 +284,7 @@ impl Session {
             ..Counts::default()
         };
         Session {
+            stream_id,
             key,
             bounds,
             header,
@@ -243,6 +297,52 @@ impl Session {
                 counts,
                 retired: bounds.requests.is_some_and(|r| counts.taken >= r),
                 last_activity: Instant::now(),
+                pending_end: None,
+                link: None,
+            }),
+            wake: Notify::new(),
+        }
+    }
+
+    /// A session the previous generation transferred (Story 12.16),
+    /// going on from `carried`. Its client datagrams in hand wait as a
+    /// new session's first ones do, and [`Session::opened`] sends them
+    /// first once the transfer commits.
+    #[allow(clippy::too_many_arguments)] // `new`'s parts, plus what crossed
+    pub(crate) fn adopted(
+        stream_id: String,
+        key: SessionKey,
+        bounds: Bounds,
+        header: Option<Box<[u8]>>,
+        rates: Arc<StreamCapsRegion>,
+        source: SourceKey,
+        limits: RateLimits,
+        stats: Arc<StreamStats>,
+        carried: Carried,
+        in_hand: Vec<Box<[u8]>>,
+    ) -> Self {
+        let f = carried.forwarded;
+        Session {
+            stream_id,
+            key,
+            bounds,
+            header,
+            rates,
+            source,
+            limits,
+            stats,
+            state: Mutex::new(State {
+                phase: Phase::Opening(in_hand),
+                counts: Counts {
+                    taken: carried.taken,
+                    q: f.datagrams_upload,
+                    qb: f.bytes_upload,
+                    r: f.datagrams_download,
+                    rb: f.bytes_download,
+                    received: carried.received,
+                },
+                retired: carried.retired,
+                last_activity: carried.last_activity,
                 pending_end: None,
                 link: None,
             }),
@@ -299,14 +399,15 @@ impl Session {
             self.stats.dropped(DatagramDropReason::RequestOversize);
             return Offer::Taken { retired: false };
         }
-        if matches!(&st.phase, Phase::Opening(queue) if queue.len() >= OPENING_QUEUE_DATAGRAMS) {
+        if matches!(&st.phase, Phase::Opening(queue) | Phase::Parked(queue) if queue.len() >= OPENING_QUEUE_DATAGRAMS)
+        {
             self.stats.dropped(DatagramDropReason::SendFailed);
             return Offer::Taken { retired: false };
         }
         st.counts.taken += 1;
         st.retired = self.bounds.requests.is_some_and(|r| st.counts.taken >= r);
         let open = match &mut st.phase {
-            Phase::Opening(queue) => {
+            Phase::Opening(queue) | Phase::Parked(queue) => {
                 queue.push(Box::from(payload));
                 None
             }
@@ -448,6 +549,12 @@ impl Session {
         response
     }
 
+    /// Count a datagram the path to the backend refused as too large
+    /// ([`UpstreamError::PathMtu`]).
+    pub(crate) fn lost_on_path(&self) {
+        self.stats.dropped(DatagramDropReason::SendFailed);
+    }
+
     /// The ending a client datagram's path decided, if any.
     pub(crate) fn take_pending_end(&self) -> Option<Ending> {
         self.lock().pending_end.take()
@@ -467,6 +574,66 @@ impl Session {
     /// Drops the session's own handle on the upstream socket.
     pub(crate) fn end(&self) {
         self.lock().phase = Phase::Ended;
+    }
+
+    /// [`Session::end`] a session that never sent what it holds (an
+    /// adoption the transfer aborted): returns how many client datagrams
+    /// it was holding, which nothing will send now.
+    pub(crate) fn abandon(&self) -> usize {
+        match std::mem::replace(&mut self.lock().phase, Phase::Ended) {
+            Phase::Opening(held) | Phase::Parked(held) => held.len(),
+            Phase::Open(_) | Phase::Ended => 0,
+        }
+    }
+
+    /// What crosses a transfer, taken while the session is open with no
+    /// ending decided; `None` otherwise, when it cannot park.
+    pub(crate) fn carried(&self) -> Option<Carried> {
+        let st = self.lock();
+        if !matches!(st.phase, Phase::Open(_)) || st.pending_end.is_some() {
+            return None;
+        }
+        let c = st.counts;
+        Some(Carried {
+            taken: c.taken,
+            received: c.received,
+            forwarded: Forwarded {
+                datagrams_upload: c.q,
+                bytes_upload: c.qb,
+                datagrams_download: c.r,
+                bytes_download: c.rb,
+            },
+            retired: st.retired,
+            last_activity: st.last_activity,
+        })
+    }
+
+    /// The upstream socket leaves for a transfer: the session drops its
+    /// handle on it, and holds a client datagram until it comes back. The
+    /// slot reads of its stream are held by then, so only a datagram the
+    /// next generation forwards here after a refusal can arrive.
+    pub(crate) fn park(&self) {
+        let mut st = self.lock();
+        if matches!(st.phase, Phase::Open(_)) {
+            st.phase = Phase::Parked(Vec::new());
+        }
+    }
+
+    /// The upstream socket is back: send what waited, then forward at
+    /// once again.
+    pub(crate) fn reopen(&self, socket: &Arc<UdpSocket>) {
+        let mut st = self.lock();
+        let held = match std::mem::replace(&mut st.phase, Phase::Open(Arc::clone(socket))) {
+            Phase::Parked(held) => held,
+            other => {
+                st.phase = other;
+                return;
+            }
+        };
+        for payload in &held {
+            self.forward_request(&mut st, socket, payload);
+        }
+        self.end_if_last_request(&mut st);
     }
 
     /// What it forwarded.
@@ -554,6 +721,7 @@ mod tests {
     fn session(udp: &UdpSettings, first: &[u8]) -> Session {
         let (region, _fd) = StreamCapsRegion::create(64, 1, 1).unwrap();
         Session::new(
+            "s".into(),
             SessionKey {
                 bind_gen: 1,
                 local: "192.0.2.1:53".parse().unwrap(),
@@ -716,6 +884,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_abandoned_session_reports_what_it_held_and_takes_no_more() {
+        let udp = UdpSettings {
+            requests_per_session: None,
+            ..UdpSettings::default()
+        };
+        let s = session(&udp, b"q0");
+        assert_eq!(s.offer(b"q1"), Offer::Taken { retired: false });
+        assert_eq!(s.abandon(), 2);
+        assert_eq!(s.offer(b"q2"), Offer::Gone);
+        assert_eq!(s.abandon(), 0, "nothing held twice");
+        assert_eq!(s.forwarded().datagrams_upload, 0);
+    }
+
     #[test]
     fn the_largest_payload_with_a_header_is_the_udp_maximum() {
         let header = encode_v2_dgram(
@@ -772,5 +954,37 @@ mod tests {
         ] {
             assert_eq!(icmp_kind(&io::Error::from(kind)), expected, "{kind:?}");
         }
+    }
+
+    /// A path MTU report keeps the session; an ICMP error from the
+    /// backend ends it as a failure, anything else as the backend's close.
+    #[tokio::test]
+    async fn a_path_mtu_report_is_a_lost_datagram_not_an_end() {
+        for (error, expected) in [
+            (
+                io::Error::from_raw_os_error(libc::EMSGSIZE),
+                UpstreamError::PathMtu,
+            ),
+            (
+                io::Error::from_raw_os_error(libc::ECONNREFUSED),
+                UpstreamError::Icmp(ConnectFailureKind::Refused),
+            ),
+            (
+                io::Error::from_raw_os_error(libc::EHOSTUNREACH),
+                UpstreamError::Icmp(ConnectFailureKind::Unreachable),
+            ),
+            (
+                io::Error::from_raw_os_error(libc::EBADF),
+                UpstreamError::Fatal,
+            ),
+        ] {
+            assert_eq!(upstream_error(&error), expected, "{error}");
+        }
+        let s = session(&UdpSettings::default(), b"q");
+        s.lost_on_path();
+        assert_eq!(
+            s.stats.snapshot().dropped[&DatagramDropReason::SendFailed],
+            1
+        );
     }
 }

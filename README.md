@@ -6,10 +6,10 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"></a>
-  <img src="https://img.shields.io/badge/version-1.11.3-brightgreen.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-1.12.0-brightgreen.svg" alt="Version">
   <img src="https://img.shields.io/badge/Rust-2024-orange.svg" alt="Rust">
   <img src="https://img.shields.io/badge/Platform-Linux-0078D6.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/Lorica%20Tests-5433-brightgreen.svg" alt="Lorica Tests">
+  <img src="https://img.shields.io/badge/Lorica%20Tests-5825-brightgreen.svg" alt="Lorica Tests">
   <img src="https://img.shields.io/badge/Pingora%20Tests-1044-blue.svg" alt="Inherited Tests">
 </p>
 
@@ -24,14 +24,14 @@ Built on [Cloudflare Pingora](https://github.com/cloudflare/pingora), the engine
 The full list, with versions and details, is in [docs/features.md](docs/features.md).
 
 - **Proxy and routing** - host and path-prefix routing, path rules, header-based routing, canary traffic splits, response body rewriting, per-route response compression (gzip, Brotli, zstd), gRPC-Web bridge, maintenance mode and custom error pages, TLS termination via rustls with SNI and wildcard certificates, PROXY protocol on the HTTP listeners. [More](docs/features.md#proxy--routing)
-- **Layer-4 streams** (v1.11.0) - TCP and UDP proxying at parity with nginx `stream {}` and HAProxy `mode tcp`, with TLS passthrough and termination and PROXY protocol. [docs/streams.md](docs/streams.md)
+- **Layer-4 streams** (v1.11.0, v1.12.0) - TCP and UDP proxying with the table stakes of nginx `stream {}` and HAProxy `mode tcp`: TLS passthrough and termination, PROXY protocol. Since v1.12.0, weighted power of two choices, transparent TCP streams, active UDP health checks, protocol detection on a shared port, established connections carried across a hot upgrade, and the import of nginx `stream {}` blocks. [docs/streams.md](docs/streams.md) maps each nginx and HAProxy directive and names what Lorica does not offer
 - **Security** - WAF with OWASP CRS-inspired rules, AI crawler deny-list, mTLS client verification, forward authentication, connection pre-filter, rate limiting and auto-ban, IP blocklist, security headers, Basic Auth, and a tamper-evident audit log. [More](docs/features.md#security), [docs/security.md](docs/security.md)
 - **Certificates** - ACME / Let's Encrypt over HTTP-01 and DNS-01, AD CS enrollment for internal certificates, hot-swap with zero downtime, private keys encrypted at rest, optional export to disk. [More](docs/features.md#management), [docs/adcs.md](docs/adcs.md)
 - **Observability** - passive and active SLA, Prometheus metrics, real-time access logs, request mirroring, load testing, request capture, syslog and OTLP log export. [docs/observability.md](docs/observability.md), [docs/capture.md](docs/capture.md)
 - **Fleet** (v1.7.0) - one control plane and any number of followers over mutual TLS, with configuration replication, need-to-know key distribution and telemetry fan-in. [docs/cluster.md](docs/cluster.md)
 - **Automation and MCP** (v1.8.0, v1.9.0) - a CI automation API on its own listener, and a management MCP server in three tiers. [docs/automation.md](docs/automation.md), [docs/mcp.md](docs/mcp.md)
 - **Management** - the embedded dashboard, a REST API, multi-user RBAC, TOML config export and import with diff preview, nginx config import, notification channels. [docs/dashboard.md](docs/dashboard.md), [docs/api.md](docs/api.md)
-- **Performance and reliability** - the Pingora engine, an in-memory HTTP cache, Peak EWMA load balancing, worker process isolation, configuration reload without traffic interruption, health checks that can speak the backend's protocol, hot binary upgrade with a configurable drain. [More](docs/features.md#performance), [docs/benchmarks.md](docs/benchmarks.md)
+- **Performance and reliability** - the Pingora engine, an in-memory HTTP cache, latency-aware and power-of-two-choices load balancing, worker process isolation, configuration reload without traffic interruption, health checks that can speak the backend's protocol, hot binary upgrade with a configurable drain. [More](docs/features.md#performance), [docs/benchmarks.md](docs/benchmarks.md)
 
 ## Quick Start
 

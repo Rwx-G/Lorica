@@ -1,13 +1,14 @@
 //! CRUD endpoints for stored DNS provider credentials used by ACME DNS-01
 //! challenges (Cloudflare, Route53, OVH, Aliyun).
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -174,7 +175,7 @@ pub async fn create_dns_provider(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateDnsProviderRequest>,
+    JsonBody(body): JsonBody<CreateDnsProviderRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let name = body.name.trim().to_string();
     if name.is_empty() {
@@ -221,8 +222,8 @@ pub async fn update_dns_provider(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<CreateDnsProviderRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<CreateDnsProviderRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let name = body.name.trim().to_string();
     if name.is_empty() {
@@ -299,7 +300,7 @@ pub async fn delete_dns_provider(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let provider_id = id.clone();
     db_blocking(&state.store, move |store| {
@@ -337,7 +338,7 @@ pub async fn test_dns_provider(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let provider_id = id.clone();
     // Fetch the provider on the blocking pool, then run the async

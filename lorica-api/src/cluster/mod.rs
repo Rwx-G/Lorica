@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use crate::stream_budget::{listed_state, ReportedBindings};
@@ -149,7 +150,7 @@ pub async fn mint_token(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<MintTokenRequest>,
+    JsonBody(body): JsonBody<MintTokenRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let control = control_plane(&state)?;
     let ttl = body.ttl_seconds.unwrap_or(DEFAULT_TOKEN_TTL_S);
@@ -293,7 +294,7 @@ pub async fn revoke_token(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(public_id): Path<String>,
+    PathParams(public_id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let control = control_plane(&state)?;
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -924,7 +925,7 @@ pub async fn list_nodes(
 pub async fn get_node(
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(json_data(one_node(&state, session.role, id).await?))
 }
@@ -936,7 +937,7 @@ pub async fn activate_node(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let control = Arc::clone(&runtime.control);
@@ -1082,7 +1083,7 @@ pub async fn revoke_node(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
@@ -1613,7 +1614,7 @@ pub struct FleetPage<T> {
 /// through `/api/v1/logs`.
 pub async fn fleet_logs(
     Extension(state): Extension<AppState>,
-    Query(params): Query<FleetLogsQuery>,
+    QueryParams(params): QueryParams<FleetLogsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let telemetry = runtime
@@ -1633,7 +1634,7 @@ pub async fn fleet_logs(
 /// Story 9.6 AC #9).
 pub async fn fleet_waf_events(
     Extension(state): Extension<AppState>,
-    Query(params): Query<FleetLogsQuery>,
+    QueryParams(params): QueryParams<FleetLogsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let telemetry = runtime
@@ -1669,7 +1670,7 @@ fn next_cursor(returned: usize, requested: Option<u32>, last_id: Option<i64>) ->
 /// restart by construction (decision D3).
 pub async fn fleet_bans(
     Extension(state): Extension<AppState>,
-    Query(params): Query<FleetLogsQuery>,
+    QueryParams(params): QueryParams<FleetLogsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let telemetry = runtime
@@ -1726,7 +1727,7 @@ pub async fn fleet_ban(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<FleetBanRequest>,
+    JsonBody(body): JsonBody<FleetBanRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let control = control_plane(&state)?;
     // The address becomes a key in every node's data-plane ban map,
@@ -1843,7 +1844,7 @@ pub async fn open_break_glass(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<BreakGlassRequest>,
+    JsonBody(body): JsonBody<BreakGlassRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let follower = follower_runtime(&state)?;
     if body.duration_s == 0 || body.duration_s > lorica_fleet::runtime::MAX_BREAK_GLASS_SECS {

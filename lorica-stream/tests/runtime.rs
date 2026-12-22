@@ -1126,7 +1126,8 @@ async fn an_upgrade_quiesce_closes_only_this_workers_listener_and_drains_with_dr
             "s1".to_string(),
             UpgradeDrainCounts {
                 closed: 1,
-                finished: 1
+                finished: 1,
+                transferred: 0
             }
         )]
     );
@@ -1147,7 +1148,9 @@ async fn an_upgrade_quiesce_closes_only_this_workers_listener_and_drains_with_dr
             vec![DrainedEntry {
                 stream_id: "s1".into(),
                 closed: 1,
-                finished: 1
+                finished: 1,
+                transferred: 0,
+                slot_overflow: 0
             }]
         ),
         other => panic!("expected the report's entries, got {other:?}"),

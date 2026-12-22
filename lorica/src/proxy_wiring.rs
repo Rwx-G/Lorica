@@ -389,7 +389,10 @@ impl LoricaProxy {
             acme_challenge_store: None,
             alert_sender: None,
             log_store: lorica_api::server::LogStoreSlot::default(),
-            circuit_breaker_engine: BreakerEngine::local(5, 10),
+            circuit_breaker_engine: BreakerEngine::local(
+                lorica_config::models::CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                lorica_config::models::CIRCUIT_BREAKER_COOLDOWN_S,
+            ),
             basic_auth_cache: Arc::new(DashMap::new()),
             shmem: None,
             rate_limit_buckets: RateLimitEngine::authoritative(),
@@ -3159,7 +3162,10 @@ impl ProxyHttp for LoricaProxy {
         }
 
         // Record Prometheus metrics (bounded labels: route_id, not hostname)
-        let route_label = ctx.route_id.as_deref().unwrap_or("_unknown");
+        let route_label = ctx
+            .route_id
+            .as_deref()
+            .unwrap_or(lorica_api::metrics::UNMATCHED_ROUTE_LABEL);
         lorica_api::metrics::record_request(route_label, status, elapsed.as_secs_f64());
 
         // Track request count for worker -> supervisor aggregation

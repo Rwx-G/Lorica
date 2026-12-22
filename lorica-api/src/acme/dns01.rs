@@ -23,6 +23,7 @@ use lorica_acme::{build_dns_challenger, AcmeConfig, DnsChallengeConfig, DnsChall
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -60,7 +61,7 @@ pub async fn provision_certificate_dns(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AcmeDnsProvisionRequest>,
+    JsonBody(body): JsonBody<AcmeDnsProvisionRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Support multi-domain: "example.com, *.example.com" or "a.com,b.com"
     let domains: Vec<String> = body

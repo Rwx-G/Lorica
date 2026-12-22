@@ -334,6 +334,20 @@ mod tests {
         assert!(diff(&[after], STANDALONE, &[held(&before, 1)]).is_empty());
     }
 
+    /// Opting a stream out of live transfer, or back in (Story 12.16),
+    /// neither rebinds nor drains it: the switch is read at the next
+    /// upgrade only.
+    #[test]
+    fn flipping_transfer_on_upgrade_is_no_action() {
+        for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
+            let before = stream("a", protocol, "0.0.0.0", 5432, 5432);
+            let mut after = before.clone();
+            after.transfer_on_upgrade = !before.transfer_on_upgrade;
+            assert_eq!(BindKey::of(&after), BindKey::of(&before));
+            assert!(diff(&[after], STANDALONE, &[held(&before, 1)]).is_empty());
+        }
+    }
+
     #[test]
     fn a_port_change_is_detach_then_bind() {
         let before = tcp("a", 5432);

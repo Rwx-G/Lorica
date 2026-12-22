@@ -730,6 +730,16 @@ impl ProxyConfig {
         )
     }
 
+    /// The id of every route this snapshot serves, wildcard ones included.
+    pub fn route_ids(&self) -> std::collections::HashSet<&str> {
+        self.routes_by_host
+            .values()
+            .chain(self.wildcard_routes.iter().map(|(_, entries)| entries))
+            .flatten()
+            .map(|entry| entry.route.id.as_str())
+            .collect()
+    }
+
     /// Whether `path` selects the same route, and the same path rule of
     /// it, as it does once normalised the way a backend may normalise it
     /// ([`route_selection::selects_alike_once_normalised`]). A request

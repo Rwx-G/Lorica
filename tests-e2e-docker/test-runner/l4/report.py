@@ -1,11 +1,17 @@
 """The L4 report (Story 12.12 D-c): checks a run's log against the
-scenario registry and prints the scenario table and the parity matrix.
+scenario registry and prints the scenario table and the parity matrix;
+and the profile table (Story 12.18): checks every profile's result line
+and generates the CONTRIBUTING.md e2e profile table from them.
 
-The log is the tee of a whole run.sh run. Two kinds of lines matter,
+The log is the tee of a whole run.sh run. Three kinds of lines matter,
 each at the start of a line:
 
     L4-PROFILE <profile>                       a profile (phase) starts
     L4-SCENARIO <name> <PASS|FAIL|PARTIAL> ... one scenario's verdict
+    E2E-RESULT <profile> <passed> <failed>     a runner's last line
+    E2E-RESULT <profile> <p> <f> advisory      the same, from a runner
+                                               told not to gate (perf
+                                               with --perf-advisory)
 
 A verdict belongs to the profile of the last marker before it. For every
 registry row and every profile of that row that ran (every profile, with
@@ -15,6 +21,16 @@ duplicate, a FAIL, a PARTIAL from a `full` row, a verdict from a pending
 row, a verdict under a profile the row does not name, a name the registry
 does not know, and a P1 row of the PRD coverage matrix that no registry
 row proves.
+
+A result line must name the profile of the marker before it, and count
+no failure unless it is advisory, whose counts are shown and never fail
+the run; every profile announced, except those the registry alone
+uses (REGISTRY_ONLY_PROFILES), must print at least one. With
+--contributing, the profile table of that file (between TABLE_BEGIN and
+TABLE_END) supplies each profile's description; --contributing-table
+writes the file back with the profile and assertion columns regenerated
+from the result lines, in the order the profiles ran; with --strict, a
+committed table that differs from the regenerated one fails the run.
 
 Standard library only; runs in the runner image.
 """
@@ -40,6 +56,12 @@ ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # Results that fail the run; PASS, PARTIAL (on a partial row), PENDING,
 # NOT-RUN and NOT-E2E do not.
 FAILING = {"FAIL", "MISSING", "DUPLICATE", "DOWNGRADED", "UNMARKED"}
+RESULT_LINE = re.compile(r"^E2E-RESULT (\S+) (\d+) (\d+)( advisory)?$")
+# Announced by run.sh for the registry alone (12.8 IV3), with no runner.
+REGISTRY_ONLY_PROFILES = {"suite"}
+TABLE_BEGIN = "<!-- e2e-profile-table:begin"
+TABLE_END = "<!-- e2e-profile-table:end -->"
+TABLE_HEADER = ["| Profile | Assertions | What it proves |", "|---|---|---|"]
 
 
 @dataclass
@@ -74,6 +96,35 @@ class Outcome:
 class Report:
     outcomes: list[Outcome] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Result:
+    """One E2E-RESULT line, with the profile of the marker before it."""
+
+    marker: str | None
+    profile: str
+    passed: int
+    failed: int
+    # The runner was told its verdicts are not gated: its failures are
+    # shown, never counted against the run.
+    advisory: bool = False
+
+
+@dataclass
+class TableRow:
+    profile: str
+    assertions: str
+    proves: str
+
+
+@dataclass
+class Contributing:
+    """CONTRIBUTING.md split around its profile table."""
+
+    head: list[str]
+    rows: list[TableRow]
+    tail: list[str]
 
 
 def read_registry(path: Path, errors: list[str]) -> list[Row]:
@@ -124,12 +175,15 @@ def read_registry(path: Path, errors: list[str]) -> list[Row]:
     return rows
 
 
+def log_lines(path: Path) -> list[str]:
+    return [ANSI.sub("", raw).rstrip("\r").strip() for raw in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+
+
 def read_log(path: Path) -> tuple[list[Verdict], list[str]]:
     verdicts: list[Verdict] = []
     profiles_ran: list[str] = []
     current: str | None = None
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = ANSI.sub("", raw).rstrip("\r").strip()
+    for line in log_lines(path):
         marker = PROFILE_LINE.match(line)
         if marker:
             current = marker.group(1)
@@ -140,6 +194,105 @@ def read_log(path: Path) -> tuple[list[Verdict], list[str]]:
         if verdict:
             verdicts.append(Verdict(current, verdict.group(1), verdict.group(2), verdict.group(3) or ""))
     return verdicts, profiles_ran
+
+
+def read_results(path: Path) -> list[Result]:
+    results: list[Result] = []
+    current: str | None = None
+    for line in log_lines(path):
+        marker = PROFILE_LINE.match(line)
+        if marker:
+            current = marker.group(1)
+            continue
+        result = RESULT_LINE.match(line)
+        if result:
+            results.append(Result(current, result.group(1), int(result.group(2)), int(result.group(3)),
+                                  advisory=result.group(4) is not None))
+    return results
+
+
+def check_results(results: list[Result], profiles_ran: list[str]) -> list[str]:
+    """What the result lines say against the markers: a line under
+    another profile than the one it names, a line that counts a failure
+    (an advisory one excepted), and a profile that ran and printed none."""
+    errors: list[str] = []
+    for result in results:
+        if result.profile != result.marker:
+            errors.append(
+                f"E2E-RESULT {result.profile}: printed under profile {result.marker or '(none)'}; "
+                f"a runner names the profile run.sh announced (E2E_PROFILE)"
+            )
+        if result.failed and not result.advisory:
+            errors.append(f"E2E-RESULT {result.profile}: {result.failed} failed")
+    reported = {result.marker for result in results}
+    for profile in profiles_ran:
+        if profile not in REGISTRY_ONLY_PROFILES and profile not in reported:
+            errors.append(f"{profile}: the profile ran and printed no E2E-RESULT line")
+    return errors
+
+
+def profile_assertions(results: list[Result]) -> list[tuple[str, str]]:
+    """(profile, assertions) in the order the profiles first reported;
+    a profile with several runners reads `a + b`, in their order."""
+    counts: dict[str, list[str]] = {}
+    for result in results:
+        counts.setdefault(result.profile, []).append(str(result.passed + result.failed))
+    return [(profile, " + ".join(values)) for profile, values in counts.items()]
+
+
+def read_contributing(text: str) -> tuple[Contributing | None, list[str]]:
+    lines = text.replace("\r\n", "\n").split("\n")
+    begins = [i for i, line in enumerate(lines) if line.startswith(TABLE_BEGIN)]
+    ends = [i for i, line in enumerate(lines) if line.strip() == TABLE_END]
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        return None, [f"CONTRIBUTING.md: expected one `{TABLE_BEGIN} ...` line, then one `{TABLE_END}` line"]
+    body = lines[begins[0] + 1 : ends[0]]
+    errors: list[str] = []
+    rows: list[TableRow] = []
+    if body[:2] != TABLE_HEADER:
+        errors.append(f"CONTRIBUTING.md: the profile table does not start with {' '.join(TABLE_HEADER)}")
+    for line in body[2:]:
+        stripped = line.strip()
+        if not (stripped.startswith("|") and stripped.endswith("|")):
+            errors.append(f"CONTRIBUTING.md: not a table row inside the profile table: {line!r}")
+            continue
+        cells = [cell.strip() for cell in stripped[1:-1].split("|", 2)]
+        if len(cells) != 3:
+            errors.append(f"CONTRIBUTING.md: a profile table row has {len(cells)} cells: {line!r}")
+            continue
+        rows.append(TableRow(*cells))
+    return Contributing(lines[: begins[0] + 1], rows, lines[ends[0] :]), errors
+
+
+def regenerate_rows(results: list[Result], committed: list[TableRow]) -> list[TableRow]:
+    proves = {row.profile: row.proves for row in committed}
+    return [TableRow(profile, assertions, proves.get(profile, "")) for profile, assertions in profile_assertions(results)]
+
+
+def table_drift(committed: list[TableRow], generated: list[TableRow]) -> list[str]:
+    errors: list[str] = []
+    mine = {row.profile: row for row in committed}
+    theirs = {row.profile: row for row in generated}
+    for row in generated:
+        if row.profile not in mine:
+            errors.append(f"CONTRIBUTING.md: no row for {row.profile}, which counted {row.assertions}")
+        elif mine[row.profile].assertions != row.assertions:
+            errors.append(f"CONTRIBUTING.md: {row.profile} reads {mine[row.profile].assertions}, the run counted {row.assertions}")
+        if not row.proves:
+            errors.append(f"CONTRIBUTING.md: {row.profile} has no description in the table's third column")
+    for row in committed:
+        if row.profile not in theirs:
+            errors.append(f"CONTRIBUTING.md: a row for {row.profile}, which printed no E2E-RESULT line in this run")
+    shared_committed = [row.profile for row in committed if row.profile in theirs]
+    shared_generated = [row.profile for row in generated if row.profile in mine]
+    if shared_committed != shared_generated:
+        errors.append(f"CONTRIBUTING.md: rows not in the order the profiles ran ({', '.join(shared_generated)})")
+    return errors
+
+
+def render_contributing(contributing: Contributing, rows: list[TableRow]) -> str:
+    table = TABLE_HEADER + [f"| {row.profile} | {row.assertions} | {row.proves} |" for row in rows]
+    return "\n".join(contributing.head + table + contributing.tail)
 
 
 def p1_features(prd: Path) -> list[str]:
@@ -282,6 +435,24 @@ def render(report: Report, features: list[str], profiles_ran: list[str], strict:
     return "\n".join(text), "\n".join(md) + "\n"
 
 
+def render_profiles(results: list[Result], errors: list[str], table_checked: bool) -> tuple[str, str]:
+    """The result lines per profile, then the profile table's verdict."""
+    verdict = "FAILED" if errors else "passed"
+    scope = "result lines and the CONTRIBUTING.md table" if table_checked else "result lines"
+    text: list[str] = ["", "=== E2E profile results ==="]
+    md: list[str] = ["", "## E2E profile results", "", "| Profile | Passed | Failed |", "|---|---|---|"]
+    for result in results:
+        note = " (advisory, not gated)" if result.advisory else ""
+        text.append(f"  {result.profile:<20} {result.passed:>5} passed {result.failed:>3} failed{note}")
+        md.append(f"| {result.profile}{note} | {result.passed} | {result.failed} |")
+    if errors:
+        text += ["", "Failures:"] + [f"  - {error}" for error in errors]
+        md += ["", "### Failures", ""] + [f"- {error}" for error in errors]
+    text.append(f"=== Profile check ({scope}) {verdict} ===")
+    md += ["", f"**Profile check ({scope}) {verdict}.**"]
+    return "\n".join(text), "\n".join(md) + "\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--log", type=Path, required=True)
@@ -294,9 +465,22 @@ def main() -> int:
         help="comma-separated Lots the run selected (L4_LOTS): a row of another Lot that did not "
         "report is NOT-RUN rather than MISSING; refused with --strict",
     )
+    parser.add_argument(
+        "--contributing",
+        type=Path,
+        help="CONTRIBUTING.md, whose profile table gives each profile's description; with --strict, "
+        "a table that differs from the run's E2E-RESULT lines fails",
+    )
+    parser.add_argument(
+        "--contributing-table",
+        type=Path,
+        help="write CONTRIBUTING.md here with its profile table regenerated from the run (needs --contributing)",
+    )
     args = parser.parse_args()
     if args.lots and args.strict:
         parser.error("--lots selects part of the registry; the strict run checks all of it")
+    if args.contributing_table and not args.contributing:
+        parser.error("--contributing-table needs --contributing, whose descriptions it keeps")
     lots = {lot.strip() for lot in args.lots.split(",")} if args.lots else None
 
     registry_errors: list[str] = []
@@ -308,11 +492,29 @@ def main() -> int:
     report = build_report(rows, verdicts, profiles_ran, features, args.strict, lots)
     report.errors = registry_errors + report.errors
 
+    results = read_results(args.log)
+    profile_errors = check_results(results, profiles_ran)
+    table_checked = False
+    if args.contributing:
+        contributing, contributing_errors = read_contributing(args.contributing.read_text(encoding="utf-8"))
+        profile_errors += contributing_errors
+        if contributing is not None:
+            generated = regenerate_rows(results, contributing.rows)
+            if args.strict:
+                table_checked = True
+                profile_errors += table_drift(contributing.rows, generated)
+            if args.contributing_table:
+                args.contributing_table.write_text(render_contributing(contributing, generated), encoding="utf-8")
+
     text, markdown = render(report, features, profiles_ran, args.strict)
+    profiles_text, profiles_markdown = render_profiles(results, profile_errors, table_checked)
     print(text)
+    print(profiles_text)
+    if args.contributing_table:
+        print(f"CONTRIBUTING.md with the regenerated profile table: {args.contributing_table}")
     if args.markdown:
-        args.markdown.write_text(markdown, encoding="utf-8")
-    return 1 if report.errors else 0
+        args.markdown.write_text(markdown + profiles_markdown, encoding="utf-8")
+    return 1 if report.errors or profile_errors else 0
 
 
 if __name__ == "__main__":

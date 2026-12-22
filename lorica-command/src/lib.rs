@@ -37,10 +37,10 @@ pub use messages::{
     BreakerQuery, BreakerReport, BreakerResult, Command, CommandType, ConfigReloadAbort,
     ConfigReloadCommit, ConfigReloadPrepare, Envelope, EwmaReportEntry, ForwardAuthHeader,
     GenericCounterEntry, MetricsReport, RateLimitDelta, RateLimitDeltaResult, RateLimitEntry,
-    RateLimitQuery, RateLimitResult, RateLimitSnapshot, RequestCountEntry, Response,
-    ResponseStatus, StreamBackendCountersEntry, StreamCountersEntry, StreamCountersReport,
-    StreamLinkCountersEntry, StreamRuleCountersEntry, TelemetryClear, Verdict, VerdictLookup,
-    VerdictPush, VerdictResult, WafCountEntry,
+    RateLimitQuery, RateLimitResult, RateLimitSnapshot, RequestCountEntry, RequestLatencyEntry,
+    RequestLatencyReport, Response, ResponseStatus, StreamBackendCountersEntry,
+    StreamCountersEntry, StreamCountersReport, StreamLinkCountersEntry, StreamRuleCountersEntry,
+    TelemetryClear, Verdict, VerdictLookup, VerdictPush, VerdictResult, WafCountEntry,
 };
 pub use rpc::{
     Frame, FrameKind, IncomingCommand, IncomingCommands, IncomingRequest, IncomingRequests,

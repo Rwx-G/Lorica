@@ -104,7 +104,7 @@
 //! management view reaches this plane only by someone deciding it
 //! should.
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -115,6 +115,7 @@ use super::environments::{ensure_backend_address_granted, environments_visible_t
 use super::redact;
 use super::write::{certificate_names_granted, route_names_granted};
 use crate::error::{json_data, ApiError};
+use crate::extract::{PathParams, QueryParams};
 use crate::server::AppState;
 
 /// The most rows any automation read returns in one answer, whatever
@@ -484,8 +485,8 @@ fn without_the_callers_echo(error: ApiError, kind: &str) -> ApiError {
 /// whatever [`crate::logs::get_logs`] answers.
 pub async fn list_logs(
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<crate::logs::LogsQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<crate::logs::LogsQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page_within(crate::logs::LOGS_QUERY_MAX_ROWS)?;
     within_the_filter_ceiling("search", filters.search.as_deref())?;
@@ -533,8 +534,8 @@ pub async fn list_logs(
 /// [`crate::waf::get_waf_events`] answers.
 pub async fn list_waf_events(
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<crate::waf::WafEventsQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<crate::waf::WafEventsQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page_within(crate::waf::WAF_EVENTS_MAX_ROWS)?;
     within_the_filter_ceiling("category", filters.category.as_deref())?;
@@ -542,7 +543,7 @@ pub async fn list_waf_events(
         limit: Some(page.scan()),
         ..filters
     };
-    let answer = crate::waf::get_waf_events(Extension(state), Query(filters)).await?;
+    let answer = crate::waf::get_waf_events(Extension(state), QueryParams(filters)).await?;
     page.of(rows(answer, Some("events"))?)
 }
 
@@ -591,7 +592,7 @@ pub async fn waf_stats(Extension(state): Extension<AppState>) -> Result<Json<Val
 /// Whatever [`crate::sla::local_sla_overview`] answers.
 pub async fn sla_overview(
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let window = crate::sla::SlaWindow {
@@ -613,8 +614,8 @@ pub async fn sla_overview(
 /// out of the message.
 pub async fn route_sla(
     Extension(state): Extension<AppState>,
-    Path(route_id): Path<String>,
-    Query(page): Query<PageQuery>,
+    PathParams(route_id): PathParams<String>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let summaries = crate::sla::local_route_sla(&state, route_id)
@@ -636,7 +637,7 @@ pub async fn route_sla(
 /// Whatever [`crate::sla::local_stream_sla_overview`] answers.
 pub async fn stream_sla_overview(
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let window = crate::sla::SlaWindow {
@@ -661,8 +662,8 @@ pub async fn stream_sla_overview(
 /// struck out of the message.
 pub async fn stream_sla(
     Extension(state): Extension<AppState>,
-    Path(stream_id): Path<String>,
-    Query(page): Query<PageQuery>,
+    PathParams(stream_id): PathParams<String>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let summaries = crate::sla::local_stream_sla(&state, stream_id)
@@ -706,7 +707,7 @@ pub async fn cluster_status(
 pub async fn list_backends(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let answer =
@@ -740,8 +741,8 @@ pub async fn list_backends(
 pub async fn list_routes(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<crate::routes::ListRoutesQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<crate::routes::ListRoutesQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let bounded = principal.carries_grants();
@@ -784,7 +785,7 @@ pub async fn list_routes(
 pub async fn list_certificates(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     let answer = crate::certificates::list_certificates(Extension(state)).await?;
@@ -866,8 +867,8 @@ impl StreamsQuery {
 pub async fn list_streams(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<StreamsQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<StreamsQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     filters.checked()?;
@@ -905,8 +906,8 @@ pub async fn list_streams(
 pub async fn stream_status(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<StreamsQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<StreamsQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
     filters.checked()?;
@@ -965,8 +966,8 @@ pub async fn stream_status(
 pub async fn list_stream_logs(
     principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
-    Query(page): Query<PageQuery>,
-    Query(filters): Query<crate::stream_logs::StreamLogsQuery>,
+    QueryParams(page): QueryParams<PageQuery>,
+    QueryParams(filters): QueryParams<crate::stream_logs::StreamLogsQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page_within(crate::logs::LOGS_QUERY_MAX_ROWS)?;
     within_the_filter_ceiling("stream_id", filters.stream_id.as_deref())?;

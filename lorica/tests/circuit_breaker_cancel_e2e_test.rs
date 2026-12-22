@@ -18,9 +18,9 @@
 //!
 //! Reproduces the production report: loading a slow-first-load site (GitLab)
 //! and clicking elsewhere mid-load yields a 502 for ~the breaker cooldown,
-//! even though the backend is healthy. The local breaker opens after 5
-//! consecutive failures (`BreakerEngine::local(5, 10)`); if each client abort
-//! is mis-recorded as a backend failure, five aborts open the breaker and the
+//! even though the backend is healthy. The local breaker opens after
+//! `CIRCUIT_BREAKER_FAILURE_THRESHOLD` consecutive failures; if each client
+//! abort is mis-recorded as a backend failure, that many aborts open the breaker and the
 //! only backend is denied, so the next request gets a spurious
 //! "no healthy backends" 502.
 
@@ -293,6 +293,7 @@ fn test_backend(id: &str, addr: SocketAddr) -> Backend {
         health_status: HealthStatus::Healthy,
         health_check_enabled: false,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: lorica_config::models::HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
@@ -327,9 +328,9 @@ async fn client_cancel_must_not_open_circuit_breaker() {
     );
     let harness = ProxyHarness::start(Arc::new(ArcSwap::from_pointee(config))).await;
 
-    // Five in-flight aborts. The breaker threshold is 5: if a client abort is
+    // As many in-flight aborts as the breaker threshold: if a client abort is
     // mis-recorded as a backend failure, the breaker opens after these.
-    for _ in 0..5 {
+    for _ in 0..lorica_config::models::CIRCUIT_BREAKER_FAILURE_THRESHOLD {
         abort_inflight_request(harness.port).await;
     }
 

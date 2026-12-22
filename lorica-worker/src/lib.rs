@@ -18,7 +18,11 @@
 //! forks worker processes that each run the proxy engine independently.
 //! Listening socket FDs are passed to workers via SCM_RIGHTS, at fork
 //! for the HTTP listeners and at runtime over the stream control channel
-//! ([`stream_ctl`]) for the stream sockets ([`stream_sockets`]).
+//! ([`stream_ctl`]) for the stream sockets ([`stream_sockets`]). Every
+//! Lorica process, supervisor and workers, takes raw and packet sockets
+//! away from itself at start ([`seccomp`]). At a hot upgrade, the
+//! outgoing and incoming workers of one slot hand live stream
+//! connections over a channel of their own ([`transfer`]).
 
 #![warn(clippy::all)]
 #![cfg(unix)]
@@ -26,8 +30,10 @@
 pub mod fd_passing;
 pub mod hot_upgrade;
 pub mod manager;
+pub mod seccomp;
 pub mod stream_ctl;
 pub mod stream_sockets;
+pub mod transfer;
 
 /// Re-export the process identifier type so callers (e.g. the `lorica`
 /// binary's hot-upgrade orchestration) can hold a child PID returned by

@@ -487,7 +487,13 @@ http {
     const parsed = parseNginxConfig(DATABASE_STREAM);
 
     expect(parsed.streamUpstreams).toEqual([
-      { name: 'db', servers: ['10.0.0.10:5432'], line: 3 },
+      {
+        name: 'db',
+        servers: [{ address: '10.0.0.10:5432', params: [], line: 4 }],
+        balancing: null,
+        directives: [],
+        line: 3,
+      },
     ]);
     expect(parsed.streamServers).toHaveLength(1);
     expect(parsed.streamServers[0].line).toBe(6);
@@ -495,15 +501,141 @@ http {
     expect(parsed.streamServers[0].proxyPass).toBe('db');
   });
 
-  it('parseNginxConfig (parser layer): a stream server warns it was not imported, without the port hint', () => {
+  it('parseNginxConfig (parser layer): a stream server yields no diagnostic of its own, and no port hint', () => {
     const parsed = parseNginxConfig(DATABASE_STREAM);
+    expect(parsed.diagnostics).toEqual([]);
+  });
 
-    const warnings = parsed.diagnostics.filter(d => d.level === 'warning');
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0].line).toBe(6);
-    expect(warnings[0].message).toContain('not imported');
-    expect(warnings[0].message).toContain('5432');
-    expect(parsed.diagnostics.some(d => d.message.includes('Non-standard port'))).toBe(false);
+  it('parseNginxConfig (parser layer): upstream server parameters are split, each with its line', () => {
+    const parsed = parseNginxConfig(`
+stream {
+    upstream pg {
+        zone pg 64k;
+        server 10.0.0.1:5432 weight=5 max_fails=3 fail_timeout=30s;
+        server 10.0.0.2:5432 backup;
+    }
+}
+`);
+    const [pg] = parsed.streamUpstreams;
+    expect(pg.servers).toEqual([
+      {
+        address: '10.0.0.1:5432',
+        params: [
+          { name: 'weight', value: '5' },
+          { name: 'max_fails', value: '3' },
+          { name: 'fail_timeout', value: '30s' },
+        ],
+        line: 5,
+      },
+      { address: '10.0.0.2:5432', params: [{ name: 'backup', value: null }], line: 6 },
+    ]);
+    expect(pg.directives).toEqual([{ name: 'zone', value: 'pg 64k', line: 4 }]);
+  });
+
+  it.each([
+    ['hash $remote_addr consistent;', { method: 'hash', key: '$remote_addr', consistent: true, line: 4 }],
+    ['hash $remote_addr;', { method: 'hash', key: '$remote_addr', consistent: false, line: 4 }],
+    ['least_conn;', { method: 'least_conn', line: 4 }],
+    ['random;', { method: 'random', two: false, twoMethod: null, line: 4 }],
+    ['random two;', { method: 'random', two: true, twoMethod: null, line: 4 }],
+    ['random two least_conn;', { method: 'random', two: true, twoMethod: 'least_conn', line: 4 }],
+    ['least_time connect inflight;', { method: 'least_time', args: ['connect', 'inflight'], line: 4 }],
+  ])('parseNginxConfig (parser layer): the balancing directive %s is parsed', (directive, balancing) => {
+    const parsed = parseNginxConfig(`
+stream {
+    upstream u {
+        ${directive}
+        server 10.0.0.1:9000;
+    }
+}
+`);
+    expect(parsed.streamUpstreams[0].balancing).toEqual(balancing);
+    expect(parsed.streamUpstreams[0].directives).toHaveLength(1);
+  });
+
+  it('parseNginxConfig (parser layer): a second balancing method is reported and the last one kept', () => {
+    const parsed = parseNginxConfig(`
+stream {
+    upstream u {
+        least_conn;
+        random;
+    }
+}
+`);
+    expect(parsed.streamUpstreams[0].balancing).toEqual({ method: 'random', two: false, twoMethod: null, line: 5 });
+    expect(parsed.diagnostics).toHaveLength(1);
+    expect(parsed.diagnostics[0]).toMatchObject({ level: 'warning', line: 5, directive: 'random' });
+  });
+
+  it('parseNginxConfig (parser layer): a stream statement splits on any whitespace and reads quotes as nginx does', () => {
+    const parsed = parseNginxConfig('stream {\n    map $ssl_preread_server_name $u {\n        "a b.example.com"\tup1;\n        \'q\\"x\'  up2;\n    }\n    server {\n        listen\t9000;\n        proxy_pass\t10.0.0.1:9000;\n    }\n}\n');
+    expect(parsed.streamMaps[0].entries.map((e) => [e.key, e.value])).toEqual([
+      ['a b.example.com', 'up1'],
+      ['q"x', 'up2'],
+    ]);
+    expect(parsed.streamServers[0].directives.map((d) => [d.name, d.value])).toEqual([
+      ['listen', '9000'],
+      ['proxy_pass', '10.0.0.1:9000'],
+    ]);
+  });
+
+  it('parseNginxConfig (parser layer): an HTTP directive separated by a tab is read as one by a space', () => {
+    const parsed = parseNginxConfig('http {\n    server {\n        listen\t443 ssl;\n        server_name\texample.com;\n        location / {\n            proxy_pass\thttp://10.0.0.1:8080;\n        }\n    }\n}\n');
+    const [server] = parsed.servers;
+    expect(server.listen).toEqual(['443 ssl']);
+    expect(server.serverNames).toEqual(['example.com']);
+    expect(server.locations[0].directives.find((d) => d.name === 'proxy_pass')?.value).toBe('http://10.0.0.1:8080');
+  });
+
+  it('parseNginxConfig (parser layer): a stream map keeps every entry with its line, keys as nginx reads them', () => {
+    const parsed = parseNginxConfig(`
+stream {
+    map $ssl_preread_server_name $backend {
+        hostnames;
+        A.example.com    up1;
+        "~^b\\d"         up2;
+        default          up3;
+    }
+}
+`);
+    expect(parsed.streamMaps).toEqual([
+      {
+        source: '$ssl_preread_server_name',
+        variable: '$backend',
+        line: 3,
+        entries: [
+          { key: 'hostnames', value: '', line: 4 },
+          { key: 'A.example.com', value: 'up1', line: 5 },
+          { key: '~^b\\d', value: 'up2', line: 6 },
+          { key: 'default', value: 'up3', line: 7 },
+        ],
+      },
+    ]);
+    expect(parsed.diagnostics).toEqual([]);
+  });
+
+  it('parseNginxConfig (parser layer): stream {} statements and unknown blocks are kept with their line, not their bodies', () => {
+    const parsed = parseNginxConfig(`
+stream {
+    proxy_timeout 10m;
+    geo $blocked {
+        default 0;
+    }
+    server {
+        listen 53 udp;
+        proxy_pass 10.0.0.53:53;
+    }
+}
+`);
+    expect(parsed.streamDirectives).toEqual([
+      { name: 'proxy_timeout', value: '10m', line: 3 },
+      { name: 'geo', value: '$blocked', line: 4 },
+    ]);
+    expect(parsed.streamServers[0].directives.map((d) => [d.name, d.line])).toEqual([
+      ['listen', 8],
+      ['proxy_pass', 9],
+    ]);
+    expect(parsed.diagnostics).toEqual([]);
   });
 
   it('parseNginxConfig (parser layer): an unknown block inside a location does not close the location', () => {
@@ -545,11 +677,8 @@ server {
     expect(routes).toEqual(routesBefore);
 
     expect(parsed.streamServers).toHaveLength(2);
-    const notImported = parsed.diagnostics.filter(
-      d => d.level === 'warning' && d.message.includes('not imported')
-    );
-    expect(notImported.map(d => d.line)).toEqual(parsed.streamServers.map(s => s.line));
-    expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
+    // The stream side adds no diagnostic of its own: the importer reports it.
+    expect(parsed.diagnostics.map(d => d.message)).toEqual(parseNginxConfig(HTTP_SITES).diagnostics.map(d => d.message));
   });
 });
 
@@ -588,7 +717,7 @@ mail {
 
     expect(convertToLoricaRoutes(parsed)).toEqual(routesBefore);
     expect(parsed.streamServers).toHaveLength(2);
-    expect(parsed.diagnostics.filter(d => d.level === 'warning' && d.message.includes('not imported'))).toHaveLength(3);
+    expect(parsed.diagnostics.filter(d => d.level === 'warning' && d.message.includes('not imported'))).toHaveLength(1);
     expect(parsed.diagnostics.filter(d => d.level === 'error')).toHaveLength(0);
   });
 });
@@ -770,5 +899,33 @@ server {
     expect(route.backend_addresses).toEqual(['127.0.0.1:8080']);
     expect(route.path_rules[0].backend_addresses).toEqual(['vault.internal:443']);
     expect(route._tlsBackendAddresses).toEqual(['vault.internal:443']);
+  });
+});
+
+describe('parseNginxConfig: includes in stream blocks', () => {
+  it('asks for an include in stream, a stream server, upstream or map as for an HTTP one', () => {
+    const config = `stream {
+    include /etc/nginx/stream/upstreams.conf;
+    upstream app {
+        include /etc/nginx/stream/app-servers.conf;
+    }
+    map $ssl_preread_server_name $u {
+        include /etc/nginx/stream/names.map;
+    }
+    server {
+        listen 443;
+        include /etc/nginx/stream/common.conf;
+        proxy_pass $u;
+    }
+}
+`;
+    const lines = config.split('\n');
+    const includes = parseNginxConfig(config).diagnostics.filter((d) => d.directive === 'include');
+    expect(includes.map((d) => [d.level, d.line, d.message])).toEqual(
+      ['upstreams.conf', 'app-servers.conf', 'names.map', 'common.conf'].map((file) => {
+        const path = `/etc/nginx/stream/${file}`;
+        return ['error', lines.findIndex((l) => l.includes(path)) + 1, `Unresolved include: ${path}. Paste file contents to resolve.`];
+      }),
+    );
   });
 });

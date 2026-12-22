@@ -7,13 +7,20 @@
     type NginxParseResult,
     type LoricaRouteImport,
   } from '../lib/nginx-parser';
+  import {
+    importNginxStreams,
+    type ExistingConfig,
+    type ImportCertificate,
+    type NginxStreamImport,
+  } from '../lib/nginx-stream-import';
+  import { DEFAULT_STREAM_EDIT, editedDraft, excludedStreams, streamsReady, type StreamEdit } from './nginx-wizard/stream-preview';
   import Step1Paste from './nginx-wizard/Step1Paste.svelte';
   import Step2Analysis from './nginx-wizard/Step2Analysis.svelte';
   import Step3Preview from './nginx-wizard/Step3Preview.svelte';
   import Step4Results from './nginx-wizard/Step4Results.svelte';
   import { WIZARD_STEP_LABELS } from './nginx-wizard/maps';
   import type { ApplyResult, BackendCheck, CertEntry, IncludeEntry } from './nginx-wizard/types';
-  import { importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
+  import { httpImportPlan, importedBackendTls, runImport } from './nginx-wizard/import-pipeline';
   import { isSuperAdmin } from '../lib/auth';
   import './nginx-wizard/wizard.css';
   import Icon from './Icon.svelte';
@@ -40,8 +47,29 @@
   let applyResults: ApplyResult[] = $state([]);
   let applying = $state(false);
 
-  // Derived: blocking errors (unresolved includes)
-  let hasBlockingErrors = $derived(unresolvedIncludes.length > 0);
+  // Streams (Story 12.17)
+  let streamImport = $state<NginxStreamImport | null>(null);
+  let existingConfig = $state<ExistingConfig | null>(null);
+  let existingStreamNames = $state<string[]>([]);
+  let storedCertificates = $state<ImportCertificate[]>([]);
+  let certificateChoices = $state<Record<string, string>>({});
+  let streamEdits = $state<Record<string, StreamEdit>>({});
+  // The configuration the operator's stream answers were given for: one
+  // that parses differently starts them over, a certificate choice does not.
+  let analyzedText = $state('');
+  let streamDrafts = $derived((streamImport?.streams ?? []).map((d) => editedDraft(d, streamEdits[d.request.name])));
+  let streamApplyBlocked = $derived(!streamsReady(streamDrafts, streamEdits));
+
+  // Derived: blocking errors, the unresolved includes the HTTP side reads.
+  // One inside stream {} holds back only the streams reading it.
+  let hasBlockingErrors = $derived(
+    (parseResult?.diagnostics ?? []).some(
+      (d) =>
+        d.directive === 'include' &&
+        d.level === 'error' &&
+        !(parseResult?.streamBlocks ?? []).some((b) => d.line >= b.first && d.line <= b.last),
+    ),
+  );
 
   // Derived: backend addresses reached over TLS, and those whose
   // certificate goes unchecked
@@ -65,6 +93,48 @@
     previewTab = 0;
     applyResults = [];
     applying = false;
+    streamImport = null;
+    existingConfig = null;
+    existingStreamNames = [];
+    storedCertificates = [];
+    certificateChoices = {};
+    streamEdits = {};
+    analyzedText = '';
+  }
+
+  // A new configuration: the answers given for another one do not carry over.
+  function startAnswersOver(text: string) {
+    if (text === analyzedText) return;
+    analyzedText = text;
+    streamEdits = {};
+    certificateChoices = {};
+  }
+
+  // Run the stream importer on the current parse, with what exists, what
+  // the HTTP side of the import creates, and the certificates the
+  // operator chose; their other answers are kept apart in streamEdits and
+  // survive the new run.
+  function importStreams() {
+    if (!parseResult) return;
+    streamImport = importNginxStreams(parseResult, {
+      existingStreamNames,
+      certificates: storedCertificates,
+      certificateChoices,
+      excludedStreams: excludedStreams(streamEdits),
+      http: httpImportPlan(importRoutes, backendChecks),
+      ...(existingConfig ? { existing: existingConfig } : {}),
+    });
+  }
+
+  function editStream(name: string, patch: Partial<StreamEdit>) {
+    streamEdits = { ...streamEdits, [name]: { ...(streamEdits[name] ?? DEFAULT_STREAM_EDIT), ...patch } };
+    // A stream left out, or kept again, changes what the others are judged beside.
+    if ('include' in patch) importStreams();
+  }
+
+  function chooseCertificate(path: string, certificateId: string) {
+    certificateChoices = { ...certificateChoices, [path]: certificateId };
+    importStreams();
   }
 
   function handleClose() {
@@ -133,6 +203,9 @@
   // Step 1 -> Step 2: parse and analyze
   async function parseAndAnalyze() {
     const fullText = expandIncludes(configText);
+    // The text shown is the text parsed, so each annotation stays on its line.
+    configText = fullText;
+    startAnswersOver(fullText);
     parseResult = parseNginxConfig(fullText);
     importRoutes = convertToLoricaRoutes(parseResult);
 
@@ -156,19 +229,33 @@
       }
     }
 
-    // Fetch existing backends for coherence check
-    const res = await api.listBackends();
+    // Fetch what exists, for the backend coherence check and the streams
+    const [res, streamsRes, routesRes, certsRes] = await Promise.all([
+      api.listBackends(),
+      api.listStreams(),
+      api.listRoutes(),
+      api.listCertificates(),
+    ]);
     if (res.data) {
       existingBackends = res.data.backends;
     }
-
+    existingStreamNames = (streamsRes.data?.streams ?? []).map((s) => s.name);
+    storedCertificates = certsRes.data?.certificates ?? [];
+    existingConfig = {
+      // Unread is not empty: the importer blocks what an unread list would decide.
+      backends: res.data ? existingBackends : null,
+      streams: streamsRes.data?.streams ?? null,
+      routes: routesRes.data?.routes ?? null,
+    };
     recomputeBackendChecks();
+    importStreams();
     step = 2;
   }
 
   // Step 2: re-parse with includes
   function reparseWithIncludes() {
     const fullText = expandIncludes(configText);
+    startAnswersOver(fullText);
     parseResult = parseNginxConfig(fullText);
     importRoutes = convertToLoricaRoutes(parseResult);
 
@@ -178,6 +265,7 @@
     const oldContentByPath = new Map(unresolvedIncludes.map((inc) => [inc.path, inc.content]));
     unresolvedIncludes = extractUnresolvedIncludes(parseResult.diagnostics, oldContentByPath);
     recomputeBackendChecks();
+    importStreams();
   }
 
   function goToPreview() {
@@ -188,9 +276,16 @@
   // Step 3 -> Step 4: apply
   async function applyImport() {
     applying = true;
-    applyResults = await runImport(importRoutes, backendChecks, certEntries, {
-      canCreatePresets: $isSuperAdmin,
-    });
+    applyResults = await runImport(
+      importRoutes,
+      backendChecks,
+      certEntries,
+      { canCreatePresets: $isSuperAdmin },
+      {
+        streams: streamDrafts.filter((d) => (streamEdits[d.request.name] ?? DEFAULT_STREAM_EDIT).include),
+        backends: streamImport?.backends ?? [],
+      },
+    );
     applying = false;
     step = 4;
   }
@@ -245,6 +340,7 @@
           {configText}
           {parseResult}
           {importRoutes}
+          {streamImport}
           bind:unresolvedIncludes
           bind:certEntries
           bind:backendChecks
@@ -252,12 +348,21 @@
           {tlsAddressesPreview}
           {hasBlockingErrors}
           onReparse={reparseWithIncludes}
+          onBackendPlanChange={importStreams}
           onBack={() => { step = 1; }}
           onContinue={goToPreview}
         />
       {:else if step === 3}
         <Step3Preview
           {importRoutes}
+          {streamDrafts}
+          streamBackends={streamImport?.backends ?? []}
+          {streamEdits}
+          certificates={storedCertificates}
+          attachmentsChecked={streamImport?.attachmentsChecked ?? true}
+          applyBlocked={streamApplyBlocked}
+          onEditStream={editStream}
+          onChooseCertificate={chooseCertificate}
           bind:previewTab
           {applying}
           onBack={() => { step = 2; }}

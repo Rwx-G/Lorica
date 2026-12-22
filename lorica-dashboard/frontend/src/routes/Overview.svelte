@@ -27,7 +27,7 @@
   } from '../lib/api';
   import { canReadFleet, canWriteRole, isSuperAdminRole } from '../lib/auth';
   import { clusterStatus, versionSkew, type DriftReport, type ReplicationStatus } from '../lib/cluster';
-  import { formatBytes } from '../lib/format';
+  import { formatBytes, formatDateTime } from '../lib/format';
   import {
     armedCaptures,
     backendHealth,
@@ -49,11 +49,15 @@
     streamSlaHour,
     summedStreamRates,
     TOKEN_EXPIRY_NOTICE_DAYS,
+    type AlertAcknowledgement,
     type AlertHistoryEntry,
     type StreamRateTotals,
   } from '../lib/overview';
+  import { showToast } from '../lib/toast';
+  import ConfirmDialog from '../components/ConfirmDialog.svelte';
   import { bindSummary, type CounterSample } from '../lib/streams';
   import { usageTone } from '../lib/usage-tiers';
+  import { settingsSectionHref } from '../lib/settings-sections';
   import Card from '../components/Card.svelte';
   import ThisNodeNote from '../components/ThisNodeNote.svelte';
   import { visibleInterval } from '../lib/visible-interval';
@@ -333,6 +337,12 @@
     return age === null ? `${name} database: build date unknown` : `${name} database built ${durationText(age)} ago`;
   }
 
+  /** `database 12 days old`: the short form, under a card whose title already names the database. */
+  function databaseAgeShort(database: NonNullable<SecuritySummary['geoip_database']>): string {
+    const age = databaseAgeMs(database, now);
+    return age === null ? 'database age unknown' : `database ${durationText(age)} old`;
+  }
+
   const bansByReason = $derived.by(() => {
     const counts: Record<string, number> = {};
     for (const ban of bans?.bans ?? []) counts[ban.reason] = (counts[ban.reason] ?? 0) + 1;
@@ -450,6 +460,27 @@
     }
   }
 
+  /** The problem alerts the confirmation on screen would acknowledge, or none. */
+  let acknowledging = $state<AlertAcknowledgement | null>(null);
+
+  /**
+   * Acknowledge, for every operator of this node, the problem alerts the
+   * line counted: up to the newest one it showed, so an alert raised
+   * since the last refresh stays counted. The history is read again
+   * rather than patched here: which alerts the mark covers is the
+   * server's answer.
+   */
+  async function acknowledgeProblemAlerts(covered: AlertAcknowledgement) {
+    acknowledging = null;
+    const res = await api.acknowledgeProblemAlerts(covered.upTo);
+    if (res.error) {
+      showToast(res.error.message, 'error');
+      return;
+    }
+    showToast(`${plural(covered.count, 'problem alert')} acknowledged`, 'success');
+    await fetchAll();
+  }
+
   onMount(() => {
     void fetchAll();
     return visibleInterval(() => void fetchAll(), REFRESH_MS);
@@ -516,11 +547,29 @@
           {#each attention as line (line.kind)}
             <li>
               <a class="attention-line {line.level}" href={line.href} title={line.detail ?? ''}>{line.text}</a>
+              <!-- `canWriteRole`, not `canWrite`: the alerts are this node's,
+                   and authorize.rs admits the acknowledgement on a follower. -->
+              {#if line.acknowledge && $canWriteRole}
+                {@const covered = line.acknowledge}
+                <button class="btn btn-secondary btn-sm" onclick={() => (acknowledging = covered)}>Acknowledge</button>
+              {/if}
             </li>
           {/each}
         </ul>
       {/if}
     </section>
+
+    {#if acknowledging}
+      {@const covered = acknowledging}
+      <ConfirmDialog
+        title="Acknowledge Problem Alerts"
+        message={`Acknowledge ${plural(covered.count, 'problem alert')} of this node, the newest raised ${formatDateTime(covered.upTo)}, for every operator? The line clears until a new problem alert is raised; the notification history keeps them, marked acknowledged.`}
+        confirmLabel="Acknowledge"
+        confirmStyle="primary"
+        onconfirm={() => void acknowledgeProblemAlerts(covered)}
+        oncancel={() => (acknowledging = null)}
+      />
+    {/if}
 
     <!-- GETTING STARTED GUIDE -->
     {#if guideVisible}
@@ -576,7 +625,7 @@
       {@render sectionHeader('traffic')}
       <div class="card-grid">
         <Card
-          title="HTTP Requests In Flight"
+          title="Requests In Flight"
           value={system ? system.proxy.active_connections : '-'}
           href="#/logs"
           tooltip="HTTP requests being forwarded to a backend right now, on this node"
@@ -595,8 +644,8 @@
         <Card
           title="Route SLA (1h)"
           value={routeHour ? percent(routeHour.successPct) : '-'}
-          color={routeHour && routeHour.breaches > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
-          detail={routeHour ? `breaches ${routeHour.breaches}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
+          color={routeHour && routeHour.breaches.length > 0 ? 'red' : routeHour?.successPct != null ? 'green' : 'default'}
+          detail={routeHour ? `breaches ${routeHour.breaches.length}/${routeHour.routes}, ${plural(routeHour.requests, 'request')}` : undefined}
           href="#/sla"
           tooltip="Successful requests over SLA requests, every route together; a breach is a route below its own target. {SLA_SCOPE}"
         />
@@ -721,9 +770,10 @@
         {/if}
         {#if security && security.last_24h.ai_crawlers_denied > 0}
           <Card
-            title="AI Crawlers Denied ({hourLabel})"
+            title="AI Crawlers ({hourLabel})"
             value={security.last_hour.ai_crawlers_denied}
-            href="#/settings"
+            detail="denied"
+            href={settingsSectionHref('ai_crawlers')}
             tooltip="AI crawler requests this node refused; {dayLabel}: {security.last_24h.ai_crawlers_denied}"
           />
         {/if}
@@ -731,7 +781,7 @@
           <Card
             title="GeoIP Blocks ({hourLabel})"
             value={geoBlocked(security.last_hour)}
-            detail={databaseAge('GeoIP', security.geoip_database) ?? undefined}
+            detail={databaseAgeShort(security.geoip_database)}
             href="#/routes"
             tooltip={[
               `Requests and stream connections this node refused by country; ${dayLabel}: ${geoBlocked(security.last_24h)}`,
@@ -818,7 +868,7 @@
             ? `enabled, of ${deliveries.channels.length}${channelsFailing > 0 ? `; ${channelsFailing} failing` : ''}`
             : undefined}
           color={deliveries && (channelsEnabled === 0 || channelsFailing > 0) ? 'orange' : 'default'}
-          href="#/settings"
+          href={settingsSectionHref('notifications')}
         />
         {#if capturesArmed > 0}
           <Card title="Captures Recording" value={capturesArmed} color="orange" href="#/capture" />
@@ -829,7 +879,7 @@
             value={tokensLive.length}
             detail={tokensExpiring > 0 ? `${tokensExpiring} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}` : undefined}
             color={tokensExpiring > 0 ? 'orange' : 'default'}
-            href="#/settings"
+            href={settingsSectionHref('automation_tokens')}
           />
         {/if}
       </div>
@@ -909,7 +959,14 @@
     gap: var(--space-1);
   }
 
+  .attention li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
   .attention-line {
+    flex: 1;
     display: block;
     padding: var(--space-1) var(--space-3);
     border-left: 3px solid;
@@ -939,9 +996,12 @@
     color: var(--color-green-text);
   }
 
+  /* Every row as tall as the tallest card, so a card with a second
+     detail line does not stand out from the others of its group. */
   .card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    grid-auto-rows: 1fr;
     gap: var(--space-3);
   }
 

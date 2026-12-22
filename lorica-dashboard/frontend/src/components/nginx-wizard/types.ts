@@ -24,13 +24,14 @@ export interface CertEntry {
 }
 
 export interface ApplyResult {
-  type: 'backend' | 'route';
+  type: 'backend' | 'route' | 'stream';
   label: string;
   success: boolean;
   error?: string;
   /** Done, but not as the nginx configuration asked. */
   warning?: string;
   routeId?: string;
+  streamId?: string;
 }
 
 export type ConfigLine = {

@@ -1189,8 +1189,9 @@ td.col-actions {
   margin-top: var(--space-1);
 }
 
-/* The field a "Show" or "Go to" button jumps to, pulsing so the eye
-   lands on it. Without motion it is outlined until focus leaves it. */
+/* The field a "Show" or "Go to" button jumps to, or the Settings section
+   a link opens, pulsing so the eye lands on it. Without motion it is
+   outlined until focus leaves it. */
 .field-flash {
   border-radius: var(--radius-sm);
   animation: field-flash 0.6s ease-in-out 3;

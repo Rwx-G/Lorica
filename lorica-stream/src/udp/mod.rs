@@ -39,6 +39,7 @@ mod engine;
 mod session;
 
 pub use engine::{UdpEngine, UdpEngineParts};
+pub(crate) use session::SessionKey;
 
 /// The largest UDP payload over IPv4, PROXY header included: a client
 /// datagram the header would push past it is dropped as

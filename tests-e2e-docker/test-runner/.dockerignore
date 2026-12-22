@@ -1,0 +1,4 @@
+# The runner image copies l4/ whole (Dockerfile): a host Python run of
+# its tools leaves bytecode there that must not ship in the image.
+**/__pycache__
+**/*.pyc

@@ -25,7 +25,9 @@
 //! The other direction is checked too: Story 12.9 adds the
 //! `stream_access_logs` table, and the whole of v1.10.6's `open`, run
 //! on a file the current release wrote, must leave that table and its
-//! rows alone, so a hot-upgrade rollback keeps its log store.
+//! rows alone, so a hot-upgrade rollback keeps its log store. The same
+//! holds for the 1.12.0 acknowledgement of the problem alerts across a
+//! rollback to v1.11.2.
 
 use std::path::Path;
 
@@ -477,6 +479,13 @@ fn assert_upgrades(release: &Released) {
         notifications[0].details.get("backend").map(String::as_str),
         Some("192.0.2.20:8080")
     );
+    assert_eq!(
+        store
+            .notification_acknowledgement()
+            .expect("acknowledgement read"),
+        None,
+        "{tag}: no release acknowledged anything"
+    );
 
     // The chain written by the release verifies with the current code.
     let local = store.verify_audit_chain().expect("verify");
@@ -772,6 +781,115 @@ fn a_v1_10_6_open_of_a_file_with_stream_rows_keeps_them() {
         }
         expected
     });
+}
+
+/// The stream access log as v1.11.2's `open` created it, the one table
+/// v1.11.0 to v1.11.2 added after the statements of [`OPEN_V1_10_6`].
+const STREAM_LOGS_V1_11_2: &str = "
+    CREATE TABLE IF NOT EXISTS stream_access_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp TEXT NOT NULL,
+        entry TEXT NOT NULL,
+        stream_id TEXT NOT NULL,
+        stream_name TEXT NOT NULL,
+        protocol TEXT NOT NULL,
+        listen_port INTEGER NOT NULL DEFAULT 0,
+        client_ip TEXT NOT NULL DEFAULT '',
+        client_port INTEGER NOT NULL DEFAULT 0,
+        proxied_from TEXT NOT NULL DEFAULT '',
+        backend_id TEXT NOT NULL DEFAULT '',
+        backend_address TEXT NOT NULL DEFAULT '',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        bytes_upload INTEGER NOT NULL DEFAULT 0,
+        bytes_download INTEGER NOT NULL DEFAULT 0,
+        datagrams_upload INTEGER,
+        datagrams_download INTEGER,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        connect_ms INTEGER,
+        tls_mode TEXT NOT NULL DEFAULT '',
+        sni TEXT NOT NULL DEFAULT '',
+        alpn TEXT NOT NULL DEFAULT '',
+        client_cert TEXT,
+        detected_protocol TEXT,
+        end_reason TEXT NOT NULL,
+        refusal_reason TEXT NOT NULL DEFAULT '',
+        suppressed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_stream_access_logs_timestamp
+        ON stream_access_logs(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_stream_access_logs_stream_timestamp
+        ON stream_access_logs(stream_id, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_stream_access_logs_end_reason
+        ON stream_access_logs(end_reason);";
+
+/// Run every statement of v1.11.2's `LogStore::open` on the file in
+/// `dir`, one that already holds the audit fan-in columns: like
+/// [`OPEN_V1_10_6`], this leaves out the column additions.
+fn open_as_v1_11_2(dir: &Path) -> Connection {
+    let conn = Connection::open(dir.join("access-log.db")).expect("raw open");
+    conn.execute_batch(
+        "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+    )
+    .expect("v1.11.2 pragmas");
+    conn.execute_batch(OPEN_V1_10_6)
+        .expect("v1.11.2 opens the file");
+    conn.execute_batch(STREAM_LOGS_V1_11_2)
+        .expect("v1.11.2 opens the file");
+    conn
+}
+
+/// The acknowledgement of the problem alerts (1.12.0) on a file v1.11.2
+/// wrote: the current open adds its table and finds nothing acknowledged,
+/// and a hot-upgrade rollback to v1.11.2 then back keeps the mark.
+#[test]
+fn a_v1_11_2_file_gains_the_acknowledgement_and_a_rollback_keeps_it() {
+    // A v1.11.2 file is the v1.9.1 schema, which `write_released_file`
+    // writes with one alert in its history, plus the stream access log.
+    let release = released_schemas()
+        .into_iter()
+        .find(|r| r.tag == "v1.9.1")
+        .expect("the v1.9.1 schema");
+    let dir = tempfile::tempdir().expect("test setup: tempdir");
+    write_released_file(dir.path(), &release);
+    Connection::open(dir.path().join("access-log.db"))
+        .expect("test setup: raw open")
+        .execute_batch(STREAM_LOGS_V1_11_2)
+        .expect("test setup: the v1.11.2 stream access log");
+
+    let up_to = chrono::DateTime::parse_from_rfc3339("2026-01-01T09:45:00+00:00")
+        .expect("fixture time")
+        .with_timezone(&chrono::Utc);
+    {
+        let store = LogStore::open(dir.path()).expect("a v1.11.2 file opens");
+        assert_eq!(store.notification_history_count().expect("count"), 1);
+        assert_eq!(
+            store
+                .notification_acknowledgement()
+                .expect("acknowledgement read"),
+            None
+        );
+        store
+            .acknowledge_notifications(up_to, "user01", chrono::Utc::now())
+            .expect("acknowledge on the upgraded file");
+    }
+
+    {
+        let conn = open_as_v1_11_2(dir.path());
+        let alerts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM notification_history", [], |row| {
+                row.get(0)
+            })
+            .expect("v1.11.2 reads its history");
+        assert_eq!(alerts, 1);
+    }
+
+    let store = LogStore::open(dir.path()).expect("the current release reopens");
+    let kept = store
+        .notification_acknowledgement()
+        .expect("acknowledgement read")
+        .expect("the mark outlived the rollback");
+    assert_eq!(kept.up_to, up_to);
+    assert_eq!(kept.acknowledged_by, "user01");
 }
 
 #[test]

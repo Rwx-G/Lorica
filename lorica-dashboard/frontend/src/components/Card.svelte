@@ -13,6 +13,21 @@
   let { title, value, color = 'default', tooltip, href, detail }: Props = $props();
 
   const detailLines = $derived((typeof detail === 'string' ? [detail] : (detail ?? [])).filter((line) => line !== ''));
+
+  /**
+   * The title holds one line so every card of a row starts its value at
+   * the same height. One cut short shows its whole text on hover; one
+   * that fits carries no title of its own, which would hide the card's
+   * tooltip. A screen reader reads the whole text either way.
+   */
+  function wholeTitleWhenCut(line: HTMLElement) {
+    const show = () => {
+      if (line.scrollWidth > line.clientWidth) line.title = line.textContent ?? '';
+      else line.removeAttribute('title');
+    };
+    line.addEventListener('pointerenter', show);
+    return () => line.removeEventListener('pointerenter', show);
+  }
 </script>
 
 <svelte:element
@@ -25,7 +40,7 @@
   class:red={color === 'red'}
   title={tooltip ?? ''}
 >
-  <span class="card-title">{title}</span>
+  <span class="card-title" {@attach wholeTitleWhenCut}>{title}</span>
   <span class="card-value">{value}</span>
   {#each detailLines as line, index (index)}
     <span class="card-detail">{line}</span>
@@ -62,6 +77,10 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     font-weight: 500;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .card-value {

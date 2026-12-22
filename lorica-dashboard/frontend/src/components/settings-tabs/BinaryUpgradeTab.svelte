@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { isSuperAdmin } from '../../lib/auth';
+  import { get } from 'svelte/store';
+  import { isSuperAdmin, isSuperAdminRole } from '../../lib/auth';
   import { validateAbsolutePath } from '../../lib/validators';
   import SettingsSaveBar from '../settings/SettingsSaveBar.svelte';
   import { settingsReadOnlyReason } from '../../lib/settings-access';
@@ -8,12 +9,17 @@
   import {
     api,
     isValidUpgradeSignatureHex,
+    type DrainReport,
+    type GenerationTransfer,
+    type PairAbort,
     type ProxyInfo,
+    type TransferDecision,
     type UpgradePolicy,
     type UpgradePreview,
+    type UpgradeReport,
     type UpgradeStageResult,
   } from '../../lib/api';
-  import { formatBytes } from '../../lib/format';
+  import { formatBytes, formatDateTime } from '../../lib/format';
   import Modal from '../Modal.svelte';
 
   /** The one global setting this section edits: the verifying key file. */
@@ -71,7 +77,97 @@
     }
   }
 
-  onMount(loadProxy);
+  // The last upgrade's report (Story 12.16), SuperAdmin like the preview.
+  // A read: a follower serves it too, so the role alone gates it.
+  let report = $state<UpgradeReport | null>(null);
+  let reportError = $state('');
+  // Stream names by id; the report carries ids only. A stream deleted
+  // since, or a list that could not be read, shows its id.
+  let streamNames = $state(new Map<string, string>());
+
+  async function loadReport() {
+    const [answer, streams] = await Promise.all([api.getUpgradeReport(), api.listStreams()]);
+    if (streams.data) {
+      streamNames = new Map(streams.data.streams.map((s) => [s.id, s.name]));
+    }
+    if (answer.error) {
+      reportError = answer.error.message;
+    } else if (answer.data) {
+      report = answer.data;
+      reportError = '';
+    }
+  }
+
+  onMount(() => {
+    void loadProxy();
+    if (get(isSuperAdminRole)) void loadReport();
+  });
+
+  function drainEndLabel(drain: DrainReport): string {
+    switch (drain.end) {
+      case 'idle':
+        return `Every worker ran out of traffic after ${drain.drain_secs.toFixed(1)} s`;
+      case 'deadline':
+        return `Reached the ${drain.drain_timeout_s} s drain timeout; what was left was closed`;
+      case 'killed':
+        return `A worker outlived the ${drain.drain_timeout_s} s drain timeout and was killed`;
+    }
+  }
+
+  function transferSummary(transfer: GenerationTransfer | null): string {
+    if (transfer === null) {
+      return 'No live transfer: the previous binary was a 1.11.x release, which has none, so every connection drained.';
+    }
+    if (transfer.applied) {
+      return 'Live transfer ran: each committed worker pair handed its eligible stream connections and sessions to this process. A stream with TLS or with transfer turned off kept draining, and so did everything an aborted pair held; the Transferred counts say what crossed.';
+    }
+    switch (transfer.skipped) {
+      case 'node_switch':
+        return 'No live transfer: it was turned off on this node (Settings), so every connection drained.';
+      case 'not_pulled':
+        return 'No live transfer: the new binary took no transfer channel (a 1.11.x release, or another worker count), so every connection drained.';
+      case null:
+        return 'No live transfer: every connection drained.';
+    }
+  }
+
+  function pairsLabel(transfer: GenerationTransfer): string {
+    let label = `${transfer.pairs_committed} of ${transfer.worker_pairs} worker pairs committed`;
+    if (transfer.pairs_idle > 0) label += `, ${transfer.pairs_idle} with nothing to hand over`;
+    if (transfer.pairs_aborted > 0) label += `, ${transfer.pairs_aborted} aborted`;
+    return label;
+  }
+
+  function pairAbortLabel(reason: PairAbort): string {
+    switch (reason) {
+      case 'no_peer':
+        return 'the new worker never said hello, or spoke another version of the transfer';
+      case 'send_failed':
+        return 'a connection, a session or the end of the batch could not be sent in time';
+      case 'no_ready':
+        return 'the new worker did not say in time which items it takes';
+      case 'ready_mismatch':
+        return 'the new worker answered for another number of items than were sent';
+      case 'not_committed':
+        return 'the commit did not complete: it could not be sent, or the new worker never confirmed it';
+      case 'too_many_kept':
+        return 'more UDP sessions to keep on the old process than one transfer can declare';
+      case 'violation':
+        return 'the new worker broke the transfer protocol';
+      case 'not_run':
+        return 'the old worker did not run it: it was already stopping, or its run failed';
+      case 'no_answer':
+        return 'the old worker did not answer in time, or its slot had no worker';
+    }
+  }
+
+  let reportStreams = $derived(
+    report?.last
+      ? Object.entries(report.last.report.streams)
+          .map(([id, counts]) => ({ id, name: streamNames.get(id) ?? id, ...counts }))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      : [],
+  );
 
   function onBinaryChange(e: Event) {
     const input = e.currentTarget as HTMLInputElement;
@@ -101,9 +197,29 @@
   let previewRequest = 0;
 
   let openStreams = $derived(preview ? preview.streams.filter((s) => s.established > 0) : []);
+  // The node switch is not in the preview on its own: every stream of a
+  // node that hands off carries it as its deciding switch when it is off.
+  let nodeTransferOff = $derived(preview ? preview.streams.some((s) => s.transfer === 'node_switch') : false);
+
+  function decidedByLabel(decision: TransferDecision): string {
+    switch (decision) {
+      case 'transfer':
+        return 'Transfer on for this node and stream';
+      case 'single_process':
+        return 'Single-process mode: no new process to hand over to';
+      case 'node_switch':
+        return 'Transfer off on this node';
+      case 'not_eligible':
+        return 'TLS on this stream: never transferred';
+      case 'stream_setting':
+        return 'Transfer off for this stream';
+    }
+  }
 
   function onUpgradeLabel(policy: UpgradePolicy, drainS: number): string {
     switch (policy) {
+      case 'transfer':
+        return 'Handed to the new process; any it cannot take drain';
       case 'drain':
         return `Served for up to ${drainS} s, then closed`;
       case 'relay_in_flight':
@@ -179,10 +295,85 @@
         place with no downtime. The server verifies the detached Ed25519
         signature against the configured signing key before staging the
         binary, then hands off to the supervisor: the replacement process
-        takes over the listening sockets while the old one drains its open
-        connections for up to the drain timeout (Settings). The confirmation
-        shows this node's delay and the streams holding connections.
+        takes over the listening sockets, the old one hands it the stream
+        connections and sessions eligible for live transfer, and drains the
+        rest of its open connections for up to the drain timeout (Settings).
+        An upgrade from or to a 1.11.x binary transfers nothing: everything
+        drains. The confirmation shows this node's delay and, per stream
+        holding connections, what transfers and what drains.
       </p>
+
+      {#if $isSuperAdminRole}
+        <h3 class="settings-subheading">Last upgrade</h3>
+        {#if reportError}
+          <div class="settings-form-error" data-testid="upgrade-report-error">{reportError}</div>
+        {:else if report === null}
+          <p class="loading">Loading the last upgrade report...</p>
+        {:else if report.last === null}
+          <p class="hint" data-testid="upgrade-report-none">
+            No upgrade report on this node yet. A hot upgrade's report
+            arrives once the process it replaced has finished draining, and
+            it is kept in memory: a restart of this process forgets it.
+          </p>
+        {:else}
+          {@const last = report.last}
+          <div class="running-info" data-testid="upgrade-report">
+            <div><span class="info-label">Received</span><span class="info-value">{formatDateTime(last.received_at)}</span></div>
+            <div><span class="info-label">PID</span><span class="info-value">{last.report.old_pid} to {last.report.new_pid}</span></div>
+            <div><span class="info-label">HTTP requests cut</span><span class="info-value">{last.report.http_cut}</span></div>
+          </div>
+          <p class="hint" data-testid="upgrade-report-drain">{drainEndLabel(last.report)}.</p>
+          <p class="hint" data-testid="upgrade-report-transfer">{transferSummary(last.report.transfer)}</p>
+          {#if last.report.transfer !== null && last.report.transfer.applied}
+            {@const transfer = last.report.transfer}
+            <p class="hint" data-testid="upgrade-report-pairs">{pairsLabel(transfer)}.</p>
+            {#if transfer.pair_aborts.length > 0}
+              <ul class="pair-aborts" data-testid="upgrade-report-pair-aborts">
+                {#each transfer.pair_aborts as aborts (aborts.reason)}
+                  <li>{aborts.pairs} aborted: {pairAbortLabel(aborts.reason)}</li>
+                {/each}
+              </ul>
+            {/if}
+          {/if}
+          {#if last.report.workers_unreported > 0}
+            <p class="upgrade-warning" role="note" data-testid="upgrade-report-unreported">
+              {last.report.workers_unreported} worker(s) sent no end of
+              report (killed, crashed, or their channel was full): the
+              counts below hold only what they sent.
+            </p>
+          {/if}
+          {#if reportStreams.length > 0}
+            <div class="table-wrapper">
+              <table data-testid="upgrade-report-streams">
+                <thead>
+                  <tr>
+                    <th>Stream</th>
+                    <th>Transferred</th>
+                    <th>Finished while draining</th>
+                    <th>Closed by the upgrade</th>
+                    <th>Datagrams lost to a full slot</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each reportStreams as row (row.id)}
+                    <tr>
+                      <td>{row.name}</td>
+                      <td>{row.transferred}</td>
+                      <td>{row.finished}</td>
+                      <td>{row.closed}</td>
+                      <td>{row.slot_overflow}</td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {:else}
+            <p class="hint" data-testid="upgrade-report-no-streams">
+              That upgrade drained or transferred no stream connection or session.
+            </p>
+          {/if}
+        {/if}
+      {/if}
 
       <h3 class="settings-subheading">Running version</h3>
       {#if proxyError}
@@ -351,10 +542,24 @@
       {/if}
       {#if preview.handoff_available}
         <p class="confirm-text" data-testid="upgrade-drain">
-          Open connections drain for up to
-          <strong>{preview.drain_timeout_s} seconds</strong> (the drain
-          timeout in Settings) while the new process takes over, then the
-          old process closes what is still open.
+          {#if nodeTransferOff}
+            Live transfer is off on this node (Settings), so every open
+            connection drains for up to
+            <strong>{preview.drain_timeout_s} seconds</strong> (the drain
+            timeout in Settings) while the new process takes over, then the
+            old process closes what is still open.
+          {:else}
+            Stream connections and sessions eligible for transfer are handed
+            to the new process and carry on. Every other open connection, HTTP
+            included, drains for up to
+            <strong>{preview.drain_timeout_s} seconds</strong> (the drain
+            timeout in Settings) while the new process takes over, then the
+            old process closes what is still open.
+          {/if}
+        </p>
+        <p class="confirm-text" data-testid="upgrade-mixed-versions">
+          An upgrade from or to a 1.11.x binary, or to one run with another
+          worker count, transfers nothing: every connection drains.
         </p>
       {:else}
         <p class="confirm-text" data-testid="upgrade-staged-only">
@@ -369,7 +574,10 @@
               <tr>
                 <th>Stream</th>
                 <th>Open</th>
+                <th title="Connections or sessions a transfer would hand over now">Transfer</th>
+                <th title="Connections or sessions the old process would drain">Drain</th>
                 <th>On upgrade</th>
+                <th>Decided by</th>
               </tr>
             </thead>
             <tbody>
@@ -377,7 +585,10 @@
                 <tr>
                   <td>{stream.name} <span class="protocol">{stream.protocol.toUpperCase()}</span></td>
                   <td>{stream.established}</td>
+                  <td>{stream.transfer_eligible}</td>
+                  <td>{stream.draining}</td>
                   <td>{onUpgradeLabel(stream.on_upgrade, preview.drain_timeout_s)}</td>
+                  <td>{decidedByLabel(stream.transfer)}</td>
                 </tr>
               {/each}
             </tbody>
@@ -469,6 +680,12 @@
   }
   :global(.upgrade-confirm) td {
     font-size: var(--text-sm);
+  }
+  .pair-aborts {
+    margin: 0 0 0.75rem;
+    padding-left: 1.25rem;
+    font-size: var(--text-sm);
+    color: var(--color-text-muted);
   }
   .protocol {
     font-size: var(--text-xs);

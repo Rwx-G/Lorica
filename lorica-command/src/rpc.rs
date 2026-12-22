@@ -119,7 +119,7 @@ pub struct RpcLimits {
 impl Default for RpcLimits {
     fn default() -> Self {
         Self {
-            max_message_size: 1024 * 1024,
+            max_message_size: crate::channel::MAX_MESSAGE_SIZE,
             outbound_queue_cap: 256,
             inbound_queue_cap: 256,
             slow_enqueue_warn: Duration::from_millis(10),

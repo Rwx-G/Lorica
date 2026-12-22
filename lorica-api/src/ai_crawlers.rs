@@ -34,7 +34,7 @@
 //! - The total custom-crawler row count MUST stay below
 //!   `CUSTOM_CRAWLER_MAX_COUNT` on insert.
 
-use axum::extract::{Extension, Path, Query};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
@@ -50,6 +50,7 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -134,7 +135,7 @@ pub async fn create_custom_crawler(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CustomCrawlerRequest>,
+    JsonBody(body): JsonBody<CustomCrawlerRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     validate_request(&body)?;
     let store = state.store.lock().await;
@@ -178,8 +179,8 @@ pub async fn update_custom_crawler(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<i64>,
-    Json(body): Json<CustomCrawlerRequest>,
+    PathParams(id): PathParams<i64>,
+    JsonBody(body): JsonBody<CustomCrawlerRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_request(&body)?;
     let store = state.store.lock().await;
@@ -223,7 +224,7 @@ pub async fn delete_custom_crawler(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(id): Path<i64>,
+    PathParams(id): PathParams<i64>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store.lock().await;
     store.delete_custom_crawler(id)?;
@@ -374,7 +375,7 @@ pub struct TestQuery {
 /// it used to be refused with 400 for the missing parameter.
 pub async fn test_crawler(
     Extension(state): Extension<AppState>,
-    Query(q): Query<TestQuery>,
+    QueryParams(q): QueryParams<TestQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store.lock().await;
     let customs = store.list_custom_crawlers()?;
@@ -460,7 +461,7 @@ pub struct RobotsPreviewQuery {
 /// of the route's `serve_robots_txt` flag.
 pub async fn robots_preview(
     Extension(state): Extension<AppState>,
-    Query(q): Query<RobotsPreviewQuery>,
+    QueryParams(q): QueryParams<RobotsPreviewQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let store = state.store.lock().await;
     let customs = store.list_custom_crawlers()?;
@@ -553,7 +554,7 @@ pub struct StatsQuery {
 /// read as "no AI crawler seen" while the workers were counting them.
 pub async fn ai_crawler_stats(
     Extension(state): Extension<AppState>,
-    Query(q): Query<StatsQuery>,
+    QueryParams(q): QueryParams<StatsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if matches!(state.mode, crate::server::Mode::Supervisor { .. }) {
         return Err(ApiError::ServiceUnavailable(
@@ -1170,7 +1171,7 @@ mod tests {
             window: Some("1h".to_string()),
         };
         let (state, _sessions, _limiter) = crate::tests::test_state().await;
-        let err = ai_crawler_stats(Extension(state), Query(q))
+        let err = ai_crawler_stats(Extension(state), QueryParams(q))
             .await
             .unwrap_err();
         match err {
@@ -1186,7 +1187,7 @@ mod tests {
             window: Some("5m".to_string()),
         };
         let (state, _sessions, _limiter) = crate::tests::test_state().await;
-        let resp = ai_crawler_stats(Extension(state), Query(q))
+        let resp = ai_crawler_stats(Extension(state), QueryParams(q))
             .await
             .expect("ok");
         let json = resp.0;
@@ -1212,7 +1213,7 @@ mod tests {
             route_id: "r1".to_string(),
             window: None,
         };
-        let err = ai_crawler_stats(Extension(state), Query(q))
+        let err = ai_crawler_stats(Extension(state), QueryParams(q))
             .await
             .unwrap_err();
         match err {

@@ -6,10 +6,9 @@
 //! last-super-admin invariant. Any role change, disable, or password
 //! reset invalidates every session of the target user immediately.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
 use chrono::Utc;
 use lorica_config::models::{Role, User};
 use serde::{Deserialize, Serialize};
@@ -17,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::hash_password;
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::{Session, SessionStore};
 use crate::server::AppState;
 
@@ -157,7 +157,7 @@ pub async fn list_users(
 /// GET /api/v1/users/{id} - fetch one account.
 pub async fn get_user(
     Extension(state): Extension<AppState>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = db_blocking(&state.store, move |store| {
         store
@@ -175,7 +175,7 @@ pub async fn create_user(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateUserRequest>,
+    JsonBody(body): JsonBody<CreateUserRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_username(&body.username)?;
 
@@ -237,8 +237,8 @@ pub async fn update_user(
     Extension(state): Extension<AppState>,
     Extension(session_store): Extension<SessionStore>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
-    Json(body): Json<UpdateUserRequest>,
+    PathParams(id): PathParams<String>,
+    JsonBody(body): JsonBody<UpdateUserRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Session invalidation happens AFTER the store guard drops
     // (SessionStore re-acquires the ConfigStore mutex; holding both
@@ -338,7 +338,7 @@ pub async fn delete_user(
     Extension(state): Extension<AppState>,
     Extension(session_store): Extension<SessionStore>,
     Extension(session): Extension<Session>,
-    Path(id): Path<String>,
+    PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     if id == session.user_id {
         return Err(ApiError::BadRequest(

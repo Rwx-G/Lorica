@@ -352,6 +352,14 @@ fn validate_backend_health_checks(data: &ImportData) -> Result<()> {
 /// The stream half of [`validate_structure`] (Story 12.1, D-6 and D-9):
 /// each stream's own rules, unique names, links naming an imported
 /// stream and backend, and the attachment rule once on the whole file.
+/// Not the range-stream rule of `close_on_backend_down`
+/// (`check_range_close_backends`): a 1.11.x export may hold a stream that
+/// breaks it, and the management writes hold it to the rule afterwards.
+/// Nor the rule of which check kind fits a backend's links
+/// (`check_backend_attachments_tolerating_check_fit`): an export of a
+/// node a 1.11.x binary relinked may hold a backend that breaks it,
+/// which the health loop does not probe, and the management writes hold
+/// it to the rule afterwards.
 ///
 /// Checked here, before any write, because [`import_to_store`] writes
 /// through the store's unchecked writers: a consistent file written row
@@ -395,7 +403,7 @@ fn validate_streams(data: &ImportData) -> Result<()> {
             )));
         }
     }
-    check_backend_attachments(&AttachmentSnapshot {
+    check_backend_attachments_tolerating_check_fit(&AttachmentSnapshot {
         backends: &data.backends,
         streams: &data.streams,
         stream_backends: &data.stream_backends,
@@ -866,6 +874,40 @@ mod tests {
         );
     }
 
+    /// A 1.11.x export may hold a port-range stream setting
+    /// `close_on_backend_down` over a backend without a check, which
+    /// 1.11.x accepted and never acted on: it imports as written, and a
+    /// management write over that stream is then held to the rule.
+    #[test]
+    fn a_closing_range_over_an_unchecked_backend_imports() {
+        let source = store_with_streams();
+        let mut value = exported(&source);
+        let game = value
+            .get_mut("streams")
+            .and_then(toml::Value::as_array_mut)
+            .and_then(|streams| {
+                streams
+                    .iter_mut()
+                    .find(|s| s.get("name").and_then(toml::Value::as_str) == Some("game"))
+            })
+            .and_then(toml::Value::as_table_mut)
+            .expect("test setup: the range stream is exported");
+        game.insert("close_on_backend_down".into(), toml::Value::Boolean(true));
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml::to_string(&value).expect("re-encode")).expect("parses");
+        import_to_store(&target, &data).expect("imports");
+        let stored = target
+            .get_stream(&sid("s-game"))
+            .expect("reads")
+            .expect("stored");
+        assert!(stored.close_on_backend_down);
+        let err = target
+            .update_stream(&stored)
+            .expect_err("a management write is held to the rule");
+        assert!(err.to_string().contains("close_on_backend_down"), "{err}");
+    }
+
     #[test]
     fn an_export_without_streams_still_imports() {
         let mut value = exported(&store_with_streams());
@@ -971,6 +1013,208 @@ mod tests {
         let data = parse_toml(&export_to_toml(&source).expect("export")).expect("parses");
         import_to_store(&target, &data).expect("imports");
         assert_eq!(target.get_stream(&sid("s-game")).expect("read"), Some(game));
+    }
+
+    /// A route and a stream on `p2c` and a transparent TCP stream: the
+    /// export writes `p2c`, not the `least_conn` the `load_balancing`
+    /// column stores for a rolled-back node, and the import stores every
+    /// row as it was.
+    #[test]
+    fn p2c_and_transparent_round_trip_through_export_and_import() {
+        let source = store_with_streams();
+        let route: Route = serde_json::from_value(serde_json::json!({
+            "id": "r1", "hostname": "app.example.com", "path_prefix": "/",
+            "certificate_id": null, "load_balancing": "p2c",
+            "waf_enabled": false, "waf_mode": "detection", "enabled": true,
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("test setup: a p2c route");
+        source.create_route(&route).expect("test setup: route");
+        let mut pg = sample_stream("s-pg", "pg", StreamProtocol::Tcp, 5432);
+        pg.load_balancing = LoadBalancing::P2c;
+        source.create_stream(&pg).expect("test setup: p2c stream");
+        let mut smtp = source
+            .get_stream(&sid("s-smtp"))
+            .expect("test setup: read")
+            .expect("test setup: stream");
+        smtp.transparent = true;
+        source
+            .update_stream(&smtp)
+            .expect("test setup: transparent");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        assert_eq!(
+            value["routes"][0]["load_balancing"].as_str(),
+            Some("p2c"),
+            "{toml_text}"
+        );
+        let exported_stream = |id: &str| {
+            value["streams"]
+                .as_array()
+                .expect("streams")
+                .iter()
+                .find(|s| s["id"].as_str() == Some(id))
+                .cloned()
+                .expect("the stream is exported")
+        };
+        assert_eq!(
+            exported_stream(&sid("s-pg"))["load_balancing"].as_str(),
+            Some("p2c")
+        );
+        assert_eq!(
+            exported_stream(&sid("s-smtp"))["transparent"].as_bool(),
+            Some(true)
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        // `Route` has no `PartialEq`: compared as the document it serialises to.
+        assert_eq!(
+            serde_json::to_value(target.list_routes().expect("routes")).expect("serialises"),
+            serde_json::to_value(source.list_routes().expect("routes")).expect("serialises")
+        );
+        assert_eq!(
+            target.list_streams().expect("streams"),
+            source.list_streams().expect("streams")
+        );
+        assert_eq!(
+            target
+                .get_route("r1")
+                .expect("read")
+                .expect("kept")
+                .load_balancing,
+            LoadBalancing::P2c
+        );
+        let imported = target.get_stream(&sid("s-smtp")).expect("read");
+        assert!(imported.expect("kept").transparent);
+    }
+
+    /// Story 12.15: detect streams export their mode, every matcher kind
+    /// and both acknowledgements, not the 1.11 columns the store keeps
+    /// for a rolled-back node, and import as they were, with the links
+    /// naming their rules.
+    #[test]
+    fn detect_streams_round_trip_through_export_and_import() {
+        let source = store_with_streams();
+        source
+            .create_backend(&sample_stream_backend("b-ssh", "192.0.2.22:22"))
+            .expect("test setup: backend");
+        for (label, port, silent) in [("s-wait", 4431, false), ("s-silent", 4432, true)] {
+            source
+                .create_stream(&crate::models::sample_detect_stream(
+                    label, label, port, silent,
+                ))
+                .expect("test setup: a detect stream");
+        }
+        let link = StreamBackend {
+            rule: Some("ssh".to_string()),
+            ..StreamBackend::primary(&sid("s-wait"), "b-ssh")
+        };
+        source
+            .set_stream_links(&sid("s-wait"), std::slice::from_ref(&link))
+            .expect("test setup: a rule link");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        let exported: Vec<&toml::Value> = value["streams"]
+            .as_array()
+            .expect("streams")
+            .iter()
+            .filter(|s| s["tls_mode"].as_str() == Some("detect"))
+            .collect();
+        assert_eq!(exported.len(), 2, "{toml_text}");
+        let kinds: std::collections::BTreeSet<&str> = exported
+            .iter()
+            .flat_map(|s| s["match_rules"].as_array().expect("rules"))
+            .filter_map(|rule| rule["matcher"]["kind"].as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            <StreamMatcherKind as strum::VariantArray>::VARIANTS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect(),
+            "every matcher kind is exported"
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        assert_eq!(
+            target.list_streams().expect("streams"),
+            source.list_streams().expect("streams")
+        );
+        assert!(target
+            .list_stream_backends()
+            .expect("links")
+            .contains(&link));
+    }
+
+    /// Story 12.14: a UDP-checked backend and a port-checked one export
+    /// their check, their port and their one logical enabled flag, not
+    /// the pair the store keeps for a rolled-back node, and import as
+    /// they were.
+    #[test]
+    fn udp_checks_and_check_ports_round_trip_through_export_and_import() {
+        let source = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut dns = sample_stream_backend("b-dns", "192.0.2.53:53");
+        dns.health_check_enabled = true;
+        dns.set_health_check(crate::models::HealthCheck::UdpSendExpect {
+            send: crate::models::Payload::Hex("0001".to_string()),
+            expect: Vec::new(),
+            timeout_ms: 1_500,
+        });
+        source
+            .create_backend(&dns)
+            .expect("test setup: UDP-checked");
+        let mut pg = sample_stream_backend("b-pg", "192.0.2.10:5432");
+        pg.health_check_enabled = true;
+        pg.health_check_port = Some(9187);
+        source
+            .create_backend(&pg)
+            .expect("test setup: port-checked");
+
+        let toml_text = export_to_toml(&source).expect("export");
+        let value: toml::Value = toml::from_str(&toml_text).expect("the export is TOML");
+        let exported = |id: &str| {
+            value["backends"]
+                .as_array()
+                .expect("backends")
+                .iter()
+                .find(|b| b["id"].as_str() == Some(id))
+                .cloned()
+                .expect("the backend is exported")
+        };
+        assert_eq!(
+            exported("b-dns")["health_check"]["kind"].as_str(),
+            Some("udp_send_expect"),
+            "{toml_text}"
+        );
+        assert_eq!(
+            exported("b-dns")["health_check_enabled"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            exported("b-pg")["health_check_port"].as_integer(),
+            Some(9187)
+        );
+        assert_eq!(
+            exported("b-pg")["health_check_enabled"].as_bool(),
+            Some(true)
+        );
+
+        let target = ConfigStore::open_in_memory().expect("target");
+        let data = parse_toml(&toml_text).expect("the export parses");
+        import_to_store(&target, &data).expect("the export imports");
+        let read = |store: &ConfigStore| {
+            serde_json::to_value(store.list_backends().expect("backends")).expect("serialises")
+        };
+        assert_eq!(read(&target), read(&source));
+        let imported = target.get_backend("b-pg").expect("read").expect("kept");
+        assert_eq!(imported.health_check_port, Some(9187));
+        assert!(imported.health_check_enabled);
     }
 
     #[test]

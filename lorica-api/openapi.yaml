@@ -1,8 +1,24 @@
 openapi: 3.0.3
 info:
   title: Lorica API
-  description: REST API for Lorica reverse proxy management
-  version: "1.11.3"
+  description: >-
+    REST API for Lorica reverse proxy management.
+
+
+    Every operation refuses a request it cannot read before the
+    operation runs, with the `ErrorResponse` envelope and the status
+    the request's fault decides. A JSON body that parses but does not
+    fit the operation's schema (an unknown field, a wrong type, a
+    missing required field) is 422 `unprocessable_entity`, its message
+    naming the field; a body that is not JSON is 400 `bad_request`; a
+    request without a JSON `Content-Type` is 415
+    `unsupported_media_type`; a body over the operation's size limit
+    is 413 `payload_too_large`. A path parameter or query parameter
+    that does not parse as its type, a missing required query
+    parameter, or a query key the operation does not know where it
+    refuses unknown keys, is 400 `bad_request` naming it; so is an
+    upload that is not `multipart/form-data`.
+  version: "1.12.0"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -506,8 +522,8 @@ paths:
         a `null` clears). The answer is the whole settings document after the
         write, secrets masked, as `GET` reads it; a write that changes no
         stored value stores nothing, records no audit row and answers the
-        document as it stands. A value out of its own bounds is `400` or
-        `422` depending on the field; a pair left inconsistent on the merged
+        document as it stands. A value out of its own bounds is `422`; a
+        pair left inconsistent on the merged
         settings (certificate thresholds, flood rates, PROXY protocol) is
         `400`. The `trusted_proxies` field accepts an array of CIDR ranges
         or IP addresses. X-Forwarded-For is only trusted when the direct TCP
@@ -1486,7 +1502,20 @@ paths:
         reach a reserved port of one of those nodes or a listen port of
         a stream it binds, this one included: `409` with `error.code`
         `stream_local_backend`. The same holds for another stream's
-        local backend that would reach a port this one takes. A TLS
+        local backend that would reach a port this one takes. The one
+        exception is the HTTPS hairpin (Story 12.15): a TCP stream
+        leaving from the node's own loopback (no `source_addresses`, not
+        `transparent`) may reach a node's HTTPS listener on a loopback
+        IP address (not `localhost`), still under `allow_local_backend`;
+        that backend always receives a PROXY `v2` header, whatever
+        `proxy_protocol_send` says (which keeps deciding for the
+        stream's other backends), so the HTTPS routes behind it see the
+        client's address. A backend probed on that port (its
+        `health_check_port`, or its own port while checks are on with no
+        check port) is refused like any other reserved port, since
+        probes carry no PROXY header. Whether that listener trusts PROXY headers from
+        loopback is node-local, so each node checks it itself, at bind
+        and at connect. A TLS
         stream's PEM bundles are parsed as a route's `mtls` bundle is,
         and the certificates it names must exist and, on a terminating
         stream, serve its rules' names (422 naming the rule, the name
@@ -1658,14 +1687,19 @@ paths:
         UDP's idle timeout where the stream held TCP's default or a value
         UDP refuses; a switch of `tls_mode` clears what the new mode
         refuses (`none`: the rules, `clienthello_timeout_ms`,
-        `tls_terminate` and `no_sni_acknowledged`; `passthrough`:
-        `tls_terminate` and `upstream_tls`; any mode but `terminate`: an
-        upstream `server_name` of `client`). A value the body sends is
-        kept over the reset and judged as sent. On a TLS stream
-        `match_rules` replaces the rules and every link with the backends
-        its rules carry, and left out keeps both; a stream leaving TLS
-        sends its new `backend_ids`, which replace the links its rules
-        carried. `null` on
+        `tls_terminate`, `no_sni_acknowledged` and
+        `silent_client_acknowledged`; `passthrough` and `detect`:
+        `tls_terminate` and `upstream_tls`; any mode but `detect`:
+        `silent_client_acknowledged`; any mode but `terminate`: an
+        upstream `server_name` of `client`). The rules are kept across a
+        switch between modes that read before choosing, and a rule whose
+        kind the new mode refuses is refused (422) unless the body
+        replaces it. A value the body sends is
+        kept over the reset and judged as sent. On a stream whose
+        `tls_mode` is not `none`, `match_rules` replaces the rules and
+        every link with the backends its rules carry, and left out keeps
+        both; a stream switching to `none` sends its new `backend_ids`,
+        which replace the links its rules carried. `null` on
         `clienthello_timeout_ms` restores the default, on
         `tls_terminate` or `upstream_tls` removes the object.
       security:
@@ -3117,6 +3151,34 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/UpgradePreview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/system/upgrade/report:
+    get:
+      tags: [System]
+      summary: What the last hot upgrade did on this node (Story 12.16)
+      description: >-
+        The drain report the previous generation of the answering node
+        wrote for it: per stream the connections and sessions it closed,
+        those that finished on their own and those it handed over, and
+        whether the live transfer ran and, if not, which switch decided.
+        `last` is `null` until a hot upgrade started this process and its
+        predecessor's report arrived. SuperAdmin, as the preview.
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: This node's last upgrade report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/UpgradeReport"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -6068,23 +6130,102 @@ paths:
   /api/v1/notifications/history:
     get:
       tags: [Notifications]
-      summary: Recent notification dispatch attempts (in-memory ring buffer)
+      summary: This node's recent alerts and the acknowledgement of its problem alerts
+      description: >
+        The newest 200 alerts this node dispatched, newest first, read from
+        the log store, or from the in-memory ring when no log store is
+        open. `total` counts every stored alert. `acknowledgement` is the
+        mark set by `POST /notifications/history/acknowledge`, `null`
+        before the first or without a log store, and each event says
+        whether it covers it: only a problem alert raised at or before
+        the mark is acknowledged. Viewer.
       security:
         - sessionCookie: []
       responses:
         "200":
-          description: Recent events + total count
+          description: Recent events, the total count and the acknowledgement
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  events:
-                    type: array
-                    items:
-                      type: object
-                  total:
-                    type: integer
+                  data:
+                    type: object
+                    required: [events, total, acknowledgement]
+                    properties:
+                      events:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/NotificationHistoryEvent"
+                      total:
+                        type: integer
+                      acknowledgement:
+                        allOf:
+                          - $ref: "#/components/schemas/NotificationAcknowledgement"
+                        nullable: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/notifications/history/acknowledge:
+    post:
+      tags: [Notifications]
+      summary: Acknowledge this node's problem alerts up to the newest one seen (Operator+)
+      description: >
+        Marks every problem alert of this node's notification history
+        raised at or before `up_to` as acknowledged, for every operator of
+        the node: the Overview stops counting them, the history keeps them
+        and flags them, and a problem alert raised later counts again. The
+        mark only moves forward: an `up_to` at or before the stored one
+        changes nothing and answers the acknowledgement in force. A call
+        that moves it writes the `notification.acknowledge` audit row.
+        An `up_to` later than this node's clock is taken as now, so a
+        clock stepped back behind the newest alert does not block the
+        acknowledgement. The mark is the node's own, like its history:
+        it is not replicated, and a follower accepts it outside
+        break-glass. The body is `deny_unknown_fields`, so a field other
+        than `up_to` is a 422.
+      security:
+        - sessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcknowledgeNotificationsRequest"
+      responses:
+        "200":
+          description: The acknowledgement in force after the call
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: "#/components/schemas/NotificationAcknowledgement"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          description: >-
+            The body carries a field other than `up_to`, or `up_to` is
+            missing or not a string. The JSON extractor refuses it before
+            the handler runs, with `error.code` `unprocessable_entity` and
+            a message naming the field.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: No log store is open on this node, so there is nowhere to keep the mark
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /api/v1/notifications/deliveries:
     get:
@@ -7510,6 +7651,57 @@ components:
         failures_in_window:
           type: integer
           description: Failed sends within the response's `window_seconds`.
+    NotificationHistoryEvent:
+      type: object
+      description: One alert this node dispatched.
+      required: [alert_type, summary, details, timestamp, acknowledged]
+      properties:
+        alert_type:
+          type: string
+        summary:
+          type: string
+        details:
+          type: object
+          additionalProperties:
+            type: string
+        timestamp:
+          type: string
+          format: date-time
+        acknowledged:
+          type: boolean
+          description: >
+            A problem alert raised at or before the acknowledgement's
+            `up_to`. Always false for the other tones.
+    NotificationAcknowledgement:
+      type: object
+      description: >
+        The acknowledgement of a node's problem alerts: every problem alert
+        raised at or before `up_to` has been seen.
+      required: [up_to, acknowledged_at]
+      properties:
+        up_to:
+          type: string
+          format: date-time
+        acknowledged_by:
+          type: string
+          description: >
+            The username that last moved the mark. Absent from the history
+            a Viewer reads; the acknowledge answer, Operator and above,
+            always carries it.
+        acknowledged_at:
+          type: string
+          format: date-time
+    AcknowledgeNotificationsRequest:
+      type: object
+      additionalProperties: false
+      required: [up_to]
+      properties:
+        up_to:
+          type: string
+          format: date-time
+          description: >
+            The timestamp of the newest problem alert the operator saw, as
+            the history answered it.
     SecurityWindowCounts:
       type: object
       description: What was counted over one window.
@@ -8443,7 +8635,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
         waf_enabled:
           type: boolean
           description: >-
@@ -8900,7 +9092,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
           default: round_robin
         waf_enabled:
           type: boolean
@@ -9346,7 +9538,7 @@ components:
             The certificate served on the HTTPS listener for this route.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
         waf_enabled:
           type: boolean
           description: >-
@@ -10621,11 +10813,17 @@ components:
         speaks plaintext TCP and is refused (422) on a backend with
         `tls_upstream` on, as is a check outside its limits, the
         refusal naming the field (`health_check.expect[2].bytes`).
+        Since 1.12.0 the `udp_template` and `udp_send_expect` kinds
+        probe over UDP; with checks enabled, a UDP check on a backend of
+        a route or a TCP stream, or any other check on a backend of a
+        UDP stream, is refused (422) naming the stream or the route.
       oneOf:
         - $ref: "#/components/schemas/HttpHealthCheck"
         - $ref: "#/components/schemas/TcpConnectHealthCheck"
         - $ref: "#/components/schemas/TcpTemplateHealthCheck"
         - $ref: "#/components/schemas/TcpSendExpectHealthCheck"
+        - $ref: "#/components/schemas/UdpTemplateHealthCheck"
+        - $ref: "#/components/schemas/UdpSendExpectHealthCheck"
       discriminator:
         propertyName: kind
         mapping:
@@ -10633,6 +10831,8 @@ components:
           tcp_connect: "#/components/schemas/TcpConnectHealthCheck"
           tcp_template: "#/components/schemas/TcpTemplateHealthCheck"
           tcp_send_expect: "#/components/schemas/TcpSendExpectHealthCheck"
+          udp_template: "#/components/schemas/UdpTemplateHealthCheck"
+          udp_send_expect: "#/components/schemas/UdpSendExpectHealthCheck"
 
     HttpHealthCheck:
       type: object
@@ -10740,6 +10940,66 @@ components:
           default: 5000
           description: The deadline of the whole probe, connect, send and read.
 
+    UdpTemplateHealthCheck:
+      type: object
+      description: >-
+        A UDP protocol check the release ships, referenced by name
+        (since 1.12.0): the probe sends the template's datagram and is
+        healthy when an answer matching one of the template's comes back
+        within `timeout_ms`; an ICMP port unreachable fails it at once.
+        Offered, never applied by default. The automation plane and the
+        MCP config tier may set one; see `docs/health-checks.md` for
+        each template's bytes.
+      required: [kind, template]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_template]
+        template:
+          type: string
+          enum: [dns]
+          description: The template, by name.
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+          description: The deadline of the whole probe, send and receive.
+
+    UdpSendExpectHealthCheck:
+      type: object
+      description: >-
+        A datagram of the operator's own to send and the answers that
+        make the probe healthy, any one of them, within `timeout_ms`
+        (since 1.12.0); with no `expect`, any datagram back is healthy.
+        Written from this API only, by an Operator or a SuperAdmin, and
+        read with `send` masked below Operator, as
+        `TcpSendExpectHealthCheck` states for its bytes.
+      required: [kind, send]
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum: [udp_send_expect]
+        send:
+          description: The datagram the probe sends; an empty one is refused.
+          x-max-decoded-bytes: 1024
+          allOf:
+            - $ref: "#/components/schemas/HealthCheckPayload"
+        expect:
+          type: array
+          minItems: 0
+          maxItems: 8
+          items:
+            $ref: "#/components/schemas/HealthCheckExpectation"
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 5000
+          description: The deadline of the whole probe, send and receive.
+
     HealthCheckPayload:
       type: object
       description: >-
@@ -10788,7 +11048,8 @@ components:
             brackets, `[2001:db8::1]`) for a backend that serves port-range
             streams only, which forward each listen port to the same
             backend port. A portless backend has its health check
-            disabled: there is no port to probe.
+            disabled unless it names a `health_check_port`: Lorica never
+            picks a port to probe for it.
         name:
           type: string
           description: Human-readable label; empty when unset.
@@ -10823,6 +11084,19 @@ components:
           maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: >-
+            The port every probe targets instead of the traffic port,
+            whatever the check's kind (since 1.12.0); null probes the
+            traffic port, as every backend was probed before. The only
+            way to check a portless backend: one port then speaks for
+            the whole range. On a local backend it answers to the rule a
+            traffic port does: never a node's port or a stream's (409,
+            `stream_local_backend`).
         health_check_path:
           type: string
           nullable: true
@@ -10869,7 +11143,8 @@ components:
           description: >-
             `host:port`, or a host without a port for a backend of
             port-range streams only, created with
-            `health_check_enabled: false` (see `Backend.address`).
+            `health_check_enabled: false` or a `health_check_port`
+            (see `Backend.address`; 422 otherwise).
         name:
           type: string
         group_name:
@@ -10892,6 +11167,13 @@ components:
             `default_health_check_interval_s` at the time of the create.
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: >-
+            See `Backend.health_check_port`; absent probes the traffic
+            port. 0 is refused (422 naming the field).
         health_check_path:
           type: string
           deprecated: true
@@ -10943,6 +11225,16 @@ components:
           maximum: 3600
         health_check:
           $ref: "#/components/schemas/HealthCheck"
+        health_check_port:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 65535
+          description: >-
+            See `Backend.health_check_port`. Absent keeps the stored
+            port, null clears it so probes target the traffic port
+            again (422 on a portless backend whose checks are on), and
+            0 is refused (422 naming the field).
         health_check_path:
           type: string
           deprecated: true
@@ -11297,7 +11589,7 @@ components:
         meaning, per session, and refuses a non-default value of the
         others with a 422 naming the field and why; `proxy_protocol_accept`
         is refused on UDP for good, a UDP source address being spoofable,
-        as are `peak_ewma` and `proxy_protocol_send` `v1`. Its own
+        as are `peak_ewma`, `transparent` and `proxy_protocol_send` `v1`. Its own
         settings are `udp`. The source controls (Story 12.6), from
         `source_allow_cidrs` to `open_rate`, apply to both protocols:
         they judge a TCP connection before any byte is forwarded and a
@@ -11309,9 +11601,11 @@ components:
         `upstream_tls`, apply to TCP streams only (no DTLS: each is
         refused on UDP), and a field the chosen `tls_mode` does not take
         is refused with a 422 naming the field and the mode, never
-        ignored. A TLS stream (`passthrough` or `terminate`) lists its
-        backends in each of its `match_rules`, and its stream-level
-        `backend_ids` and `backup_backend_ids` are empty.
+        ignored. A stream whose `tls_mode` is not `none` reads before
+        choosing a backend (a ClientHello, or in `detect` the client's
+        first bytes, Story 12.15), lists its backends in each of its
+        `match_rules`, and its stream-level `backend_ids` and
+        `backup_backend_ids` are empty.
       required:
         - id
         - name
@@ -11334,6 +11628,7 @@ components:
         - proxy_protocol_accept
         - proxy_protocol_trusted_cidrs
         - source_addresses
+        - transparent
         - allow_local_backend
         - upload_rate_bps
         - download_rate_bps
@@ -11349,9 +11644,11 @@ components:
         - tls_mode
         - match_rules
         - no_sni_acknowledged
+        - silent_client_acknowledged
         - clienthello_timeout_ms
         - tls_terminate
         - upstream_tls
+        - transfer_on_upgrade
         - drains_on_upgrade
         - backend_ids
         - backup_backend_ids
@@ -11400,14 +11697,16 @@ components:
           description: Node names the stream is pinned to; empty is fleet-wide.
         load_balancing:
           type: string
-          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn]
+          enum: [round_robin, consistent_hash, random, peak_ewma, least_conn, p2c]
           default: round_robin
           description: >-
             How a backend is chosen per connection, with the algorithms
-            routes use. Weights apply to `round_robin` and
-            `consistent_hash` (on the client address); `least_conn` and
-            `peak_ewma` (on connect latency) are counted per worker
-            process.
+            routes use. Weights apply to `round_robin`, `consistent_hash`
+            (on the client address) and `p2c`, which draws two distinct
+            backends in proportion to their weight and keeps the one with
+            fewer open connections (UDP sessions count as connections).
+            `least_conn`, `p2c` and `peak_ewma` (on connect latency) are
+            counted per worker process.
         connect_timeout_ms:
           type: integer
           minimum: 100
@@ -11455,11 +11754,14 @@ components:
             Close established connections to a backend that goes down,
             with the end reason `backend_down` (HAProxy's
             `on-marked-down shutdown-sessions`). Off, a backend going
-            down only stops receiving new connections. A backend goes
-            down by its active health check, so on a range stream, whose
-            backends carry no port and no check, it never acts. Refused
-            on a UDP stream (422) until UDP backends get active checks
-            (Story 12.14).
+            down only stops receiving new connections; on a UDP stream
+            its tracked sessions end. A backend goes down by its active
+            health check, so on a range stream, whose backends carry no
+            port, it is refused (422 naming the stream and the backend)
+            while any backend the stream links has no enabled check,
+            which on a portless backend needs a `health_check_port`;
+            a backend write switching such a check off is refused the
+            same way.
         proxy_protocol_send:
           allOf:
             - $ref: "#/components/schemas/StreamProxyProtocol"
@@ -11492,6 +11794,23 @@ components:
             `proxy_bind`, as a list); empty lets the kernel choose.
             Distinct unicast literals, neither unspecified nor
             IPv4-mapped.
+        transparent:
+          type: boolean
+          default: false
+          description: >-
+            Whether backend connections leave from the client's own
+            address (Story 12.13, nginx's `proxy_bind $remote_addr
+            transparent`): the address a PROXY header carried when
+            `proxy_protocol_accept` supplied one, else the peer's. A PROXY
+            `LOCAL` or `UNKNOWN` header carries no client address, and that
+            connection leaves from the node's own. TCP only (422 on a UDP
+            stream), and exclusive with `source_addresses` (422). Needs
+            policy routing configured outside Lorica. A node whose
+            process may not set `IP_TRANSPARENT` (it needs `CAP_NET_RAW`
+            or `CAP_NET_ADMIN`, asked of the kernel once when the process
+            starts) holds the stream failed with the bind failure kind
+            `transparent_capability`. Not settable from
+            the automation or MCP surfaces, which write no stream.
         allow_local_backend:
           type: boolean
           default: false
@@ -11638,8 +11957,17 @@ components:
           items:
             $ref: "#/components/schemas/StreamMatchRule"
           description: >-
-            The rules a TLS stream routes by, at least one in
-            `passthrough` and `terminate`, none in `none`. For one
+            The rules a stream routes by, at least one in every
+            `tls_mode` but `none`, which takes none. A `detect` stream
+            first tells the client's protocol from its first bytes: a
+            ClientHello is routed by the `tls` and `no_sni` rules as
+            below, any other protocol by the one rule of its kind, and a
+            client that sends nothing by the `silent_client` rule once
+            its `after_ms` passes; bytes no matcher recognises, or still
+            undecided at the ClientHello byte bound, close the connection
+            `refused` `no_match`, and a decision not reached by
+            `clienthello_timeout_ms` ends it `detection_timeout`. The
+            bytes read are forwarded unchanged. For one
             ClientHello naming a server: the rules naming it exactly,
             then the wildcard rules covering it, most specific first, a
             level whose ALPN condition no rule meets falling through to
@@ -11662,6 +11990,15 @@ components:
             clients naming no server. A stream with a `no_sni` rule and no
             source allowlist (`source_allow_cidrs`) needs it, and a stream
             without a `no_sni` rule refuses it (422).
+        silent_client_acknowledged:
+          type: boolean
+          default: false
+          description: >-
+            The operator's acknowledgement that a `silent_client` rule
+            admits clients that send nothing. A stream with a
+            `silent_client` rule and no source allowlist
+            (`source_allow_cidrs`) needs it, and a stream without a
+            `silent_client` rule refuses it (422).
         clienthello_timeout_ms:
           type: integer
           nullable: true
@@ -11669,12 +12006,13 @@ components:
           maximum: 60000
           default: null
           description: >-
-            The deadline, from accept, of a TLS stream's ClientHello (a
-            PROXY header read before it included), and on a terminating
-            stream of its handshake too: a ClientHello not complete by
-            then ends `clienthello_timeout`, a handshake not complete by
-            then `tls_handshake`. `null` is 5000. Refused (422) on a
-            stream whose `tls_mode` is `none`.
+            The one read deadline, from accept, of a stream that reads
+            before choosing (a PROXY header read before it included): a
+            ClientHello not complete by then ends `clienthello_timeout`,
+            a detection not decided by then ends `detection_timeout`, and
+            on a terminating stream a handshake not complete by then ends
+            `tls_handshake`. `null` is 5000. Refused (422) on a stream
+            whose `tls_mode` is `none`.
         tls_terminate:
           nullable: true
           allOf:
@@ -11689,10 +12027,22 @@ components:
           description: >-
             TLS from Lorica to the backends: origination on a stream
             whose `tls_mode` is `none`, re-encryption on a terminating
-            one, refused (422) in `passthrough`, where Lorica neither
-            terminates nor originates. The backend's own `tls_upstream`,
+            one, refused (422) in `passthrough` and `detect`, where
+            Lorica neither terminates nor originates. The backend's own `tls_upstream`,
             `tls_sni` and `tls_skip_verify` are HTTP routes only and never
             apply to a stream.
+        transfer_on_upgrade:
+          type: boolean
+          default: true
+          description: >-
+            Whether a hot upgrade hands this stream's established
+            connections or sessions to the new worker generation
+            rather than draining them (Story 12.16). It applies only
+            beside the node-wide `stream_transfer_on_upgrade` setting,
+            in workers mode, and has no effect on a stream that drains
+            on upgrade (`drains_on_upgrade`), which drains whatever it
+            says; it is accepted on every stream, TCP or UDP. False
+            keeps one stream draining while the others transfer.
         drains_on_upgrade:
           type: boolean
           readOnly: true
@@ -11700,24 +12050,25 @@ components:
             Read-only, never accepted in a request. True when the stream
             terminates TLS or opens TLS towards its backends: a TLS
             session Lorica holds keys for cannot be handed to another
-            process, so a hot upgrade drains these connections even once
-            live transfer exists (D8). In 1.11.0 a hot upgrade drains
-            every stream; the flag names the streams that will keep
-            draining once a later release transfers the others.
+            process, so a hot upgrade drains these connections whatever
+            `transfer_on_upgrade` and `stream_transfer_on_upgrade` say
+            (D8).
         backend_ids:
           type: array
           items:
             type: string
           description: >-
-            IDs of the linked primary backends, sorted; empty on a TLS
-            stream, whose backends are listed per rule.
+            IDs of the linked primary backends, sorted; empty on a
+            stream whose `tls_mode` is not `none`, whose backends are
+            listed per rule.
         backup_backend_ids:
           type: array
           items:
             type: string
           description: >-
             IDs of the linked backup backends, sorted: candidates only
-            when no primary is. Empty on a TLS stream.
+            when no primary is. Empty on a stream whose `tls_mode` is
+            not `none`.
         backend_max_active:
           type: object
           additionalProperties:
@@ -11734,7 +12085,8 @@ components:
             from the map is uncapped. In a write, every key is a backend
             the body links in `backend_ids` or `backup_backend_ids` (422
             otherwise), and a cap out of range is refused (422). Empty on
-            a TLS stream, whose caps are listed per rule.
+            a stream whose `tls_mode` is not `none`, whose caps are
+            listed per rule.
         created_at:
           type: string
           format: date-time
@@ -11744,7 +12096,7 @@ components:
 
     StreamTlsMode:
       type: string
-      enum: [none, passthrough, terminate]
+      enum: [none, passthrough, terminate, detect]
       description: >-
         How a TCP stream treats TLS (Story 12.4). `none` forwards bytes
         as they come. `passthrough` reads the ClientHello to choose a
@@ -11752,16 +12104,21 @@ components:
         backend that terminates. `terminate` reads it the same way,
         completes the handshake with a certificate of the node's
         resolver, and forwards plaintext, or re-encrypted with
-        `upstream_tls`.
+        `upstream_tls`. `detect` (Story 12.15) reads the client's first
+        bytes to tell its protocol, chooses the rule whose matcher
+        recognises it, and forwards what it read unchanged; it never
+        terminates TLS.
 
     StreamMatchRule:
       type: object
       additionalProperties: false
       required: [name, matcher]
       description: >-
-        One rule of a TLS stream and the backends serving it. A backend
-        serves at most one rule of a stream; each rule with backends has
-        at least one primary (422 otherwise). In a create or an update a
+        One rule of a stream whose `tls_mode` is not `none`, and the
+        backends serving it. A backend serves at most one rule of a
+        stream; each rule with backends has at least one primary, and a
+        `silent_client` rule exactly one backend, a primary (422
+        otherwise). In a create or an update a
         list left out is empty; the view always carries both.
       properties:
         name:
@@ -11817,16 +12174,28 @@ components:
 
     StreamMatcher:
       description: >-
-        What a ClientHello must carry to match a rule, tagged by `kind`.
-        A later release adds kinds as new `kind` values.
+        What a client must send to match a rule, tagged by `kind`. `tls`
+        and `no_sni` read a ClientHello and are accepted in
+        `passthrough`, `terminate` and `detect`; every other kind is
+        accepted in `detect` only (422 otherwise). A later release adds
+        kinds as new `kind` values.
       oneOf:
         - $ref: "#/components/schemas/StreamTlsMatcher"
         - $ref: "#/components/schemas/StreamNoSniMatcher"
+        - $ref: "#/components/schemas/StreamProtocolMatcher"
+        - $ref: "#/components/schemas/StreamSilentClientMatcher"
       discriminator:
         propertyName: kind
         mapping:
           tls: "#/components/schemas/StreamTlsMatcher"
           no_sni: "#/components/schemas/StreamNoSniMatcher"
+          http1: "#/components/schemas/StreamProtocolMatcher"
+          http2: "#/components/schemas/StreamProtocolMatcher"
+          ssh: "#/components/schemas/StreamProtocolMatcher"
+          postgresql: "#/components/schemas/StreamProtocolMatcher"
+          rdp: "#/components/schemas/StreamProtocolMatcher"
+          openvpn: "#/components/schemas/StreamProtocolMatcher"
+          silent_client: "#/components/schemas/StreamSilentClientMatcher"
 
     StreamTlsMatcher:
       type: object
@@ -11879,6 +12248,51 @@ components:
           enum: [no_sni]
         alpn:
           $ref: "#/components/schemas/StreamTlsMatcher/properties/alpn"
+
+    StreamProtocolMatcher:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        A client whose first bytes open the protocol `kind` names, on a
+        `detect` stream: `http1` an HTTP/1.x request line opening with
+        an RFC 9110 method, `http2` the HTTP/2 client connection
+        preface, `ssh` the SSH version exchange, `postgresql` an
+        SSLRequest, GSSENCRequest, CancelRequest or protocol 3
+        StartupMessage, `rdp` a TPKT header carrying an X.224 Connection
+        Request, `openvpn` an OpenVPN client hard reset. The bytes are
+        forwarded unchanged, so an HTTP client reaches its backend as a
+        byte stream, never Lorica's HTTP routes. PostgreSQL 17's direct
+        SSL opens with a ClientHello: a `tls` or `no_sni` rule with ALPN
+        `postgresql` matches it. Each of these kinds appears in one rule
+        of a stream at most (422 otherwise).
+      properties:
+        kind:
+          type: string
+          enum: [http1, http2, ssh, postgresql, rdp, openvpn]
+
+    StreamSilentClientMatcher:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: >-
+        A client that sends nothing for `after_ms`, on a `detect` stream,
+        served by exactly one backend, a primary. Refused (422) beside a
+        `ssh` or `openvpn` rule, whose clients may wait for the server,
+        and without a source allowlist (`source_allow_cidrs`) unless
+        `silent_client_acknowledged` is set.
+      properties:
+        kind:
+          type: string
+          enum: [silent_client]
+        after_ms:
+          type: integer
+          minimum: 100
+          default: 2000
+          description: >-
+            How long the client stays silent before the rule matches;
+            below the stream's read deadline (`clienthello_timeout_ms`,
+            5000 when `null`), 422 otherwise.
 
     StreamTlsTerminate:
       type: object
@@ -12161,8 +12575,12 @@ components:
         the word the stream counters carry. `binding_draining`: a
         datagram that would open a session on a binding being removed;
         `send_failed`: a send that found the socket's buffer full or
-        failed.
-      enum: [request_oversize, response_oversize, source_datagram_rate, source_byte_rate, response_count_bound, response_byte_bound, binding_draining, send_failed]
+        failed; `slot_overflow`: dropped by the kernel on a full listen
+        socket receive queue; `forward_queue_full`: after a live
+        transfer, a datagram for a session the previous generation kept
+        that could not be relayed to it (a full queue towards it, or a
+        relay that stopped with it queued).
+      enum: [request_oversize, response_oversize, source_datagram_rate, source_byte_rate, response_count_bound, response_byte_bound, binding_draining, send_failed, slot_overflow, forward_queue_full]
 
     StreamReadResponse:
       description: A stream as the reads answer it, with this node's bind state of it.
@@ -12227,7 +12645,8 @@ components:
             `failed` only: the OS error's text (`Address already in use
             (os error 98)`), or the node's own sentence for a refusal no
             system call made (`reserved_port`, `fd_budget`,
-            `source_ports`).
+            `source_ports`, `transparent_capability`,
+            `hairpin_untrusted`).
         port:
           type: integer
           description: "`failed` only: the port that failed; for a range, the first that did."
@@ -12245,8 +12664,16 @@ components:
         `reserved_port` (one of the node's own listeners), `fd_budget`
         (the node's fd budget), `source_ports` (a UDP stream's sessions
         would need more ephemeral source ports than the node has, Story
-        12.5), `other`.
-      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, other]
+        12.5), `transparent_capability` (a `transparent` stream on a node
+        whose process may not set `IP_TRANSPARENT`, which needs
+        `CAP_NET_RAW` or `CAP_NET_ADMIN`; checked before the bind and
+        again when a bound stream is edited to `transparent`, Story
+        12.13), `hairpin_untrusted` (a stream forwarding to the node's
+        HTTPS listener over loopback, always with PROXY `v2`, on a node whose
+        HTTPS listener does not trust PROXY headers from loopback, so
+        the header would not be read; checked before the bind, Story
+        12.15), `other`.
+      enum: [address_in_use, permission_denied, address_not_available, reserved_port, fd_budget, source_ports, transparent_capability, hairpin_untrusted, other]
 
     StreamBudgetView:
       type: object
@@ -12609,7 +13036,7 @@ components:
     UpgradePreviewStream:
       type: object
       description: One stream this node binds, in an upgrade preview.
-      required: [stream_id, name, protocol, established, on_upgrade, drains_on_upgrade]
+      required: [stream_id, name, protocol, established, on_upgrade, transfer, transfer_eligible, draining, drains_on_upgrade]
       properties:
         stream_id:
           type: string
@@ -12624,20 +13051,198 @@ components:
             `lorica_stream_active` aggregate.
         on_upgrade:
           type: string
-          enum: [drain, relay_in_flight, close]
+          enum: [drain, relay_in_flight, close, transfer]
           description: >-
-            `drain`: the old generation serves each connection until it
-            ends or the drain deadline closes it. `relay_in_flight`: the
-            old generation reads no more requests, relays the responses
-            its sessions are owed, and each session ends on its bound or
-            at the earlier of its idle timeout and the deadline. `close`:
-            every session ends at once, none being owed a response.
+            `transfer`: the old generation hands each connection or open
+            session to the new one, which carries on forwarding it; given
+            when the node's `stream_transfer_on_upgrade` and the stream's
+            `transfer_on_upgrade` are both on, the node runs workers and
+            the stream does not drain on upgrade. What does not transfer
+            then drains as below. `drain`: the old generation serves each
+            connection until it ends or the drain deadline closes it.
+            `relay_in_flight`: the old generation reads no more requests,
+            relays the responses its sessions are owed, and each session
+            ends on its bound or at the earlier of its idle timeout and the
+            deadline. `close`: every session ends at once, none being owed
+            a response. A new binary that takes no transfer (1.11.x, or a
+            different worker count) gets every connection drained,
+            whatever this says.
+        transfer:
+          type: string
+          enum: [transfer, single_process, node_switch, not_eligible, stream_setting]
+          description: >-
+            What decided whether the stream's connections cross, the first
+            switch that says no: `single_process` (no new generation),
+            `node_switch` (the node's `stream_transfer_on_upgrade` is off),
+            `not_eligible` (the stream terminates or originates TLS),
+            `stream_setting` (the stream's `transfer_on_upgrade` is off);
+            `transfer` when none does.
+        transfer_eligible:
+          type: integer
+          description: >-
+            Of `established`, those a transfer would hand over now: in a
+            forwarding loop over two plain sockets, on a stream whose
+            `transfer` is `transfer`. 0 otherwise.
+        draining:
+          type: integer
+          description: >-
+            Of `established`, those the old generation would drain:
+            `established` minus `transfer_eligible`. That is every one on a
+            stream that does not transfer, and on one that does, every one
+            not in a loop that can park now: a TCP connection before its
+            forwarding loop (protocol detection, PROXY header, ClientHello,
+            the backend connect in flight), one whose backend is the HTTPS
+            hairpin, a UDP session still opening (choosing or reaching its
+            backend), and any connection or session already draining or
+            that declined a park.
         drains_on_upgrade:
           type: boolean
           description: >-
             The stream's `drains_on_upgrade`: true when it terminates or
-            originates TLS, so it will keep draining once a later release
-            transfers connections instead.
+            originates TLS, so it drains whatever the transfer settings
+            say.
+
+    UpgradeReport:
+      type: object
+      description: >-
+        The last upgrade's drain report on the answering node
+        (`GET /api/v1/system/upgrade/report`).
+      required: [last]
+      properties:
+        last:
+          type: object
+          nullable: true
+          description: >-
+            The report the previous generation wrote for this process,
+            `null` until a hot upgrade started it and that report arrived.
+            Kept in memory: a restart forgets it.
+          required: [received_at, report]
+          properties:
+            received_at:
+              type: string
+              format: date-time
+              description: When this process read the report.
+            report:
+              $ref: "#/components/schemas/DrainReport"
+
+    DrainReport:
+      type: object
+      description: What an outgoing generation's drain did, as it wrote it for the new one.
+      required: [old_pid, new_pid, drain_timeout_s, drain_secs, end, workers_unreported, http_cut, streams, transfer]
+      properties:
+        old_pid:
+          type: integer
+        new_pid:
+          type: integer
+        drain_timeout_s:
+          type: integer
+          description: "`worker_drain_timeout_s` as read at the handoff."
+        drain_secs:
+          type: number
+          description: From the SIGTERM to the last worker's exit.
+        end:
+          type: string
+          enum: [idle, deadline, killed]
+          description: >-
+            `idle`: every worker ran out of traffic first; `deadline`: one
+            reached the deadline and closed what was left; `killed`: one
+            outlived it and its margin.
+        workers_unreported:
+          type: integer
+          description: Workers that sent no end of report; their streams count what they sent.
+        http_cut:
+          type: integer
+          description: HTTP requests in flight at the deadline.
+        streams:
+          type: object
+          description: Per stream id, summed over the workers.
+          additionalProperties:
+            type: object
+            required: [closed, finished, transferred, slot_overflow]
+            properties:
+              closed:
+                type: integer
+                description: Ended by the upgrade, `drained_by_upgrade`.
+              finished:
+                type: integer
+                description: Marked draining, ended on their own.
+              transferred:
+                type: integer
+                description: Handed to the new generation.
+              slot_overflow:
+                type: integer
+                description: >-
+                  Datagrams the kernel dropped on the stream's slot sockets
+                  that the replaced generation counted as `slot_overflow`
+                  over its life, summed over its workers. When the live
+                  transfer reached the park, one generation counts each
+                  drop, so this plus the new generation's
+                  `lorica_stream_datagrams_dropped_total{reason="slot_overflow"}`
+                  is every drop across the handover; without a transfer,
+                  the drops of the overlap, while both generations read
+                  the same sockets, are counted by both. 0 in a report
+                  written before the field.
+        transfer:
+          type: object
+          nullable: true
+          description: >-
+            Whether the generation ran a live transfer; `null` in a report
+            a 1.11.x generation wrote, which never transfers.
+          required: [applied, skipped, timeout_ms, worker_pairs, pairs_committed, pairs_idle, pairs_aborted, pair_aborts]
+          properties:
+            applied:
+              type: boolean
+              description: >-
+                The node switch was on and the new generation took its
+                channels. How far it went is the pair counts; a stream's
+                own setting or its TLS still kept its connections out:
+                its `transferred` says.
+            skipped:
+              type: string
+              nullable: true
+              enum: [node_switch, not_pulled]
+              description: >-
+                Why it did not run: `node_switch`, the node's
+                `stream_transfer_on_upgrade` was off; `not_pulled`, the new
+                generation took no channel (a binary without live
+                transfer, another worker count). `null` when it ran.
+            timeout_ms:
+              type: integer
+              description: "`stream_transfer_timeout_ms` as read at the handoff."
+            worker_pairs:
+              type: integer
+              description: >-
+                Worker pairs the transfer ran on, one per worker slot:
+                `pairs_committed + pairs_idle + pairs_aborted`. 0 when it
+                did not run.
+            pairs_committed:
+              type: integer
+              description: Pairs whose new worker took what crossed.
+            pairs_idle:
+              type: integer
+              description: Pairs whose old worker had nothing to hand over.
+            pairs_aborted:
+              type: integer
+              description: Pairs that kept everything on the old side, to drain.
+            pair_aborts:
+              type: array
+              description: The aborted pairs per reason, only reasons with a pair.
+              items:
+                type: object
+                required: [reason, pairs]
+                properties:
+                  reason:
+                    type: string
+                    enum: [no_peer, send_failed, no_ready, ready_mismatch, not_committed, too_many_kept, violation, not_run, no_answer]
+                    description: >-
+                      `no_peer`, the new worker never said hello;
+                      `send_failed`, `no_ready`, `ready_mismatch`,
+                      `not_committed`, `too_many_kept` and `violation`, the
+                      protocol step that failed; `not_run`, the old worker
+                      did not run it; `no_answer`, the old worker did not
+                      answer in time, or its slot had none.
+                  pairs:
+                    type: integer
 
     StreamNodeState:
       type: object
@@ -12795,6 +13400,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/proxy_protocol_trusted_cidrs"
         source_addresses:
           $ref: "#/components/schemas/StreamResponse/properties/source_addresses"
+        transparent:
+          $ref: "#/components/schemas/StreamResponse/properties/transparent"
         allow_local_backend:
           $ref: "#/components/schemas/StreamResponse/properties/allow_local_backend"
         upload_rate_bps:
@@ -12827,20 +13434,25 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/match_rules"
         no_sni_acknowledged:
           $ref: "#/components/schemas/StreamResponse/properties/no_sni_acknowledged"
+        silent_client_acknowledged:
+          $ref: "#/components/schemas/StreamResponse/properties/silent_client_acknowledged"
         clienthello_timeout_ms:
           $ref: "#/components/schemas/StreamResponse/properties/clienthello_timeout_ms"
         tls_terminate:
           $ref: "#/components/schemas/StreamResponse/properties/tls_terminate"
         upstream_tls:
           $ref: "#/components/schemas/StreamResponse/properties/upstream_tls"
+        transfer_on_upgrade:
+          $ref: "#/components/schemas/StreamResponse/properties/transfer_on_upgrade"
         backend_ids:
           type: array
           items:
             type: string
           description: >-
             Existing backend ids (422 otherwise), the primaries. A backend
-            of a UDP stream may serve no route and no TCP stream and must
-            have its health check disabled (422 naming the stream). A
+            of a UDP stream may serve no route and no TCP stream, and with
+            its health check enabled it must carry a `udp_template` or
+            `udp_send_expect` check (422 naming the stream). A
             local backend needs `allow_local_backend` (422) and never
             reaches a node's port (409, `stream_local_backend`). Absent or
             empty on a TLS stream, whose backends are listed per rule
@@ -12914,6 +13526,8 @@ components:
           $ref: "#/components/schemas/StreamResponse/properties/proxy_protocol_trusted_cidrs"
         source_addresses:
           $ref: "#/components/schemas/StreamResponse/properties/source_addresses"
+        transparent:
+          $ref: "#/components/schemas/StreamResponse/properties/transparent"
         allow_local_backend:
           $ref: "#/components/schemas/StreamResponse/properties/allow_local_backend"
         upload_rate_bps:
@@ -12951,6 +13565,8 @@ components:
             backends the rules carry; absent keeps both.
         no_sni_acknowledged:
           type: boolean
+        silent_client_acknowledged:
+          type: boolean
         clienthello_timeout_ms:
           type: integer
           nullable: true
@@ -12965,6 +13581,11 @@ components:
           allOf:
             - $ref: "#/components/schemas/StreamUpstreamTls"
           description: Replaces the object; `null` removes it.
+        transfer_on_upgrade:
+          type: boolean
+          description: >-
+            Absent keeps it. No effect on a stream that drains on
+            upgrade (`drains_on_upgrade`), which still accepts it.
         backend_ids:
           type: array
           items:
@@ -13669,10 +14290,16 @@ components:
           type: integer
         timestamp:
           type: string
-          description: RFC 3339 UTC with milliseconds; the end, the refusal, or the report of a suppressed count.
+          description: RFC 3339 UTC with milliseconds; the end, the refusal, the report of a suppressed count, or the handover of a transferred connection.
         entry:
           type: string
-          description: "`ended`, or `refusals_suppressed` for a count of held-back refusals."
+          description: >-
+            `ended`, `refusals_suppressed` for a count of held-back
+            refusals, or `transferred` for a connection or session a hot
+            upgrade handed to the new worker generation (Story 12.16),
+            written by the generation it left with the counters it had
+            then. A `transferred` row is not an end: the generation that
+            ends the connection writes its one `ended` row.
         stream_id:
           type: string
         stream_name:
@@ -13718,7 +14345,7 @@ components:
           description: Accepted to connected; null when nothing connected.
         tls_mode:
           type: string
-          description: "`none`, `passthrough` or `terminate`; empty on refusal and suppressed rows."
+          description: "The stream's `tls_mode` word (`StreamTlsMode`); empty on refusal and suppressed rows."
         sni:
           type: string
         alpn:
@@ -13731,9 +14358,14 @@ components:
         detected_protocol:
           type: string
           nullable: true
-          description: Null until protocol detection exists.
+          description: >-
+            On a `detect` stream, the `kind` of the matcher that chose
+            the connection's rule (`StreamMatcher`), Lorica's word and
+            never the client's; null on any other stream and on a
+            connection nothing was detected for.
         end_reason:
           type: string
+          description: The end word (`StreamEndKind`); empty on a `transferred` row, which no `end_reason` filter selects.
         refusal_reason:
           type: string
           description: The refusal word when `end_reason` is `refused`, else empty.
@@ -14341,6 +14973,33 @@ components:
             would take a node past it is refused `422`
             (`stream_fd_budget`); see `GET /api/v1/streams/budget`.
             Replicated to every node.
+        stream_transfer_on_upgrade:
+          type: boolean
+          default: true
+          description: >-
+            Whether a hot upgrade hands established stream
+            connections and sessions to the new worker generation
+            rather than draining them (Story 12.16): the node-wide
+            switch. A stream transfers only when this is on, its own
+            `transfer_on_upgrade` is on, and it does not drain on
+            upgrade anyway (`drains_on_upgrade`, TLS it terminates or
+            originates); workers mode only. Off, every upgrade drains
+            as 1.11 did. Replicated to every node.
+        stream_transfer_timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 1000
+          description: >-
+            Milliseconds that bound each step of an outgoing worker's
+            live transfer (Story 12.16): the wait for its successor's
+            hello, the park, the hand-over up to the successor's ready,
+            the commit (or the abort), and the wait for the successor's
+            commit. A worker that reaches it on any step takes every
+            parked connection back and drains it. A transfer takes at
+            most 5 times this value, and parked connections forward
+            nothing for at most 4 times it. Replicated to every
+            node.
         max_active_probes:
           type: integer
           description: >-
@@ -14492,7 +15151,10 @@ components:
 
   responses:
     BadRequest:
-      description: Bad request
+      description: >-
+        The request could not be understood (a malformed parameter or
+        value, a body that is not JSON), or, on an operation that
+        predates the 400/422 split, a value refused on its merits
       content:
         application/json:
           schema:
@@ -14519,7 +15181,10 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Unprocessable:
-      description: The body parsed but a model rule refuses its content
+      description: >-
+        The body parsed but does not fit the operation's schema (an
+        unknown field, a wrong type, a missing required field, the
+        message naming it), or a model rule refuses its content
       content:
         application/json:
           schema:
@@ -14558,7 +15223,10 @@ components:
         yet). `error.code` is `stream_local_backend` when a local backend
         (loopback, unspecified, link-local, `localhost`) would reach a
         reserved port or a stream listen port of such a node, whatever
-        `allow_local_backend` says: the message names the stream whose
+        `allow_local_backend` says, the HTTPS hairpin of a TCP stream
+        leaving from the node's own loopback to a loopback address
+        excepted: the message
+        names the stream whose
         backend it is, the node, the backend, the port and what holds
         it. On a follower outside a break-glass window every write
         answers 409 with `error.code` `conflict` instead.

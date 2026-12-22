@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import {
@@ -14,9 +14,11 @@ import {
   type StreamStatus,
   type WafStatsResponse,
 } from '../lib/api';
+import { ALERT_TYPES } from '../lib/adcs.generated';
 import { auth, type Role } from '../lib/auth';
 import { certificateHref } from '../lib/cert-links';
 import { clusterStatus, type ClusterStatus } from '../lib/cluster';
+import { settingsSectionHref } from '../lib/settings-sections';
 import Overview, { NODE_SCOPE, REFRESH_MS } from './Overview.svelte';
 
 const DAY_MS = 86_400_000;
@@ -201,7 +203,7 @@ beforeEach(() => {
   vi.spyOn(api, 'listProbes').mockResolvedValue({ data: [] });
   vi.spyOn(api, 'getStreamStatus').mockResolvedValue({ data: { streams: [] } });
   vi.spyOn(api, 'listCertificates').mockResolvedValue({ data: { certificates: [] } });
-  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0 } });
+  vi.spyOn(api, 'notificationHistory').mockResolvedValue({ data: { events: [], total: 0, acknowledgement: null } });
   vi.spyOn(api, 'getLoadTestStatus').mockResolvedValue({ data: { active: false } as never });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
   vi.spyOn(api, 'getStreamBudget').mockResolvedValue({ data: { nodes: [] } });
@@ -577,7 +579,9 @@ describe('Overview by role', () => {
     });
     render(Overview);
 
-    expect(await screen.findByText('1 automation token expiring within 7 days')).toBeInTheDocument();
+    const line = await screen.findByText('1 automation token expiring within 7 days');
+    expect(line.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
+    expect(card('Automation Tokens')?.getAttribute('href')).toBe(settingsSectionHref('automation_tokens'));
   });
 
   it('hides the guide from a Viewer and on a follower', async () => {
@@ -759,8 +763,37 @@ describe('Overview with the API state of 1.11.2', () => {
     await waitFor(() => expect(cardValue('Bot Challenges (since start)')).toBe('12'));
     expect(cardDetail('Bot Challenges (since start)')).toBe('9 solved');
     expect(cardValue('GeoIP Blocks (since start)')).toBe('4');
-    expect(cardDetail('GeoIP Blocks (since start)')).toBe('GeoIP database built 10 days ago');
-    expect(screen.queryByText(/AI Crawlers Denied/)).toBeNull();
+    expect(cardDetail('GeoIP Blocks (since start)')).toBe('database 10 days old');
+    expect(screen.queryByText(/AI Crawlers/)).toBeNull();
+  });
+
+  it('links the problem alerts to the notification history', async () => {
+    const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
+    vi.mocked(api.notificationHistory).mockResolvedValue({
+      data: {
+        events: [{ alert_type: problem, summary: 's', timestamp: new Date().toISOString(), details: {}, acknowledged: false }],
+        total: 1,
+        acknowledgement: null,
+      },
+    });
+    render(Overview);
+
+    const line = await screen.findByText('1 problem alert in the last 24 hours');
+    expect(line.getAttribute('href')).toBe(settingsSectionHref('history'));
+  });
+
+  it('counts the AI crawlers denied and links them to their section', async () => {
+    vi.mocked(api.getSecuritySummary).mockResolvedValue({
+      data: securitySummary({
+        last_hour: windowCounts({ ai_crawlers_denied: 3 }),
+        last_24h: windowCounts({ covered_seconds: 86_400, ai_crawlers_denied: 7 }),
+      }),
+    });
+    render(Overview);
+
+    await waitFor(() => expect(cardValue('AI Crawlers (1h)')).toBe('3'));
+    expect(cardDetail('AI Crawlers (1h)')).toBe('denied');
+    expect(card('AI Crawlers (1h)')?.getAttribute('href')).toBe(settingsSectionHref('ai_crawlers'));
   });
 
   it('raises a red line while the flood defence is engaged', async () => {
@@ -780,6 +813,60 @@ describe('Overview with the API state of 1.11.2', () => {
     render(Overview);
 
     await waitFor(() => expect(cardDetail('Blocklist IPs')).toBe('refreshed 3 hours ago'));
+  });
+});
+
+describe('Overview acknowledgement of the problem alerts', () => {
+  const problem = ALERT_TYPES.find((definition) => definition.tone === 'problem')!.value;
+  const newest = new Date(Date.now() - 60_000).toISOString();
+  const older = new Date(Date.now() - 3_600_000).toISOString();
+  const history = (acknowledged: boolean) => ({
+    data: {
+      events: [newest, older].map((timestamp) => ({ alert_type: problem, summary: 's', timestamp, details: {}, acknowledged })),
+      total: 2,
+      acknowledgement: acknowledged ? { up_to: newest, acknowledged_by: 'user01', acknowledged_at: newest } : null,
+    },
+  });
+
+  it('offers no acknowledgement to a Viewer', async () => {
+    vi.mocked(api.notificationHistory).mockResolvedValue(history(false));
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    expect(screen.queryByRole('button', { name: 'Acknowledge' })).toBeNull();
+  });
+
+  it('acknowledges up to the newest alert after a confirmation naming the count, then drops the line', async () => {
+    signIn('operator');
+    vi.mocked(api.notificationHistory).mockResolvedValueOnce(history(false)).mockResolvedValue(history(true));
+    const acknowledge = vi.spyOn(api, 'acknowledgeProblemAlerts').mockResolvedValue({
+      data: { up_to: newest, acknowledged_by: 'user01', acknowledged_at: newest },
+    });
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog.textContent).toContain('Acknowledge 2 problem alerts of this node');
+    expect(acknowledge).not.toHaveBeenCalled();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: 'Acknowledge' }));
+    expect(acknowledge).toHaveBeenCalledWith(newest);
+    await waitFor(() => expect(screen.queryByText('2 problem alerts in the last 24 hours')).toBeNull());
+    expect(screen.getByText('Nothing to report')).toBeInTheDocument();
+  });
+
+  it('sends nothing when the confirmation is cancelled', async () => {
+    signIn('operator');
+    vi.mocked(api.notificationHistory).mockResolvedValue(history(false));
+    const acknowledge = vi.spyOn(api, 'acknowledgeProblemAlerts');
+    render(Overview);
+
+    await screen.findByText('2 problem alerts in the last 24 hours');
+    await fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }));
+    await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(acknowledge).not.toHaveBeenCalled();
   });
 });
 
@@ -811,5 +898,6 @@ describe('Overview features that are off', () => {
     expect(await screen.findByText('No alert channel enabled: alerts reach no one')).toBeInTheDocument();
     expect(cardValue('Alert Channels')).toBe('0');
     expect(cardDetail('Alert Channels')).toBe('enabled, of 1');
+    expect(card('Alert Channels')?.getAttribute('href')).toBe(settingsSectionHref('notifications'));
   });
 });

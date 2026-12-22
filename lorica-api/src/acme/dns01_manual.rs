@@ -34,6 +34,7 @@ use lorica_acme::AcmeConfig;
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -112,7 +113,7 @@ pub async fn provision_dns_manual(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AcmeDnsManualRequest>,
+    JsonBody(body): JsonBody<AcmeDnsManualRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     // Support multi-domain: "example.com, *.example.com" or "a.com,b.com"
     let domains: Vec<String> = body
@@ -337,7 +338,7 @@ pub async fn list_pending_dns_manual(
 /// propagation that had already happened.
 pub async fn check_dns_manual(
     Extension(state): Extension<AppState>,
-    Json(body): Json<AcmeDnsManualConfirmRequest>,
+    JsonBody(body): JsonBody<AcmeDnsManualConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let txt_records = state
         .pending_dns_challenges
@@ -510,7 +511,7 @@ pub async fn provision_dns_manual_confirm(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<AcmeDnsManualConfirmRequest>,
+    JsonBody(body): JsonBody<AcmeDnsManualConfirmRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     if body.domain.is_empty() {
         return Err(ApiError::BadRequest("domain is required".into()));

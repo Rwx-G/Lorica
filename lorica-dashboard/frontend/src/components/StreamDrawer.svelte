@@ -15,10 +15,10 @@
     buildCreateBody,
     draftChips,
     draftOf,
+    draftFields,
     draftPreview,
     editDraftError,
     fieldTab,
-    fieldsFor,
     newDraft,
     refusedFieldId,
     riskyDraftChanges,
@@ -78,7 +78,7 @@
 
   const creating = $derived(editing === null);
   const shape = $derived(shapeOf(draft));
-  const fields = $derived(fieldsFor(shape.protocol, shape.tlsMode));
+  const fields = $derived(draftFields(draft));
   const shownTabs = $derived(STREAM_TABS.filter((t) => tabsFor(shape.protocol, shape.tlsMode).includes(t.id)));
   const badges = $derived(editing ? streamBadges(editing, status) : []);
   const locked = $derived(readOnly || !$canWrite);

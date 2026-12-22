@@ -7,12 +7,12 @@
 use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::{AppendHeaders, IntoResponse};
-use axum::Json;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::db::db_blocking;
 use crate::error::{json_data, ApiError};
+use crate::extract::JsonBody;
 use crate::middleware::auth::{
     clear_pre_1_11_1_session_cookie, clear_session_cookie, session_cookie, session_cookie_value,
     Session, SessionStore,
@@ -129,7 +129,7 @@ pub async fn login(
     Extension(session_store): Extension<SessionStore>,
     Extension(rate_limiter): Extension<RateLimiter>,
     headers: http::HeaderMap,
-    Json(body): Json<LoginRequest>,
+    JsonBody(body): JsonBody<LoginRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let client_ip = connect_info
         .0
@@ -336,7 +336,7 @@ pub async fn change_password(
     Extension(state): Extension<AppState>,
     Extension(session_store): Extension<SessionStore>,
     Extension(session): Extension<Session>,
-    Json(body): Json<ChangePasswordRequest>,
+    JsonBody(body): JsonBody<ChangePasswordRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     // Verify current password + persist new hash. The ConfigStore
     // Mutex guard lives inside `db_blocking` and drops BEFORE calling

@@ -139,6 +139,7 @@ fn backend(id: &str, address: impl ToString) -> Backend {
         health_status: HealthStatus::Healthy,
         health_check_enabled: false,
         health_check_interval_s: 10,
+        health_check_port: None,
         health_check_path: None,
         health_check: HealthCheck::TcpConnect,
         lifecycle_state: LifecycleState::Normal,
@@ -204,6 +205,10 @@ impl SourceGate for Ungated {
 
     fn country(&self, _: IpAddr) -> Option<[u8; 2]> {
         None
+    }
+
+    fn https_listener_trusts(&self, _: IpAddr) -> bool {
+        false
     }
 }
 

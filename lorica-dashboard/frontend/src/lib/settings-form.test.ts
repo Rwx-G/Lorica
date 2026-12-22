@@ -79,6 +79,22 @@ describe('settingsPatch', () => {
     });
   });
 
+  it('saves the live transfer switch and its timeout with the global section (Story 12.16)', () => {
+    const stored = settingsDocument();
+    const baseline = settingsToForm(stored);
+    expect(baseline.stream_transfer_on_upgrade).toBe(stored.stream_transfer_on_upgrade);
+    expect(baseline.stream_transfer_timeout_ms).toBe(stored.stream_transfer_timeout_ms);
+    const form = {
+      ...baseline,
+      stream_transfer_on_upgrade: !baseline.stream_transfer_on_upgrade,
+      stream_transfer_timeout_ms: baseline.stream_transfer_timeout_ms + 1,
+    };
+    expect(settingsPatch(form, baseline, SETTINGS_FORM_SECTIONS.global)).toEqual({
+      stream_transfer_on_upgrade: form.stream_transfer_on_upgrade,
+      stream_transfer_timeout_ms: form.stream_transfer_timeout_ms,
+    });
+  });
+
   it('never carries the security presets, which no section holds', () => {
     const baseline = settingsToForm(settingsDocument());
     const form = { ...baseline, waf_ban_threshold: 9 };

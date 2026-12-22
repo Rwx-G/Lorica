@@ -338,7 +338,10 @@ impl std::fmt::Display for LocalBackendConflict {
             LocalBackendObject::Reserved { listener } => write!(
                 f,
                 "backend {backend} reaches {node} itself, and port {port} there is {} ({} \
-                 listener); a stream never forwards to a node's own listeners",
+                 listener); a stream never forwards to a node's own listeners, but for the \
+                 HTTPS hairpin: a loopback address on the HTTPS port, from a TCP stream \
+                 leaving from the node's own loopback (no source addresses, not transparent) \
+                 with allow_local_backend",
                 listener.phrase(),
                 listener.as_str()
             ),
@@ -353,17 +356,70 @@ impl std::fmt::Display for LocalBackendConflict {
 
 impl std::error::Error for LocalBackendConflict {}
 
+/// Whether `backend_address` on `stream` is the HTTPS hairpin of a node
+/// whose HTTPS proxy listener holds `https_port` (Story 12.15): a TCP
+/// stream leaving from the node's own loopback (no `source_addresses`,
+/// not `transparent`), to a loopback IP literal on that port. The engine
+/// sends that backend a PROXY v2 header whatever the stream's
+/// `proxy_protocol_send`, so the HTTPS routes behind it see the client's
+/// address. The one reserved port a stream may forward to; the node's
+/// listener must also trust the loopback source, which each node checks
+/// for itself, and that trust is judged for the loopback the connection
+/// leaves from, hence the source rule. A host name is no hairpin,
+/// `localhost` included: what it resolves to is the node's business, not
+/// the configuration's.
+///
+/// ```
+/// use lorica_config::listen_ports::is_https_hairpin;
+/// use lorica_config::models::{Stream, StreamProtocol};
+///
+/// let mut stream = Stream::new(
+///     "s".to_string(),
+///     "edge".to_string(),
+///     StreamProtocol::Tcp,
+///     "0.0.0.0".parse().unwrap(),
+///     443,
+///     443,
+///     chrono::Utc::now(),
+/// );
+/// assert!(is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
+/// assert!(is_https_hairpin(&stream, "[::1]:8443", 8443));
+/// assert!(!is_https_hairpin(&stream, "127.0.0.1:9443", 8443));
+/// assert!(!is_https_hairpin(&stream, "localhost:8443", 8443));
+/// stream.source_addresses = vec!["192.0.2.10".parse().unwrap()];
+/// assert!(!is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
+/// stream.source_addresses.clear();
+/// stream.transparent = true;
+/// assert!(!is_https_hairpin(&stream, "127.0.0.1:8443", 8443));
+/// ```
+pub fn is_https_hairpin(stream: &Stream, backend_address: &str, https_port: u16) -> bool {
+    stream.protocol == StreamProtocol::Tcp
+        && stream.source_addresses.is_empty()
+        && !stream.transparent
+        && backend_address_host(backend_address)
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        && backend_address_port(backend_address) == Ok(Some(https_port))
+}
+
 /// Every rule-B conflict of `candidate`'s local backends on `nodes`
 /// (Story 12.3, D-m), in node, backend and port order: a backend whose
 /// host is local without resolution
 /// ([`crate::local_address::is_local_host`]) may not reach a reserved
 /// port of a node binding the stream, nor a listen port of any stream
 /// that node binds, whatever its protocol, the candidate's own ports
-/// included. `allow_local_backend` does not lift this rule.
+/// included. `allow_local_backend` does not lift this rule. The one
+/// exception is the HTTPS hairpin ([`is_https_hairpin`], Story 12.15):
+/// the backend's own port may be the node's HTTPS listener, and only
+/// that listener; a stream binding that port, or a probe reaching it
+/// (its check port, or its own port when checks are on with no check
+/// port), is still a conflict, since probes carry no PROXY header.
 ///
 /// The ports reached are the backend's own, or every port of the
 /// candidate's range for a portless backend, which therefore always
-/// meets the candidate itself. A node with no reported reserved ports is
+/// meets the candidate itself, and its `health_check_port` when it sets
+/// one with checks enabled, which every probe then reaches (Story
+/// 12.14). A node with no reported reserved ports is
 /// checked against its streams only: `stream_port_conflicts` already
 /// refuses the candidate there. The addresses of a node's interfaces are
 /// unknown here; the engine's connect-time check covers them.
@@ -387,16 +443,54 @@ pub fn local_backend_conflicts(
             if !is_local_host(backend_address_host(&backend.address)) {
                 continue;
             }
-            let ports: Vec<u16> = match backend_address_port(&backend.address) {
+            let mut ports: Vec<u16> = match backend_address_port(&backend.address) {
                 Ok(Some(port)) => vec![port],
                 Ok(None) => (candidate.port_first..=candidate.port_last).collect(),
                 // The store refuses such an address; nothing to reach.
                 Err(_) => Vec::new(),
             };
+            // The check port is reached on the same host by every probe
+            // (Story 12.14), so it answers to the same rule, while checks
+            // are on: nothing probes it otherwise. Switching them on is a
+            // backend update, which runs this rule again
+            // (`refuse_local_backend_on_its_streams` in lorica-api).
+            if let Some(check_port) = backend
+                .health_check_port
+                .filter(|_| backend.health_check_enabled)
+            {
+                if !ports.contains(&check_port) {
+                    ports.push(check_port);
+                    ports.sort_unstable();
+                }
+            }
+            // Probes carry no PROXY header, so a backend probed on the
+            // HTTPS listener is no hairpin even when its port is: probes
+            // go to the check port, else to the backend's own port.
+            let probed = backend.health_check_enabled.then(|| {
+                backend
+                    .health_check_port
+                    .or_else(|| backend_address_port(&backend.address).ok().flatten())
+            });
+            let hairpin = node
+                .reserved
+                .map(|reserved| reserved.https)
+                .filter(|&https| {
+                    probed.flatten() != Some(https)
+                        && is_https_hairpin(candidate, &backend.address, https)
+                });
             for port in ports {
                 let reserved = node
                     .reserved
-                    .and_then(|reserved| reserved.clash(port))
+                    .and_then(|reserved| {
+                        ReservedListener::VARIANTS
+                            .iter()
+                            .copied()
+                            .find(|&listener| {
+                                reserved.port_of(listener) == Some(port)
+                                    && !(listener == ReservedListener::Https
+                                        && hairpin == Some(port))
+                            })
+                    })
                     .map(|listener| LocalBackendObject::Reserved { listener });
                 let stream = bound
                     .iter()
@@ -734,6 +828,10 @@ mod tests {
             for host in ["127.0.0.1", "[::1]", "localhost", "0.0.0.0"] {
                 let backend = sample_stream_backend("b", &format!("{host}:{port}"));
                 let mut candidate = on("c", "c", StreamProtocol::Tcp, "0.0.0.0", (5000, 5000));
+                if is_https_hairpin(&candidate, &backend.address, reserved.https) {
+                    // The one exception, held by its own test below.
+                    continue;
+                }
                 for flag in [false, true] {
                     candidate.allow_local_backend = flag;
                     let found = local_backend_conflicts(
@@ -757,6 +855,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Story 12.15: the HTTPS hairpin lifts the HTTPS listener only, on
+    /// a TCP stream leaving from the node's own loopback, to a loopback
+    /// literal, whatever the stream's PROXY setting (the engine sends that
+    /// backend v2 regardless); any other listener, protocol, source,
+    /// host or a probe reaching the listener stays refused, and a stream
+    /// binding the port still loops.
+    #[test]
+    fn the_https_hairpin_is_the_one_reserved_port_a_stream_may_reach() {
+        use crate::models::StreamProxyProtocol;
+
+        let nodes = standalone(distinct());
+        let reserved = distinct();
+        let mut candidate = on("c", "edge", StreamProtocol::Tcp, "0.0.0.0", (443, 443));
+        candidate.allow_local_backend = true;
+        let found = |candidate: &Stream, backend: &Backend, others: &[Stream]| {
+            local_backend_conflicts(candidate, std::slice::from_ref(backend), &nodes, others)
+        };
+        for host in ["127.0.0.1", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]"] {
+            let backend = sample_stream_backend("b", &format!("{host}:{}", reserved.https));
+            assert!(found(&candidate, &backend, &[]).is_empty(), "{host}");
+            assert!(is_https_hairpin(
+                &candidate,
+                &backend.address,
+                reserved.https
+            ));
+        }
+        for &listener in ReservedListener::VARIANTS {
+            let port = reserved.port_of(listener).expect("every listener is on");
+            let backend = sample_stream_backend("b", &format!("127.0.0.1:{port}"));
+            assert_eq!(
+                found(&candidate, &backend, &[]).is_empty(),
+                listener == ReservedListener::Https,
+                "{listener:?}"
+            );
+        }
+
+        let https = format!("127.0.0.1:{}", reserved.https);
+        let refused = |candidate: &Stream, backend: &Backend, why: &str| {
+            assert_eq!(
+                found(candidate, backend, &[]),
+                vec![LocalBackendConflict {
+                    node: NodeLabel::ThisNode,
+                    backend_id: backend.id.clone(),
+                    backend_address: backend.address.clone(),
+                    port: reserved.https,
+                    object: LocalBackendObject::Reserved {
+                        listener: ReservedListener::Https
+                    },
+                }],
+                "{why}"
+            );
+        };
+        for version in [
+            StreamProxyProtocol::Off,
+            StreamProxyProtocol::V1,
+            StreamProxyProtocol::V2,
+        ] {
+            let mut sending = candidate.clone();
+            sending.proxy_protocol_send = version;
+            assert!(
+                found(&sending, &sample_stream_backend("b", &https), &[]).is_empty(),
+                "{version:?}"
+            );
+        }
+        let mut sourced = candidate.clone();
+        sourced.source_addresses = vec!["192.0.2.10".parse().unwrap()];
+        refused(
+            &sourced,
+            &sample_stream_backend("b", &https),
+            "source addresses",
+        );
+        let mut transparent = candidate.clone();
+        transparent.transparent = true;
+        refused(
+            &transparent,
+            &sample_stream_backend("b", &https),
+            "transparent",
+        );
+        let mut udp = candidate.clone();
+        udp.protocol = StreamProtocol::Udp;
+        refused(&udp, &sample_stream_backend("b", &https), "UDP");
+        for host in ["localhost", "0.0.0.0", "[::]"] {
+            let backend = sample_stream_backend("b", &format!("{host}:{}", reserved.https));
+            refused(&candidate, &backend, host);
+        }
+        let mut probed = sample_stream_backend("b", &https);
+        probed.health_check_enabled = true;
+        probed.health_check_port = Some(reserved.https);
+        refused(&candidate, &probed, "a check port on the listener");
+        probed.health_check_port = None;
+        refused(&candidate, &probed, "probed on its own port, the listener");
+        probed.health_check_port = Some(9000);
+        assert!(
+            found(&candidate, &probed, &[]).is_empty(),
+            "probed on another port"
+        );
+        probed.health_check_enabled = false;
+        probed.health_check_port = None;
+        assert!(found(&candidate, &probed, &[]).is_empty(), "checks off");
+
+        let backend = sample_stream_backend("b", &https);
+        let binding = on(
+            "o",
+            "binds-it",
+            StreamProtocol::Tcp,
+            "192.0.2.10",
+            (reserved.https, reserved.https),
+        );
+        assert_eq!(
+            found(&candidate, &backend, std::slice::from_ref(&binding)),
+            vec![LocalBackendConflict {
+                node: NodeLabel::ThisNode,
+                backend_id: "b".to_string(),
+                backend_address: backend.address.clone(),
+                port: reserved.https,
+                object: LocalBackendObject::Stream {
+                    name: "binds-it".to_string()
+                },
+            }]
+        );
     }
 
     #[test]
@@ -823,6 +1043,77 @@ mod tests {
             .len(),
             3
         );
+    }
+
+    /// Story 12.14: a local backend's check port is held to rule B as
+    /// its traffic port is, on a reserved port and on a stream's, while
+    /// its checks are on; with them off nothing probes it.
+    #[test]
+    fn a_local_backend_s_check_port_answers_to_the_same_rule() {
+        let nodes = standalone(distinct());
+        let candidate = on("c", "c", StreamProtocol::Tcp, "0.0.0.0", (5000, 5000));
+        let other = on("o", "dns", StreamProtocol::Udp, "192.0.2.10", (53, 53));
+        let mut backend = sample_stream_backend("b", "127.0.0.1:6000");
+        backend.health_check_enabled = true;
+        let found = |backend: &Backend| {
+            local_backend_conflicts(
+                &candidate,
+                std::slice::from_ref(backend),
+                &nodes,
+                std::slice::from_ref(&other),
+            )
+        };
+        assert!(found(&backend).is_empty(), "a free traffic port");
+
+        backend.health_check_port = Some(9443);
+        let on_reserved = found(&backend);
+        assert_eq!(on_reserved.len(), 1);
+        assert_eq!(on_reserved[0].port, 9443);
+        assert_eq!(
+            on_reserved[0].object,
+            LocalBackendObject::Reserved {
+                listener: ReservedListener::Management
+            }
+        );
+        let mut unchecked = backend.clone();
+        unchecked.health_check_enabled = false;
+        assert!(
+            found(&unchecked).is_empty(),
+            "checks off, the port is never probed"
+        );
+
+        backend.health_check_port = Some(53);
+        let on_stream = found(&backend);
+        assert_eq!(on_stream.len(), 1);
+        assert_eq!(
+            on_stream[0].object,
+            LocalBackendObject::Stream {
+                name: "dns".to_string()
+            }
+        );
+
+        // A remote backend's check port reaches no node.
+        let mut remote = sample_stream_backend("r", "192.0.2.10:6000");
+        remote.health_check_enabled = true;
+        remote.health_check_port = Some(9443);
+        assert!(found(&remote).is_empty());
+    }
+
+    /// A portless local backend's check port on its own range is one
+    /// conflict per port, not two for the port the range already holds.
+    #[test]
+    fn a_check_port_inside_the_range_is_reported_once() {
+        let nodes = standalone(distinct());
+        let candidate = on("c", "game", StreamProtocol::Udp, "0.0.0.0", (27000, 27002));
+        let mut backend = sample_stream_backend("b", "localhost");
+        backend.health_check_enabled = true;
+        backend.health_check_port = Some(27001);
+        let ports: Vec<u16> =
+            local_backend_conflicts(&candidate, std::slice::from_ref(&backend), &nodes, &[])
+                .iter()
+                .map(|c| c.port)
+                .collect();
+        assert_eq!(ports, vec![27000, 27001, 27002]);
     }
 
     #[test]

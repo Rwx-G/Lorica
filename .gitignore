@@ -5,6 +5,10 @@
 # e2e run logs, L4 report and perf summaries (Story 12.12)
 tests-e2e-docker/results/
 
+# Python bytecode of the e2e harness tools run on a host
+__pycache__/
+*.pyc
+
 # Working docs
 FIXLIST.md
 /tmp/

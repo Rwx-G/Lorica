@@ -172,9 +172,9 @@ login() {
         exit 1
     fi
     # 1.11.1 names its cookie __Host-lorica_session and expires the old
-    # lorica_session with an empty value; the released 1.10.7 of the
-    # rollback scenario still sets lorica_session. A non-empty value is
-    # the live session, whichever node set it.
+    # lorica_session with an empty value; releases before it set
+    # lorica_session. A non-empty value is the live session, whichever
+    # node set it.
     grep -ioE "(__Host-)?lorica_session=[^;]+" "$hdr" | head -n 1 > "$jar"
     if [ "$(jq -r .data.must_change_password "$out")" = true ]; then
         new="L4-harness-Pw!42"
@@ -449,6 +449,18 @@ l4s_cleanup_streams() {
     l4s_client_script "$L4S_CLEANUP_SCRIPT" "$1" >/dev/null 2>&1 || true
 }
 
+# Delete the route of a host name on l4-node, if there is one.
+L4S_DELETE_ROUTE_SCRIPT='
+api GET /api/v1/routes | jq -r --arg h "$1" ".data.routes[] | select(.hostname == \$h) | .id" |
+while read -r r; do
+    api DELETE "/api/v1/routes/$r" >/dev/null || true
+done
+'
+
+l4s_delete_route() {
+    l4s_client_script "$L4S_DELETE_ROUTE_SCRIPT" "$1" >/dev/null 2>&1 || true
+}
+
 # Poll a stream's bind state in the client until it is <state>, within
 # <seconds>: prints `<elapsed ms> <bind json>`; exit 1 on a timeout.
 L4S_WAIT_BIND_SCRIPT='
@@ -523,6 +535,18 @@ l4s_wait_reason_count() {
     echo "${count:-0}"
 }
 
+# The same, polled for up to 15 s: a worker's counters reach the API
+# with the supervisor's 5 s heartbeat.
+l4s_wait_reason() {
+    local i n=0
+    for i in $(seq 1 75); do
+        n=$(l4s_reason_count "$1" "$2")
+        [ "${n:-0}" -ge "$3" ] && break
+        sleep 0.2
+    done
+    echo "${n:-0}"
+}
+
 # Poll a backend's health_status until it reads <status>, within
 # <seconds>; prints the elapsed milliseconds.
 L4S_WAIT_HEALTH_SCRIPT='
@@ -539,6 +563,24 @@ done
 
 l4s_wait_health() {
     l4s_client_script "$L4S_WAIT_HEALTH_SCRIPT" "$@" | tr -d '\r'
+}
+
+l4s_delete_backend() {
+    l4s_client_script 'api DELETE "/api/v1/backends/$1" >/dev/null' "$1" >/dev/null 2>&1 || true
+}
+
+# The sum of lorica_backend_health_probe_failures_total for one backend
+# and reason (every reason when none is given); 0 when no series exists.
+l4s_probe_failures() {
+    l4_api GET /metrics | tr -d '\r' | awk -v id="backend_id=\"$1\"" -v r="${2:-}" '
+        index($0, "lorica_backend_health_probe_failures_total{") == 1 && index($0, id) \
+            && (r == "" || index($0, "reason=\"" r "\"")) { s += $NF }
+        END { print s + 0 }'
+}
+
+# The lines a service logged since <RFC 3339 time>.
+l4s_logs_since() {
+    l4_compose logs --no-color --no-log-prefix --since "$2" "$1" 2>/dev/null | tr -d '\r'
 }
 
 # The node's interface on `l4` and its prefix length, read in the probe:

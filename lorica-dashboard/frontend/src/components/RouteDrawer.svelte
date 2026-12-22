@@ -4,6 +4,7 @@
   import { api } from '../lib/api';
   import { canWrite } from '../lib/auth';
   import { navigate } from '../lib/router';
+  import { settingsSectionHref } from '../lib/settings-sections';
   import {
     type RouteFormState,
     ROUTE_DEFAULTS,
@@ -257,7 +258,7 @@
           automation token's deletion left on
           {recordsNamed.map((r) => r.hostname).join(', ')}, for the names and paths
           this route serves.
-          <button type="button" class="link-button" onclick={() => { onclose(); navigate('/settings'); }}>Review in Settings</button>
+          <button type="button" class="link-button" onclick={() => { onclose(); navigate(settingsSectionHref('route_protection_records').slice(1)); }}>Review in Settings</button>
         </div>
       {/if}
       {#if liveValidation.message && !locked}

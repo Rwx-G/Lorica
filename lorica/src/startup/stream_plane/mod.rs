@@ -63,6 +63,25 @@
 //!   what the node counted for the stream passes, so a node already past
 //!   its ceiling (a narrowed port range) can still move a stream.
 //!
+//! **Transparent streams** (Story 12.13): whether this process may set
+//! `IP_TRANSPARENT` is asked of the kernel once, when the plane is built
+//! at process start ([`probe_transparent_capability`]); a hot upgrade
+//! inherits the capabilities of the process it replaces, so only a
+//! restart changes the answer. Without the capability a transparent
+//! stream is failed with `transparent_capability` before any bind, and a
+//! held binding whose stream became transparent is released and failed
+//! the same way on the next pass: its bind key did not change, so only
+//! that re-check sees the edit.
+//!
+//! **The HTTPS hairpin** (Story 12.15): a TCP stream may forward to this
+//! node's own HTTPS listener over loopback with PROXY v2, and the
+//! listener must trust the loopback source for that header to be read.
+//! That trust is node-local and never replicated, so every bind pass
+//! judges it from this node's settings, and a stream whose hairpin is
+//! not trusted is failed with `hairpin_untrusted` before any bind. A
+//! binding already held is left serving: the engine's connect-time check
+//! excludes the untrusted hairpin backend on every connection.
+//!
 //! **Hot upgrades** (Story 12.11): the outgoing plane hands its TCP
 //! listeners and its UDP slot sockets to the next generation
 //! ([`StreamPlaneHandle::handoff_fds`]), which adopts them in its first
@@ -89,8 +108,10 @@ use lorica_stream::{
     BindFailureKind, BindKey, BoundBinding, FdBudget, NodeCapsRegions, StreamBindStates,
     StreamDemand,
 };
-use lorica_worker::stream_sockets::{usable_udp_source_ports, BoundPort};
-use tracing::warn;
+use lorica_worker::stream_sockets::{
+    probe_transparent_capability, usable_udp_source_ports, BoundPort,
+};
+use tracing::{info, warn};
 
 use crate::startup::hot_upgrade::StreamUdpFd;
 
@@ -118,9 +139,7 @@ pub(crate) use quiesce::UpgradeDrain;
 pub(crate) use table::StoreStreamTable;
 pub(crate) use watch::PlaneWatch;
 
-/// How long the driver waits for a worker's answer before it moves on,
-/// the two-phase reload's Prepare timeout.
-pub(crate) const STREAM_CTL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) use lorica_worker::stream_ctl::STREAM_CTL_ACK_TIMEOUT;
 
 /// How often a binding that failed on an error that may clear by itself
 /// (`address_in_use`, `address_not_available`) is retried.
@@ -140,6 +159,36 @@ pub(crate) const UDP_DRAIN_RELEASE_MARGIN: Duration = Duration::from_secs(2);
 /// when the host's figures cannot be read (the source-port constraint is
 /// then left out, never guessed).
 pub(crate) type SourcePortsReader = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// Whether this process may connect from a client's address, as
+/// [`probe_transparent_capability`] asks the kernel; the error is the
+/// sentence a transparent stream's failed bind reports, which the
+/// supervisor logs once.
+fn read_transparent_capability() -> Result<(), String> {
+    probe_transparent_capability().map_err(|e| {
+        let reason = transparent_capability_refusal(&e);
+        info!(%reason, "transparent streams cannot bind on this node");
+        reason
+    })
+}
+
+/// The sentence for a failed probe: only a refusal of the option itself
+/// (`EPERM`, or `EACCES`) means the capability is missing; any other
+/// error, a socket that could not be created among them, is reported as
+/// itself.
+fn transparent_capability_refusal(probe: &std::io::Error) -> String {
+    if probe.kind() == std::io::ErrorKind::PermissionDenied {
+        format!(
+            "transparent streams need CAP_NET_RAW or CAP_NET_ADMIN in the workers, \
+             which this process does not hold (IP_TRANSPARENT refused: {probe})"
+        )
+    } else {
+        format!(
+            "transparent streams cannot bind: asking the kernel whether this process \
+             may set IP_TRANSPARENT failed ({probe})"
+        )
+    }
+}
 
 /// [`usable_udp_source_ports`], with a failure logged.
 fn read_usable_source_ports() -> Option<u64> {
@@ -295,6 +344,15 @@ pub(crate) struct StreamPlane<L> {
     source_ports: SourcePortsReader,
     /// `U` as read at the start of the current pass.
     usable_source_ports: Option<u64>,
+    /// Whether this process may set `IP_TRANSPARENT`, probed once when
+    /// the plane is built; the error is what a transparent stream's
+    /// failed bind reports.
+    transparent_capability: Result<(), String>,
+    /// The streams linking an HTTPS hairpin this node's HTTPS listener
+    /// does not trust (Story 12.15), by id, with the sentence their
+    /// failed bind reports; judged at the start of every bind pass
+    /// ([`StreamPlane::judge_hairpins`]).
+    untrusted_hairpins: BTreeMap<String, String>,
     /// TCP listeners inherited from the outgoing supervisor, adopted by
     /// the first pass that wants them and closed by it otherwise.
     inherited: Vec<(String, SocketAddr, OwnedFd)>,
@@ -344,6 +402,8 @@ impl<L: WorkerLink> StreamPlane<L> {
             caps: Arc::new(StdMutex::new(NodeCapsRegions::new(worker_count))),
             source_ports: Box::new(read_usable_source_ports),
             usable_source_ports: None,
+            transparent_capability: read_transparent_capability(),
+            untrusted_hairpins: BTreeMap::new(),
             inherited: Vec::new(),
             inherited_udp: Vec::new(),
             quiesced: false,
@@ -365,9 +425,43 @@ impl<L: WorkerLink> StreamPlane<L> {
         self
     }
 
+    /// Take `capability` as the probe's answer instead of the kernel's.
+    #[cfg(test)]
+    fn with_transparent_capability(mut self, capability: Result<(), String>) -> Self {
+        self.transparent_capability = capability;
+        self
+    }
+
     fn seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::transparent_capability_refusal;
+
+    // Linux's errno values; this crate does not depend on `libc`.
+    const EPERM: i32 = 1;
+    const EACCES: i32 = 13;
+    const EMFILE: i32 = 24;
+
+    #[test]
+    fn only_a_refused_option_blames_the_capability() {
+        for refused in [EPERM, EACCES] {
+            let reason = transparent_capability_refusal(&io::Error::from_raw_os_error(refused));
+            assert!(
+                reason.contains("which this process does not hold"),
+                "{reason}"
+            );
+        }
+        let other = io::Error::from_raw_os_error(EMFILE);
+        let reason = transparent_capability_refusal(&other);
+        assert!(!reason.contains("CAP_NET_RAW"), "{reason}");
+        assert!(reason.contains(&other.to_string()), "{reason}");
     }
 }

@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---------|-----------|
-| 1.11.x  | Yes       |
+| 1.12.x  | Yes       |
 
 Only the current minor line receives fixes. Upgrade before reporting an issue
 against an older one; the `.deb` and `.rpm` packages preserve the data

@@ -334,10 +334,20 @@ pub fn health_check_payload_withheld(check: &HealthCheck) -> HealthCheck {
             expect: expect.clone(),
             timeout_ms: *timeout_ms,
         },
+        HealthCheck::UdpSendExpect {
+            send: _,
+            expect,
+            timeout_ms,
+        } => HealthCheck::UdpSendExpect {
+            send: withheld_payload(),
+            expect: expect.clone(),
+            timeout_ms: *timeout_ms,
+        },
         HealthCheck::TcpSendExpect { send: None, .. }
         | HealthCheck::Http { .. }
         | HealthCheck::TcpConnect
-        | HealthCheck::TcpTemplate { .. } => check.clone(),
+        | HealthCheck::TcpTemplate { .. }
+        | HealthCheck::UdpTemplate { .. } => check.clone(),
     }
 }
 
@@ -346,9 +356,11 @@ pub fn health_check_payload_withheld(check: &HealthCheck) -> HealthCheck {
 fn sends_the_mask(check: &HealthCheck) -> bool {
     match check {
         HealthCheck::TcpSendExpect { send, .. } => send.as_ref() == Some(&withheld_payload()),
-        HealthCheck::Http { .. } | HealthCheck::TcpConnect | HealthCheck::TcpTemplate { .. } => {
-            false
-        }
+        HealthCheck::UdpSendExpect { send, .. } => *send == withheld_payload(),
+        HealthCheck::Http { .. }
+        | HealthCheck::TcpConnect
+        | HealthCheck::TcpTemplate { .. }
+        | HealthCheck::UdpTemplate { .. } => false,
     }
 }
 
@@ -883,6 +895,7 @@ mod tests {
             health_status: lorica_config::models::HealthStatus::Unknown,
             health_check_enabled: true,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: path.map(str::to_string),
             health_check: lorica_config::models::HealthCheck::reconcile(None, path),
             lifecycle_state: lorica_config::models::LifecycleState::Normal,
@@ -1038,6 +1051,44 @@ mod tests {
         } });
         backend_row(&mut later);
         assert_eq!(later["health_check"]["send"], json!({ "text": REDACTED }));
+    }
+
+    /// Story 12.14: a custom UDP check's datagram is withheld as a TCP
+    /// one's bytes are, and read back as is it keeps the stored check.
+    #[test]
+    fn a_custom_udp_datagram_is_withheld_and_restored_like_a_tcp_payload() {
+        let stored_check = HealthCheck::UdpSendExpect {
+            send: Payload::Text("s3cr3t".to_string()),
+            expect: Vec::new(),
+            timeout_ms: lorica_config::models::PROBE_TIMEOUT_MS_DEFAULT,
+        };
+        let as_read = health_check_payload_withheld(&stored_check);
+        assert!(
+            !serde_json::to_string(&as_read)
+                .expect("serialises")
+                .contains("s3cr3t"),
+            "{as_read:?}"
+        );
+        let mut row = json!({ "health_check": stored_check });
+        backend_row(&mut row);
+        assert_eq!(
+            serde_json::from_value::<HealthCheck>(row["health_check"].clone())
+                .expect("the masked check still decodes"),
+            as_read,
+            "the JSON row and the typed view mask alike"
+        );
+
+        let stored = backend_checked_by(stored_check.clone());
+        let mut sent_back = backend_checked_by(as_read);
+        restore_health_check_payload(Some(&stored), &mut sent_back).expect("read back as is");
+        assert_eq!(sent_back.health_check, stored_check);
+
+        let dns = HealthCheck::UdpTemplate {
+            template: lorica_config::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: lorica_config::models::PROBE_TIMEOUT_MS_DEFAULT,
+        };
+        assert_eq!(health_check_payload_withheld(&dns), dns);
     }
 
     #[test]

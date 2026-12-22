@@ -9,21 +9,36 @@
 # The compose service sets `net.ipv4.ip_unprivileged_port_start=1024`,
 # otherwise Docker's default of 0 would let any user bind port 853.
 #
+# LORICA_E2E_NET_RAW=1 also makes CAP_NET_RAW ambient for Lorica, as the
+# transparent-mode drop-in of the hardening guide does for the unit
+# (Story 12.13): a transparent stream then binds. Only the `lorica-streams`
+# service sets it; without it a transparent stream is failed with
+# `transparent_capability`, which the `streams-single` node proves. The
+# socat forwarder never gets it.
+#
 # SIGTERM from `docker stop` is forwarded to Lorica and the script waits
 # for the drain to end: a shell as PID 1 ignores SIGTERM, and without
 # the forward `docker stop` would always end in SIGKILL.
 
 mkdir -p /shared
 
+LORICA_CAPS=+net_bind_service
+if [ "${LORICA_E2E_NET_RAW:-0}" = 1 ]; then
+    LORICA_CAPS=+net_bind_service,+net_raw
+fi
+
+# Usage: as_lorica <caps> <command...>
 as_lorica() {
+    caps=$1
+    shift
     setpriv --reuid=lorica --regid=lorica --init-groups \
-        --inh-caps=+net_bind_service --ambient-caps=+net_bind_service -- "$@"
+        --inh-caps="$caps" --ambient-caps="$caps" -- "$@"
 }
 
-as_lorica socat TCP-LISTEN:9443,fork,reuseaddr TCP:127.0.0.1:19443 &
+as_lorica +net_bind_service socat TCP-LISTEN:9443,fork,reuseaddr TCP:127.0.0.1:19443 &
 
 LOGFILE=/tmp/lorica_boot.log
-as_lorica lorica --data-dir /var/lib/lorica --management-port 19443 --workers 2 \
+as_lorica "$LORICA_CAPS" lorica --data-dir /var/lib/lorica --management-port 19443 --workers 2 \
   > "$LOGFILE" 2>&1 &
 LORICA_PID=$!
 trap 'kill -TERM "$LORICA_PID" 2>/dev/null' TERM INT

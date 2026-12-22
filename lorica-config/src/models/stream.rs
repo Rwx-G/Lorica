@@ -195,6 +195,19 @@ pub struct Stream {
     /// literals. Both protocols.
     #[serde(default)]
     pub source_addresses: Vec<IpAddr>,
+    /// Whether backend connections leave from the client's own address
+    /// (`IP_TRANSPARENT`, nginx's `proxy_bind $remote_addr transparent`,
+    /// Story 12.13): the address a PROXY header carried when PROXY accept
+    /// supplied one, else the peer's. A PROXY `LOCAL` or `UNKNOWN` header
+    /// carries no client address, and that connection leaves from the
+    /// node's own. Excludes `source_addresses`. Needs a process that may
+    /// set `IP_TRANSPARENT` (`CAP_NET_RAW` or `CAP_NET_ADMIN`, asked of
+    /// the kernel once when the process starts, so a capability granted
+    /// later takes a restart) and policy routing configured outside
+    /// Lorica: a node without the capability holds the stream failed.
+    /// TCP only.
+    #[serde(default)]
+    pub transparent: bool,
     /// Whether a backend on a local address (loopback, link-local,
     /// unspecified, `localhost`, or an address of the node) may be
     /// reached. Never settable from the automation or MCP surfaces. Both
@@ -273,12 +286,15 @@ pub struct Stream {
     // every one of them (no DTLS in this epic). Which of them a mode
     // takes is `Stream::validate`'s table (D-g); each carries a serde
     // default so a document written before them still reads.
-    /// Whether the stream reads TLS at all, and whether it terminates it.
+    /// What the stream reads before choosing a backend (nothing, a
+    /// ClientHello, or the client's first bytes for protocol detection)
+    /// and whether it terminates TLS.
     #[serde(default)]
     pub tls_mode: StreamTlsMode,
-    /// The rules a TLS stream routes by (D-d), at most
-    /// [`Stream::MATCH_RULES_MAX`]; empty on a stream whose `tls_mode`
-    /// is `none`. Their order never decides anything.
+    /// The rules a stream that reads before choosing routes by (D-d,
+    /// Story 12.15), at most [`Stream::MATCH_RULES_MAX`]; empty on a
+    /// stream whose `tls_mode` is `none`. Their order never decides
+    /// anything.
     #[serde(default)]
     pub match_rules: Vec<StreamMatchRule>,
     /// The operator's acknowledgement that a `no_sni` rule admits a
@@ -287,10 +303,18 @@ pub struct Stream {
     /// rule.
     #[serde(default)]
     pub no_sni_acknowledged: bool,
-    /// How long a TLS stream waits for a complete ClientHello, from
-    /// accept, in milliseconds, [`Stream::CLIENTHELLO_TIMEOUT_MS_RANGE`];
-    /// `None` is [`Stream::DEFAULT_CLIENTHELLO_TIMEOUT_MS`]. Refused when
-    /// set on a stream whose `tls_mode` is `none`.
+    /// The operator's acknowledgement that a `silent_client` rule admits
+    /// a client that sends nothing (D7, Story 12.15), required by
+    /// [`Stream::silent_client_needs_acknowledgement`]; refused without
+    /// such a rule.
+    #[serde(default)]
+    pub silent_client_acknowledged: bool,
+    /// The one read deadline of a stream that reads before choosing,
+    /// from accept, in milliseconds,
+    /// [`Stream::CLIENTHELLO_TIMEOUT_MS_RANGE`]: a complete ClientHello
+    /// in `passthrough` and `terminate`, a detection decision in
+    /// `detect`. `None` is [`Stream::DEFAULT_CLIENTHELLO_TIMEOUT_MS`].
+    /// Refused when set on a stream whose `tls_mode` is `none`.
     #[serde(default)]
     pub clienthello_timeout_ms: Option<u32>,
     /// What a terminating stream presents and verifies (D-f, D-h);
@@ -302,6 +326,17 @@ pub struct Stream {
     /// refused in passthrough.
     #[serde(default)]
     pub upstream_tls: Option<StreamUpstreamTls>,
+
+    /// Whether a hot upgrade hands this stream's open TCP connections
+    /// or UDP sessions to the new generation rather than draining them
+    /// (Story 12.16).
+    /// It takes effect only beside the node-wide
+    /// `stream_transfer_on_upgrade` and on a stream the upgrade does not
+    /// drain anyway ([`Stream::drains_on_upgrade`]); accepted, and
+    /// without effect, on every other stream, so a shape change never
+    /// refuses or rewrites it.
+    #[serde(default = "enabled_by_default")]
+    pub transfer_on_upgrade: bool,
 
     /// First-insert timestamp.
     pub created_at: DateTime<Utc>,
@@ -383,7 +418,8 @@ impl StreamProxyProtocol {
     }
 }
 
-/// How a TCP stream treats TLS (Story 12.4, D-g).
+/// What a TCP stream reads before choosing a backend and how it treats
+/// TLS (Story 12.4, D-g; Story 12.15 adds `detect`).
 #[derive(
     Debug,
     Clone,
@@ -410,6 +446,12 @@ pub enum StreamTlsMode {
     /// The ClientHello is read to choose a rule, then TLS is terminated
     /// with a certificate of the node's resolver (D-f).
     Terminate,
+    /// The client's first bytes are read to recognise its protocol
+    /// among the closed set of [`StreamMatcherKind`]s, within the one
+    /// read deadline, then forwarded with everything after them,
+    /// unchanged (Story 12.15). TLS is never terminated: a TLS client is
+    /// routed by its ClientHello as in passthrough.
+    Detect,
 }
 
 impl StreamTlsMode {
@@ -418,10 +460,25 @@ impl StreamTlsMode {
         self.into()
     }
 
-    /// Whether a stream in this mode reads the ClientHello and routes by
-    /// its [`StreamMatchRule`]s.
-    pub fn reads_client_hello(&self) -> bool {
+    /// Whether a stream in this mode reads the client's first bytes
+    /// before choosing a backend and routes by its
+    /// [`StreamMatchRule`]s: every mode but `none`. The one predicate
+    /// the engine's pending slot and read deadline, and the link rules
+    /// ([`AttachmentRule::LinkWithoutRule`],
+    /// [`AttachmentRule::RuleOnNonTlsStream`]), key on.
+    pub fn reads_before_choosing(&self) -> bool {
         !matches!(self, StreamTlsMode::None)
+    }
+
+    /// Whether a rule of a stream in this mode may carry a matcher of
+    /// `kind`: none on `none`, the TLS kinds on `passthrough` and
+    /// `terminate`, every kind on `detect`.
+    pub fn accepts_matcher(&self, kind: StreamMatcherKind) -> bool {
+        match self {
+            StreamTlsMode::None => false,
+            StreamTlsMode::Passthrough | StreamTlsMode::Terminate => kind.reads_tls(),
+            StreamTlsMode::Detect => true,
+        }
     }
 }
 
@@ -456,6 +513,11 @@ pub enum UpgradePolicy {
     /// a response, and its client's next datagram reaches the new
     /// generation.
     Close,
+    /// The old generation hands each eligible TCP connection or open UDP
+    /// session to the new one, which carries on forwarding it (Story
+    /// 12.16); what does not transfer drains as the stream's legacy
+    /// policy says.
+    Transfer,
 }
 
 impl UpgradePolicy {
@@ -465,8 +527,9 @@ impl UpgradePolicy {
     }
 }
 
-/// One rule of a TLS stream (D-d): a name its links refer to, and what
-/// a ClientHello must carry to match it.
+/// One rule of a stream that reads before choosing (D-d, Story 12.15):
+/// a name its links refer to, and what the client's first bytes must
+/// carry to match it.
 ///
 /// A struct with `matcher` as a field rather than a flattened enum: the
 /// canonical decoder refuses unknown fields, which serde cannot combine
@@ -477,12 +540,108 @@ pub struct StreamMatchRule {
     /// Unique in the stream, 1 to [`Stream::MATCH_RULE_NAME_MAX_LEN`]
     /// bytes of ASCII lowercase letters, digits, `-` and `_`.
     pub name: String,
-    /// What the ClientHello must carry.
+    /// What the client's first bytes must carry.
     pub matcher: StreamMatcher,
 }
 
-/// What a ClientHello must carry to match a rule (D-d). Story 12.15 adds
-/// its protocol matchers as more kinds here.
+/// The kind of a [`StreamMatcher`], one variant per `kind` word: the
+/// closed set every surface derives its list of matcher kinds from
+/// ([`StreamMatcherKind::VARIANTS`]), never a typed-out copy.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    EnumString,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum StreamMatcherKind {
+    /// See [`StreamMatcher::Tls`].
+    Tls,
+    /// See [`StreamMatcher::NoSni`].
+    NoSni,
+    /// See [`StreamMatcher::Http1`].
+    Http1,
+    /// See [`StreamMatcher::Http2`].
+    Http2,
+    /// See [`StreamMatcher::Ssh`].
+    Ssh,
+    /// See [`StreamMatcher::Postgresql`].
+    Postgresql,
+    /// See [`StreamMatcher::Rdp`].
+    Rdp,
+    /// See [`StreamMatcher::Openvpn`].
+    Openvpn,
+    /// See [`StreamMatcher::SilentClient`].
+    SilentClient,
+}
+
+impl StreamMatcherKind {
+    /// Every kind, in declaration order: strum's `VARIANTS`, for a crate
+    /// that does not depend on strum.
+    pub fn all() -> &'static [StreamMatcherKind] {
+        Self::VARIANTS
+    }
+
+    /// The `kind` word of the API, the logs and `detected_protocol`.
+    pub fn as_str(&self) -> &'static str {
+        self.into()
+    }
+
+    /// Whether the kind matches a TLS ClientHello, and so is accepted in
+    /// `passthrough` and `terminate` as in `detect`.
+    pub fn reads_tls(&self) -> bool {
+        match self {
+            Self::Tls | Self::NoSni => true,
+            Self::Http1
+            | Self::Http2
+            | Self::Ssh
+            | Self::Postgresql
+            | Self::Rdp
+            | Self::Openvpn
+            | Self::SilentClient => false,
+        }
+    }
+
+    /// Whether a client of this protocol may wait for the server before
+    /// sending its first byte (an SSH client that waits for the banner,
+    /// an OpenVPN client that waits before its reset), so it would be
+    /// taken for a silent client. A stream refuses a `silent_client`
+    /// rule beside such a kind (Story 12.15 AC #2).
+    pub fn clients_may_wait(&self) -> bool {
+        match self {
+            Self::Ssh | Self::Openvpn => true,
+            Self::Tls
+            | Self::NoSni
+            | Self::Http1
+            | Self::Http2
+            | Self::Postgresql
+            | Self::Rdp
+            | Self::SilentClient => false,
+        }
+    }
+}
+
+/// What the client's first bytes must carry to match a rule (D-d, Story
+/// 12.15). The TLS kinds read a ClientHello and are accepted wherever a
+/// stream reads one; every other kind is a protocol signature of the
+/// closed detection set, accepted on a `detect` stream only, in at most
+/// one rule of it. The signatures themselves live with the detection
+/// reader of `lorica-stream`.
+///
+/// The kinds without a field are empty struct variants, not unit
+/// variants: serde enforces `deny_unknown_fields` on the fields of an
+/// internally tagged struct variant, and ignores extra keys beside a
+/// unit variant's tag, which the strict canonical decode must not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StreamMatcher {
@@ -504,29 +663,93 @@ pub enum StreamMatcher {
         #[serde(default)]
         alpn: Vec<String>,
     },
+    /// An HTTP/1.x request line opening with an RFC 9110 method followed
+    /// by a space, forwarded as bytes.
+    Http1 {},
+    /// The HTTP/2 client connection preface of RFC 9113, forwarded as
+    /// bytes.
+    Http2 {},
+    /// The SSH version exchange a client opens with (RFC 4253).
+    Ssh {},
+    /// A PostgreSQL client's first message: SSLRequest, GSSENCRequest,
+    /// CancelRequest or a protocol 3.x StartupMessage. PostgreSQL 17's
+    /// direct SSL is a ClientHello with ALPN `postgresql`, matched by a
+    /// `tls` or `no_sni` rule.
+    Postgresql {},
+    /// A TPKT header carrying an X.224 Connection Request (RDP).
+    Rdp {},
+    /// An OpenVPN-over-TCP client's hard reset, opcode
+    /// `P_CONTROL_HARD_RESET_CLIENT_V2` or `_V3`.
+    Openvpn {},
+    /// A client that has sent no byte `after_ms` after accept, or after
+    /// a trusted peer's PROXY header when the stream reads one (D7): for
+    /// server-first protocols, explicit, acknowledged or behind a source
+    /// allowlist, counted, and pointed at one primary backend.
+    SilentClient {
+        /// How long the client must stay silent, in milliseconds, at
+        /// least [`Stream::SILENT_CLIENT_AFTER_MS_MIN`] and below the
+        /// stream's read deadline.
+        #[serde(default = "default_silent_client_after_ms")]
+        after_ms: u32,
+    },
+}
+
+fn default_silent_client_after_ms() -> u32 {
+    Stream::DEFAULT_SILENT_CLIENT_AFTER_MS
 }
 
 impl StreamMatcher {
-    /// The kind as the API and the logs spell it.
-    pub fn kind(&self) -> &'static str {
+    /// The kind, whose word the API and the logs spell.
+    pub fn kind(&self) -> StreamMatcherKind {
         match self {
-            StreamMatcher::Tls { .. } => "tls",
-            StreamMatcher::NoSni { .. } => "no_sni",
+            StreamMatcher::Tls { .. } => StreamMatcherKind::Tls,
+            StreamMatcher::NoSni { .. } => StreamMatcherKind::NoSni,
+            StreamMatcher::Http1 {} => StreamMatcherKind::Http1,
+            StreamMatcher::Http2 {} => StreamMatcherKind::Http2,
+            StreamMatcher::Ssh {} => StreamMatcherKind::Ssh,
+            StreamMatcher::Postgresql {} => StreamMatcherKind::Postgresql,
+            StreamMatcher::Rdp {} => StreamMatcherKind::Rdp,
+            StreamMatcher::Openvpn {} => StreamMatcherKind::Openvpn,
+            StreamMatcher::SilentClient { .. } => StreamMatcherKind::SilentClient,
         }
     }
 
-    /// The server names of a `tls` matcher; none for `no_sni`.
+    /// The server names of a `tls` matcher; none for any other kind.
     pub fn server_names(&self) -> &[String] {
         match self {
             StreamMatcher::Tls { server_names, .. } => server_names,
-            StreamMatcher::NoSni { .. } => &[],
+            _ => &[],
         }
     }
 
-    /// The ALPN protocols the rule asks for, empty for any.
+    /// The ALPN protocols a TLS kind asks for, empty for any; empty for
+    /// every other kind.
     pub fn alpn(&self) -> &[String] {
         match self {
             StreamMatcher::Tls { alpn, .. } | StreamMatcher::NoSni { alpn } => alpn,
+            _ => &[],
+        }
+    }
+
+    /// A matcher of `kind` with every field at its default (no server
+    /// name, no ALPN, the default silence): what a surface that lists
+    /// the kinds builds one of each from.
+    pub fn of_kind(kind: StreamMatcherKind) -> StreamMatcher {
+        match kind {
+            StreamMatcherKind::Tls => StreamMatcher::Tls {
+                server_names: Vec::new(),
+                alpn: Vec::new(),
+            },
+            StreamMatcherKind::NoSni => StreamMatcher::NoSni { alpn: Vec::new() },
+            StreamMatcherKind::Http1 => StreamMatcher::Http1 {},
+            StreamMatcherKind::Http2 => StreamMatcher::Http2 {},
+            StreamMatcherKind::Ssh => StreamMatcher::Ssh {},
+            StreamMatcherKind::Postgresql => StreamMatcher::Postgresql {},
+            StreamMatcherKind::Rdp => StreamMatcher::Rdp {},
+            StreamMatcherKind::Openvpn => StreamMatcher::Openvpn {},
+            StreamMatcherKind::SilentClient => StreamMatcher::SilentClient {
+                after_ms: Stream::DEFAULT_SILENT_CLIENT_AFTER_MS,
+            },
         }
     }
 }
@@ -1027,10 +1250,10 @@ pub struct TcpEngineField {
     pub on_udp: OnUdp,
 }
 
-/// Every TCP engine setting, Story 12.3's and the two caps Story 12.6
-/// added beside `max_connections`, in declaration order, with what a
-/// UDP stream may do with it (Story 12.3 D-q, Story 12.5 D-l, Story 12.6
-/// D-f). A setting gains or loses a UDP meaning by changing its
+/// Every TCP engine setting, Story 12.3's, the two caps Story 12.6
+/// added beside `max_connections` and Story 12.13's `transparent`, in
+/// declaration order, with what a UDP stream may do with it (Story 12.3
+/// D-q, Story 12.5 D-l, Story 12.6 D-f). A setting gains or loses a UDP meaning by changing its
 /// [`OnUdp`] here, not by adding a second rule somewhere else.
 pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
     TcpEngineField {
@@ -1081,13 +1304,10 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
         name: "close_on_backend_down",
         at_default: |s| !s.close_on_backend_down,
         reset: |s| s.close_on_backend_down = false,
-        // Audit finding C20: what closes a session is a backend marked
-        // down, only an active check marks one, and a UDP stream's
-        // backends carry none (`AttachmentRule::UdpWithActiveChecks`).
-        // Story 12.14 brings UDP checks and lifts this.
-        on_udp: OnUdp::KeepsDefault(
-            "a UDP backend has no active health check until Story 12.14, so nothing marks it down",
-        ),
+        // Lifted by Story 12.14: a UDP backend's check marks it down,
+        // and the runtime closes its tracked sessions then. Audit
+        // finding C20 refused it while UDP backends had no check.
+        on_udp: OnUdp::Applies,
     },
     TcpEngineField {
         name: "proxy_protocol_send",
@@ -1114,6 +1334,14 @@ pub const TCP_ENGINE_FIELDS: &[TcpEngineField] = &[
         at_default: |s| s.source_addresses.is_empty(),
         reset: |s| s.source_addresses.clear(),
         on_udp: OnUdp::Applies,
+    },
+    TcpEngineField {
+        name: "transparent",
+        at_default: |s| !s.transparent,
+        reset: |s| s.transparent = false,
+        on_udp: OnUdp::KeepsDefault(
+            "a per-client source address breaks the source-port budget UDP sessions are sized on",
+        ),
     },
     TcpEngineField {
         name: "allow_local_backend",
@@ -1251,7 +1479,15 @@ impl Stream {
     /// first flight, the maximum bounds how long a pending connection
     /// holds an fd and its ClientHello buffer.
     pub const CLIENTHELLO_TIMEOUT_MS_RANGE: RangeInclusive<u32> = 1_000..=60_000;
-    /// The most rules a TLS stream holds.
+    /// The least `after_ms` a `silent_client` matcher takes (Story
+    /// 12.15): below it a client whose first segment is merely late
+    /// would be taken for a silent one.
+    pub const SILENT_CLIENT_AFTER_MS_MIN: u32 = 100;
+    /// The `after_ms` of a `silent_client` matcher that sets none: below
+    /// the default read deadline, so a slow TLS or PostgreSQL client on
+    /// the same stream still sends its first bytes in time.
+    pub const DEFAULT_SILENT_CLIENT_AFTER_MS: u32 = 2_000;
+    /// The most rules a stream that reads before choosing holds.
     pub const MATCH_RULES_MAX: usize = 64;
     /// The longest rule name, in bytes.
     pub const MATCH_RULE_NAME_MAX_LEN: usize = 64;
@@ -1309,6 +1545,7 @@ impl Stream {
             proxy_protocol_accept: false,
             proxy_protocol_trusted_cidrs: Vec::new(),
             source_addresses: Vec::new(),
+            transparent: false,
             allow_local_backend: false,
             upload_rate_bps: None,
             download_rate_bps: None,
@@ -1324,9 +1561,11 @@ impl Stream {
             tls_mode: StreamTlsMode::None,
             match_rules: Vec::new(),
             no_sni_acknowledged: false,
+            silent_client_acknowledged: false,
             clienthello_timeout_ms: None,
             tls_terminate: None,
             upstream_tls: None,
+            transfer_on_upgrade: true,
             created_at: at,
             updated_at: at,
         }
@@ -1349,15 +1588,40 @@ impl Stream {
     }
 
     /// What a hot upgrade does to the stream's connections or sessions
-    /// (Story 12.11 D-c, D-e): the one rule the worker's upgrade drain,
-    /// the upgrade preview and the docs read.
+    /// (Story 12.11 D-c, D-e, Story 12.16): the one rule the upgrade
+    /// preview and the docs read. `node_transfers` is whether this
+    /// upgrade can transfer at all: the node's `stream_transfer_on_upgrade`
+    /// and a handoff to a new generation (none in single-process mode).
     ///
-    /// Every TCP stream drains, TLS or not: no connection is transferred
-    /// before Story 12.16, so [`Stream::drains_on_upgrade`] does not
-    /// change it here. A UDP stream whose sessions are owed responses
-    /// ([`UdpSettings::expects_responses`]) relays them; one whose
-    /// sessions are owed none (unbounded or one-way) closes.
-    pub fn upgrade_policy(&self) -> UpgradePolicy {
+    /// [`UpgradePolicy::Transfer`] when the node transfers, the stream's
+    /// own `transfer_on_upgrade` is on and the stream does not drain on
+    /// upgrade ([`Stream::drains_on_upgrade`]); otherwise
+    /// [`Stream::drain_policy`].
+    pub fn upgrade_policy(&self, node_transfers: bool) -> UpgradePolicy {
+        if self.transfers_on_upgrade(node_transfers) {
+            UpgradePolicy::Transfer
+        } else {
+            self.drain_policy()
+        }
+    }
+
+    /// Whether a hot upgrade hands the stream's connections or sessions
+    /// to the new generation, `node_transfers` as
+    /// [`Stream::upgrade_policy`] takes it.
+    pub fn transfers_on_upgrade(&self, node_transfers: bool) -> bool {
+        node_transfers && self.transfer_on_upgrade && !self.drains_on_upgrade()
+    }
+
+    /// What a hot upgrade does to the connections or sessions the old
+    /// generation keeps: all of them on a stream that does not transfer,
+    /// those that did not transfer on one that does. The rule the
+    /// worker's upgrade drain reads.
+    ///
+    /// Every TCP connection drains, TLS or not. A UDP stream whose
+    /// sessions are owed responses ([`UdpSettings::expects_responses`])
+    /// relays them; one whose sessions are owed none (unbounded or
+    /// one-way) closes. Never [`UpgradePolicy::Transfer`].
+    pub fn drain_policy(&self) -> UpgradePolicy {
         match self.protocol {
             StreamProtocol::Tcp => UpgradePolicy::Drain,
             StreamProtocol::Udp => match &self.udp {
@@ -1380,6 +1644,28 @@ impl Stream {
     /// 12.6 D-l).
     pub fn no_sni_needs_acknowledgement(&self, has_source_allowlist: bool) -> bool {
         self.has_no_sni_rule() && !has_source_allowlist
+    }
+
+    /// The `after_ms` of the stream's `silent_client` rule, `None` when
+    /// it has none (a stream holds at most one).
+    pub fn silent_client_after_ms(&self) -> Option<u32> {
+        self.match_rules.iter().find_map(|rule| match rule.matcher {
+            StreamMatcher::SilentClient { after_ms } => Some(after_ms),
+            _ => None,
+        })
+    }
+
+    /// Whether any rule admits a client that sends nothing (D7, Story
+    /// 12.15).
+    pub fn has_silent_client_rule(&self) -> bool {
+        self.silent_client_after_ms().is_some()
+    }
+
+    /// Whether the stream's `silent_client` rule needs
+    /// `silent_client_acknowledged` (D7): it does unless the stream
+    /// restricts its sources, as for `no_sni`.
+    pub fn silent_client_needs_acknowledgement(&self, has_source_allowlist: bool) -> bool {
+        self.has_silent_client_rule() && !has_source_allowlist
     }
 
     /// Whether the stream admits only the sources it lists: a non-empty
@@ -1519,10 +1805,13 @@ impl Stream {
     ///   (`peak_ewma`, PROXY v1), and takes UDP's idle timeout where the
     ///   stream held TCP's default or a value outside UDP's range.
     /// - A switch of TLS mode clears what the new mode refuses: the rules,
-    ///   the ClientHello deadline, termination and the no-SNI
-    ///   acknowledgement for `none`; termination and upstream TLS for
-    ///   `passthrough`; and the `client` upstream server name for any
-    ///   mode but `terminate`.
+    ///   the read deadline, termination and both acknowledgements for
+    ///   `none`; termination and upstream TLS for `passthrough` and
+    ///   `detect`; the silent-client acknowledgement for any mode but
+    ///   `detect`; and the `client` upstream server name for any mode but
+    ///   `terminate`. Rules the new mode does not accept are kept, for
+    ///   [`Stream::validate`] to refuse by name: dropping one would
+    ///   orphan the links that serve it.
     pub fn reset_for_shape(&mut self, from_protocol: StreamProtocol, from_mode: StreamTlsMode) {
         if self.protocol != from_protocol {
             self.udp = Self::default_udp_settings(self.protocol);
@@ -1551,11 +1840,14 @@ impl Stream {
         if self.tls_mode != from_mode {
             match self.tls_mode {
                 StreamTlsMode::None => self.clear_client_hello_fields(),
-                StreamTlsMode::Passthrough => {
+                StreamTlsMode::Passthrough | StreamTlsMode::Detect => {
                     self.tls_terminate = None;
                     self.upstream_tls = None;
                 }
                 StreamTlsMode::Terminate => {}
+            }
+            if self.tls_mode != StreamTlsMode::Detect {
+                self.silent_client_acknowledged = false;
             }
             if self.tls_mode != StreamTlsMode::Terminate
                 && self
@@ -1568,10 +1860,11 @@ impl Stream {
         }
     }
 
-    /// Clear the fields only a stream that reads a ClientHello holds.
+    /// Clear the fields only a stream that reads before choosing holds.
     fn clear_client_hello_fields(&mut self) {
         self.match_rules.clear();
         self.no_sni_acknowledged = false;
+        self.silent_client_acknowledged = false;
         self.clienthello_timeout_ms = None;
         self.tls_terminate = None;
     }
@@ -1849,10 +2142,10 @@ impl Stream {
         self.validate_tls()
     }
 
-    /// The names of the TLS fields of Story 12.4 (D-k), as every surface
-    /// spells them, read from the one list [`Stream::validate`] judges
-    /// them by.
-    pub fn tls_field_names() -> [&'static str; 6] {
+    /// The names of the TLS fields of Story 12.4 (D-k) and of the
+    /// detection field of Story 12.15, as every surface spells them,
+    /// read from the one list [`Stream::validate`] judges them by.
+    pub fn tls_field_names() -> [&'static str; 7] {
         let any = Stream::new(
             String::new(),
             String::new(),
@@ -1867,11 +2160,15 @@ impl Stream {
 
     /// The TLS fields that are set, by name, in declaration order: what
     /// a mode that does not take one of them refuses (D-g).
-    fn tls_fields_set(&self) -> [(&'static str, bool); 6] {
+    fn tls_fields_set(&self) -> [(&'static str, bool); 7] {
         [
             ("tls_mode", self.tls_mode != StreamTlsMode::None),
             ("match_rules", !self.match_rules.is_empty()),
             ("no_sni_acknowledged", self.no_sni_acknowledged),
+            (
+                "silent_client_acknowledged",
+                self.silent_client_acknowledged,
+            ),
             (
                 "clienthello_timeout_ms",
                 self.clienthello_timeout_ms.is_some(),
@@ -1891,7 +2188,7 @@ impl Stream {
             if let Some((field, _)) = self.tls_fields_set().into_iter().find(|(_, set)| *set) {
                 return Err(format!(
                     "stream `{name}`: {field} is refused on a UDP stream: there is no TLS over \
-                     UDP (DTLS) for streams"
+                     UDP (DTLS) nor protocol detection on UDP for streams"
                 ));
             }
             return Ok(());
@@ -1940,6 +2237,20 @@ impl Stream {
                     return required("tls_terminate");
                 }
             }
+            // Detection forwards the bytes it read unchanged: nothing is
+            // terminated, and a TLS client reaches a backend that
+            // terminates, as in passthrough.
+            StreamTlsMode::Detect => {
+                if self.match_rules.is_empty() {
+                    return required("at least one of match_rules");
+                }
+                if self.tls_terminate.is_some() {
+                    return refused("tls_terminate");
+                }
+                if self.upstream_tls.is_some() {
+                    return refused("upstream_tls");
+                }
+            }
         }
         if let Some(upstream) = &self.upstream_tls {
             if matches!(upstream.server_name, UpstreamServerName::Client {})
@@ -1962,6 +2273,12 @@ impl Stream {
                  no_sni_acknowledged"
             ));
         }
+        if self.silent_client_acknowledged && !self.has_silent_client_rule() {
+            return Err(format!(
+                "stream `{name}`: silent_client_acknowledged is refused on a stream without a \
+                 silent_client rule"
+            ));
+        }
         if let Some(timeout) = self.clienthello_timeout_ms {
             within(
                 name,
@@ -1971,6 +2288,17 @@ impl Stream {
             )?;
         }
         self.validate_match_rules()?;
+        // After the rules, so a silent_client rule on a stream that does
+        // not take one is refused for that, not for its acknowledgement.
+        if self.silent_client_needs_acknowledgement(self.has_source_allowlist())
+            && !self.silent_client_acknowledged
+        {
+            return Err(format!(
+                "stream `{name}`: a silent_client rule admits clients that send nothing; \
+                 restrict the stream to a source allowlist (source_allow_cidrs) or set \
+                 silent_client_acknowledged"
+            ));
+        }
         if let Some(terminate) = &self.tls_terminate {
             self.validate_terminate(terminate)?;
         }
@@ -1981,7 +2309,10 @@ impl Stream {
     }
 
     /// The rules (D-c, D-d): names, caps, server names in their stored
-    /// shape, ALPN, and no two rules a ClientHello could match alike.
+    /// shape, ALPN, and no two rules a ClientHello could match alike;
+    /// and (Story 12.15) each kind accepted by the mode, each protocol
+    /// kind in one rule at most, the silent client's delay within the
+    /// read deadline and never beside a protocol whose clients may wait.
     fn validate_match_rules(&self) -> Result<(), String> {
         let name = self.name.as_str();
         if self.match_rules.len() > Self::MATCH_RULES_MAX {
@@ -1996,7 +2327,41 @@ impl Stream {
         // Each canonical server name (`None` for `no_sni`) with the rules
         // listing it, for the ambiguity rule.
         let mut claims: BTreeMap<Option<String>, Vec<&StreamMatchRule>> = BTreeMap::new();
+        // The rule holding each protocol kind, for the one-rule rule.
+        let mut protocol_rules: BTreeMap<StreamMatcherKind, &str> = BTreeMap::new();
         for rule in &self.match_rules {
+            let kind = rule.matcher.kind();
+            if !self.tls_mode.accepts_matcher(kind) {
+                return Err(format!(
+                    "stream `{name}`: rule `{}`: the {} matcher is refused on a stream whose \
+                     tls_mode is {}; protocol matchers need tls_mode detect",
+                    rule.name,
+                    kind.as_str(),
+                    self.tls_mode.as_str()
+                ));
+            }
+            if !kind.reads_tls() {
+                if let Some(first) = protocol_rules.insert(kind, &rule.name) {
+                    return Err(format!(
+                        "stream `{name}`: rules `{first}` and `{}` are both {} rules; a protocol \
+                         matcher appears in one rule at most",
+                        rule.name,
+                        kind.as_str()
+                    ));
+                }
+            }
+            if let StreamMatcher::SilentClient { after_ms } = rule.matcher {
+                let deadline = self.effective_clienthello_timeout_ms();
+                if after_ms < Self::SILENT_CLIENT_AFTER_MS_MIN || after_ms >= deadline {
+                    return Err(format!(
+                        "stream `{name}`: rule `{}`: silent_client after_ms must be at least {} \
+                         and below the stream's read deadline, clienthello_timeout_ms {deadline} \
+                         (got {after_ms})",
+                        rule.name,
+                        Self::SILENT_CLIENT_AFTER_MS_MIN
+                    ));
+                }
+            }
             if rule.name.is_empty()
                 || rule.name.len() > Self::MATCH_RULE_NAME_MAX_LEN
                 || !is_identifier_alphabet(&rule.name)
@@ -2053,6 +2418,27 @@ impl Stream {
                     }
                 }
                 StreamMatcher::NoSni { .. } => claims.entry(None).or_default().push(rule),
+                StreamMatcher::Http1 {}
+                | StreamMatcher::Http2 {}
+                | StreamMatcher::Ssh {}
+                | StreamMatcher::Postgresql {}
+                | StreamMatcher::Rdp {}
+                | StreamMatcher::Openvpn {}
+                | StreamMatcher::SilentClient { .. } => {}
+            }
+        }
+        if let Some(silent) = protocol_rules.get(&StreamMatcherKind::SilentClient) {
+            if let Some((waiting, rule)) = protocol_rules
+                .iter()
+                .find(|(kind, _)| kind.clients_may_wait())
+            {
+                return Err(format!(
+                    "stream `{name}`: the silent_client rule `{silent}` is refused beside the {} \
+                     rule `{rule}`: a {} client may wait for the server before it sends, and would \
+                     be taken for a silent one",
+                    waiting.as_str(),
+                    waiting.as_str()
+                ));
             }
         }
         if total_names > Self::SERVER_NAMES_MAX {
@@ -2243,9 +2629,17 @@ impl Stream {
 
     /// At most [`Stream::SOURCE_ADDRESSES_MAX`] distinct unicast
     /// literals, none unspecified (the kernel's choice is the empty
-    /// list) and none IPv4-mapped (give the IPv4 address itself).
+    /// list) and none IPv4-mapped (give the IPv4 address itself), and
+    /// none on a `transparent` stream, whose source is the client's.
     fn validate_source_addresses(&self) -> Result<(), String> {
         let name = self.name.as_str();
+        if self.transparent && !self.source_addresses.is_empty() {
+            return Err(format!(
+                "stream `{name}`: transparent and source_addresses are exclusive: a transparent \
+                 connection leaves from the client's address; empty source_addresses or turn \
+                 transparent off"
+            ));
+        }
         if self.source_addresses.len() > Self::SOURCE_ADDRESSES_MAX {
             return Err(format!(
                 "stream `{name}`: source_addresses holds at most {} addresses (got {})",
@@ -2397,8 +2791,9 @@ pub fn binds_here_when_enabled(stream: &Stream, role: NodeRole<'_>) -> bool {
     }
 }
 
-/// What [`check_backend_attachments`] reads: the backends to check, and
-/// every stream and link that may reach them. Links naming a backend
+/// What [`check_backend_attachments`] and [`check_range_close_backends`]
+/// read: the backends to check, and every stream and link that may reach
+/// them. Links naming a backend
 /// absent from `backends` are not checked, so a caller narrows the check
 /// to the backends a write touched by passing only those.
 #[derive(Debug, Clone, Copy)]
@@ -2429,9 +2824,22 @@ pub enum AttachmentRule {
         /// The TCP stream's name.
         tcp_stream: String,
     },
-    /// A backend of a UDP stream has active checks on; until UDP checks
-    /// exist (Story 12.14) it relies on passive detection.
-    UdpWithActiveChecks,
+    /// A backend of a UDP stream has an enabled check that is not a UDP
+    /// one (Story 12.14): an HTTP or TCP probe says nothing of a UDP
+    /// service.
+    NonUdpCheckOnUdpStream {
+        /// The check's kind.
+        kind: &'static str,
+    },
+    /// A backend with an enabled UDP check is linked to an HTTP route
+    /// (Story 12.14): a UDP answer says nothing of an HTTP service.
+    UdpCheckOnRoute {
+        /// The route.
+        route_id: String,
+    },
+    /// A backend with an enabled UDP check is linked to a TCP stream
+    /// (Story 12.14).
+    UdpCheckOnTcpStream,
     /// A backend with a port is linked to a port-range stream, which
     /// forwards each listen port to the same backend port.
     PortedOnRangeStream,
@@ -2443,9 +2851,15 @@ pub enum AttachmentRule {
         /// The route.
         route_id: String,
     },
-    /// A portless backend has active checks on: there is no port to
-    /// probe.
+    /// A portless backend has active checks on and no
+    /// `health_check_port`: there is no port to probe, and Lorica never
+    /// picks one for it (Story 12.14).
     PortlessWithActiveChecks,
+    /// A port-range stream sets `close_on_backend_down` and links a
+    /// backend without an enabled check, which nothing would ever mark
+    /// down (Story 12.14). Raised by [`check_range_close_backends`], on
+    /// the store's management writes only.
+    RangeCloseWithoutCheck,
     /// A backend whose address is local or a cloud instance metadata
     /// literal (`crate::local_address::needs_local_backend_flag`) is
     /// linked to a stream that does not set `allow_local_backend` (Story
@@ -2458,7 +2872,8 @@ pub enum AttachmentRule {
     /// `source_addresses` (Story 12.3, D-l): no attempt could leave for
     /// it.
     SourceFamilyMismatch,
-    /// A link of a TLS stream names no rule (Story 12.4, D-d).
+    /// A link of a stream that reads before choosing names no rule
+    /// (Story 12.4, D-d; Story 12.15).
     LinkWithoutRule,
     /// A link names a rule the stream does not have.
     UnknownRule {
@@ -2471,9 +2886,17 @@ pub enum AttachmentRule {
         /// The rule.
         rule: String,
     },
-    /// A link names a rule on a stream that reads no ClientHello.
+    /// A link names a rule on a stream that reads nothing before
+    /// choosing (`tls_mode` `none`).
     RuleOnNonTlsStream {
         /// The rule the link names.
+        rule: String,
+    },
+    /// A `silent_client` rule is served by a backup or by more than one
+    /// backend (Story 12.15, D7): a client that sent nothing reaches one
+    /// named primary and nothing else.
+    SilentClientLinks {
+        /// The rule.
         rule: String,
     },
 }
@@ -2515,10 +2938,23 @@ impl std::fmt::Display for AttachmentConflict {
                 "backend {backend} serves UDP {on_stream} and cannot also serve TCP stream \
                  `{tcp_stream}`"
             ),
-            AttachmentRule::UdpWithActiveChecks => write!(
+            AttachmentRule::NonUdpCheckOnUdpStream { kind } => write!(
                 f,
-                "backend {backend} serves UDP {on_stream}, which has no active health check \
-                 yet; disable its health check first"
+                "backend {backend} serves UDP {on_stream} and its enabled `{kind}` health check \
+                 does not probe over UDP; give it a `udp_template` or `udp_send_expect` check, \
+                 or set `health_check_enabled: false`"
+            ),
+            AttachmentRule::UdpCheckOnRoute { route_id } => write!(
+                f,
+                "backend {backend} serves route {route_id} and its enabled UDP health check \
+                 cannot probe an HTTP backend; give it a check of another kind, or set \
+                 `health_check_enabled: false` ({on_stream} involved)"
+            ),
+            AttachmentRule::UdpCheckOnTcpStream => write!(
+                f,
+                "backend {backend} serves TCP {on_stream} and its enabled UDP health check \
+                 cannot probe a TCP backend; give it a check of another kind, or set \
+                 `health_check_enabled: false`"
             ),
             AttachmentRule::PortedOnRangeStream => write!(
                 f,
@@ -2536,8 +2972,14 @@ impl std::fmt::Display for AttachmentConflict {
             ),
             AttachmentRule::PortlessWithActiveChecks => write!(
                 f,
-                "backend {backend} has no port to probe and must have its health check \
-                 disabled ({on_stream} involved)"
+                "backend {backend} has no port to probe; set its health_check_port, or disable \
+                 its health check ({on_stream} involved)"
+            ),
+            AttachmentRule::RangeCloseWithoutCheck => write!(
+                f,
+                "port-range {on_stream} sets close_on_backend_down, and backend {backend} has no \
+                 enabled health check to mark it down; enable one with a health_check_port, or \
+                 switch close_on_backend_down off"
             ),
             AttachmentRule::LocalBackend => write!(
                 f,
@@ -2556,7 +2998,8 @@ impl std::fmt::Display for AttachmentConflict {
             ),
             AttachmentRule::LinkWithoutRule => write!(
                 f,
-                "backend {backend} serves TLS {on_stream} without naming one of its rules"
+                "backend {backend} serves {on_stream}, which routes by rules, without naming one \
+                 of its rules"
             ),
             AttachmentRule::UnknownRule { rule } => write!(
                 f,
@@ -2572,6 +3015,11 @@ impl std::fmt::Display for AttachmentConflict {
                 "backend {backend} serves rule `{rule}`, but {on_stream} reads no ClientHello \
                  (tls_mode none); its links name no rule"
             ),
+            AttachmentRule::SilentClientLinks { rule } => write!(
+                f,
+                "backend {backend} serves the silent_client rule `{rule}` of {on_stream}, which \
+                 is served by exactly one backend, a primary"
+            ),
         }
     }
 }
@@ -2586,30 +3034,170 @@ impl std::error::Error for AttachmentConflict {}
 ///
 /// 1. a backend with `managed_by` linked to any stream;
 /// 2. a backend linked to a UDP stream and also to a route or a TCP
-///    stream, or with active checks on (refused, never switched off: a
-///    write to a stream must not change a backend another surface may
-///    share);
+///    stream; and (Story 12.14) with checks enabled, a check that is not
+///    a UDP one on a backend of a UDP stream, or a UDP one on a backend
+///    of a route or a TCP stream (refused, never switched off: a write
+///    to a stream must not change a backend another surface may share);
 /// 3. a backend with a port on a port-range stream, a portless one on a
-///    single-port stream or a route, or portless with active checks on;
+///    single-port stream or a route, or portless with active checks on
+///    and no `health_check_port`;
 /// 4. (Story 12.3) a local backend on a stream without
 ///    `allow_local_backend` (D-m rule A, IP literals and `localhost`
 ///    names: a name is not resolved here), a backup link on a stream
 ///    with no primary (D-f), and an IP-literal backend of a family none
 ///    of the stream's `source_addresses` has (D-l);
-/// 5. (Story 12.4, D-d) a link of a TLS stream naming no rule or a rule
-///    the stream lacks, a rule whose links are all backups, and a link
-///    naming a rule on a stream that reads no ClientHello. A rule with
-///    no link at all, like a stream with none, is accepted and answers
+/// 5. (Story 12.4, D-d) a link of a stream that reads before choosing
+///    naming no rule or a rule the stream lacks, a rule whose links are
+///    all backups, and a link naming a rule on a stream that reads
+///    nothing before choosing; and (Story 12.15) a `silent_client` rule
+///    served by a backup or by a second backend. A rule with no link at
+///    all, like a stream with none, is accepted and answers
 ///    `no_healthy_backend`: there is no backend to report it against.
 ///
 /// Backends are checked in snapshot order and their streams by name, so
 /// the first conflict reported is deterministic.
+///
+/// The range-stream rule of `close_on_backend_down` is not among these:
+/// it runs on the management writes alone ([`check_range_close_backends`]).
+/// The replica apply and the import run
+/// [`check_backend_attachments_tolerating_check_fit`] instead.
 ///
 /// # Errors
 ///
 /// The first [`AttachmentConflict`] found.
 pub fn check_backend_attachments(
     snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    backend_attachments(snapshot, CheckFit::Refused)
+}
+
+/// [`check_backend_attachments`] without the rules of which check kind
+/// fits a backend's links ([`health_check_misfits`]), for the replica
+/// apply and the import.
+///
+/// A backend stored with a UDP check, or with a check port, is stored
+/// as checked off for 1.11.x (Story 12.14), and a 1.11.x binary rolled
+/// back onto the database can relink it where its check does not fit (a
+/// UDP-checked backend moved from its UDP stream to a route, for one)
+/// without rewriting the backend row. The roll-forward then reads the
+/// check back on. Refusing that snapshot would stop replication on every
+/// follower over a row nobody edited since; the health loop does not
+/// probe such a backend instead, and a management write touching it is
+/// still held to the rules.
+///
+/// # Errors
+///
+/// The first [`AttachmentConflict`] found.
+pub fn check_backend_attachments_tolerating_check_fit(
+    snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    backend_attachments(snapshot, CheckFit::Tolerated)
+}
+
+/// Whether [`backend_attachments`] refuses a check that does not fit
+/// its backend's links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckFit {
+    Refused,
+    Tolerated,
+}
+
+/// The rule of which check kind fits a backend's links (Story 12.14),
+/// for one backend: with its check enabled, a check that is not a UDP
+/// one on a backend of a UDP stream, or a UDP one on a backend of a
+/// route or a TCP stream. `streams` are the backend's streams sorted by
+/// name, `first_route` the first route linking it. Returns the stream to
+/// name, where one is involved, and the rule broken.
+fn health_check_misfit<'s>(
+    backend: &Backend,
+    streams: &[&'s Stream],
+    first_route: Option<&str>,
+) -> Option<(Option<&'s Stream>, AttachmentRule)> {
+    if !backend.health_check_enabled {
+        return None;
+    }
+    let over_udp = backend.health_check.probes_over_udp();
+    if let Some(udp) = streams.iter().find(|s| s.protocol == StreamProtocol::Udp) {
+        return (!over_udp).then(|| {
+            (
+                Some(*udp),
+                AttachmentRule::NonUdpCheckOnUdpStream {
+                    kind: backend.health_check.kind(),
+                },
+            )
+        });
+    }
+    if !over_udp {
+        return None;
+    }
+    if let Some(route_id) = first_route {
+        return Some((
+            streams.first().copied(),
+            AttachmentRule::UdpCheckOnRoute {
+                route_id: route_id.to_string(),
+            },
+        ));
+    }
+    streams
+        .iter()
+        .find(|s| s.protocol == StreamProtocol::Tcp)
+        .map(|tcp| (Some(*tcp), AttachmentRule::UdpCheckOnTcpStream))
+}
+
+/// Every backend of the snapshot whose enabled check does not fit its
+/// links ([`check_backend_attachments`] refuses it on a management
+/// write), one conflict per backend, in snapshot order. The replica
+/// apply names each one for the log, and the health loop does not probe
+/// them: a probe of the wrong kind would mark a healthy backend down.
+pub fn health_check_misfits(snapshot: &AttachmentSnapshot<'_>) -> Vec<AttachmentConflict> {
+    let streams_by_id: BTreeMap<&str, &Stream> = snapshot
+        .streams
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    let mut streams_of: BTreeMap<&str, Vec<&Stream>> = BTreeMap::new();
+    for link in snapshot.stream_backends {
+        if let Some(stream) = streams_by_id.get(link.stream_id.as_str()) {
+            streams_of
+                .entry(link.backend_id.as_str())
+                .or_default()
+                .push(stream);
+        }
+    }
+    let mut routes_of: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for link in snapshot.route_backends {
+        routes_of
+            .entry(link.backend_id.as_str())
+            .or_default()
+            .insert(link.route_id.as_str());
+    }
+    snapshot
+        .backends
+        .iter()
+        .filter_map(|backend| {
+            let mut streams = streams_of
+                .get(backend.id.as_str())
+                .cloned()
+                .unwrap_or_default();
+            streams.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            let first_route = routes_of
+                .get(backend.id.as_str())
+                .and_then(|routes| routes.iter().next().copied());
+            health_check_misfit(backend, &streams, first_route).map(|(stream, rule)| {
+                AttachmentConflict {
+                    backend_id: backend.id.clone(),
+                    backend_address: backend.address.clone(),
+                    stream: stream.map(|s| s.name.clone()),
+                    rule,
+                }
+            })
+        })
+        .collect()
+}
+
+fn backend_attachments(
+    snapshot: &AttachmentSnapshot<'_>,
+    check_fit: CheckFit,
 ) -> Result<(), AttachmentConflict> {
     let streams_by_id: BTreeMap<&str, &Stream> = snapshot
         .streams
@@ -2620,6 +3208,7 @@ pub fn check_backend_attachments(
     let mut links_by_pair: BTreeMap<(&str, &str), &StreamBackend> = BTreeMap::new();
     let mut streams_with_a_primary: BTreeSet<&str> = BTreeSet::new();
     let mut rules_with_a_primary: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut links_per_rule: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for link in snapshot.stream_backends {
         if let Some(stream) = streams_by_id.get(link.stream_id.as_str()) {
             streams_of
@@ -2627,6 +3216,11 @@ pub fn check_backend_attachments(
                 .or_default()
                 .push(stream);
             links_by_pair.insert((link.stream_id.as_str(), link.backend_id.as_str()), link);
+            if let Some(rule) = &link.rule {
+                *links_per_rule
+                    .entry((link.stream_id.as_str(), rule.as_str()))
+                    .or_default() += 1;
+            }
             if !link.backup {
                 streams_with_a_primary.insert(link.stream_id.as_str());
                 if let Some(rule) = &link.rule {
@@ -2682,8 +3276,10 @@ pub fn check_backend_attachments(
                     },
                 ));
             }
-            if backend.health_check_enabled {
-                return Err(conflict(Some(udp), AttachmentRule::UdpWithActiveChecks));
+        }
+        if check_fit == CheckFit::Refused {
+            if let Some((stream, rule)) = health_check_misfit(backend, &streams, first_route) {
+                return Err(conflict(stream, rule));
             }
         }
 
@@ -2710,7 +3306,7 @@ pub fn check_backend_attachments(
                     },
                 ));
             }
-            if backend.health_check_enabled {
+            if backend.health_check_enabled && backend.health_check_port.is_none() {
                 return Err(conflict(
                     streams.first().copied(),
                     AttachmentRule::PortlessWithActiveChecks,
@@ -2731,9 +3327,9 @@ pub fn check_backend_attachments(
             if link.backup && !streams_with_a_primary.contains(stream.id.as_str()) {
                 return Err(conflict(Some(stream), AttachmentRule::NoPrimaryBackend));
             }
-            let tls =
-                stream.protocol == StreamProtocol::Tcp && stream.tls_mode.reads_client_hello();
-            match (&link.rule, tls) {
+            let routes_by_rules =
+                stream.protocol == StreamProtocol::Tcp && stream.tls_mode.reads_before_choosing();
+            match (&link.rule, routes_by_rules) {
                 (None, true) => {
                     return Err(conflict(Some(stream), AttachmentRule::LinkWithoutRule))
                 }
@@ -2744,10 +3340,22 @@ pub fn check_backend_attachments(
                     ))
                 }
                 (Some(rule), true) => {
-                    if stream.match_rule(rule).is_none() {
+                    let Some(matched) = stream.match_rule(rule) else {
                         return Err(conflict(
                             Some(stream),
                             AttachmentRule::UnknownRule { rule: rule.clone() },
+                        ));
+                    };
+                    let served_by = links_per_rule
+                        .get(&(stream.id.as_str(), rule.as_str()))
+                        .copied()
+                        .unwrap_or_default();
+                    if matches!(matched.matcher, StreamMatcher::SilentClient { .. })
+                        && (link.backup || served_by > 1)
+                    {
+                        return Err(conflict(
+                            Some(stream),
+                            AttachmentRule::SilentClientLinks { rule: rule.clone() },
                         ));
                     }
                     if link.backup
@@ -2771,6 +3379,55 @@ pub fn check_backend_attachments(
                     return Err(conflict(Some(stream), AttachmentRule::SourceFamilyMismatch));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// The range-stream rule of `close_on_backend_down` (Story 12.14):
+/// refused, for each backend of the snapshot without an enabled check, a
+/// link to a port-range stream that sets the flag, since nothing would
+/// ever mark that backend down.
+///
+/// Run by the store's management writes beside
+/// [`check_backend_attachments`], and deliberately not by the replica
+/// apply nor the import. 1.11.x accepted the flag on such a stream, where
+/// it never fired; refusing it there would stop replication on a follower
+/// upgraded before its control plane, and fail the import of a 1.11.x
+/// export. Accepted that way, the flag behaves as it did in 1.11.x:
+/// sessions close only on a backend stored `down`, and the health loop
+/// probes only backends whose check is enabled.
+///
+/// Backends are checked in snapshot order and their streams by name, as
+/// in [`check_backend_attachments`].
+///
+/// # Errors
+///
+/// The first [`AttachmentConflict`] found, with
+/// [`AttachmentRule::RangeCloseWithoutCheck`].
+pub fn check_range_close_backends(
+    snapshot: &AttachmentSnapshot<'_>,
+) -> Result<(), AttachmentConflict> {
+    let closing_ranges: BTreeMap<&str, &Stream> = snapshot
+        .streams
+        .iter()
+        .filter(|s| s.is_range() && s.close_on_backend_down)
+        .map(|s| (s.id.as_str(), s))
+        .collect();
+    for backend in snapshot.backends.iter().filter(|b| !b.health_check_enabled) {
+        let first = snapshot
+            .stream_backends
+            .iter()
+            .filter(|link| link.backend_id == backend.id)
+            .filter_map(|link| closing_ranges.get(link.stream_id.as_str()).copied())
+            .min_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        if let Some(stream) = first {
+            return Err(AttachmentConflict {
+                backend_id: backend.id.clone(),
+                backend_address: backend.address.clone(),
+                stream: Some(stream.name.clone()),
+                rule: AttachmentRule::RangeCloseWithoutCheck,
+            });
         }
     }
     Ok(())
@@ -2873,6 +3530,15 @@ pub enum DatagramDropReason {
     BindingDraining,
     /// A send that found the socket's buffer full or failed.
     SendFailed,
+    /// Dropped by the kernel on a full slot socket receive queue
+    /// (`SO_RXQ_OVFL`), counted by the generation that read the next
+    /// datagram on that socket (Story 12.16).
+    SlotOverflow,
+    /// A datagram for a session the previous generation kept after a
+    /// live transfer that could not be relayed to it: the bounded queue
+    /// towards it was full, or the relay stopped with it queued or in
+    /// hand (Story 12.16 AC #10).
+    ForwardQueueFull,
 }
 
 impl DatagramDropReason {
@@ -3045,6 +3711,49 @@ pub(crate) fn sample_tls_stream(label: &str, name: &str, port: u16) -> Stream {
     s
 }
 
+/// A valid rule of `kind` named after it: a `tls` rule for
+/// `app.example.com`, a `no_sni` rule without ALPN, a `silent_client`
+/// rule after 1.5 s, and every other kind as [`StreamMatcher::of_kind`]
+/// builds it.
+#[cfg(test)]
+pub(crate) fn sample_detect_rule(kind: StreamMatcherKind) -> StreamMatchRule {
+    let matcher = match kind {
+        StreamMatcherKind::Tls => StreamMatcher::Tls {
+            server_names: vec!["app.example.com".to_string()],
+            alpn: Vec::new(),
+        },
+        StreamMatcherKind::SilentClient => StreamMatcher::SilentClient { after_ms: 1_500 },
+        other => StreamMatcher::of_kind(other),
+    };
+    StreamMatchRule {
+        name: kind.as_str().to_string(),
+        matcher,
+    }
+}
+
+/// A detect stream (Story 12.15) with every detection field off its
+/// default: a rule of every kind [`StreamMatcherKind::VARIANTS`] lists
+/// that may share a stream with the others, so the silent client when
+/// `silent` and the kinds whose clients may wait otherwise, both
+/// acknowledgements as the rules need them, and a read deadline of 4 s.
+#[cfg(test)]
+pub(crate) fn sample_detect_stream(label: &str, name: &str, port: u16, silent: bool) -> Stream {
+    let mut s = tests::stream(label, name, StreamProtocol::Tcp, port);
+    s.tls_mode = StreamTlsMode::Detect;
+    s.match_rules = StreamMatcherKind::VARIANTS
+        .iter()
+        .filter(|kind| match kind {
+            StreamMatcherKind::SilentClient => silent,
+            other => !(silent && other.clients_may_wait()),
+        })
+        .map(|&kind| sample_detect_rule(kind))
+        .collect();
+    s.no_sni_acknowledged = s.has_no_sni_rule();
+    s.silent_client_acknowledged = s.has_silent_client_rule();
+    s.clienthello_timeout_ms = Some(4_000);
+    s
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3108,6 +3817,7 @@ pub(crate) mod tests {
             health_status: HealthStatus::Unknown,
             health_check_enabled: false,
             health_check_interval_s: 10,
+            health_check_port: None,
             health_check_path: None,
             health_check: HealthCheck::TcpConnect,
             lifecycle_state: LifecycleState::Normal,
@@ -3405,13 +4115,21 @@ pub(crate) mod tests {
     }
 
     impl Fixture {
-        fn check(&self) -> Result<(), AttachmentConflict> {
-            check_backend_attachments(&AttachmentSnapshot {
+        fn snapshot(&self) -> AttachmentSnapshot<'_> {
+            AttachmentSnapshot {
                 backends: &self.backends,
                 streams: &self.streams,
                 stream_backends: &self.stream_backends,
                 route_backends: &self.route_backends,
-            })
+            }
+        }
+
+        fn check(&self) -> Result<(), AttachmentConflict> {
+            check_backend_attachments(&self.snapshot())
+        }
+
+        fn check_range_close(&self) -> Result<(), AttachmentConflict> {
+            check_range_close_backends(&self.snapshot())
         }
     }
 
@@ -3474,7 +4192,15 @@ pub(crate) mod tests {
         let mut checked = backend("b", "192.0.2.10:53");
         checked.health_check_enabled = true;
         let with_checks = refused(&fixture(checked, vec![udp()], &[]));
-        assert_eq!(with_checks.rule, AttachmentRule::UdpWithActiveChecks);
+        assert_eq!(
+            with_checks.rule,
+            AttachmentRule::NonUdpCheckOnUdpStream {
+                kind: "tcp_connect"
+            }
+        );
+
+        let udp_checked_on_tcp = refused(&fixture(udp_checked("192.0.2.10:25"), vec![tcp()], &[]));
+        assert_eq!(udp_checked_on_tcp.rule, AttachmentRule::UdpCheckOnTcpStream);
 
         let mut managed = backend("b", "192.0.2.10:25");
         managed.managed_by = Some(ManagedBy::Automation {
@@ -3500,6 +4226,7 @@ pub(crate) mod tests {
             &shared_with_route,
             &shared_with_tcp,
             &with_checks,
+            &udp_checked_on_tcp,
             &managed,
             &portless_single,
             &ported_range,
@@ -3534,11 +4261,165 @@ pub(crate) mod tests {
         let with_checks = refused(&fixture(checked.clone(), vec![game()], &[]));
         assert_eq!(with_checks.rule, AttachmentRule::PortlessWithActiveChecks);
         assert!(with_checks.to_string().contains("`game`"), "{with_checks}");
+        assert!(
+            with_checks.to_string().contains("health_check_port"),
+            "{with_checks}"
+        );
 
         // Unattached, the rule still holds: there is nothing to probe.
-        let alone = refused(&fixture(checked, Vec::new(), &[]));
+        let alone = refused(&fixture(checked.clone(), Vec::new(), &[]));
         assert_eq!(alone.rule, AttachmentRule::PortlessWithActiveChecks);
         assert_eq!(alone.stream, None);
+
+        // A check port gives it one (Story 12.14), linked or not.
+        checked.health_check_port = Some(9187);
+        assert!(fixture(checked.clone(), vec![game()], &[]).check().is_ok());
+        assert!(fixture(checked, Vec::new(), &[]).check().is_ok());
+    }
+
+    /// A backend with an enabled UDP check (`udp_template dns`).
+    fn udp_checked(address: &str) -> Backend {
+        let mut checked = backend("b", address);
+        checked.health_check_enabled = true;
+        checked.set_health_check(HealthCheck::UdpTemplate {
+            template: crate::models::UdpCheckTemplateName::new("dns")
+                .expect("test setup: the DNS template"),
+            timeout_ms: crate::models::PROBE_TIMEOUT_MS_DEFAULT,
+        });
+        checked
+    }
+
+    /// Story 12.14's kind rule: with checks enabled, a UDP check fits a
+    /// backend of UDP streams only and every other check every backend
+    /// but those. A disabled check of either kind fits anywhere.
+    #[test]
+    fn the_check_kind_must_fit_the_protocol_the_backend_serves() {
+        let udp = || stream("u", "dns", StreamProtocol::Udp, 53);
+        let tcp = || stream("t", "dns-tcp", StreamProtocol::Tcp, 53);
+        assert!(fixture(udp_checked("192.0.2.10:53"), vec![udp()], &[])
+            .check()
+            .is_ok());
+
+        let on_route = refused(&fixture(udp_checked("192.0.2.10:53"), Vec::new(), &["r-1"]));
+        assert_eq!(
+            on_route.rule,
+            AttachmentRule::UdpCheckOnRoute {
+                route_id: "r-1".to_string()
+            }
+        );
+        assert!(on_route.to_string().contains("r-1"), "{on_route}");
+
+        let on_tcp = refused(&fixture(udp_checked("192.0.2.10:53"), vec![tcp()], &[]));
+        assert_eq!(on_tcp.rule, AttachmentRule::UdpCheckOnTcpStream);
+        assert!(on_tcp.to_string().contains("`dns-tcp`"), "{on_tcp}");
+
+        for check in [
+            HealthCheck::TcpConnect,
+            HealthCheck::Http {
+                path: "/healthz".to_string(),
+            },
+        ] {
+            let mut checked = backend("b", "192.0.2.10:53");
+            checked.health_check_enabled = true;
+            checked.set_health_check(check.clone());
+            let conflict = refused(&fixture(checked, vec![udp()], &[]));
+            assert_eq!(
+                conflict.rule,
+                AttachmentRule::NonUdpCheckOnUdpStream { kind: check.kind() }
+            );
+            assert!(conflict.to_string().contains("`dns`"), "{conflict}");
+        }
+
+        // Unlinked, a UDP check is accepted: the backend serves nothing yet.
+        assert!(fixture(udp_checked("192.0.2.10:53"), Vec::new(), &[])
+            .check()
+            .is_ok());
+        // Disabled, any check fits any link.
+        let mut disabled = udp_checked("192.0.2.10:53");
+        disabled.health_check_enabled = false;
+        assert!(fixture(disabled, vec![tcp()], &["r-1"]).check().is_ok());
+    }
+
+    /// The replica apply and the import tolerate a check that does not
+    /// fit its links, which `health_check_misfits` names with the
+    /// conflict the management writes refuse; every other rule still
+    /// refuses there.
+    #[test]
+    fn a_misfit_check_is_named_and_tolerated_where_a_snapshot_is_applied() {
+        let udp = || stream("u", "dns", StreamProtocol::Udp, 53);
+        let tcp = || stream("t", "dns-tcp", StreamProtocol::Tcp, 53);
+        let mut tcp_checked = backend("b", "192.0.2.10:53");
+        tcp_checked.health_check_enabled = true;
+        let misfits = [
+            fixture(udp_checked("192.0.2.10:53"), Vec::new(), &["r-1"]),
+            fixture(udp_checked("192.0.2.10:53"), vec![tcp()], &[]),
+            fixture(tcp_checked, vec![udp()], &[]),
+        ];
+        for f in &misfits {
+            let refused_on_write = refused(f);
+            assert_eq!(health_check_misfits(&f.snapshot()), vec![refused_on_write]);
+            assert!(check_backend_attachments_tolerating_check_fit(&f.snapshot()).is_ok());
+            assert!(refused(f)
+                .to_string()
+                .contains("`health_check_enabled: false`"));
+        }
+
+        let fits = fixture(udp_checked("192.0.2.10:53"), vec![udp()], &[]);
+        assert!(health_check_misfits(&fits.snapshot()).is_empty());
+
+        let shared = fixture(udp_checked("192.0.2.10:53"), vec![udp(), tcp()], &[]);
+        assert_eq!(
+            check_backend_attachments_tolerating_check_fit(&shared.snapshot()),
+            shared.check()
+        );
+        assert!(shared.check().is_err());
+    }
+
+    /// Story 12.14: a range stream may close sessions on a backend going
+    /// down only when every backend it links can be marked down. The
+    /// attachment rule itself accepts the pair: 1.11.x stored it, and the
+    /// replica apply and the import run that rule alone.
+    #[test]
+    fn close_on_backend_down_on_a_range_needs_a_checked_backend() {
+        let closing = || {
+            let mut s = range("g", "game", StreamProtocol::Udp);
+            s.close_on_backend_down = true;
+            s
+        };
+        let mut checked = udp_checked("backend.example.com");
+        checked.health_check_port = Some(53);
+        let with_check = fixture(checked, vec![closing()], &[]);
+        assert!(with_check.check().is_ok());
+        assert!(with_check.check_range_close().is_ok());
+
+        let without_check = fixture(backend("b", "backend.example.com"), vec![closing()], &[]);
+        assert!(without_check.check().is_ok());
+        let unchecked = without_check
+            .check_range_close()
+            .expect_err("a management write refuses it");
+        assert_eq!(unchecked.rule, AttachmentRule::RangeCloseWithoutCheck);
+        assert_eq!(unchecked.stream.as_deref(), Some("game"));
+        assert!(unchecked.to_string().contains("`game`"), "{unchecked}");
+        assert!(
+            unchecked.to_string().contains("close_on_backend_down"),
+            "{unchecked}"
+        );
+
+        // Off, the range stream takes an unchecked backend as before.
+        let mut open = closing();
+        open.close_on_backend_down = false;
+        assert!(
+            fixture(backend("b", "backend.example.com"), vec![open], &[])
+                .check_range_close()
+                .is_ok()
+        );
+        // A single-port stream needs no check for it: a check, if any,
+        // is what marks its backends down.
+        let mut single = stream("s", "edge", StreamProtocol::Tcp, 25);
+        single.close_on_backend_down = true;
+        assert!(fixture(backend("b", "192.0.2.10:25"), vec![single], &[])
+            .check_range_close()
+            .is_ok());
     }
 
     #[test]
@@ -3909,21 +4790,21 @@ pub(crate) mod tests {
     #[test]
     fn udp_refuses_peak_ewma_and_proxy_protocol_v1() {
         let mut s = stream("s", "dns", StreamProtocol::Udp, 53);
-        for algorithm in [
-            LoadBalancing::RoundRobin,
-            LoadBalancing::ConsistentHash,
-            LoadBalancing::Random,
-            LoadBalancing::LeastConn,
-        ] {
-            s.load_balancing = algorithm.clone();
-            assert!(s.validate().is_ok(), "{algorithm:?}: {:?}", s.validate());
-        }
-        s.load_balancing = LoadBalancing::PeakEwma;
-        let err = s.validate().expect_err("peak_ewma on UDP");
-        assert!(err.contains("peak_ewma"), "{err}");
         let mut tcp = stream("t", "smtp", StreamProtocol::Tcp, 25);
-        tcp.load_balancing = LoadBalancing::PeakEwma;
-        assert!(tcp.validate().is_ok(), "peak_ewma stays a TCP choice");
+        // Every algorithm but `peak_ewma` serves UDP, `p2c` included: a
+        // session counts as a connection.
+        for algorithm in LoadBalancing::VARIANTS {
+            tcp.load_balancing = algorithm.clone();
+            assert!(tcp.validate().is_ok(), "{algorithm:?} on TCP");
+            s.load_balancing = algorithm.clone();
+            let verdict = s.validate();
+            if *algorithm == LoadBalancing::PeakEwma {
+                let err = verdict.expect_err("peak_ewma on UDP");
+                assert!(err.contains("peak_ewma"), "{err}");
+            } else {
+                assert!(verdict.is_ok(), "{algorithm:?}: {verdict:?}");
+            }
+        }
         s.load_balancing = LoadBalancing::RoundRobin;
         for &mode in StreamProxyProtocol::VARIANTS {
             s.proxy_protocol_send = mode;
@@ -4118,20 +4999,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn transparent_is_tcp_only_and_excludes_source_addresses() {
+        let mut tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
+        tcp.transparent = true;
+        tcp.validate().expect("a transparent TCP stream");
+        // Behind a trusted load balancer the source is the PROXY-carried
+        // address, so the two settings go together.
+        tcp.proxy_protocol_accept = true;
+        tcp.proxy_protocol_trusted_cidrs = vec!["192.0.2.0/24".to_string()];
+        tcp.validate().expect("transparent behind PROXY accept");
+
+        tcp.source_addresses = vec!["192.0.2.50".parse().expect("test setup: address")];
+        let err = tcp
+            .validate()
+            .expect_err("transparent with source_addresses");
+        assert!(
+            err.contains("transparent") && err.contains("source_addresses"),
+            "{err}"
+        );
+        tcp.transparent = false;
+        tcp.validate().expect("source_addresses alone");
+
+        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        udp.transparent = true;
+        let err = udp.validate().expect_err("transparent on UDP");
+        assert!(err.contains("transparent"), "{err}");
+
+        // An edit to UDP takes it off rather than being refused for it.
+        let mut switched = stream("t", "pg", StreamProtocol::Tcp, 5432);
+        switched.transparent = true;
+        switched.protocol = StreamProtocol::Udp;
+        switched.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert!(!switched.transparent);
+    }
+
+    #[test]
     fn a_udp_stream_keeps_the_settings_without_a_udp_meaning_at_their_default() {
         let tcp = every_engine_setting_off_default(stream("s", "edge", StreamProtocol::Tcp, 5000));
         assert!(tcp.validate().is_ok(), "{:?}", tcp.validate());
-        // The fixture moves every entry of the table, so the loop below
-        // reaches each one.
+        // `transparent` excludes `source_addresses`, so the valid fixture
+        // leaves it off; the loop below moves one setting at a time and
+        // takes its moved value from here.
+        let mut every_moved = tcp.clone();
+        every_moved.transparent = true;
         for field in TCP_ENGINE_FIELDS {
             assert!(
-                !(field.at_default)(&tcp),
+                !(field.at_default)(&every_moved),
                 "{} is at its default",
                 field.name
             );
         }
 
-        let off_default = serde_json::to_value(&tcp).expect("serialize");
+        let off_default = serde_json::to_value(&every_moved).expect("serialize");
         let udp_default =
             serde_json::to_value(stream("s", "edge", StreamProtocol::Udp, 5000)).expect("ser");
         for field in TCP_ENGINE_FIELDS {
@@ -4173,6 +5092,7 @@ pub(crate) mod tests {
                 "load_balancing",
                 "idle_timeout_s",
                 "total_timeout_s",
+                "close_on_backend_down",
                 "proxy_protocol_send",
                 "source_addresses",
                 "allow_local_backend",
@@ -4181,18 +5101,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn close_on_backend_down_is_refused_on_udp_until_udp_backends_have_checks() {
-        // Audit finding C20: a UDP stream's backends carry no active
-        // check, so nothing ever marks one down and the setting would be
-        // accepted and never act.
-        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
-        udp.close_on_backend_down = true;
-        let err = udp.validate().expect_err("refused on UDP");
-        assert!(err.contains("close_on_backend_down"), "{err}");
-        assert!(err.contains("Story 12.14"), "{err}");
-        let mut tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
-        tcp.close_on_backend_down = true;
-        assert!(tcp.validate().is_ok(), "{:?}", tcp.validate());
+    fn close_on_backend_down_is_accepted_on_udp_now_udp_backends_have_checks() {
+        // Story 12.14 lifts audit finding C20's refusal: a UDP check
+        // marks a UDP backend down, and the runtime closes its sessions.
+        for protocol in [StreamProtocol::Udp, StreamProtocol::Tcp] {
+            let mut s = stream("s", "edge", protocol, 53);
+            s.close_on_backend_down = true;
+            assert!(s.validate().is_ok(), "{protocol:?}: {:?}", s.validate());
+        }
     }
 
     #[test]
@@ -4259,6 +5175,7 @@ pub(crate) mod tests {
     fn every_engine_field_reset_puts_it_back_at_its_default() {
         for protocol in [StreamProtocol::Tcp, StreamProtocol::Udp] {
             let mut s = every_engine_setting_off_default(stream("s", "edge", protocol, 5000));
+            s.transparent = true;
             for field in TCP_ENGINE_FIELDS {
                 (field.reset)(&mut s);
                 assert!((field.at_default)(&s), "{protocol:?}: {}", field.name);
@@ -4290,6 +5207,12 @@ pub(crate) mod tests {
         s.reset_for_shape(StreamProtocol::Udp, StreamTlsMode::None);
         assert!(s.udp.is_none());
         s.validate().expect("a plain TCP stream");
+
+        // `p2c` serves both protocols, so a switch keeps it.
+        s.load_balancing = LoadBalancing::P2c;
+        s.protocol = StreamProtocol::Udp;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert_eq!(s.load_balancing, LoadBalancing::P2c);
     }
 
     #[test]
@@ -4319,23 +5242,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_upgrade_policy_follows_the_protocol_and_the_responses_owed() {
+    fn the_drain_policy_follows_the_protocol_and_the_responses_owed() {
         let tcp = stream("t", "pg", StreamProtocol::Tcp, 5432);
-        assert_eq!(tcp.upgrade_policy(), UpgradePolicy::Drain);
+        assert_eq!(tcp.drain_policy(), UpgradePolicy::Drain);
+        assert_eq!(tcp.upgrade_policy(false), UpgradePolicy::Drain);
         let mut terminating = tcp.clone();
         terminating.tls_mode = StreamTlsMode::Terminate;
         assert!(terminating.drains_on_upgrade());
-        assert_eq!(terminating.upgrade_policy(), UpgradePolicy::Drain);
+        assert_eq!(terminating.drain_policy(), UpgradePolicy::Drain);
 
         let bounded = stream("u", "dns", StreamProtocol::Udp, 53);
         assert!(bounded.udp.as_ref().unwrap().expects_responses());
-        assert_eq!(bounded.upgrade_policy(), UpgradePolicy::RelayInFlight);
+        assert_eq!(bounded.drain_policy(), UpgradePolicy::RelayInFlight);
+        assert_eq!(bounded.upgrade_policy(false), UpgradePolicy::RelayInFlight);
         let mut unbounded = bounded.clone();
         unbounded.udp.as_mut().unwrap().unbounded_responses = true;
-        assert_eq!(unbounded.upgrade_policy(), UpgradePolicy::Close);
+        assert_eq!(unbounded.drain_policy(), UpgradePolicy::Close);
         let mut one_way = bounded.clone();
         one_way.udp.as_mut().unwrap().responses_per_request = 0;
-        assert_eq!(one_way.upgrade_policy(), UpgradePolicy::Close);
+        assert_eq!(one_way.drain_policy(), UpgradePolicy::Close);
+
+        for s in [&tcp, &terminating, &bounded, &unbounded, &one_way] {
+            assert_ne!(s.drain_policy(), UpgradePolicy::Transfer);
+        }
 
         for policy in UpgradePolicy::VARIANTS {
             assert_eq!(
@@ -4348,12 +5277,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_stream_transfers_only_when_the_node_the_stream_and_its_tls_all_allow_it() {
+        let tcp = stream("t", "ssh", StreamProtocol::Tcp, 22);
+        let udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        for eligible in [&tcp, &udp] {
+            assert!(eligible.transfer_on_upgrade, "on by default");
+            assert!(eligible.transfers_on_upgrade(true));
+            assert_eq!(eligible.upgrade_policy(true), UpgradePolicy::Transfer);
+            assert!(!eligible.transfers_on_upgrade(false), "the node switch");
+            assert_eq!(eligible.upgrade_policy(false), eligible.drain_policy());
+
+            let mut opted_out = eligible.clone();
+            opted_out.transfer_on_upgrade = false;
+            assert!(!opted_out.transfers_on_upgrade(true), "the stream setting");
+            assert_eq!(opted_out.upgrade_policy(true), eligible.drain_policy());
+        }
+
+        let mut plain = tcp.clone();
+        plain.upstream_tls = Some(StreamUpstreamTls::default());
+        for draining in [plain, terminating()] {
+            assert!(draining.drains_on_upgrade());
+            assert!(draining.transfer_on_upgrade);
+            assert!(
+                !draining.transfers_on_upgrade(true),
+                "TLS state never moves"
+            );
+            assert_eq!(draining.upgrade_policy(true), UpgradePolicy::Drain);
+        }
+        assert!(passthrough().transfers_on_upgrade(true));
+    }
+
+    #[test]
+    fn a_stream_without_transfer_on_upgrade_reads_it_on_and_a_shape_change_keeps_it() {
+        let mut json =
+            serde_json::to_value(stream("s", "smtp", StreamProtocol::Tcp, 25)).expect("serialize");
+        assert!(json
+            .as_object_mut()
+            .expect("an object")
+            .remove("transfer_on_upgrade")
+            .is_some());
+        let read: Stream = serde_json::from_value(json).expect("a 1.11.2 stream parses");
+        assert!(read.transfer_on_upgrade);
+
+        let mut s = stream("s", "edge", StreamProtocol::Tcp, 5000);
+        s.transfer_on_upgrade = false;
+        s.protocol = StreamProtocol::Udp;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::None);
+        assert!(!s.transfer_on_upgrade);
+        let mut s = stream("u", "dns", StreamProtocol::Udp, 53);
+        s.transfer_on_upgrade = false;
+        s.validate().expect("a UDP stream accepts the setting");
+        let mut s = terminating();
+        s.transfer_on_upgrade = false;
+        s.validate()
+            .expect("accepted, without effect, on a stream that drains");
+        s.tls_mode = StreamTlsMode::Passthrough;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        assert!(!s.transfer_on_upgrade);
+    }
+
+    #[test]
     fn a_new_stream_reads_no_tls_and_a_document_without_the_fields_reads_alike() {
         for &protocol in StreamProtocol::VARIANTS {
             let s = stream("s", "edge", protocol, 5000);
             assert_eq!(s.tls_mode, StreamTlsMode::None);
             assert!(s.match_rules.is_empty());
             assert!(!s.no_sni_acknowledged);
+            assert!(!s.silent_client_acknowledged);
             assert_eq!(s.clienthello_timeout_ms, None);
             assert_eq!(
                 s.effective_clienthello_timeout_ms(),
@@ -4366,14 +5356,7 @@ pub(crate) mod tests {
         let mut json =
             serde_json::to_value(stream("s", "smtp", StreamProtocol::Tcp, 25)).expect("serialize");
         let object = json.as_object_mut().expect("an object");
-        for field in [
-            "tls_mode",
-            "match_rules",
-            "no_sni_acknowledged",
-            "clienthello_timeout_ms",
-            "tls_terminate",
-            "upstream_tls",
-        ] {
+        for field in Stream::tls_field_names() {
             assert!(object.remove(field).is_some(), "{field} on the wire");
         }
         let read: Stream = serde_json::from_value(json).expect("a 12.5 stream parses");
@@ -4976,6 +5959,364 @@ pub(crate) mod tests {
             assert_eq!(spelled, word);
             assert!(StreamRefusal::VARIANTS.contains(&refusal));
         }
+    }
+
+    // ---- Story 12.15: protocol detection ----
+
+    /// A valid detect stream with an `ssh` and a `tls` rule.
+    fn detecting() -> Stream {
+        let mut s = stream("s-det", "shared", StreamProtocol::Tcp, 443);
+        s.tls_mode = StreamTlsMode::Detect;
+        s.match_rules = vec![
+            sample_detect_rule(StreamMatcherKind::Tls),
+            sample_detect_rule(StreamMatcherKind::Ssh),
+        ];
+        s
+    }
+
+    #[test]
+    fn every_matcher_kind_is_the_tag_its_matcher_carries() {
+        for &kind in StreamMatcherKind::VARIANTS {
+            let matcher = StreamMatcher::of_kind(kind);
+            assert_eq!(matcher.kind(), kind);
+            let json = serde_json::to_value(&matcher).expect("serialize");
+            assert_eq!(json["kind"], kind.as_str(), "{kind:?}");
+            assert_eq!(
+                serde_json::from_value::<StreamMatcher>(json).expect("parses"),
+                matcher
+            );
+            assert_eq!(
+                serde_json::to_value(kind).expect("serialize"),
+                kind.as_str()
+            );
+            assert_eq!(kind.as_str().parse::<StreamMatcherKind>(), Ok(kind));
+            assert_eq!(sample_detect_rule(kind).matcher.kind(), kind);
+        }
+        assert_eq!(StreamMatcherKind::Http2.as_str(), "http2");
+        assert_eq!(StreamMatcherKind::SilentClient.as_str(), "silent_client");
+        assert_eq!(StreamTlsMode::Detect.as_str(), "detect");
+    }
+
+    #[test]
+    fn the_protocol_kinds_refuse_unknown_fields_and_the_silence_has_its_default() {
+        let read: StreamMatcher =
+            serde_json::from_value(serde_json::json!({"kind": "silent_client"}))
+                .expect("after_ms defaults");
+        assert_eq!(
+            read,
+            StreamMatcher::SilentClient {
+                after_ms: Stream::DEFAULT_SILENT_CLIENT_AFTER_MS
+            }
+        );
+        for &kind in StreamMatcherKind::VARIANTS {
+            let mut json = serde_json::to_value(StreamMatcher::of_kind(kind)).expect("serialize");
+            json["sni"] = serde_json::json!(1);
+            assert!(
+                serde_json::from_value::<StreamMatcher>(json).is_err(),
+                "{kind:?} takes an unknown field"
+            );
+        }
+    }
+
+    #[test]
+    fn a_detect_stream_takes_every_kind_and_the_tls_modes_only_the_tls_ones() {
+        for silent in [false, true] {
+            let s = sample_detect_stream("s-all", "all", 443, silent);
+            s.validate().expect("every kind that may share a stream");
+            assert!(s.tls_mode.reads_before_choosing());
+        }
+        for &kind in StreamMatcherKind::VARIANTS {
+            for mode in [StreamTlsMode::Passthrough, StreamTlsMode::Terminate] {
+                assert_eq!(mode.accepts_matcher(kind), kind.reads_tls(), "{kind:?}");
+                if kind.reads_tls() {
+                    continue;
+                }
+                let mut s = if mode == StreamTlsMode::Terminate {
+                    terminating()
+                } else {
+                    passthrough()
+                };
+                s.match_rules.push(sample_detect_rule(kind));
+                s.silent_client_acknowledged = s.has_silent_client_rule();
+                let err = tls_refusal(&s);
+                assert!(
+                    err.contains(kind.as_str()) && err.contains(mode.as_str()),
+                    "{kind:?} on {mode:?}: {err}"
+                );
+            }
+            assert!(StreamTlsMode::Detect.accepts_matcher(kind));
+            assert!(!StreamTlsMode::None.accepts_matcher(kind));
+        }
+        assert!(!StreamTlsMode::None.reads_before_choosing());
+    }
+
+    #[test]
+    fn each_protocol_kind_appears_in_one_rule_at_most() {
+        for &kind in StreamMatcherKind::VARIANTS {
+            let mut s = detecting();
+            s.match_rules.retain(|rule| {
+                rule.matcher.kind() != kind && !rule.matcher.kind().clients_may_wait()
+            });
+            let mut first = sample_detect_rule(kind);
+            first.name = "first".to_string();
+            let mut second = sample_detect_rule(kind);
+            second.name = "second".to_string();
+            if let StreamMatcher::Tls { server_names, .. } = &mut second.matcher {
+                server_names[0] = "other.example.com".to_string();
+            }
+            if let StreamMatcher::NoSni { alpn } = &mut second.matcher {
+                alpn.push("h2".to_string());
+            }
+            s.match_rules.extend([first, second]);
+            s.no_sni_acknowledged = s.has_no_sni_rule();
+            s.silent_client_acknowledged = s.has_silent_client_rule();
+            if kind.reads_tls() {
+                s.validate().expect("two TLS rules telling clients apart");
+            } else {
+                let err = tls_refusal(&s);
+                assert!(
+                    err.contains("`first`") && err.contains("`second`"),
+                    "{kind:?}: {err}"
+                );
+                assert!(err.contains("one rule at most"), "{kind:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn detect_needs_rules_and_refuses_termination_and_upstream_tls() {
+        detecting().validate().expect("a detect stream");
+        let mut s = detecting();
+        s.match_rules.clear();
+        let err = tls_refusal(&s);
+        assert!(
+            err.contains("match_rules") && err.contains("detect"),
+            "{err}"
+        );
+        let mut s = detecting();
+        s.tls_terminate = terminating().tls_terminate;
+        let err = tls_refusal(&s);
+        assert!(
+            err.contains("tls_terminate") && err.contains("detect"),
+            "{err}"
+        );
+        let mut s = detecting();
+        s.upstream_tls = Some(StreamUpstreamTls::default());
+        let err = tls_refusal(&s);
+        assert!(
+            err.contains("upstream_tls") && err.contains("detect"),
+            "{err}"
+        );
+
+        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        udp.tls_mode = StreamTlsMode::Detect;
+        let err = tls_refusal(&udp);
+        assert!(err.contains("tls_mode") && err.contains("UDP"), "{err}");
+        let mut udp = stream("u", "dns", StreamProtocol::Udp, 53);
+        udp.silent_client_acknowledged = true;
+        let err = tls_refusal(&udp);
+        assert!(
+            err.contains("silent_client_acknowledged") && err.contains("UDP"),
+            "{err}"
+        );
+
+        let mut timed = detecting();
+        timed.clienthello_timeout_ms = Some(2_000);
+        timed
+            .validate()
+            .expect("the read deadline applies to detection");
+    }
+
+    #[test]
+    fn the_silent_client_waits_at_least_its_minimum_and_less_than_the_read_deadline() {
+        let silent = |after_ms: u32, deadline: Option<u32>| {
+            let mut s = stream("s-sil", "smtp", StreamProtocol::Tcp, 25);
+            s.tls_mode = StreamTlsMode::Detect;
+            s.match_rules = vec![StreamMatchRule {
+                name: "banner".to_string(),
+                matcher: StreamMatcher::SilentClient { after_ms },
+            }];
+            s.silent_client_acknowledged = true;
+            s.clienthello_timeout_ms = deadline;
+            s
+        };
+        let default_deadline = Stream::DEFAULT_CLIENTHELLO_TIMEOUT_MS;
+        for (after_ms, deadline, ok) in [
+            (Stream::SILENT_CLIENT_AFTER_MS_MIN - 1, None, false),
+            (Stream::SILENT_CLIENT_AFTER_MS_MIN, None, true),
+            (Stream::DEFAULT_SILENT_CLIENT_AFTER_MS, None, true),
+            (default_deadline - 1, None, true),
+            (default_deadline, None, false),
+            (Stream::DEFAULT_SILENT_CLIENT_AFTER_MS, Some(2_000), false),
+            (1_999, Some(2_000), true),
+        ] {
+            let s = silent(after_ms, deadline);
+            assert_eq!(s.validate().is_ok(), ok, "{after_ms} under {deadline:?}");
+            if !ok {
+                assert!(tls_refusal(&s).contains("after_ms"), "{after_ms}");
+            }
+        }
+        assert!(
+            Stream::DEFAULT_SILENT_CLIENT_AFTER_MS < default_deadline,
+            "the defaults fit together"
+        );
+        assert_eq!(silent(1_234, None).silent_client_after_ms(), Some(1_234));
+        assert_eq!(detecting().silent_client_after_ms(), None);
+    }
+
+    #[test]
+    fn a_silent_client_is_refused_beside_a_kind_whose_clients_may_wait() {
+        for &kind in StreamMatcherKind::VARIANTS {
+            if kind == StreamMatcherKind::SilentClient {
+                continue;
+            }
+            let mut s = stream("s-sil", "edge", StreamProtocol::Tcp, 443);
+            s.tls_mode = StreamTlsMode::Detect;
+            s.match_rules = vec![
+                sample_detect_rule(kind),
+                sample_detect_rule(StreamMatcherKind::SilentClient),
+            ];
+            s.no_sni_acknowledged = s.has_no_sni_rule();
+            s.silent_client_acknowledged = true;
+            if kind.clients_may_wait() {
+                let err = tls_refusal(&s);
+                assert!(
+                    err.contains("silent_client") && err.contains(kind.as_str()),
+                    "{kind:?}: {err}"
+                );
+            } else {
+                s.validate().expect("a kind whose clients speak first");
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_client_needs_an_allowlist_or_its_acknowledgement() {
+        let mut s = detecting();
+        s.match_rules
+            .retain(|rule| !rule.matcher.kind().clients_may_wait());
+        s.match_rules
+            .push(sample_detect_rule(StreamMatcherKind::SilentClient));
+        assert!(s.silent_client_needs_acknowledgement(false));
+        assert!(!s.silent_client_needs_acknowledgement(true));
+        let err = tls_refusal(&s);
+        assert!(
+            err.contains("source allowlist") && err.contains("silent_client_acknowledged"),
+            "both remedies named: {err}"
+        );
+        let mut acknowledged = s.clone();
+        acknowledged.silent_client_acknowledged = true;
+        acknowledged.validate().expect("acknowledged");
+        let mut allowlisted = s.clone();
+        allowlisted.source_allow_cidrs = vec!["192.0.2.0/24".to_string()];
+        allowlisted.validate().expect("behind an allowlist");
+
+        for mut without in [
+            detecting(),
+            passthrough(),
+            stream("s", "p", StreamProtocol::Tcp, 25),
+        ] {
+            assert!(!without.silent_client_needs_acknowledgement(false));
+            without.silent_client_acknowledged = true;
+            assert!(
+                tls_refusal(&without).contains("without a silent_client rule"),
+                "{:?}",
+                without.tls_mode
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_of_tls_mode_clears_the_silent_acknowledgement_where_it_is_refused() {
+        let mut s = sample_detect_stream("s-all", "all", 443, true);
+        assert!(s.silent_client_acknowledged);
+        s.tls_mode = StreamTlsMode::Passthrough;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Detect);
+        assert!(!s.silent_client_acknowledged);
+        assert_eq!(
+            s.match_rules,
+            sample_detect_stream("s-all", "all", 443, true).match_rules,
+            "the rules stay, for validate to name the ones the mode refuses"
+        );
+        assert!(tls_refusal(&s).contains("passthrough"));
+
+        let mut s = sample_detect_stream("s-all", "all", 443, true);
+        s.tls_mode = StreamTlsMode::None;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Detect);
+        s.validate().expect("nothing of detection left");
+        assert!(s.match_rules.is_empty() && !s.silent_client_acknowledged);
+        assert_eq!(s.clienthello_timeout_ms, None);
+
+        let mut s = terminating();
+        s.tls_mode = StreamTlsMode::Detect;
+        s.reset_for_shape(StreamProtocol::Tcp, StreamTlsMode::Terminate);
+        assert!(s.tls_terminate.is_none());
+        s.validate().expect("a TLS rule on a detect stream");
+    }
+
+    #[test]
+    fn links_of_a_detect_stream_name_its_rules_and_the_silent_rule_one_primary() {
+        let mut s = stream("s-det", "smtp", StreamProtocol::Tcp, 25);
+        s.tls_mode = StreamTlsMode::Detect;
+        s.match_rules = vec![
+            sample_detect_rule(StreamMatcherKind::Tls),
+            sample_detect_rule(StreamMatcherKind::SilentClient),
+        ];
+        s.silent_client_acknowledged = true;
+        s.validate().expect("test setup: a valid stream");
+        let streams = [s.clone()];
+        let backends = [
+            backend("b-1", "192.0.2.10:25"),
+            backend("b-2", "192.0.2.11:25"),
+            backend("b-3", "192.0.2.12:443"),
+        ];
+        let check = |links: &[StreamBackend]| {
+            check_backend_attachments(&AttachmentSnapshot {
+                backends: &backends,
+                streams: &streams,
+                stream_backends: links,
+                route_backends: &[],
+            })
+        };
+        let silent = StreamMatcherKind::SilentClient.as_str();
+        let tls = StreamMatcherKind::Tls.as_str();
+        check(&[
+            rule_link(&s.id, "b-1", silent, false),
+            rule_link(&s.id, "b-3", tls, false),
+        ])
+        .expect("one primary for the silent rule");
+        let err = check(&[link(&s.id, "b-1")]).expect_err("no rule");
+        assert_eq!(err.rule, AttachmentRule::LinkWithoutRule);
+        for links in [
+            vec![
+                rule_link(&s.id, "b-1", silent, false),
+                rule_link(&s.id, "b-2", silent, false),
+            ],
+            vec![
+                rule_link(&s.id, "b-1", silent, false),
+                rule_link(&s.id, "b-2", silent, true),
+            ],
+        ] {
+            let err = check(&links).expect_err("a second backend");
+            assert_eq!(
+                err.rule,
+                AttachmentRule::SilentClientLinks {
+                    rule: silent.to_string()
+                }
+            );
+            assert!(err.to_string().contains("exactly one backend"), "{err}");
+        }
+        let err = check(&[
+            rule_link(&s.id, "b-1", silent, true),
+            rule_link(&s.id, "b-3", tls, false),
+        ])
+        .expect_err("a backup alone on the silent rule");
+        assert_eq!(
+            err.rule,
+            AttachmentRule::SilentClientLinks {
+                rule: silent.to_string()
+            }
+        );
     }
 
     // ---- Story 12.3: attachment rules ----

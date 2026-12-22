@@ -57,7 +57,7 @@
 //! none of them; it only resolves the expiry an operator expressed as
 //! a lifetime into the absolute instant the model stores.
 
-use axum::extract::{Extension, Path};
+use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -70,6 +70,7 @@ use lorica_config::models::{
 
 use crate::db::db_blocking;
 use crate::error::{json_data, json_data_with_status, ApiError};
+use crate::extract::{JsonBody, PathParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -283,7 +284,7 @@ pub async fn create_automation_token(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Json(body): Json<CreateAutomationTokenRequest>,
+    JsonBody(body): JsonBody<CreateAutomationTokenRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let created_at = Utc::now();
     let expires_at = resolve_expiry(created_at, body.expires_at, body.lifetime_days)?;
@@ -379,7 +380,7 @@ pub async fn revoke_automation_token(
     headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(session): Extension<Session>,
-    Path(public_id): Path<String>,
+    PathParams(public_id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = public_id.clone();
     let token = db_blocking(&state.store, move |store| {

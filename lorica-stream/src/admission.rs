@@ -313,6 +313,39 @@ impl AdmissionControl {
         })
     }
 
+    /// A connection the previous generation transferred (Story 12.16),
+    /// in this generation's region: the stream cap, then the source cap
+    /// on `client` (the record's, the PROXY-carried one when a trusted
+    /// peer sent it). No open is charged to either rate and nothing is
+    /// judged again: the connection was admitted at its accept, and is
+    /// no new open. Never pending: it is past phase 2.
+    pub(crate) fn admit_transferred(
+        &self,
+        caps: &CapsRegistry,
+        stream: &Stream,
+        client: IpAddr,
+    ) -> Result<Admitted, StreamRefusal> {
+        let caps = caps.get(&stream.id).ok_or(StreamRefusal::CapsUnavailable)?;
+        let permit = caps
+            .current()
+            .admit_stream(
+                caps.stream_cap_left(u64::from(stream.max_connections)),
+                false,
+                caps.pending_cap_left(u64::from(stream.effective_pending_connections())),
+            )
+            .map_err(tcp_cap_refusal)?
+            .admit_source(
+                SourceKey::of(client),
+                source_cap(stream),
+                source_pending_cap(stream),
+            )
+            .map_err(tcp_cap_refusal)?;
+        Ok(Admitted {
+            permit: Some(permit),
+            pending: None,
+        })
+    }
+
     /// The source steps of a trusted PROXY peer's connection, on the
     /// client its header carried (or on the peer itself for a header
     /// that carries none): steps 2 to 5, the source's open rate, the
@@ -635,6 +668,10 @@ mod tests {
         fn country(&self, client: IpAddr) -> Option<[u8; 2]> {
             self.country_calls.fetch_add(1, Ordering::Relaxed);
             self.countries.get(&client).copied()
+        }
+
+        fn https_listener_trusts(&self, _: IpAddr) -> bool {
+            false
         }
     }
 

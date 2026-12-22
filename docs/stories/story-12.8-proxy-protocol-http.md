@@ -1,7 +1,7 @@
 # Story 12.8: PROXY Protocol on the HTTP Listeners
 
 **Epic:** [Epic 12 - TCP and UDP Stream Proxying (v1.11.0 and v1.12.0)](../prd/epic-12-v1.11.0.md)
-**Status:** Review
+**Status:** Done
 **Priority:** P1
 **Author:** Romain G.
 **Depends on:** nothing from the stream plane. This story touches the

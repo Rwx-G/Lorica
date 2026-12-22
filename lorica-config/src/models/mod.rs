@@ -58,7 +58,7 @@ pub use automation_token::{
 pub use backend::{
     backend_address_host, backend_address_port, Backend, RouteBackend,
     BACKEND_HEALTH_CHECK_INTERVAL_S_MAX, BACKEND_HEALTH_CHECK_INTERVAL_S_MIN, BACKEND_WEIGHT_MAX,
-    BACKEND_WEIGHT_MIN,
+    BACKEND_WEIGHT_MIN, CIRCUIT_BREAKER_COOLDOWN_S, CIRCUIT_BREAKER_FAILURE_THRESHOLD,
 };
 pub use capture::{
     CaptureEmit, CaptureLimits, CaptureMatch, CaptureOutput, CaptureRedaction, CaptureRule,
@@ -83,8 +83,9 @@ pub use enums::{
 };
 pub use health_check::{
     default_probe_timeout_ms, Exchange, Expectation, HealthCheck, MatchAnchor, Payload,
-    TcpCheckTemplateName, EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES, PROBE_READ_MAX_BYTES,
-    PROBE_TIMEOUT_MS_DEFAULT, PROBE_TIMEOUT_MS_MAX, PROBE_TIMEOUT_MS_MIN, SEND_MAX_BYTES,
+    TcpCheckTemplateName, UdpCheckTemplateName, EXPECT_MAX_ALTERNATIVES, EXPECT_MAX_BYTES,
+    PROBE_READ_MAX_BYTES, PROBE_TIMEOUT_MS_DEFAULT, PROBE_TIMEOUT_MS_MAX, PROBE_TIMEOUT_MS_MIN,
+    SEND_MAX_BYTES,
 };
 pub use hostname_pattern::{matches_any_depth, matches_one_label, specificity};
 pub use loadtest::{
@@ -133,8 +134,6 @@ pub use sla::{
     SlaBucket, SlaConfig, SlaSummary, StreamSlaBucket, StreamSlaConfig, StreamSlaSummary,
 };
 #[cfg(test)]
-pub(crate) use stream::sample_tls_stream;
-#[cfg(test)]
 pub(crate) use stream::tests::{
     backend as sample_stream_backend,
     every_engine_setting_off_default as sample_stream_off_default, stream as sample_stream,
@@ -142,11 +141,14 @@ pub(crate) use stream::tests::{
 };
 pub use stream::{
     binds_here, binds_here_when_enabled, canonical_server_name, check_backend_attachments,
-    is_canonical_stream_id, is_unexposed_udp_listen_address, udp_exposure_check,
-    AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason, NodeRole, OnUdp,
-    Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule, StreamMatcher,
-    StreamProtocol, StreamProxyProtocol, StreamRefusal, StreamTlsMode, StreamTlsTerminate,
-    StreamUpstreamTls, TcpEngineField, UdpSettings, UpgradePolicy, UpstreamServerName,
-    STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX, TCP_ENGINE_FIELDS,
-    UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
+    check_backend_attachments_tolerating_check_fit, check_range_close_backends,
+    health_check_misfits, is_canonical_stream_id, is_unexposed_udp_listen_address,
+    udp_exposure_check, AttachmentConflict, AttachmentRule, AttachmentSnapshot, DatagramDropReason,
+    NodeRole, OnUdp, Stream, StreamBackend, StreamEndKind, StreamEndReason, StreamMatchRule,
+    StreamMatcher, StreamMatcherKind, StreamProtocol, StreamProxyProtocol, StreamRefusal,
+    StreamTlsMode, StreamTlsTerminate, StreamUpstreamTls, TcpEngineField, UdpSettings,
+    UpgradePolicy, UpstreamServerName, STREAM_ID_LEN, STREAM_NAME_MAX_LEN, STREAM_PORT_RANGE_MAX,
+    TCP_ENGINE_FIELDS, UDP_EXPOSED_SOURCE_SESSION_CAP_MAX,
 };
+#[cfg(test)]
+pub(crate) use stream::{sample_detect_rule, sample_detect_stream, sample_tls_stream};

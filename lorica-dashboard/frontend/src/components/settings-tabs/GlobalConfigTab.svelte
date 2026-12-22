@@ -3,6 +3,7 @@
   import { cidrListError } from '../../lib/settings-form';
   import {
     integerInRange,
+    settingsBooleanDefault,
     settingsBound,
     settingsNumberDefault,
     validateAbsolutePath,
@@ -28,6 +29,8 @@
     downstream_idle_timeout_s: number;
     worker_drain_timeout_s: number;
     stream_listen_socket_cap: number;
+    stream_transfer_on_upgrade: boolean;
+    stream_transfer_timeout_ms: number;
     waf_ban_threshold: number;
     waf_ban_duration_s: number;
     waf_body_scan_max_inflight_bytes: number;
@@ -88,6 +91,7 @@
     idleTimeout: bound('downstream_idle_timeout_s'),
     drainTimeout: bound('worker_drain_timeout_s'),
     streamSocketCap: bound('stream_listen_socket_cap'),
+    transferTimeout: bound('stream_transfer_timeout_ms'),
     wafBanThreshold: bound('waf_ban_threshold'),
     wafBanDur: bound('waf_ban_duration_s'),
     wafScanBudget: bound('waf_body_scan_max_inflight_bytes'),
@@ -110,7 +114,9 @@
     wafScanBudget: defaultOf('waf_body_scan_max_inflight_bytes'),
     drainTimeout: defaultOf('worker_drain_timeout_s'),
     streamSocketCap: defaultOf('stream_listen_socket_cap'),
+    transferTimeout: defaultOf('stream_transfer_timeout_ms'),
   });
+  const transferSwitchDefault = $derived(settingsBooleanDefault(schema, 'stream_transfer_on_upgrade'));
 
   // Derived rather than set on blur: a value the form holds is judged
   // whatever put it there, and a section with an error cannot save.
@@ -145,6 +151,7 @@
   const idleTimeoutErr = $derived(integerInRange(settingsForm.downstream_idle_timeout_s, c.idleTimeout));
   const drainTimeoutErr = $derived(integerInRange(settingsForm.worker_drain_timeout_s, c.drainTimeout));
   const streamSocketCapErr = $derived(integerInRange(settingsForm.stream_listen_socket_cap, c.streamSocketCap));
+  const transferTimeoutErr = $derived(integerInRange(settingsForm.stream_transfer_timeout_ms, c.transferTimeout));
   const wafBanThresholdErr = $derived(integerInRange(settingsForm.waf_ban_threshold, c.wafBanThreshold));
   const wafBanDurErr = $derived(integerInRange(settingsForm.waf_ban_duration_s, c.wafBanDur));
   const wafScanBudgetErr = $derived(integerInRange(settingsForm.waf_body_scan_max_inflight_bytes, c.wafScanBudget));
@@ -174,7 +181,7 @@
     [
       managementCertErr, managementKeyErr,
       hcIntervalErr, healthProbesErr, certWarnErr, certCritErr, maxGlobalErr, floodErr,
-      floodStrictErr, headerTimeoutErr, idleTimeoutErr, drainTimeoutErr, streamSocketCapErr,
+      floodStrictErr, headerTimeoutErr, idleTimeoutErr, drainTimeoutErr, streamSocketCapErr, transferTimeoutErr,
       wafBanThresholdErr, wafBanDurErr, wafScanBudgetErr, wafWhitelistErr, logRetErr, wafRetErr,
       streamLogRetErr, slaPurgeErr, activeProbesErr, loadConcurrencyErr, loadDurationErr, loadRpsErr,
     ].some((err) => err !== null),
@@ -396,6 +403,25 @@
         <input id="stream-socket-cap" type="number" bind:value={settingsForm.stream_listen_socket_cap} min={c.streamSocketCap.min} max={c.streamSocketCap.max} />
         {#if streamSocketCapErr}<span class="field-error" role="alert">{streamSocketCapErr}</span>{/if}
         <span class="hint">Listening sockets the streams of one node may hold in all, one per port{#if d.streamSocketCap !== null} (default {d.streamSocketCap}){/if}. A stream write that would take a node past it is refused; the System page shows each node's budget.</span>
+      </div>
+      <div class="settings-form-row">
+        <div class="settings-field-head">
+          <label for="stream-transfer-toggle" class="settings-toggle">
+            <input id="stream-transfer-toggle" type="checkbox" bind:checked={settingsForm.stream_transfer_on_upgrade} />
+            Transfer stream connections on a hot upgrade
+          </label>
+          <ScopeBadge field="stream_transfer_on_upgrade" />
+        </div>
+        <span class="hint">A hot upgrade hands the established TCP connections and open UDP sessions of each stream to the new worker generation, which carries on forwarding them with no reconnect{#if transferSwitchDefault !== null} ({transferSwitchDefault ? 'on' : 'off'} by default){/if}. Workers mode only. A stream that terminates or originates TLS always drains, and a stream whose own transfer setting is off drains too. Off, every upgrade drains stream connections within the drain timeout above.</span>
+      </div>
+      <div class="settings-form-row">
+        <div class="settings-field-head">
+          <label for="stream-transfer-timeout">Transfer timeout (milliseconds)</label>
+          <ScopeBadge field="stream_transfer_timeout_ms" />
+        </div>
+        <input id="stream-transfer-timeout" type="number" bind:value={settingsForm.stream_transfer_timeout_ms} min={c.transferTimeout.min} max={c.transferTimeout.max} />
+        {#if transferTimeoutErr}<span class="field-error" role="alert">{transferTimeoutErr}</span>{/if}
+        <span class="hint">The bound on each step of an outgoing worker's handover (waiting for the new worker, parking, handing over, committing): a step that takes longer makes it take every connection back and drain it{#if d.transferTimeout !== null}, default {d.transferTimeout}{/if}{#if c.transferTimeout.min !== null && c.transferTimeout.max !== null}, {c.transferTimeout.min} to {c.transferTimeout.max}{/if}. It bounds each step, not the whole handover, and the connections being handed over forward nothing from the park to the commit, so the pause their clients can see is a few times this value at most.</span>
       </div>
 
       <h3 class="settings-subheading">Probes and load tests</h3>

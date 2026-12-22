@@ -16,6 +16,12 @@
 //! check is written ([`Backend::validate_health_check`]), never when one
 //! is decoded, so a later release that raises a limit does not make this
 //! one's decode of its rows fail.
+//!
+//! Story 12.14 adds their UDP counterparts: a template of the UDP
+//! catalogue (`lorica_automation_policy::UDP_CHECK_TEMPLATES`) and a
+//! custom datagram exchange. A 1.11.x binary reads either as a kind it
+//! does not know; the store keeps such a check from being probed there
+//! (see `row_helpers::health_check_enabled_to_columns`).
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -23,7 +29,9 @@ use std::time::Duration;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use lorica_automation_policy::health_templates::{tcp_check_template, TCP_CHECK_TEMPLATES};
+use lorica_automation_policy::health_templates::{
+    tcp_check_template, udp_check_template, TCP_CHECK_TEMPLATES, UDP_CHECK_TEMPLATES,
+};
 pub use lorica_automation_policy::health_templates::{CheckTemplate, MatchAnchor};
 
 use super::backend::Backend;
@@ -42,8 +50,10 @@ pub const EXPECT_MAX_ALTERNATIVES: usize = 8;
 /// many times per alternative.
 pub const EXPECT_MAX_BYTES: usize = 256;
 
-/// The most one probe ever reads from a backend, whatever its check
-/// says. Not configurable: a backend cannot make a probe buffer more.
+/// The most one TCP probe ever reads from a backend, whatever its check
+/// says. Not configurable: a backend cannot make a probe buffer more. A
+/// UDP probe receives each datagram whole instead, since `recv` drops
+/// what a shorter buffer cannot hold; the UDP length field bounds it.
 pub const PROBE_READ_MAX_BYTES: usize = 4096;
 
 /// The shortest probe timeout a check may set, in milliseconds.
@@ -64,9 +74,9 @@ pub fn default_probe_timeout_ms() -> u32 {
 
 /// How the health loop actively probes a backend.
 ///
-/// Whether it probes at all is `Backend::health_check_enabled`, and how
-/// often is `Backend::health_check_interval_s`; this type only says
-/// what one probe is.
+/// Whether it probes at all is `Backend::health_check_enabled`, how
+/// often is `Backend::health_check_interval_s`, and which port is
+/// `Backend::health_check_port`; this type only says what one probe is.
 ///
 /// Every kind refuses a field it does not have, the field-less ones
 /// included: decoding goes through [`HealthCheckWire`], because serde
@@ -110,6 +120,29 @@ pub enum HealthCheck {
         /// milliseconds.
         timeout_ms: u32,
     },
+    /// A template of the release's UDP catalogue, referenced by name
+    /// (Story 12.14): the probe sends the template's datagram and
+    /// expects one of its answers back.
+    UdpTemplate {
+        /// The template, by name.
+        template: UdpCheckTemplateName,
+        /// The whole probe's deadline (send, receive), in milliseconds.
+        timeout_ms: u32,
+    },
+    /// An operator-chosen datagram and the answers that make the probe
+    /// healthy, any one of them (Story 12.14). Written from the
+    /// management plane only (PRD D9): see
+    /// [`HealthCheck::carries_raw_payload`].
+    UdpSendExpect {
+        /// The datagram the probe sends. Required: a UDP service that
+        /// is sent nothing answers nothing.
+        send: Payload,
+        /// The accepted answers, any one of them; empty accepts any
+        /// datagram back.
+        expect: Vec<Expectation>,
+        /// The whole probe's deadline (send, receive), in milliseconds.
+        timeout_ms: u32,
+    },
 }
 
 /// The decode shape of [`HealthCheck`]: the same tags and fields, with
@@ -131,6 +164,18 @@ enum HealthCheckWire {
     TcpSendExpect {
         #[serde(default)]
         send: Option<Payload>,
+        expect: Vec<Expectation>,
+        #[serde(default = "default_probe_timeout_ms")]
+        timeout_ms: u32,
+    },
+    UdpTemplate {
+        template: UdpCheckTemplateName,
+        #[serde(default = "default_probe_timeout_ms")]
+        timeout_ms: u32,
+    },
+    UdpSendExpect {
+        send: Payload,
+        #[serde(default)]
         expect: Vec<Expectation>,
         #[serde(default = "default_probe_timeout_ms")]
         timeout_ms: u32,
@@ -158,76 +203,115 @@ impl<'de> Deserialize<'de> for HealthCheck {
                 expect,
                 timeout_ms,
             },
+            HealthCheckWire::UdpTemplate {
+                template,
+                timeout_ms,
+            } => Self::UdpTemplate {
+                template,
+                timeout_ms,
+            },
+            HealthCheckWire::UdpSendExpect {
+                send,
+                expect,
+                timeout_ms,
+            } => Self::UdpSendExpect {
+                send,
+                expect,
+                timeout_ms,
+            },
         })
     }
 }
 
-/// A reference to a template of `TCP_CHECK_TEMPLATES`, which only a
-/// name the catalogue holds can be.
-///
-/// It serializes as the name. Decoding a name the catalogue does not
-/// hold fails, so a row naming a template this release does not ship
-/// reads as having no typed check (the legacy path decides, see
-/// [`HealthCheck::reconcile`]), a canonical blob naming one is refused,
-/// and an API body naming one is a `422`.
-#[derive(Clone, Copy)]
-pub struct TcpCheckTemplateName(&'static CheckTemplate);
+/// A reference to a template of one catalogue, which only a name that
+/// catalogue holds can be: `$name` over `$catalogue`, looked up by
+/// `$lookup`. One definition for the TCP and the UDP catalogue, so the
+/// two references cannot drift apart in how they decode.
+macro_rules! catalogue_template_name {
+    ($(#[$doc:meta])* $name:ident, $catalogue:ident, $lookup:ident) => {
+        $(#[$doc])*
+        ///
+        /// It serializes as the name. Decoding a name the catalogue does
+        /// not hold fails, so a row naming a template this release does
+        /// not ship reads as having no typed check (the legacy path
+        /// decides, see [`HealthCheck::reconcile`]), a canonical blob
+        /// naming one is refused, and an API body naming one is a `422`.
+        #[derive(Clone, Copy)]
+        pub struct $name(&'static CheckTemplate);
 
-impl TcpCheckTemplateName {
-    /// The reference to the template named `name`, if the release
-    /// ships one.
-    pub fn new(name: &str) -> Option<Self> {
-        tcp_check_template(name).map(Self)
-    }
+        impl $name {
+            /// The reference to the template named `name`, if the
+            /// release ships one in this catalogue.
+            pub fn new(name: &str) -> Option<Self> {
+                $lookup(name).map(Self)
+            }
 
-    /// The template's name, as stored.
-    pub fn name(&self) -> &'static str {
-        self.0.name
-    }
+            /// The template's name, as stored.
+            pub fn name(&self) -> &'static str {
+                self.0.name
+            }
 
-    /// The template itself.
-    pub fn template(&self) -> &'static CheckTemplate {
-        self.0
-    }
+            /// The template itself.
+            pub fn template(&self) -> &'static CheckTemplate {
+                self.0
+            }
+        }
+
+        impl PartialEq for $name {
+            fn eq(&self, other: &Self) -> bool {
+                self.0.name == other.0.name
+            }
+        }
+
+        impl Eq for $name {}
+
+        impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_tuple(stringify!($name))
+                    .field(&self.0.name)
+                    .finish()
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.0.name)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let name = String::deserialize(deserializer)?;
+                Self::new(&name).ok_or_else(|| {
+                    let known: Vec<String> = $catalogue
+                        .iter()
+                        .map(|template| format!("`{}`", template.name))
+                        .collect();
+                    D::Error::custom(format!(
+                        "unknown template `{name}`, expected one of {}",
+                        known.join(", ")
+                    ))
+                })
+            }
+        }
+    };
 }
 
-impl PartialEq for TcpCheckTemplateName {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.name == other.0.name
-    }
-}
+catalogue_template_name!(
+    /// A reference to a template of `TCP_CHECK_TEMPLATES`, which only a
+    /// name the catalogue holds can be.
+    TcpCheckTemplateName,
+    TCP_CHECK_TEMPLATES,
+    tcp_check_template
+);
 
-impl Eq for TcpCheckTemplateName {}
-
-impl std::fmt::Debug for TcpCheckTemplateName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TcpCheckTemplateName")
-            .field(&self.0.name)
-            .finish()
-    }
-}
-
-impl Serialize for TcpCheckTemplateName {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.name)
-    }
-}
-
-impl<'de> Deserialize<'de> for TcpCheckTemplateName {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let name = String::deserialize(deserializer)?;
-        Self::new(&name).ok_or_else(|| {
-            let known: Vec<String> = TCP_CHECK_TEMPLATES
-                .iter()
-                .map(|template| format!("`{}`", template.name))
-                .collect();
-            D::Error::custom(format!(
-                "unknown template `{name}`, expected one of {}",
-                known.join(", ")
-            ))
-        })
-    }
-}
+catalogue_template_name!(
+    /// A reference to a template of `UDP_CHECK_TEMPLATES` (Story
+    /// 12.14), which only a name the catalogue holds can be.
+    UdpCheckTemplateName,
+    UDP_CHECK_TEMPLATES,
+    udp_check_template
+);
 
 /// Bytes on the wire of a custom check, in one of two spellings:
 /// `{"text": "PING\r\n"}`, the UTF-8 bytes of the string, or
@@ -307,9 +391,11 @@ pub struct Expectation {
 /// are decoded once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exchange {
-    /// What to send once connected, if anything.
+    /// What to send once connected, if anything. Always something for
+    /// a UDP check.
     pub send: Option<Cow<'static, [u8]>>,
-    /// The accepted answers, any one of them.
+    /// The accepted answers, any one of them. Empty only for a UDP
+    /// check that accepts any datagram back.
     pub expect: Vec<(MatchAnchor, Cow<'static, [u8]>)>,
     /// The deadline of the whole probe: connect, send and read.
     pub timeout: Duration,
@@ -322,7 +408,25 @@ impl HealthCheck {
     pub fn legacy_path(&self) -> Option<&str> {
         match self {
             Self::Http { path } => Some(path.as_str()),
-            Self::TcpConnect | Self::TcpTemplate { .. } | Self::TcpSendExpect { .. } => None,
+            Self::TcpConnect
+            | Self::TcpTemplate { .. }
+            | Self::TcpSendExpect { .. }
+            | Self::UdpTemplate { .. }
+            | Self::UdpSendExpect { .. } => None,
+        }
+    }
+
+    /// Whether the probe is a UDP datagram exchange (Story 12.14), as
+    /// opposed to an HTTP request or a TCP connection. The kind rule of
+    /// the stream attachments reads this: a UDP check fits a backend of
+    /// UDP streams only, any other check every backend but those.
+    pub fn probes_over_udp(&self) -> bool {
+        match self {
+            Self::UdpTemplate { .. } | Self::UdpSendExpect { .. } => true,
+            Self::Http { .. }
+            | Self::TcpConnect
+            | Self::TcpTemplate { .. }
+            | Self::TcpSendExpect { .. } => false,
         }
     }
 
@@ -358,14 +462,22 @@ impl HealthCheck {
             Self::TcpConnect => "tcp_connect",
             Self::TcpTemplate { .. } => "tcp_template",
             Self::TcpSendExpect { .. } => "tcp_send_expect",
+            Self::UdpTemplate { .. } => "udp_template",
+            Self::UdpSendExpect { .. } => "udp_send_expect",
         }
     }
 
-    /// The name of the template this check references, if it is one.
+    /// The name of the template this check references, if it is one,
+    /// in the catalogue of its kind ([`HealthCheck::probes_over_udp`]
+    /// says which).
     pub fn template_name(&self) -> Option<&'static str> {
         match self {
             Self::TcpTemplate { template, .. } => Some(template.name()),
-            Self::Http { .. } | Self::TcpConnect | Self::TcpSendExpect { .. } => None,
+            Self::UdpTemplate { template, .. } => Some(template.name()),
+            Self::Http { .. }
+            | Self::TcpConnect
+            | Self::TcpSendExpect { .. }
+            | Self::UdpSendExpect { .. } => None,
         }
     }
 
@@ -377,17 +489,25 @@ impl HealthCheck {
     /// its arm here.
     pub fn carries_raw_payload(&self) -> bool {
         match self {
-            Self::TcpSendExpect { .. } => true,
-            Self::Http { .. } | Self::TcpConnect | Self::TcpTemplate { .. } => false,
+            Self::TcpSendExpect { .. } | Self::UdpSendExpect { .. } => true,
+            Self::Http { .. }
+            | Self::TcpConnect
+            | Self::TcpTemplate { .. }
+            | Self::UdpTemplate { .. } => false,
         }
     }
 
     /// Whether the probe exchanges bytes over a plaintext TCP
-    /// connection, which a TLS upstream can never answer.
+    /// connection, which a TLS upstream can never answer. A UDP probe
+    /// does not: `tls_upstream` speaks of HTTP routes, and a backend
+    /// with a UDP check serves UDP streams only.
     fn exchanges_plaintext_bytes(&self) -> bool {
         match self {
             Self::TcpTemplate { .. } | Self::TcpSendExpect { .. } => true,
-            Self::Http { .. } | Self::TcpConnect => false,
+            Self::Http { .. }
+            | Self::TcpConnect
+            | Self::UdpTemplate { .. }
+            | Self::UdpSendExpect { .. } => false,
         }
     }
 
@@ -402,7 +522,9 @@ impl HealthCheck {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Http { .. } | Self::TcpConnect => Ok(()),
-            Self::TcpTemplate { timeout_ms, .. } => validate_probe_timeout(*timeout_ms),
+            Self::TcpTemplate { timeout_ms, .. } | Self::UdpTemplate { timeout_ms, .. } => {
+                validate_probe_timeout(*timeout_ms)
+            }
             Self::TcpSendExpect {
                 send,
                 expect,
@@ -425,24 +547,23 @@ impl HealthCheck {
                             .to_string(),
                     );
                 }
-                if expect.len() > EXPECT_MAX_ALTERNATIVES {
-                    return Err(format!(
-                        "health_check.expect: {} alternatives, above the limit of \
-                         {EXPECT_MAX_ALTERNATIVES}",
-                        expect.len()
-                    ));
-                }
-                for (index, expectation) in expect.iter().enumerate() {
-                    let field = format!("health_check.expect[{index}].bytes");
-                    validate_payload(&field, &expectation.bytes, EXPECT_MAX_BYTES).map_err(
-                        |reason| match reason {
-                            PayloadRefusal::Empty => {
-                                format!("{field}: an empty alternative matches anything")
-                            }
-                            PayloadRefusal::Other(reason) => reason,
-                        },
-                    )?;
-                }
+                validate_expectations(expect)?;
+                validate_probe_timeout(*timeout_ms)
+            }
+            Self::UdpSendExpect {
+                send,
+                expect,
+                timeout_ms,
+            } => {
+                validate_payload("health_check.send", send, SEND_MAX_BYTES).map_err(|reason| {
+                    match reason {
+                        PayloadRefusal::Empty => "health_check.send: an empty datagram is \
+                             refused; a UDP probe must send something to be answered"
+                            .to_string(),
+                        PayloadRefusal::Other(reason) => reason,
+                    }
+                })?;
+                validate_expectations(expect)?;
                 validate_probe_timeout(*timeout_ms)
             }
         }
@@ -462,18 +583,11 @@ impl HealthCheck {
             Self::TcpTemplate {
                 template,
                 timeout_ms,
-            } => {
-                let template = template.template();
-                Some(Exchange {
-                    send: template.send.map(Cow::Borrowed),
-                    expect: template
-                        .expect
-                        .iter()
-                        .map(|expectation| (expectation.anchor, Cow::Borrowed(expectation.bytes)))
-                        .collect(),
-                    timeout: bounded_probe_timeout(*timeout_ms),
-                })
-            }
+            } => Some(template_exchange(template.template(), *timeout_ms)),
+            Self::UdpTemplate {
+                template,
+                timeout_ms,
+            } => Some(template_exchange(template.template(), *timeout_ms)),
             Self::TcpSendExpect {
                 send,
                 expect,
@@ -483,21 +597,78 @@ impl HealthCheck {
                     Some(payload) => Some(Cow::Owned(payload.decode().ok()?.into_owned())),
                     None => None,
                 };
-                let expect = expect
-                    .iter()
-                    .map(|expectation| {
-                        let bytes = expectation.bytes.decode().ok()?.into_owned();
-                        Some((expectation.anchor, Cow::Owned(bytes)))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
                 Some(Exchange {
                     send,
-                    expect,
+                    expect: decoded_expectations(expect)?,
                     timeout: bounded_probe_timeout(*timeout_ms),
                 })
             }
+            Self::UdpSendExpect {
+                send,
+                expect,
+                timeout_ms,
+            } => Some(Exchange {
+                send: Some(Cow::Owned(send.decode().ok()?.into_owned())),
+                expect: decoded_expectations(expect)?,
+                timeout: bounded_probe_timeout(*timeout_ms),
+            }),
         }
     }
+}
+
+/// The exchange of a catalogue template: its bytes borrowed, or, for a
+/// template whose probe draws a nonce (the `dns` transaction ID), the
+/// bytes of this probe, under a nonce drawn for it alone.
+fn template_exchange(template: &'static CheckTemplate, timeout_ms: u32) -> Exchange {
+    use aws_lc_rs::rand::SecureRandom;
+    let probe = template.probe(|nonce| {
+        // A failed draw leaves the placeholder: the probe still runs,
+        // under a nonce an off-path sender could guess.
+        let _ = aws_lc_rs::rand::SystemRandom::new().fill(nonce);
+    });
+    Exchange {
+        send: probe.send,
+        expect: probe.expect,
+        timeout: bounded_probe_timeout(timeout_ms),
+    }
+}
+
+/// The decoded alternatives of a custom check, or `None` when one does
+/// not decode.
+fn decoded_expectations(expect: &[Expectation]) -> Option<Vec<(MatchAnchor, Cow<'static, [u8]>)>> {
+    expect
+        .iter()
+        .map(|expectation| {
+            let bytes = expectation.bytes.decode().ok()?.into_owned();
+            Some((expectation.anchor, Cow::Owned(bytes)))
+        })
+        .collect()
+}
+
+/// The limits on a custom check's alternatives, whatever its transport:
+/// at most [`EXPECT_MAX_ALTERNATIVES`], each non-empty and at most
+/// [`EXPECT_MAX_BYTES`]. Whether none at all is accepted is the kind's
+/// own rule.
+fn validate_expectations(expect: &[Expectation]) -> Result<(), String> {
+    if expect.len() > EXPECT_MAX_ALTERNATIVES {
+        return Err(format!(
+            "health_check.expect: {} alternatives, above the limit of \
+             {EXPECT_MAX_ALTERNATIVES}",
+            expect.len()
+        ));
+    }
+    for (index, expectation) in expect.iter().enumerate() {
+        let field = format!("health_check.expect[{index}].bytes");
+        validate_payload(&field, &expectation.bytes, EXPECT_MAX_BYTES).map_err(|reason| {
+            match reason {
+                PayloadRefusal::Empty => {
+                    format!("{field}: an empty alternative matches anything")
+                }
+                PayloadRefusal::Other(reason) => reason,
+            }
+        })?;
+    }
+    Ok(())
 }
 
 /// Why a payload was refused: empty (each field words that its own
@@ -559,11 +730,19 @@ impl Backend {
 
     /// The one validation of a backend's check, run by every writer
     /// (Story 12.7, D-6): the check's own limits
-    /// ([`HealthCheck::validate`]), and the refusal of a plaintext
-    /// exchange on a backend with `tls_upstream` on, which could never
-    /// succeed against a TLS port.
+    /// ([`HealthCheck::validate`]), a `health_check_port` that is a port
+    /// (Story 12.14), and the refusal of a plaintext exchange on a
+    /// backend with `tls_upstream` on, which could never succeed against
+    /// a TLS port.
     pub fn validate_health_check(&self) -> Result<(), String> {
         self.health_check.validate()?;
+        if self.health_check_port == Some(0) {
+            return Err(
+                "health_check_port: 0 is not a port; send 1 to 65535, or leave it out to \
+                 probe the traffic port"
+                    .to_string(),
+            );
+        }
         if self.tls_upstream && self.health_check.exchanges_plaintext_bytes() {
             return Err(format!(
                 "health_check: a `{}` check exchanges plaintext bytes and cannot probe a \
@@ -626,6 +805,22 @@ mod tests {
         }
     }
 
+    fn udp_template(name: &str) -> HealthCheck {
+        HealthCheck::UdpTemplate {
+            template: UdpCheckTemplateName::new(name).expect("test setup: a catalogue name"),
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        }
+    }
+
+    /// A custom UDP check sending `send` and expecting `expect`.
+    fn udp_send_expect(send: Payload, expect: Vec<Expectation>) -> HealthCheck {
+        HealthCheck::UdpSendExpect {
+            send,
+            expect,
+            timeout_ms: PROBE_TIMEOUT_MS_DEFAULT,
+        }
+    }
+
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -669,6 +864,7 @@ mod tests {
     /// (stored typed, stored path, read as).
     fn matrix() -> Vec<(Option<HealthCheck>, Option<&'static str>, HealthCheck)> {
         let custom = send_expect(Some(text("PING\r\n")), vec![prefix(text("+PONG"))]);
+        let udp_custom = udp_send_expect(text("ping"), vec![]);
         vec![
             // Written by 1.10.6 or earlier.
             (None, None, HealthCheck::TcpConnect),
@@ -678,6 +874,9 @@ mod tests {
             (Some(HealthCheck::TcpConnect), None, HealthCheck::TcpConnect),
             (Some(template("redis_ping")), None, template("redis_ping")),
             (Some(custom.clone()), None, custom.clone()),
+            // Written by 1.12.0.
+            (Some(udp_template("dns")), None, udp_template("dns")),
+            (Some(udp_custom.clone()), None, udp_custom.clone()),
             // 1.10.6 edited the path after 1.11.0 wrote the row.
             (Some(http("/h")), Some("/x"), http("/x")),
             // 1.10.6 cleared the path.
@@ -686,6 +885,9 @@ mod tests {
             (Some(HealthCheck::TcpConnect), Some("/x"), http("/x")),
             (Some(template("redis_ping")), Some("/x"), http("/x")),
             (Some(custom), Some("/x"), http("/x")),
+            // A rolled-back node set a path on a UDP-checked backend.
+            (Some(udp_template("dns")), Some("/x"), http("/x")),
+            (Some(udp_custom), Some("/x"), http("/x")),
             // A kind or a template this binary does not know is read as
             // absent by the store, so it is the `None` rows above; pinned
             // by `a_stored_definition_this_release_refuses_reads_by_the_legacy_path`.
@@ -775,10 +977,216 @@ mod tests {
         );
     }
 
+    /// The UDP kinds of Story 12.14, read and written back: `expect`
+    /// may be left out (any datagram), `send` may not.
+    #[test]
+    fn the_udp_kinds_round_trip_their_wire_shapes() {
+        let dns: HealthCheck = serde_json::from_str(r#"{"kind":"udp_template","template":"dns"}"#)
+            .expect("a UDP template parses");
+        assert_eq!(dns, udp_template("dns"));
+        assert_eq!(
+            serde_json::to_value(&dns).expect("serialize"),
+            serde_json::json!({
+                "kind": "udp_template",
+                "template": "dns",
+                "timeout_ms": PROBE_TIMEOUT_MS_DEFAULT,
+            })
+        );
+
+        let custom = serde_json::json!({
+            "kind": "udp_send_expect",
+            "send": {"hex": "0a0b"},
+            "expect": [{"match": "contains", "bytes": {"text": "ok"}}],
+            "timeout_ms": 1500,
+        });
+        let parsed: HealthCheck =
+            serde_json::from_value(custom.clone()).expect("a custom datagram exchange parses");
+        assert_eq!(serde_json::to_value(&parsed).expect("serialize"), custom);
+
+        let any_answer: HealthCheck =
+            serde_json::from_str(r#"{"kind":"udp_send_expect","send":{"text":"ping"}}"#)
+                .expect("a check accepting any datagram parses");
+        assert_eq!(any_answer, udp_send_expect(text("ping"), vec![]));
+        assert_eq!(
+            serde_json::to_value(&any_answer).expect("serialize"),
+            serde_json::json!({
+                "kind": "udp_send_expect",
+                "send": {"text": "ping"},
+                "expect": [],
+                "timeout_ms": PROBE_TIMEOUT_MS_DEFAULT,
+            })
+        );
+
+        assert!(
+            serde_json::from_str::<HealthCheck>(r#"{"kind":"udp_send_expect","expect":[]}"#)
+                .is_err(),
+            "a UDP check sends a datagram"
+        );
+        assert!(
+            serde_json::from_str::<HealthCheck>(
+                r#"{"kind":"udp_template","template":"redis_ping"}"#
+            )
+            .is_err(),
+            "a TCP template is not a UDP one"
+        );
+        assert!(
+            serde_json::from_str::<HealthCheck>(r#"{"kind":"tcp_template","template":"dns"}"#)
+                .is_err(),
+            "a UDP template is not a TCP one"
+        );
+    }
+
+    #[test]
+    fn only_the_udp_kinds_probe_over_udp() {
+        for check in samples() {
+            assert_eq!(
+                check.probes_over_udp(),
+                check.kind().starts_with("udp_"),
+                "{check:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_udp_send_is_required_non_empty_and_bounded_and_expect_may_be_empty() {
+        assert_eq!(udp_send_expect(text("ping"), vec![]).validate(), Ok(()));
+        for payload in payloads_of(SEND_MAX_BYTES) {
+            assert_eq!(udp_send_expect(payload, vec![]).validate(), Ok(()));
+        }
+        for payload in payloads_of(SEND_MAX_BYTES + 1) {
+            let reason = refusal(&udp_send_expect(payload, vec![]));
+            assert!(reason.starts_with("health_check.send:"), "{reason}");
+            assert!(reason.contains(&SEND_MAX_BYTES.to_string()), "{reason}");
+        }
+        for payload in payloads_of(0) {
+            let reason = refusal(&udp_send_expect(payload, vec![]));
+            assert!(reason.starts_with("health_check.send:"), "{reason}");
+        }
+        // The alternatives answer to the TCP kind's limits.
+        let one = || prefix(text("+"));
+        let at_limit = udp_send_expect(
+            text("ping"),
+            (0..EXPECT_MAX_ALTERNATIVES).map(|_| one()).collect(),
+        );
+        assert_eq!(at_limit.validate(), Ok(()));
+        let past = udp_send_expect(
+            text("ping"),
+            (0..=EXPECT_MAX_ALTERNATIVES).map(|_| one()).collect(),
+        );
+        assert!(refusal(&past).starts_with("health_check.expect:"));
+        for payload in payloads_of(EXPECT_MAX_BYTES + 1) {
+            let reason = refusal(&udp_send_expect(text("ping"), vec![one(), prefix(payload)]));
+            assert!(
+                reason.starts_with("health_check.expect[1].bytes:"),
+                "{reason}"
+            );
+        }
+        for payload in payloads_of(0) {
+            let reason = refusal(&udp_send_expect(text("ping"), vec![prefix(payload)]));
+            assert!(
+                reason.starts_with("health_check.expect[0].bytes:"),
+                "{reason}"
+            );
+        }
+    }
+
+    /// A probe of a UDP template could be written as a custom check:
+    /// the bytes one probe exchanges pass the custom check's limits and
+    /// probe the same.
+    #[test]
+    fn every_udp_template_is_a_valid_udp_send_expect_and_probes_the_same_bytes() {
+        for catalogued in UDP_CHECK_TEMPLATES {
+            let probed = udp_template(catalogued.name)
+                .exchange()
+                .expect("a UDP template exchanges a datagram");
+            let send = probed.send.as_deref().expect("a UDP template sends");
+            let custom = udp_send_expect(
+                Payload::Hex(hex_of(send)),
+                probed
+                    .expect
+                    .iter()
+                    .map(|(anchor, bytes)| Expectation {
+                        anchor: *anchor,
+                        bytes: Payload::Hex(hex_of(bytes)),
+                    })
+                    .collect(),
+            );
+            assert_eq!(custom.validate(), Ok(()), "{}", catalogued.name);
+            assert_eq!(custom.exchange(), Some(probed), "{}", catalogued.name);
+        }
+    }
+
+    /// Each probe of a template with a nonce draws its own, and writes
+    /// the one it drew into its query and into every answer it accepts:
+    /// the answer to an earlier probe, or a datagram forged without
+    /// seeing this one's query, carries another.
+    #[test]
+    fn a_template_with_a_nonce_draws_it_afresh_for_each_probe() {
+        const PROBES: usize = 8;
+        let with_nonce = TCP_CHECK_TEMPLATES
+            .iter()
+            .map(|catalogued| (catalogued, template(catalogued.name)))
+            .chain(
+                UDP_CHECK_TEMPLATES
+                    .iter()
+                    .map(|catalogued| (catalogued, udp_template(catalogued.name))),
+            )
+            .filter_map(|(catalogued, check)| catalogued.nonce.map(|nonce| (nonce, check)));
+        let mut checked = 0;
+        for (nonce, check) in with_nonce {
+            let drawn: std::collections::HashSet<Vec<u8>> = (0..PROBES)
+                .map(|_| {
+                    let exchange = check.exchange().expect("a template exchanges bytes");
+                    let send = exchange.send.as_deref().expect("a nonce travels in `send`");
+                    let drawn = send[nonce.range()].to_vec();
+                    for (_, expected) in &exchange.expect {
+                        assert_eq!(expected[nonce.range()], drawn[..], "{check:?}");
+                    }
+                    drawn
+                })
+                .collect();
+            assert!(
+                drawn.len() > 1,
+                "{PROBES} probes of {check:?} all sent the nonce {drawn:02x?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no template draws a nonce");
+    }
+
+    #[test]
+    fn a_udp_exchange_always_sends_and_may_expect_nothing() {
+        let exchange = udp_send_expect(text("ping"), vec![])
+            .exchange()
+            .expect("an exchange");
+        assert_eq!(exchange.send.as_deref(), Some(&b"ping"[..]));
+        assert!(exchange.expect.is_empty());
+        let undecodable = udp_send_expect(Payload::Hex("0".to_string()), vec![]);
+        assert_eq!(undecodable.exchange(), None);
+    }
+
+    #[test]
+    fn a_check_port_of_zero_is_refused_and_every_other_port_accepted() {
+        let mut backend = backend_with(HealthCheck::TcpConnect, false);
+        for port in [None, Some(1), Some(9187), Some(u16::MAX)] {
+            backend.health_check_port = port;
+            assert_eq!(backend.validate_health_check(), Ok(()), "{port:?}");
+        }
+        backend.health_check_port = Some(0);
+        let reason = backend
+            .validate_health_check()
+            .expect_err("0 is not a port");
+        assert!(reason.starts_with("health_check_port:"), "{reason}");
+    }
+
     #[test]
     fn an_unknown_template_or_kind_does_not_decode() {
         assert!(serde_json::from_str::<HealthCheck>(
             r#"{"kind":"tcp_template","template":"memcached_stats"}"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<HealthCheck>(
+            r#"{"kind":"udp_template","template":"radius_status"}"#
         )
         .is_err());
         assert!(serde_json::from_str::<HealthCheck>(r#"{"kind":"udp_send_expect"}"#).is_err());
@@ -1027,7 +1435,7 @@ mod tests {
         for check in samples() {
             assert_eq!(
                 check.carries_raw_payload(),
-                check.kind() == "tcp_send_expect",
+                check.kind().ends_with("_send_expect"),
                 "{check:?}"
             );
         }
@@ -1077,6 +1485,8 @@ mod tests {
             HealthCheck::TcpConnect,
             template("redis_ping"),
             send_expect(Some(text("PING\r\n")), vec![prefix(text("+PONG"))]),
+            udp_template("dns"),
+            udp_send_expect(text("ping"), vec![prefix(text("pong"))]),
         ]
     }
 
