@@ -271,7 +271,13 @@ scenario_12_14_x_check_port_on_tcp_backend() {
         || fail "probes failed on a backend whose probed port answers: $(l4s_probe_failures "$ported") (check port 7315), $(l4s_probe_failures "$plain") (no check port)"
     port_read=$(l4_api GET "/api/v1/backends/${ported}" | l4_client jq -c '[.data.health_check, .data.health_check_port]' | tr -d '\r')
     [ "$port_read" = '[{"kind":"tcp_connect"},7315]' ] || fail "the backend reads ${port_read}"
-    logged=$(l4s_logs_since "$L4_NODE" "$since" | grep -F "$closed" | grep -F "marked down" | grep -cF "${one_ip}:9187" || true)
+    # The node's entrypoint copies its log out with `tail -f`, which on
+    # overlayfs polls once a second: the line can come after the status.
+    for _ in 1 2 3 4 5; do
+        logged=$(l4s_logs_since "$L4_NODE" "$since" | grep -F "$closed" | grep -F "marked down" | grep -cF "${one_ip}:9187" || true)
+        [ "$logged" -ge 1 ] && break
+        sleep 1
+    done
     [ "$logged" -ge 1 ] || fail "no 'marked down' line names the probed address ${one_ip}:9187"
     sleep 1
     before=$(l4u_client tcp "$node_ip" 7146 10)
