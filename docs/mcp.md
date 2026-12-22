@@ -421,7 +421,9 @@ see are the rows it can act on. Free text in a route or a backend (an
 error page, a rewrite, a name) is written by every principal holding a
 write scope, OIDC pipelines included, and a config-tier model no longer
 reads what a lower-trust writer planted outside its own grant. Paging
-walks the filtered set. A token carrying no bounded scope (the read
+walks the filtered set. Its access-log rows, WAF events and counters
+and SLA figures are those of the hostnames it is granted, totals
+included. A token carrying no bounded scope (the read
 tier) sees every row. No read on the plane fetches one of these rows by
 id, so there is no single-row answer to hide; a write or a preview
 naming an id outside the grant is refused with a `403` that names the
@@ -523,9 +525,10 @@ environment owns is refused unless the environment's own rules would
 let this token reach it: its ownership rule, and for an ID token bound
 to `environment_protected = true` the rule that a job writes only the
 environment it deploys, since a route delete cascades its environment.
-Every backend a route write links anew, at the top level or inside
-`path_rules`, `header_rules` or `traffic_splits`, must point inside the
-CIDR grant and belong to no other pipeline's environment. The fields of
+Every backend a route write sends new requests to, at the top level or
+inside `path_rules`, `header_rules` or `traffic_splits`, must point
+inside the CIDR grant and belong to no other pipeline's environment
+([automation.md](automation.md) says how a link is weighed). The fields of
 `WITHHELD_ROUTE_FIELDS` (`lorica-automation-policy/src/protections.rs`) are
 refused from an automation token outright, in either direction, each
 with the reason beside it there: the Basic-auth password, a credential

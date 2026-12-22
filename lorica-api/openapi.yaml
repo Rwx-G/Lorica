@@ -111,6 +111,10 @@ paths:
     post:
       tags: [Auth]
       summary: Authenticate and create session
+      description: >-
+        Rate limited per client address and username, under a looser
+        ceiling per client address over every username. The 429 carries a
+        `Retry-After` and is the same whether or not the account exists.
       requestBody:
         required: true
         content:
@@ -615,6 +619,11 @@ paths:
     get:
       tags: [Routes]
       summary: List all routes
+      description: >-
+        A Viewer session reads `[redacted]` in place of the values that
+        can carry a credential: each `proxy_headers` value, each header
+        rule's `value`, and the userinfo and query values of
+        `forward_auth.address`.
       security:
         - sessionCookie: []
       responses:
@@ -637,6 +646,9 @@ paths:
     post:
       tags: [Routes]
       summary: Create a new route
+      description: >-
+        A value a Viewer reads as `[redacted]`, sent back, is refused
+        (400) naming the field, so the mask is never stored.
       security:
         - sessionCookie: []
       requestBody:
@@ -668,6 +680,11 @@ paths:
     get:
       tags: [Routes]
       summary: Get route by ID
+      description: >-
+        A Viewer session reads `[redacted]` in place of the values that
+        can carry a credential: each `proxy_headers` value, each header
+        rule's `value`, and the userinfo and query values of
+        `forward_auth.address`.
       security:
         - sessionCookie: []
       responses:
@@ -687,6 +704,9 @@ paths:
     put:
       tags: [Routes]
       summary: Update route
+      description: >-
+        A value a Viewer reads as `[redacted]`, sent back, is refused
+        (400) naming the field, so the mask is never stored.
       security:
         - sessionCookie: []
       requestBody:
@@ -705,6 +725,8 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/Route"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -1941,8 +1963,9 @@ paths:
       summary: Download one certificate's PEM material
       description: |
         Returns a PEM file with the requested part(s) of a stored
-        certificate. Audit-logged (tracing::warn with client IP +
-        cert id) and rate-limited at 5 downloads per 60s per IP.
+        certificate. Recorded in the audit log as
+        `certificate.download:<part>` on the certificate, and
+        rate-limited at 5 downloads per 60s per account.
         Operator and above.
 
         The private key of a certificate whose `source` is `adcs` never
@@ -1988,7 +2011,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "429":
-          description: Rate limit exceeded (5 downloads per 60s per IP)
+          description: Rate limit exceeded (5 downloads per 60s per account)
 
   /api/v1/certificates/self-signed:
     post:
@@ -2662,7 +2685,7 @@ paths:
       - name: ip
         in: path
         required: true
-        description: IP address to unban
+        description: IP address to unban, in any spelling
         schema:
           type: string
     delete:
@@ -2950,7 +2973,9 @@ paths:
       description: >-
         The rows matching the filters of `GET /api/v1/stream-logs`,
         oldest first, up to the HTTP export's ceiling. Every CSV cell is
-        escaped against spreadsheet formulas.
+        escaped against spreadsheet formulas. A node runs one log export
+        at a time, this one and the HTTP one together: a second waits a
+        few seconds, then is a 429 with `Retry-After`.
       security:
         - sessionCookie: []
       parameters:
@@ -3012,6 +3037,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # System / Status / Workers
@@ -5164,6 +5191,10 @@ paths:
     post:
       tags: [Config]
       summary: Export full configuration as TOML
+      description: >-
+        Operator and above. The accounts (`[[users]]`) are in the file of a
+        SuperAdmin only; importing a file without them leaves the accounts
+        as they are.
       security:
         - sessionCookie: []
       responses:
@@ -5180,6 +5211,10 @@ paths:
     post:
       tags: [Config]
       summary: Import configuration from TOML
+      description: >-
+        Refused (400) when a row breaks a rule its own endpoint applies,
+        an account's username or a `password_hash` that is not an Argon2
+        PHC string included.
       security:
         - sessionCookie: []
       requestBody:
@@ -5336,6 +5371,12 @@ paths:
     put:
       tags: [Notifications]
       summary: Update a notification channel
+      description: >-
+        A secret sent as `********` keeps its stored value, unless the
+        write moves it: changing `smtp_host`, `smtp_port` or
+        `smtp_encryption` with the `smtp_password` kept, or the scheme,
+        host or port of `url` with the `auth_header` kept, is refused
+        (400). Send the secret again in the same request.
       security:
         - sessionCookie: []
       requestBody:
@@ -5354,6 +5395,8 @@ paths:
                 properties:
                   data:
                     $ref: "#/components/schemas/NotificationConfig"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -5794,6 +5837,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/RateLimited"
 
   # ---------------------------------------------------------------------------
   # DNS providers (used by ACME DNS-01)
@@ -6137,7 +6182,8 @@ paths:
         mark set by `POST /notifications/history/acknowledge`, `null`
         before the first or without a log store, and each event says
         whether it covers it: only a problem alert raised at or before
-        the mark is acknowledged. Viewer.
+        the mark is acknowledged. Viewer, who reads any URL an alert
+        quotes with its userinfo and query values as `[redacted]`.
       security:
         - sessionCookie: []
       responses:
@@ -6438,7 +6484,9 @@ paths:
         built in memory before it is sent: at most `EXPORT_MAX_ENTRIES`
         rows. Takes the filters of `GET /api/v1/logs` except the page
         controls (`limit`, `after_id`, `before_id`). A CSV cell that a
-        spreadsheet would read as a formula is prefixed with `'`.
+        spreadsheet would read as a formula is prefixed with `'`. A node
+        runs one log export at a time: a second waits a few seconds, then
+        is a 429 with `Retry-After`.
       security:
         - sessionCookie: []
       parameters:
@@ -7305,7 +7353,10 @@ paths:
               properties:
                 client_ip:
                   type: string
-                  description: The client address; must parse as an IP address.
+                  description: >-
+                    The client address; must parse as an IP address. Any
+                    spelling of an IPv6 address is accepted, and the nodes
+                    are sent its canonical one.
                   example: "192.0.2.10"
                 duration_s:
                   type: integer
@@ -8720,7 +8771,8 @@ components:
           minimum: 1
           maximum: 3600
           description: >-
-            Seconds between two writes to the backend.
+            Seconds a write may go without progress, to the backend or to
+            the client.
         strip_path_prefix:
           type: string
           nullable: true
@@ -8875,7 +8927,7 @@ components:
           minimum: 0
           maximum: 137438953472
           description: >-
-            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+            Largest single response cached; a bigger one is served but not stored. `0` = no cap but the size of the cache. Not a budget for the route: every route shares one cache.
         max_connections:
           type: integer
           nullable: true
@@ -9177,7 +9229,8 @@ components:
           maximum: 3600
           default: 60
           description: >-
-            Seconds between two writes to the backend.
+            Seconds a write may go without progress, to the backend or to
+            the client.
         strip_path_prefix:
           type: string
           description: >-
@@ -9343,7 +9396,7 @@ components:
           maximum: 137438953472
           default: 52428800
           description: >-
-            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+            Largest single response cached; a bigger one is served but not stored. `0` = no cap but the size of the cache. Not a budget for the route: every route shares one cache.
         max_connections:
           type: integer
           description: >-
@@ -9627,7 +9680,8 @@ components:
           minimum: 1
           maximum: 3600
           description: >-
-            Seconds between two writes to the backend.
+            Seconds a write may go without progress, to the backend or to
+            the client.
         strip_path_prefix:
           type: string
           nullable: true
@@ -9804,7 +9858,7 @@ components:
           minimum: 0
           maximum: 137438953472
           description: >-
-            Largest single response cached; a bigger one is served but not stored. `0` = no per-response cap. Not a budget for the route: every route shares one cache.
+            Largest single response cached; a bigger one is served but not stored. `0` = no cap but the size of the cache. Not a budget for the route: every route shares one cache.
         max_connections:
           type: integer
           nullable: true
@@ -10858,6 +10912,10 @@ components:
           minLength: 1
           maxLength: 1024
           description: >-
+            A Viewer session and every automation token read each query
+            value as `[redacted]`; a path sent back exactly as read keeps
+            the stored one, and the mask in any other path is refused
+            (400).
             The request path, query string included, e.g. `/healthz`:
             it starts with `/`, holds no whitespace or control character,
             and is at most `maxLength` bytes of UTF-8. A path breaking
@@ -11280,6 +11338,9 @@ components:
           enum: [GET, HEAD, POST]
         path:
           type: string
+          description: >-
+            A Viewer session reads each query value as `[redacted]`; the
+            mask sent back is refused (400).
         expected_status:
           type: integer
         interval_s:
@@ -11393,6 +11454,10 @@ components:
 
     LoadTestConfig:
       type: object
+      description: >-
+        A Viewer session reads `[redacted]` in place of each header
+        value, of the body, and of the userinfo and query values of
+        `target_url`; the mask sent back on a write is refused (400).
       properties:
         id:
           type: string
@@ -14810,7 +14875,9 @@ components:
           type: string
           description: >-
             `Authorization` header the OTLP logs exporter sends. Secret: empty
-            clears it, `**REDACTED**` leaves it unchanged.
+            clears it, `**REDACTED**` leaves it unchanged. A write that
+            changes the scheme, host or port of `otlp_endpoint` while one
+            is stored must send it again or clear it (400).
         trusted_proxies:
           type: array
           items:

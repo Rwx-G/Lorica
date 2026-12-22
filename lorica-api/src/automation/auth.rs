@@ -345,6 +345,13 @@ impl AutomationPrincipal {
     pub fn carries_grants(&self) -> bool {
         self.scopes.iter().any(|scope| scope.is_grant_bounded())
     }
+
+    /// The names this principal's telemetry reads are narrowed to, `None`
+    /// for one whose grants bound nothing and which reads every row.
+    pub fn granted_names(&self) -> Option<crate::granted_names::GrantedNames> {
+        self.carries_grants()
+            .then(|| crate::granted_names::GrantedNames::new(&self.allowed_hostnames))
+    }
 }
 
 impl<S> FromRequestParts<S> for AutomationPrincipal

@@ -102,6 +102,9 @@ pub(crate) const RL_BUCKET_ADCS_ISSUE: &str = "adcs_issue";
 /// cache purge, dns providers, notifications, preferences,
 /// probes, loadtest, sla, waf rule toggles).
 pub const RL_DESTRUCTIVE_CUD: u32 = 60;
+/// Pre-flight checks of a forward-auth address per window. Each one is a
+/// request from this process to a host of the caller's choosing.
+pub const RL_VALIDATE_FORWARD_AUTH: u32 = 10;
 /// Manual IP blocklist refetches per window. Each one is an outbound
 /// download in this process and, under `--workers`, in every worker.
 pub const RL_BLOCKLIST_RELOAD: u32 = 6;
@@ -1073,7 +1076,11 @@ pub fn build_router(
         )
         .route(
             "/api/v1/validate/forward-auth",
-            post(crate::routes::validate_forward_auth),
+            post(crate::routes::validate_forward_auth).layer(rl(
+                "validate_forward_auth",
+                RL_VALIDATE_FORWARD_AUTH,
+                RL_WINDOW_S,
+            )),
         )
         .route(
             "/api/v1/cache/routes/{id}",

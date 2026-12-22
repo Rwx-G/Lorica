@@ -24,6 +24,10 @@ pub struct ImportRequest {
 }
 
 /// POST /api/v1/config/export - serialize the current configuration as a TOML download.
+///
+/// Below SuperAdmin the file carries no account: listing them is a
+/// SuperAdmin's (`/api/v1/users`), and an import of a file without them
+/// leaves the accounts as they are.
 pub async fn export_config(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -37,9 +41,14 @@ pub async fn export_config(
     ),
     ApiError,
 > {
+    let with_users = session.role == lorica_config::models::Role::SuperAdmin;
     let toml_content = db_blocking(&state.store, move |store| {
-        lorica_config::export::export_to_toml(&*store)
-            .map_err(|e| ApiError::Internal(e.to_string()))
+        if with_users {
+            lorica_config::export::export_to_toml(store)
+        } else {
+            lorica_config::export::export_to_toml_without_users(store)
+        }
+        .map_err(|e| ApiError::Internal(e.to_string()))
     })
     .await?;
 
@@ -658,6 +667,48 @@ mod tests {
             std::slice::from_ref(&free)
         )
         .is_empty());
+    }
+
+    /// The accounts are a SuperAdmin's to list, in an export too; the
+    /// file an Operator exports imports without touching them.
+    #[tokio::test]
+    async fn an_operators_export_carries_no_account() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let operator = crate::tests::create_user_and_login(
+            &state,
+            &sessions,
+            &limiter,
+            "operator-l6",
+            Role::Operator,
+        )
+        .await;
+        let export = |cookie: String| {
+            let (state, sessions, limiter) = (&state, &sessions, &limiter);
+            async move {
+                let uri = "/api/v1/config/export";
+                let answer = send(state, sessions, limiter, "POST", uri, &cookie, None).await;
+                assert_eq!(answer.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                String::from_utf8(bytes.to_vec()).expect("TOML text")
+            }
+        };
+        assert!(export(admin).await.contains("operator-l6"));
+        let file = export(operator).await;
+        assert!(
+            !file.contains("operator-l6") && !file.contains("users]]"),
+            "{file}"
+        );
+
+        let store = state.store.lock().await;
+        let before = store.list_users().expect("users");
+        let mut data = lorica_config::import::parse_toml(&file).expect("parses");
+        data.global_settings.bot_hmac_secret_hex = String::new();
+        lorica_config::import::import_to_store(&store, &data).expect("imports");
+        let after = store.list_users().expect("users");
+        assert_eq!(format!("{after:?}"), format!("{before:?}"));
     }
 
     /// A revocation the session table refuses does not stop the others,

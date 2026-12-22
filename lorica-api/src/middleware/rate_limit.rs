@@ -1,9 +1,11 @@
 //! In-memory fixed-window rate limiter with N named buckets.
 //!
-//! **Legacy login path.** The original limiter was single-bucket
-//! (5 attempts / 60 s) keyed by client IP, used exclusively for
-//! `POST /api/v1/auth/login`. The `.check(key)` method preserves
-//! that contract so the login handler does not need to change.
+//! **Login.** [`RateLimiter::check_login`] holds an address to
+//! [`LOGIN_MAX`] attempts per window on one username, under a looser
+//! ceiling over every username it tries. The listener binds loopback, so
+//! behind the tunnel or the proxy that exposes it every operator shares
+//! one address: keyed on the address alone (up to 1.12.0), five wrong
+//! passwords from anyone kept everyone out for a minute.
 //!
 //! **Named buckets (v1.5.0 audit A.3).** The state-mutating
 //! endpoints on the management plane (`PUT /settings`,
@@ -12,9 +14,8 @@
 //! now each get a dedicated bucket so a compromised session
 //! cookie cannot be used to flood ACME quotas, overwrite the
 //! whole config, or password-spray. Buckets are keyed by
-//! `(bucket_name, key)` where `key` is typically the client IP
-//! but can include a compound discriminator (e.g. `ip+user_id`
-//! for password change).
+//! `(bucket_name, key)` where `key` is the account behind the session,
+//! or the client IP of a request that has none ([`caller_key`]).
 //!
 //! Each `check_bucket` call passes its own `limit` + `window`,
 //! so one limiter instance can carry heterogeneous policies:
@@ -36,12 +37,34 @@ use tokio::sync::Mutex;
 
 use crate::error::ApiError;
 
-/// Legacy login bucket configuration (5 attempts / 60 s). Kept so
-/// the existing login path can call `.check(key)` without caring
-/// about named buckets.
+/// Bucket of the login attempts of one address on one username.
 const LOGIN_BUCKET: &str = "login";
-const LOGIN_MAX: u32 = 5;
-const LOGIN_WINDOW_SECONDS: i64 = 60;
+/// Attempts one address may make on one username per window.
+pub const LOGIN_MAX: u32 = 5;
+/// Bucket of every login attempt of one address.
+const LOGIN_ADDRESS_BUCKET: &str = "login_address";
+/// Attempts one address may make per window whatever the usernames: each
+/// one costs an Argon2 verification, and a spray of names is still a
+/// guess.
+pub const LOGIN_ADDRESS_MAX: u32 = 60;
+const LOGIN_WINDOW_SECONDS: u64 = 60;
+/// Characters of a submitted username a login key keeps, so what an
+/// unauthenticated caller sends does not size the map.
+const LOGIN_KEY_USERNAME_CHARS: usize = 64;
+
+/// The key a rate-limit bucket counts a caller under: the account behind
+/// `session`, or else `client_ip`. One account cannot spend another's
+/// budget from the address they share, nor widen its own by changing
+/// address.
+pub(crate) fn caller_key(
+    session: Option<&crate::middleware::auth::Session>,
+    client_ip: &str,
+) -> String {
+    match session {
+        Some(session) => format!("user:{}", session.user_id),
+        None => client_ip.to_string(),
+    }
+}
 
 /// When the `HashMap` holding `(bucket, key)` entries grows past
 /// this threshold, `check_bucket` sweeps every entry whose window
@@ -90,13 +113,39 @@ impl RateLimiter {
         }
     }
 
-    /// Legacy login check: returns true if the client is allowed,
-    /// false if the window is exhausted. Retained for backward
-    /// compatibility with the login handler.
-    pub async fn check(&self, key: &str) -> bool {
-        self.check_bucket(LOGIN_BUCKET, key, LOGIN_MAX, LOGIN_WINDOW_SECONDS as u64)
-            .await
-            .is_ok()
+    /// Count one login attempt of `client_ip` on `username`, against the
+    /// ceiling of the address ([`LOGIN_ADDRESS_MAX`]) first, then the
+    /// limit of the pair ([`LOGIN_MAX`]).
+    ///
+    /// The username is counted lowercased and cut, and whether an account
+    /// bears it is not looked at, so the answer tells nothing about it.
+    ///
+    /// Residual, accepted: who shares the address and knows a username
+    /// can hold that account's login for as long as they keep trying.
+    ///
+    /// # Errors
+    ///
+    /// The seconds until the exhausted window rolls over.
+    pub async fn check_login(&self, client_ip: &str, username: &str) -> Result<(), u64> {
+        self.check_bucket(
+            LOGIN_ADDRESS_BUCKET,
+            client_ip,
+            LOGIN_ADDRESS_MAX,
+            LOGIN_WINDOW_SECONDS,
+        )
+        .await?;
+        let username: String = username
+            .chars()
+            .flat_map(char::to_lowercase)
+            .take(LOGIN_KEY_USERNAME_CHARS)
+            .collect();
+        self.check_bucket(
+            LOGIN_BUCKET,
+            &format!("{client_ip}|{username}"),
+            LOGIN_MAX,
+            LOGIN_WINDOW_SECONDS,
+        )
+        .await
     }
 
     /// Fixed-window check on a named bucket. Returns `Ok(())` when
@@ -107,9 +156,8 @@ impl RateLimiter {
     /// `bucket` should be a short static string identifying the
     /// endpoint class (`login`, `settings`, `acme_provision`, ...)
     /// so a flood on one endpoint does not exhaust another.
-    /// `key` is typically the client IP, but callers can carry a
-    /// compound discriminator (e.g. `{ip}:{user_id}`) when a tighter
-    /// isolation is required.
+    /// `key` is what the budget belongs to: an account, an address, or a
+    /// compound of the two.
     pub async fn check_bucket(
         &self,
         bucket: &str,
@@ -171,7 +219,7 @@ pub struct RateLimitConfig {
     /// `"acme_provision"`). Per-key flood on one bucket does not
     /// consume another bucket's budget.
     pub bucket: &'static str,
-    /// Max requests per window per key (typically client IP).
+    /// Max requests per window per caller.
     pub limit: u32,
     /// Window size in seconds.
     pub window_seconds: u64,
@@ -182,11 +230,11 @@ pub struct RateLimitConfig {
 /// with a [`RateLimitConfig`] as state, behind
 /// [`RateLimiter`] installed as an `Extension`.
 ///
-/// Keys buckets by the client IP (extracted from
-/// `ConnectInfo<SocketAddr>`). Falls back to `"127.0.0.1"` when
-/// the connection info is absent (unit-test / Tower `oneshot`
-/// path) so tests that don't attach `ConnectInfo` still see
-/// deterministic bucketing.
+/// Keys buckets by the account behind the session `require_auth`
+/// installed, or by the client IP (from `ConnectInfo<SocketAddr>`) on a
+/// route that has none. Falls back to `"127.0.0.1"` when the connection
+/// info is absent (unit-test / Tower `oneshot` path) so tests that
+/// don't attach `ConnectInfo` still see deterministic bucketing.
 pub async fn rate_limit_middleware(
     Extension(limiter): Extension<RateLimiter>,
     connect_info: crate::audit::ClientConnectInfo,
@@ -198,13 +246,9 @@ pub async fn rate_limit_middleware(
         .0
         .map(|ci| ci.0.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let key = caller_key(request.extensions().get(), &client_ip);
     match limiter
-        .check_bucket(
-            config.bucket,
-            &client_ip,
-            config.limit,
-            config.window_seconds,
-        )
+        .check_bucket(config.bucket, &key, config.limit, config.window_seconds)
         .await
     {
         Ok(()) => Ok(next.run(request).await),
@@ -217,48 +261,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn login_allows_up_to_max_attempts() {
+    async fn a_login_is_held_per_address_and_username() {
         let limiter = RateLimiter::new();
         for _ in 0..LOGIN_MAX {
-            assert!(limiter.check("key1").await);
+            assert!(limiter.check_login("192.0.2.1", "alice").await.is_ok());
         }
+        let retry_after = limiter
+            .check_login("192.0.2.1", "ALICE")
+            .await
+            .expect_err("the same name in another case is the same budget");
+        assert!((1..=LOGIN_WINDOW_SECONDS).contains(&retry_after));
+        assert!(limiter.check_login("192.0.2.1", "bob").await.is_ok());
+        assert!(limiter.check_login("192.0.2.2", "alice").await.is_ok());
     }
 
     #[tokio::test]
-    async fn login_blocks_after_max_attempts() {
+    async fn an_address_has_a_ceiling_over_every_username_it_tries() {
         let limiter = RateLimiter::new();
-        for _ in 0..LOGIN_MAX {
-            limiter.check("key1").await;
+        for i in 0..LOGIN_ADDRESS_MAX {
+            assert!(limiter
+                .check_login("192.0.2.1", &format!("user{i}"))
+                .await
+                .is_ok());
         }
-        assert!(!limiter.check("key1").await);
+        assert!(limiter.check_login("192.0.2.1", "fresh").await.is_err());
+        assert!(limiter.check_login("192.0.2.2", "fresh").await.is_ok());
     }
 
     #[tokio::test]
-    async fn login_independent_keys() {
+    async fn a_long_username_is_cut_in_the_key() {
         let limiter = RateLimiter::new();
-        for _ in 0..LOGIN_MAX {
-            limiter.check("key1").await;
-        }
-        assert!(limiter.check("key2").await);
+        let _ = limiter.check_login("192.0.2.1", &"x".repeat(100_000)).await;
+        let buckets = limiter.buckets.lock().await;
+        assert!(buckets
+            .keys()
+            .all(|key| key.len() < LOGIN_KEY_USERNAME_CHARS * 2));
     }
 
     #[tokio::test]
     async fn login_window_resets_after_expiry() {
         let limiter = RateLimiter::new();
         for _ in 0..=LOGIN_MAX {
-            limiter.check("key1").await;
+            let _ = limiter.check_login("192.0.2.1", "alice").await;
         }
-        assert!(!limiter.check("key1").await);
+        assert!(limiter.check_login("192.0.2.1", "alice").await.is_err());
 
         {
             let mut buckets = limiter.buckets.lock().await;
             let bucket = buckets
-                .get_mut("login:key1")
+                .get_mut("login:192.0.2.1|alice")
                 .expect("test setup: bucket inserted just above");
-            bucket.window_start = Utc::now() - Duration::seconds(LOGIN_WINDOW_SECONDS + 1);
+            bucket.window_start = Utc::now() - Duration::seconds(LOGIN_WINDOW_SECONDS as i64 + 1);
         }
 
-        assert!(limiter.check("key1").await);
+        assert!(limiter.check_login("192.0.2.1", "alice").await.is_ok());
     }
 
     #[tokio::test]
@@ -289,9 +345,9 @@ mod tests {
         // Exhausting the login bucket must NOT affect the settings bucket.
         let limiter = RateLimiter::new();
         for _ in 0..LOGIN_MAX {
-            limiter.check("192.0.2.1").await;
+            let _ = limiter.check_login("192.0.2.1", "alice").await;
         }
-        assert!(!limiter.check("192.0.2.1").await);
+        assert!(limiter.check_login("192.0.2.1", "alice").await.is_err());
         assert!(limiter
             .check_bucket("settings", "192.0.2.1", 10, 60)
             .await

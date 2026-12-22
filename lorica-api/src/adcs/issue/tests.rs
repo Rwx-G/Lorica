@@ -63,6 +63,8 @@ pub(in crate::adcs) enum Answer {
     /// Sign the CSR as `Issue` with the v2 template does, then let
     /// `tweak` change what the certificate says before it is signed.
     Tweaked(Tweak),
+    /// Sign what the CSR asks for, over a key that is not the CSR's.
+    OtherKey,
     /// Sign the CSR, and answer with a chain whose first certificate is
     /// a CA of the same name that did not sign it.
     ForeignChain,
@@ -256,6 +258,25 @@ impl AdcsClient for StubAuthority {
                 request_id: Some("4242".to_string()),
                 disposition_message: Some("Issued".to_string()),
             }),
+            Answer::OtherKey => {
+                let mut request = rcgen::CertificateSigningRequestParams::from_der(&csr_der.into())
+                    .expect("the CSR parses");
+                request.params.extended_key_usages =
+                    vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+                let other_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                    .expect("test setup: another key");
+                let leaf = request
+                    .params
+                    .signed_by(&other_key, &self.issuing_ca)
+                    .expect("the CA signs");
+                Ok(EnrollOutcome::Issued {
+                    leaf_der: leaf.der().to_vec(),
+                    chain_der: vec![self.issuing_ca_der.clone()],
+                    root_der: None,
+                    request_id: Some("4245".to_string()),
+                    disposition_message: Some("Issued".to_string()),
+                })
+            }
             Answer::ForeignChain => {
                 let impostor_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
                     .expect("test setup: impostor key");
@@ -1370,6 +1391,24 @@ async fn an_issued_certificate_that_is_not_what_was_requested_is_not_stored() {
             Some(format!("adcs.certificate.issue.error:{step}:4242").as_str())
         );
     }
+}
+
+/// The certificate the authority answers must hold the public key of the
+/// request, whatever else in it is right.
+#[tokio::test]
+async fn a_certificate_for_another_key_is_not_stored() {
+    let stub = StubAuthority::new(Answer::OtherKey);
+    let f = issuing(&stub, None).await;
+    let (status, error) = error_of(f.issue(web01()).await).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(error["step"], "certificate");
+    let message = error["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("cannot be served with its key"),
+        "{message}"
+    );
+    assert!(message.contains("request 4245"), "{message}");
+    assert!(f.certificates().await.is_empty());
 }
 
 /// The names are compared without regard to case, as DNS does.

@@ -1007,17 +1007,17 @@ pub struct DownloadCertificateQuery {
 /// download as any other certificate's. The key is a domain-trusted
 /// identity for any name under the authority's suffixes; Lorica holds
 /// it to serve the certificate and for nothing else. Auth-gated (this endpoint lives under
-/// `protected_routes`), rate-limited per client IP (5 downloads / 60 s,
-/// same bucket shape used for login), audited via `tracing::warn!` with
-/// the operator username + user_id, client IP, cert id, domain and
-/// selected part (v1.5.1 audit L-3 added the operator identity) so a
-/// rogue export leaves a complete trail in the access log. The `Content-Disposition`
+/// `protected_routes`), rate-limited per account (5 downloads / 60 s),
+/// and recorded twice: a `certificate.download:<part>` row of the audit
+/// log on the certificate, and a `tracing::warn!` naming the operator,
+/// the client IP, the domain and the part. The `Content-Disposition`
 /// filename is built from the cert domain with a sanitiser that
 /// rejects path-traversal / non-ASCII sequences; a malformed domain
 /// falls back to the opaque cert id so the download never serves a
 /// file named from attacker-controlled bytes.
 pub async fn download_certificate(
     connect_info: crate::audit::ClientConnectInfo,
+    headers: http::HeaderMap,
     Extension(state): Extension<AppState>,
     Extension(rate_limiter): Extension<RateLimiter>,
     Extension(session): Extension<Session>,
@@ -1025,18 +1025,23 @@ pub async fn download_certificate(
     QueryParams(q): QueryParams<DownloadCertificateQuery>,
 ) -> Result<Response, ApiError> {
     let client_ip = connect_info
-        .0
+        .as_ref()
         .map(|ci| ci.0.ip().to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
 
-    // Rate-limit per client IP in a dedicated `cert_download` bucket
+    // Rate-limit per account in a dedicated `cert_download` bucket
     // (5 attempts / 60 s window) so a runaway script cannot exfiltrate
     // every cert in a tight loop. Legitimate "backup all certs" use
     // cases pace themselves trivially. The bucket is independent of
     // the login bucket so a cert-download flood does not block the
     // operator from logging in.
     if let Err(retry_after) = rate_limiter
-        .check_bucket("cert_download", &client_ip, 5, 60)
+        .check_bucket(
+            "cert_download",
+            &crate::middleware::rate_limit::caller_key(Some(&session), &client_ip),
+            5,
+            60,
+        )
         .await
     {
         return Err(ApiError::RateLimited(retry_after));
@@ -1100,6 +1105,16 @@ pub async fn download_certificate(
         part = %suffix,
         "certificate download",
     );
+    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    crate::audit::record(
+        &state,
+        &audit_ctx,
+        &format!("certificate.download:{suffix}"),
+        ("certificate", &cert.id),
+        None,
+        None,
+    )
+    .await;
 
     let disposition = format!("attachment; filename=\"{filename}\"");
     let mut resp = body.into_response();
@@ -1156,6 +1171,51 @@ fn sanitize_filename(domain: &str) -> Option<String> {
 #[cfg(test)]
 mod download_tests {
     use super::*;
+
+    /// A download is on the trail, naming the certificate and the part.
+    #[tokio::test]
+    async fn a_download_leaves_an_audit_row_naming_the_certificate_and_the_part() {
+        let (mut state, sessions, limiter) = crate::tests::test_state().await;
+        let dir = tempfile::tempdir().expect("test setup: dir");
+        state.log_store = Some(std::sync::Arc::new(
+            crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"),
+        ));
+        let admin = crate::tests::setup_admin_and_login(&state, &sessions, &limiter).await;
+        let send = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+            let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+            async move { crate::tests::send(state, sessions, limiter, method, &uri, admin, body).await }
+        };
+        let created = send(
+            "POST",
+            "/api/v1/certificates".to_string(),
+            Some(serde_json::json!({
+                "domain": "app.example.com",
+                "cert_pem": crate::tests::TEST_CERT_RSA_PEM,
+                "key_pem": crate::tests::TEST_KEY_RSA_PEM,
+            })),
+        )
+        .await;
+        let created = crate::tests::body_json(created).await;
+        let id = created["data"]["id"].as_str().expect("an id").to_string();
+        for query in ["?part=chain", ""] {
+            let resp = send(
+                "GET",
+                format!("/api/v1/certificates/{id}/download{query}"),
+                None,
+            )
+            .await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+        }
+        for part in ["chain", "bundle"] {
+            let rows = crate::automation::test_support::audit_rows_under(
+                &state,
+                &format!("certificate.download:{part}"),
+            )
+            .await;
+            assert_eq!(rows.len(), 1, "{part}");
+            assert_eq!(rows[0].target_id, id);
+        }
+    }
 
     #[test]
     fn sanitize_filename_keeps_hostnames() {

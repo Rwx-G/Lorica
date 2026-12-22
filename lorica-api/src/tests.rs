@@ -432,6 +432,157 @@ async fn test_rate_limiting() {
     }
 }
 
+/// Behind a tunnel or a proxy every operator has the listener's one
+/// address: wrong passwords on one name leave the others' login open.
+#[tokio::test]
+async fn wrong_passwords_on_one_username_leave_another_ones_login_open() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let admin_password = {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup")
+    };
+    let login = |username: &str, password: &str| {
+        let body = serde_json::json!({ "username": username, "password": password });
+        send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/auth/login",
+            "",
+            Some(body),
+        )
+    };
+    for _ in 0..crate::middleware::rate_limit::LOGIN_MAX {
+        let refused = login("mallory", "wrong").await;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    }
+    let held = login("mallory", "wrong").await;
+    assert_eq!(held.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(held.headers().contains_key("retry-after"));
+    assert_eq!(
+        login("admin", &admin_password).await.status(),
+        StatusCode::OK
+    );
+}
+
+/// A named bucket belongs to the account, not to the address every
+/// operator shares.
+#[tokio::test]
+async fn one_operators_budget_is_not_anothers() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let mut cookies = Vec::new();
+    for name in ["operator-a", "operator-b"] {
+        cookies.push(
+            create_user_and_login(
+                &state,
+                &session_store,
+                &rate_limiter,
+                name,
+                lorica_config::models::Role::Operator,
+            )
+            .await,
+        );
+    }
+    let mut answers = Vec::new();
+    for cookie in [&cookies[0], &cookies[1]] {
+        for _ in 0..=crate::server::RL_PASSWORD_CHANGE {
+            let resp = send(
+                &state,
+                &session_store,
+                &rate_limiter,
+                "PUT",
+                "/api/v1/auth/password",
+                cookie,
+                Some(serde_json::json!({ "current_password": "no", "new_password": "no" })),
+            )
+            .await;
+            answers.push(resp.status());
+        }
+    }
+    let (first, second) = answers.split_at(answers.len() / 2);
+    assert_eq!(first, second);
+    assert_eq!(first.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+    assert_eq!(first.first(), Some(&StatusCode::BAD_REQUEST));
+}
+
+/// A password change that arrives after the account was disabled or
+/// demoted, and before its sessions were ended, reads the account again:
+/// it opens no session on the first and one with the new role on the
+/// second.
+#[tokio::test]
+async fn a_password_change_opens_a_session_on_the_account_as_it_is_now() {
+    use lorica_config::models::{Role, User};
+    let (state, session_store, rate_limiter) = test_state().await;
+    let password = "Rbac-test-pass-42!";
+    let edit = |name: &'static str, change: fn(&mut User)| {
+        let store = state.store.clone();
+        async move {
+            let store = store.lock().await;
+            let mut user = store
+                .get_user_by_username(name)
+                .expect("store read")
+                .expect("the account");
+            change(&mut user);
+            store.update_user(&user).expect("test setup");
+        }
+    };
+    let change = |cookie: String| {
+        let (state, sessions, limiter) = (&state, &session_store, &rate_limiter);
+        async move {
+            let body = serde_json::json!({
+                "current_password": password, "new_password": "New_secure_password_456",
+            });
+            let uri = "/api/v1/auth/password";
+            send(state, sessions, limiter, "PUT", uri, &cookie, Some(body)).await
+        }
+    };
+
+    let disabled = create_user_and_login(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "left",
+        Role::Operator,
+    )
+    .await;
+    edit("left", |user| user.disabled_at = Some(chrono::Utc::now())).await;
+    let resp = change(disabled).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(extract_session_cookie(&resp).is_none());
+    let kept = state
+        .store
+        .lock()
+        .await
+        .get_user_by_username("left")
+        .expect("store read")
+        .expect("the account");
+    assert!(verify_password(password, &kept.password_hash).is_ok());
+
+    let demoted = create_user_and_login(
+        &state,
+        &session_store,
+        &rate_limiter,
+        "moved",
+        Role::Operator,
+    )
+    .await;
+    edit("moved", |user| user.role = Role::Viewer).await;
+    let resp = change(demoted.clone()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sid = extract_session_cookie(&resp).expect("a new session");
+    let session = session_store.get(&sid).await.expect("live");
+    assert_eq!(session.role, Role::Viewer);
+    let resp = change(demoted).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "the old cookie ended"
+    );
+}
+
 #[tokio::test]
 async fn test_login_legacy_body_without_username_routes_to_admin() {
     // Pre-RBAC clients send `{password}` only; the shim routes the
@@ -718,6 +869,30 @@ async fn test_change_password_missing_complexity_returns_400() {
         .expect("test setup");
     let response = router.oneshot(req).await.expect("test setup");
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// The pre-flight check calls a host of the caller's choosing, so it has
+/// a budget of its own. A refused address spends it as any other.
+#[tokio::test]
+async fn the_forward_auth_check_is_rate_limited() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    let cookie = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let mut last = StatusCode::OK;
+    for _ in 0..=crate::server::RL_VALIDATE_FORWARD_AUTH {
+        let resp = send(
+            &state,
+            &session_store,
+            &rate_limiter,
+            "POST",
+            "/api/v1/validate/forward-auth",
+            &cookie,
+            Some(serde_json::json!({ "address": "not a url" })),
+        )
+        .await;
+        assert_ne!(last, StatusCode::TOO_MANY_REQUESTS);
+        last = resp.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
 }
 
 // ---- RBAC authorization tests (Story 8.3) ----
@@ -1161,6 +1336,297 @@ async fn test_viewer_reads_notification_channels_and_export_acls_without_secrets
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
     }
+}
+
+/// Every place a Viewer-level read answers a value that can hold a
+/// credential, each planted with its own: absent from the whole body of
+/// every read for a Viewer, present for an Operator.
+#[tokio::test]
+async fn a_viewer_reads_no_credential_an_operator_stored_in_the_configuration() {
+    use serde_json::Value;
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    let failed_probe = lorica_notify::AlertEvent::new(
+        lorica_notify::events::AlertType::BackendDown,
+        "error sending request for url (http://10.0.0.10/health?key=planted-alert)",
+    )
+    .with_detail("error", "url (http://u:planted-detail@10.0.0.10/)");
+    state.notification_history = Some(Arc::new(parking_lot::Mutex::new(
+        std::collections::VecDeque::from([failed_probe]),
+    )));
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let call = |cookie: String, method: &'static str, uri: String, body: Option<Value>| {
+        let (state, sessions, limiter) = (&state, &session_store, &rate_limiter);
+        async move {
+            let resp = send(state, sessions, limiter, method, &uri, &cookie, body).await;
+            let status = resp.status();
+            (status, body_json(resp).await)
+        }
+    };
+    let create = |uri: &'static str, body: Value| {
+        let created = call(admin.clone(), "POST", uri.to_string(), Some(body));
+        async move {
+            let (status, answer) = created.await;
+            assert_eq!(status, StatusCode::CREATED, "{uri}: {answer}");
+            answer["data"]["id"].as_str().expect("an id").to_string()
+        }
+    };
+
+    let backend = create(
+        "/api/v1/backends",
+        serde_json::json!({
+            "address": "192.0.2.10:8080",
+            "health_check": { "kind": "http", "path": "/health?key=planted-check" },
+        }),
+    )
+    .await;
+    let route = create(
+        "/api/v1/routes",
+        serde_json::json!({
+            "hostname": "masked.example.com",
+            "backend_ids": [backend],
+            "proxy_headers": { "Authorization": "Bearer planted-header" },
+            "header_rules": [{
+                "header_name": "X-Canary", "match_type": "exact", "value": "planted-rule",
+            }],
+            "forward_auth": { "address": "https://u:planted-user@auth.example.com/v?k=planted-query" },
+        }),
+    )
+    .await;
+    let probe = create(
+        "/api/v1/probes",
+        serde_json::json!({ "route_id": route, "path": "/health?key=planted-probe" }),
+    )
+    .await;
+    state
+        .store
+        .lock()
+        .await
+        .insert_probe_result(
+            &probe,
+            &route,
+            0,
+            5000,
+            false,
+            Some("error sending request for url (http://192.0.2.10/health?key=planted-error)"),
+        )
+        .expect("test setup: a failed run");
+    create(
+        "/api/v1/loadtest/configs",
+        serde_json::json!({
+            "name": "Smoke",
+            "target_url": "http://127.0.0.1:8080/?key=planted-target",
+            "method": "POST",
+            "headers": { "Authorization": "Bearer planted-load" },
+            "body": "password=planted-body",
+        }),
+    )
+    .await;
+
+    let mut readers = Vec::new();
+    for (name, role) in [
+        ("viewer-m1", lorica_config::models::Role::Viewer),
+        ("operator-m1", lorica_config::models::Role::Operator),
+    ] {
+        let cookie = create_user_and_login(&state, &session_store, &rate_limiter, name, role).await;
+        readers.push((role, cookie));
+    }
+    for (uri, planted) in [
+        (
+            "/api/v1/routes".to_string(),
+            &[
+                "planted-header",
+                "planted-rule",
+                "planted-user",
+                "planted-query",
+            ][..],
+        ),
+        (
+            format!("/api/v1/routes/{route}"),
+            &[
+                "planted-header",
+                "planted-rule",
+                "planted-user",
+                "planted-query",
+            ][..],
+        ),
+        ("/api/v1/backends".to_string(), &["planted-check"][..]),
+        (
+            format!("/api/v1/backends/{backend}"),
+            &["planted-check"][..],
+        ),
+        (
+            "/api/v1/probes".to_string(),
+            &["planted-probe", "planted-error"][..],
+        ),
+        (
+            format!("/api/v1/probes/route/{route}"),
+            &["planted-probe", "planted-error"][..],
+        ),
+        (
+            format!("/api/v1/probes/{probe}/history"),
+            &["planted-error"][..],
+        ),
+        (
+            "/api/v1/loadtest/configs".to_string(),
+            &["planted-target", "planted-load", "planted-body"][..],
+        ),
+        (
+            "/api/v1/notifications/history".to_string(),
+            &["planted-alert", "planted-detail"][..],
+        ),
+    ] {
+        for (role, cookie) in &readers {
+            let (status, body) = call(cookie.clone(), "GET", uri.clone(), None).await;
+            assert_eq!(status, StatusCode::OK, "{role:?} {uri}");
+            let text = body.to_string();
+            if *role == lorica_config::models::Role::Viewer {
+                assert!(!text.contains("planted-"), "{uri}: {text}");
+            } else {
+                for value in planted {
+                    assert!(text.contains(value), "{uri} lost {value}: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// The mask a Viewer reads, sent back on a write, is refused and never
+/// stored; what a write does not name keeps its stored value.
+#[tokio::test]
+async fn the_mask_sent_back_on_a_management_write_is_refused() {
+    use crate::automation::redact::REDACTED;
+    use serde_json::Value;
+    let (state, session_store, rate_limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &session_store, &rate_limiter).await;
+    let call = |method: &'static str, uri: String, body: Value| {
+        let (state, sessions, limiter, admin) = (&state, &session_store, &rate_limiter, &admin);
+        async move {
+            let resp = send(state, sessions, limiter, method, &uri, admin, Some(body)).await;
+            let status = resp.status();
+            (status, body_json(resp).await)
+        }
+    };
+    let id_of = |answer: &Value| answer["data"]["id"].as_str().expect("an id").to_string();
+
+    let (_, answer) = call(
+        "POST",
+        "/api/v1/routes".to_string(),
+        serde_json::json!({
+            "hostname": "kept.example.com",
+            "proxy_headers": { "Authorization": "Bearer kept" },
+        }),
+    )
+    .await;
+    let route = id_of(&answer);
+    for (field, body) in [
+        (
+            "proxy_headers.Authorization",
+            serde_json::json!({ "proxy_headers": { "Authorization": REDACTED } }),
+        ),
+        (
+            "header_rules[0].value",
+            serde_json::json!({ "header_rules": [{ "header_name": "X-Canary", "value": REDACTED }] }),
+        ),
+        (
+            "forward_auth.address",
+            serde_json::json!({
+                "forward_auth": { "address": format!("https://auth.example.com/v?k={REDACTED}") },
+            }),
+        ),
+    ] {
+        let mut create = body.clone();
+        create["hostname"] = serde_json::json!("new.example.com");
+        for (method, uri, body) in [
+            ("PUT", format!("/api/v1/routes/{route}"), body),
+            ("POST", "/api/v1/routes".to_string(), create),
+        ] {
+            let (status, answer) = call(method, uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {field}: {answer}"
+            );
+            let message = answer["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains(field) && message.contains("never stored"),
+                "{method} {field}: {message}"
+            );
+        }
+    }
+    let (status, answer) = call(
+        "PUT",
+        format!("/api/v1/routes/{route}"),
+        serde_json::json!({ "group_name": "prod" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["data"]["proxy_headers"]["Authorization"],
+        "Bearer kept"
+    );
+
+    let load_test = serde_json::json!({
+        "name": "Smoke",
+        "target_url": "http://127.0.0.1:8080/",
+        "headers": { "Authorization": "Bearer kept" },
+    });
+    let (_, answer) = call(
+        "POST",
+        "/api/v1/loadtest/configs".to_string(),
+        load_test.clone(),
+    )
+    .await;
+    let config = id_of(&answer);
+    for (field, value) in [
+        ("headers", serde_json::json!({ "Authorization": REDACTED })),
+        ("body", serde_json::json!(REDACTED)),
+        (
+            "target_url",
+            serde_json::json!(format!("http://127.0.0.1:8080/?k={REDACTED}")),
+        ),
+    ] {
+        let mut create = load_test.clone();
+        create[field] = value.clone();
+        for (method, uri, body) in [
+            (
+                "PUT",
+                format!("/api/v1/loadtest/configs/{config}"),
+                serde_json::json!({ field: value }),
+            ),
+            ("POST", "/api/v1/loadtest/configs".to_string(), create),
+        ] {
+            let (status, answer) = call(method, uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{method} {field}: {answer}"
+            );
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(field)),
+                "{method} {field}: {answer}"
+            );
+        }
+    }
+
+    let (status, answer) = call(
+        "POST",
+        "/api/v1/probes".to_string(),
+        serde_json::json!({ "route_id": route, "path": format!("/health?k={REDACTED}") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let store = state.store.lock().await;
+    assert_eq!(
+        store
+            .get_load_test_config(&config)
+            .expect("store read")
+            .expect("stored")
+            .headers["Authorization"],
+        "Bearer kept"
+    );
+    assert_eq!(store.list_routes().expect("store read").len(), 1);
 }
 
 #[tokio::test]
@@ -4811,7 +5277,7 @@ async fn test_update_settings_cert_export_clears_dir_on_empty_string() {
 
 #[tokio::test]
 async fn test_rate_limit_settings_bucket_returns_429_after_limit() {
-    // PUT /api/v1/settings is capped at 30/60s per IP (v1.5.0 A.3,
+    // PUT /api/v1/settings is capped at 30/60s per account (v1.5.0 A.3,
     // relaxed from the initial 10/60s after the e2e smoke flagged
     // realistic operator activity on the /settings endpoint under
     // test-isolation). Drive 31 PUTs from the same (simulated)
@@ -4971,6 +5437,132 @@ async fn test_global_body_limit_applied_to_unbounded_routes() {
 }
 
 // ---- Notification Endpoint Tests ----
+
+/// A stored secret goes only where it was entered for: a write that moves
+/// the endpoint and keeps the secret is refused, one that sends it again
+/// or keeps the endpoint is not.
+#[tokio::test]
+async fn a_write_that_moves_a_stored_secrets_endpoint_must_send_the_secret_again() {
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let masked = lorica_config::models::NotificationConfig::MASKED_SECRET;
+    let call = |method: &'static str, uri: String, body: serde_json::Value| {
+        let (state, sessions, limiter, admin) = (&state, &sessions, &limiter, &admin);
+        async move {
+            let resp = send(state, sessions, limiter, method, &uri, admin, Some(body)).await;
+            let status = resp.status();
+            (status, body_json(resp).await)
+        }
+    };
+    let email = |host: &str, port: u16, encryption: &str, secret: &str| {
+        serde_json::json!({
+            "smtp_host": host, "smtp_port": port, "smtp_encryption": encryption,
+            "smtp_username": "lorica", "smtp_password": secret,
+            "from_address": "lorica@example.com", "to_address": "ops@example.com",
+        })
+    };
+    let webhook =
+        |url: &str, secret: &str| serde_json::json!({ "url": url, "auth_header": secret });
+    let url = "https://hooks.example.com/a";
+    for (channel, secret, stored, kept, refused) in [
+        (
+            "email",
+            "smtp_password",
+            email("mail.example.com", 587, "starttls", "s3cret"),
+            email("MAIL.example.com", 587, "starttls", masked),
+            vec![
+                email("mail.example.net", 587, "starttls", masked),
+                email("mail.example.com", 25, "starttls", masked),
+                email("mail.example.com", 587, "none", masked),
+            ],
+        ),
+        (
+            "webhook",
+            "auth_header",
+            webhook(url, "Bearer s3cret"),
+            webhook("https://hooks.example.com:443/b", masked),
+            vec![
+                webhook("https://hooks.example.net/a", masked),
+                webhook("https://hooks.example.com:8443/a", masked),
+                webhook("http://hooks.example.com/a", masked),
+            ],
+        ),
+    ] {
+        let body = |config: &serde_json::Value| {
+            serde_json::json!({
+                "channel": channel, "config": config.to_string(), "alert_types": ["backend_down"],
+            })
+        };
+        let created = call("POST", "/api/v1/notifications".to_string(), body(&stored)).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{}", created.1);
+        let id = created.1["data"]["id"].as_str().expect("an id");
+        let uri = format!("/api/v1/notifications/{id}");
+        for config in refused {
+            let (status, answer) = call("PUT", uri.clone(), body(&config)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{config}: {answer}");
+            assert!(answer.to_string().contains(secret), "{answer}");
+            let mut resent = config.clone();
+            resent[secret] = stored[secret].clone();
+            let (status, answer) = call("PUT", uri.clone(), body(&resent)).await;
+            assert_eq!(status, StatusCode::OK, "{resent}: {answer}");
+            let (status, answer) = call("PUT", uri.clone(), body(&stored)).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        let (status, answer) = call("PUT", uri, body(&kept)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    let settings = |body: serde_json::Value| call("PUT", "/api/v1/settings".to_string(), body);
+    let endpoint = "https://otel.example.com";
+    let (status, answer) = settings(serde_json::json!({
+        "otlp_protocol": "http-proto",
+        "otlp_endpoint": endpoint,
+        "otlp_logs_auth_header": "Bearer s3cret",
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    for (body, expected) in [
+        (
+            serde_json::json!({ "otlp_endpoint": "https://otel.example.net" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({
+                "otlp_endpoint": "http://otel.example.com",
+                "otlp_logs_auth_header": "**REDACTED**",
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({
+                "otlp_endpoint": "https://otel.example.net", "otlp_logs_auth_header": masked,
+            }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "otlp_endpoint": "https://otel.example.com:443/otlp" }),
+            StatusCode::OK,
+        ),
+        (serde_json::json!({ "otlp_endpoint": "" }), StatusCode::OK),
+        (
+            serde_json::json!({ "otlp_endpoint": "https://otel.example.net" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({
+                "otlp_endpoint": "https://otel.example.net", "otlp_logs_auth_header": "Bearer n3w",
+            }),
+            StatusCode::OK,
+        ),
+        (
+            serde_json::json!({ "otlp_endpoint": endpoint, "otlp_logs_auth_header": "" }),
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, answer) = settings(body.clone()).await;
+        assert_eq!(status, expected, "{body}: {answer}");
+    }
+}
 
 #[tokio::test]
 async fn test_notification_crud() {
@@ -7757,6 +8349,56 @@ async fn test_otel_connection_endpoint_unset_returns_save_first_message() {
     );
 }
 
+/// The probe carries the collector's authorization header, so a redirect
+/// is reported and never followed.
+#[tokio::test]
+async fn an_otlp_probe_follows_no_redirect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test setup");
+    let target = elsewhere.local_addr().expect("test setup");
+    let collector = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test setup");
+    let addr = collector.local_addr().expect("test setup");
+    tokio::spawn(async move {
+        let (mut sock, _) = collector.accept().await.expect("the probe connects");
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+        let answer = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = sock.write_all(answer.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let (state, sessions, limiter) = test_state().await;
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    {
+        let store = state.store.lock().await;
+        let mut settings = store.get_global_settings().expect("test setup");
+        settings.otlp_endpoint = Some(format!("http://{addr}"));
+        settings.otlp_protocol = "http-proto".to_string();
+        store.update_global_settings(&settings).expect("test setup");
+    }
+    let uri = "/api/v1/settings/otel/test";
+    let answer = send(&state, &sessions, &limiter, "POST", uri, &admin, None).await;
+    let verdict = parse_data(answer).await;
+    assert!(verdict.to_string().contains("not followed"), "{verdict}");
+    let followed =
+        tokio::time::timeout(std::time::Duration::from_millis(200), elsewhere.accept()).await;
+    assert!(followed.is_err(), "the redirect was followed");
+}
+
 #[tokio::test]
 async fn test_otel_connection_reachable_when_mock_server_responds() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8142,6 +8784,80 @@ async fn list_bans_includes_reason() {
     assert_eq!(body["data"]["total"], 1);
     assert_eq!(body["data"]["bans"][0]["ip"], "10.0.0.7");
     assert_eq!(body["data"]["bans"][0]["reason"], "waf_flood");
+}
+
+/// The ban map is keyed by the canonical spelling of an address, so an
+/// unban names the ban whichever way the operator writes it; a ban held
+/// under another spelling is lifted by that one.
+#[tokio::test]
+async fn an_unban_accepts_every_spelling_of_the_address() {
+    let (mut state, sessions, limiter) = test_state().await;
+    let bans = Arc::new(dashmap::DashMap::new());
+    let ban = || crate::ban::BanRecord {
+        banned_at: Instant::now(),
+        duration_s: 600,
+        reason: crate::ban::BanReason::Manual,
+    };
+    bans.insert("2001:db8::7".to_string(), ban());
+    bans.insert("2001:DB8::8".to_string(), ban());
+    state.mode = Mode::SingleProcess {
+        cache_hits: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cache_misses: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ban_list: Arc::clone(&bans),
+        ewma_scores: Arc::new(dashmap::DashMap::new()),
+        backend_connections: Arc::new(crate::connections::BackendConnections::new()),
+        cache_backend: Box::leak(Box::new(lorica_cache::MemCache::new())),
+    };
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    for (spelling, expected) in [
+        ("2001:DB8:0:0::7", StatusCode::OK),
+        ("2001:DB8::8", StatusCode::OK),
+        ("2001:db8::9", StatusCode::NOT_FOUND),
+    ] {
+        let uri = format!("/api/v1/bans/{spelling}");
+        let answer = send(&state, &sessions, &limiter, "DELETE", &uri, &admin, None).await;
+        assert_eq!(answer.status(), expected, "{spelling}");
+    }
+    assert!(bans.is_empty());
+}
+
+/// A node matches a request by the canonical spelling of its address, so
+/// the fleet is sent that one: a ban pushed as typed was reported as
+/// applied and blocked nobody.
+#[tokio::test]
+async fn a_fleet_ban_is_pushed_and_recorded_in_the_spelling_requests_match() {
+    let (mut state, sessions, limiter) = test_state().await;
+    let dir = tempfile::tempdir().expect("test setup: dir");
+    let log_store =
+        Arc::new(crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"));
+    state.log_store = Some(Arc::clone(&log_store));
+    let (control, _liveness) = test_control_plane();
+    state.cluster = crate::cluster::ClusterRuntime::ControlPlane(control);
+    let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+    let ban = |client_ip: &str| serde_json::json!({ "client_ip": client_ip, "duration_s": 60 });
+    let uri = "/api/v1/cluster/bans";
+    for (given, expected) in [
+        ("2001:DB8:0:0::7", StatusCode::OK),
+        ("app.example.com", StatusCode::BAD_REQUEST),
+    ] {
+        let body = Some(ban(given));
+        let answer = send(&state, &sessions, &limiter, "POST", uri, &admin, body).await;
+        assert_eq!(answer.status(), expected, "{given}");
+    }
+    log_store.flush_audit().await.expect("the audit drains");
+    let (rows, _) = log_store
+        .query_audit(&crate::audit::AuditQuery {
+            operator: None,
+            action_prefix: Some("cluster.ban.".to_string()),
+            from: None,
+            to: None,
+            limit: 10,
+            before_id: None,
+            node_id: None,
+        })
+        .expect("audit query");
+    let targets: Vec<&str> = rows.iter().map(|row| row.target_id.as_str()).collect();
+    assert_eq!(targets, ["2001:db8::7"]);
 }
 
 /// Supervisor mode holds no ban map: the unban reaches every worker as a

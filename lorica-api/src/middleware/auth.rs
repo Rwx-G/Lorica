@@ -9,7 +9,7 @@ use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 use chrono::{DateTime, Duration, Utc};
-use lorica_config::models::Role;
+use lorica_config::models::{Role, User};
 use lorica_config::ConfigStore;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -102,6 +102,16 @@ fn storage_key(session_id: &str) -> String {
         })
 }
 
+/// What a session opened by [`SessionStore::open_for`] does to the
+/// sessions its user already has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Replaces {
+    /// Nothing: a login beside the others.
+    Nothing,
+    /// Ends every one of them: a password change.
+    EverySessionOfTheUser,
+}
+
 /// Session store backed by SQLite with an in-memory cache for fast lookups.
 ///
 /// Both are keyed by [`storage_key`], never by the cookie value: the
@@ -119,6 +129,9 @@ fn storage_key(session_id: &str) -> String {
 /// session that the client has already received a cookie for - the
 /// next request will be unauthenticated and the user re-logs in. An
 /// accepted trade-off for login latency vs durability on a crash.
+/// A session opened for a user ([`SessionStore::open_for`], a login and a
+/// password change) is the exception: its row commits with the account it
+/// was read from, before the cache or the client hears of it.
 ///
 /// **Deletes:** `remove()` and `remove_all_for_user()` delete from
 /// SQLite first, await it, then drop the cache entries and count a
@@ -213,6 +226,94 @@ impl SessionStore {
     pub fn with_task_tracker(mut self, tracker: tokio_util::task::TaskTracker) -> Self {
         self.task_tracker = tracker;
         self
+    }
+
+    /// Store the user `authenticate` answers and open a session for it:
+    /// its cookie value, the session and that user.
+    ///
+    /// `authenticate` runs on `store`, the database this session store
+    /// was built on, and reads the account; the account and the session
+    /// row are then written in one savepoint, under the guard it was
+    /// read under. So the session carries the role the account has when
+    /// it is written, and neither write is kept without the other. The
+    /// password hashing `authenticate` does stays out of the savepoint,
+    /// whose snapshot another process's write would otherwise outdate.
+    ///
+    /// The cache takes the session only if no revocation ran meanwhile.
+    /// One that did may have deleted the row just written (the account
+    /// was demoted or disabled right after); the next lookup asks the
+    /// database, which knows.
+    ///
+    /// # Errors
+    ///
+    /// What `authenticate` refuses, or the database error of a write.
+    pub async fn open_for<F>(
+        &self,
+        store: &Arc<Mutex<ConfigStore>>,
+        replaces: Replaces,
+        authenticate: F,
+    ) -> Result<(String, Session, User), ApiError>
+    where
+        F: FnOnce(&ConfigStore) -> Result<User, ApiError> + Send + 'static,
+    {
+        let session_id = Uuid::new_v4().to_string();
+        let key = storage_key(&session_id);
+        let revocations_before = {
+            let _sessions = self.sessions.lock().await;
+            self.revocations.load(Ordering::Relaxed)
+        };
+        let stored_key = key.clone();
+        let (session, user) = crate::db::db_blocking(store, move |store| {
+            let user = authenticate(store)?;
+            let now = Utc::now();
+            let session = Session {
+                user_id: user.id.clone(),
+                username: user.username.clone(),
+                role: user.role,
+                created_at: now,
+                expires_at: now + Duration::minutes(SESSION_TIMEOUT_MINUTES),
+                must_change_password: user.must_change_password,
+            };
+            store.in_savepoint(|store| {
+                store.update_user(&user)?;
+                if replaces == Replaces::EverySessionOfTheUser {
+                    store.delete_all_sessions_for_user(&user.id)?;
+                }
+                store.save_session(
+                    &stored_key,
+                    &session.user_id,
+                    &session.username,
+                    session.role,
+                    &session.created_at,
+                    &session.expires_at,
+                )
+            })?;
+            Ok::<_, ApiError>((session, user))
+        })
+        .await?;
+        self.admit(key, session.clone(), replaces, revocations_before)
+            .await;
+        Ok((session_id, session, user))
+    }
+
+    /// Bring the cache up to a session [`SessionStore::open_for`] just
+    /// committed under `key`.
+    async fn admit(
+        &self,
+        key: String,
+        session: Session,
+        replaces: Replaces,
+        revocations_before: u64,
+    ) {
+        let mut sessions = self.sessions.lock().await;
+        let revoked_meanwhile = self.revocations.load(Ordering::Relaxed) != revocations_before;
+        if replaces == Replaces::EverySessionOfTheUser {
+            self.revocations.fetch_add(1, Ordering::Relaxed);
+            sessions.retain(|_key, kept| kept.user_id != session.user_id);
+        }
+        if !revoked_meanwhile {
+            sessions.insert(key, session);
+        }
     }
 
     /// Create a new session and return the session ID.
@@ -402,9 +503,8 @@ impl SessionStore {
     /// Remove every session belonging to a user, including the
     /// currently-active one: a password change (so a stolen cookie
     /// cannot survive a rotation, v1.5.0 audit finding LOW-13), a role
-    /// change, a disable, a delete. The password change follows up
-    /// with `create(...)` and a `Set-Cookie` so the legitimate user
-    /// stays logged in.
+    /// change, a disable, a delete. A password change does the same
+    /// inside [`SessionStore::open_for`], with the session it opens.
     ///
     /// The database delete is awaited before the cache is touched (see
     /// the consistency model above), so once this returns `Ok` no
@@ -636,6 +736,27 @@ mod tests {
             "the revoked session is back in the cache"
         );
         assert!(store.get(&sid).await.is_none());
+    }
+
+    /// A revocation that ran between the write of a new session's row and
+    /// its entry in the cache has deleted that row: the cache must not
+    /// keep the session alive on its own.
+    #[tokio::test]
+    async fn a_session_revoked_while_it_is_opened_is_not_cached() {
+        for replaces in [Replaces::Nothing, Replaces::EverySessionOfTheUser] {
+            let store = test_store().await;
+            let revocations_before = store.revocations.load(Ordering::Relaxed);
+            let sid = store
+                .create("user-1".into(), "admin".into(), Role::SuperAdmin)
+                .await;
+            let session = store.get(&sid).await.expect("just opened");
+            store.remove_all_for_user("user-1").await.expect("revokes");
+
+            store
+                .admit(storage_key(&sid), session, replaces, revocations_before)
+                .await;
+            assert!(store.get(&sid).await.is_none(), "{replaces:?}");
+        }
     }
 
     #[tokio::test]

@@ -2540,6 +2540,79 @@ async fn a_route_body_cannot_aim_traffic_or_credentials_outside_the_grant() {
     }
 }
 
+/// An operator may link a backend outside a token's CIDR grant in a
+/// secondary position of a route the token may write. The token may not
+/// send that backend anything it did not get: every patch below named no
+/// backend the route did not already carry somewhere, and passed.
+#[tokio::test]
+async fn a_token_sends_nothing_new_to_a_backend_an_operator_linked_outside_its_grant() {
+    let f = a_node_with_something_to_write().await;
+    let (_, outside) = a_production_route_and_backend(&f).await;
+    let inside = f.backend_id.clone();
+    let header_rule = |name: &str| serde_json::json!({ "header_name": name, "value": "1", "backend_ids": [outside] });
+    let split = |percent: u8| {
+        serde_json::json!({
+            "name": "canary", "weight_percent": percent, "backend_ids": [outside],
+        })
+    };
+    let created = send(
+        &f.state,
+        &f.session_store,
+        &f.rate_limiter,
+        "POST",
+        "/api/v1/routes",
+        &f.admin,
+        Some(serde_json::json!({
+            "hostname": "app.write.example.com",
+            "path_prefix": "/api",
+            "backend_ids": [inside],
+            "header_rules": [header_rule("X-Canary")],
+            "path_rules": [{ "path": "/api/legacy", "backend_ids": [outside] }],
+            "traffic_splits": [split(5)],
+            "mirror": { "backend_ids": [outside] },
+        })),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let route_id = parse_data(created).await["id"]
+        .as_str()
+        .expect("route id")
+        .to_string();
+    let put = |body: serde_json::Value| {
+        let uri = format!("/automation/v1/routes/{route_id}");
+        let (state, bearer) = (f.state.clone(), f.bearer.clone());
+        async move { automation_call(&state, "PUT", &uri, &bearer, Some(body)).await }
+    };
+
+    for body in [
+        serde_json::json!({ "backend_ids": [outside] }),
+        serde_json::json!({ "header_rules": [header_rule("Accept")] }),
+        serde_json::json!({ "path_rules": [{ "path": "/api", "backend_ids": [outside] }] }),
+        serde_json::json!({ "traffic_splits": [split(100)] }),
+        serde_json::json!({ "traffic_splits": [split(5), split(5)] }),
+        serde_json::json!({ "path_prefix": "/" }),
+        serde_json::json!({ "hostname_aliases": ["new.write.example.com"] }),
+        serde_json::json!({ "hostname": "moved.write.example.com" }),
+        serde_json::json!({ "case_insensitive_paths": true }),
+    ] {
+        let response = put(body.clone()).await;
+        assert_forbidden_naming(response, "allowed_backend_cidrs", &format!("PUT {body}")).await;
+    }
+    for body in [
+        serde_json::json!({ "compression_enabled": true }),
+        serde_json::json!({ "header_rules": [header_rule("X-Canary")] }),
+        serde_json::json!({ "traffic_splits": [split(2)] }),
+        serde_json::json!({ "path_rules": [] }),
+        serde_json::json!({ "enabled": false }),
+    ] {
+        let response = put(body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+    let enable = serde_json::json!({ "enabled": true });
+    let response = put(enable).await;
+    assert_forbidden_naming(response, "allowed_backend_cidrs", "enabling the route").await;
+}
+
 /// The header rules of `route_id` as the store holds them, as
 /// `(header_name, match_type, value)`.
 async fn stored_header_rules(state: &AppState, route_id: &str) -> Vec<(String, String, String)> {

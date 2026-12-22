@@ -92,24 +92,10 @@ pub struct UpdateUserRequest {
     pub disabled: Option<bool>,
 }
 
-/// Shortest username an account may be created with.
-pub const USERNAME_MIN_LEN: usize = 3;
+pub use lorica_config::validation::user::{USERNAME_MAX_LEN, USERNAME_MIN_LEN, USERNAME_PATTERN};
 
-/// Longest username an account may be created with. Every character
-/// [`USERNAME_PATTERN`] accepts is ASCII, so it is a count of bytes as
-/// much as of characters.
-pub const USERNAME_MAX_LEN: usize = 32;
-
-/// The regular expression a whole username matches: a lowercase ASCII
-/// letter or digit, then lowercase letters, digits, `.`, `_` and `-`.
-/// The dashboard's username field takes the same text as its `pattern`,
-/// which a browser compiles with the `v` flag (`-` escaped in a class),
-/// so it is written in what both dialects read alike.
-pub const USERNAME_PATTERN: &str = "[a-z0-9][a-z0-9._\\-]*";
-
-/// Refuse a username a new account may not take: shorter than
-/// [`USERNAME_MIN_LEN`], longer than [`USERNAME_MAX_LEN`], or not
-/// matching [`USERNAME_PATTERN`] as a whole.
+/// Refuse a username a new account may not take
+/// ([`lorica_config::validation::user::validate_username`]).
 ///
 /// # Errors
 ///
@@ -123,21 +109,7 @@ pub const USERNAME_PATTERN: &str = "[a-z0-9][a-z0-9._\\-]*";
 /// assert!(validate_username("Admin").is_err());
 /// ```
 pub fn validate_username(username: &str) -> Result<(), ApiError> {
-    static WHOLE_USERNAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(&format!("^(?:{USERNAME_PATTERN})$")).expect("USERNAME_PATTERN compiles")
-    });
-    let len = username.chars().count();
-    if !(USERNAME_MIN_LEN..=USERNAME_MAX_LEN).contains(&len) {
-        return Err(ApiError::BadRequest(format!(
-            "username must be {USERNAME_MIN_LEN}-{USERNAME_MAX_LEN} characters"
-        )));
-    }
-    if !WHOLE_USERNAME.is_match(username) {
-        return Err(ApiError::BadRequest(
-            "username must be lowercase alphanumeric plus '._-', starting alphanumeric".into(),
-        ));
-    }
-    Ok(())
+    lorica_config::validation::user::validate_username(username).map_err(ApiError::BadRequest)
 }
 
 /// GET /api/v1/users - list all accounts.

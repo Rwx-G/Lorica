@@ -1536,6 +1536,29 @@ created_at = "2026-01-01T00:00:00Z"
         assert_eq!(fetched.default_health_check_interval_s, 30);
     }
 
+    /// A key refused half way leaves every stored key as it was.
+    #[test]
+    fn a_settings_write_that_fails_half_way_writes_nothing() {
+        let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");
+        store
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_one_key BEFORE INSERT ON global_settings
+                 WHEN NEW.key = 'cert_critical_days'
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .expect("test setup: trigger");
+        let settings = GlobalSettings {
+            management_port: 8443,
+            log_level: "debug".into(),
+            ..GlobalSettings::default()
+        };
+        assert!(store.update_global_settings(&settings).is_err());
+        let stored = store.get_global_settings().expect("read");
+        assert_eq!(stored.management_port, 9443);
+        assert_eq!(stored.log_level, "info");
+    }
+
     #[test]
     fn test_global_settings_custom_security_presets_round_trip() {
         let store = ConfigStore::open_in_memory().expect("test setup: in-memory store opens");

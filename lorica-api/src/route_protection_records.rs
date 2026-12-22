@@ -153,10 +153,14 @@ pub fn record_view(record: &RouteProtectionRecord) -> serde_json::Value {
 }
 
 /// The guard the management route writes pass: every row reachable, as
-/// the session's role was checked at the door, and the records of every
-/// name the written route serves cleared with the write.
+/// the session's role was checked at the door, the mask a Viewer reads
+/// refused where it is sent back
+/// (`crate::automation::redact::refuse_masked_route_values`), and the
+/// records of every name the written route serves cleared with the write.
 pub fn management_guard() -> RouteGuard {
-    RouteGuard::unbounded().settling(clear_records_served_by_operator_write)
+    RouteGuard::unbounded()
+        .restoring_withheld(crate::automation::redact::refuse_masked_route_values)
+        .settling(clear_records_served_by_operator_write)
 }
 
 /// The management guard's settle: an operator's route create or update

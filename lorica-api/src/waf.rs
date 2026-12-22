@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::db::{db_blocking, log_db_blocking};
 use crate::error::{json_data, ApiError};
 use crate::extract::{JsonBody, PathParams, QueryParams};
+use crate::granted_names::GrantedNames;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_waf::WafEvent;
@@ -114,6 +115,20 @@ pub async fn get_waf_events(
     Extension(state): Extension<AppState>,
     QueryParams(params): QueryParams<WafEventsQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    waf_events(&state, params, None).await
+}
+
+/// The answer [`get_waf_events`] gives, reduced to the events whose host
+/// `names` cover when some are given, the limit counting those.
+///
+/// # Errors
+///
+/// The store's error text.
+pub(crate) async fn waf_events(
+    state: &AppState,
+    params: WafEventsQuery,
+    names: Option<GrantedNames>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let limit = params.limit.unwrap_or(50).min(WAF_EVENTS_MAX_ROWS);
     let rule_count = state.waf_rule_count.unwrap_or(0);
 
@@ -125,20 +140,27 @@ pub async fn get_waf_events(
         // Off the tokio worker (audit M-7 / backlog #23).
         let category = params.category.clone();
         log_db_blocking(store, move |s| {
-            s.list_waf_events(limit, category.as_deref())
+            s.list_waf_events(limit, category.as_deref(), names.as_ref())
         })
         .await?
     } else if let Some(ref waf_buffer) = state.waf_event_buffer {
         let buf = waf_buffer.lock();
-        let iter = buf.iter().rev();
-        if let Some(ref cat) = params.category {
-            iter.filter(|e| e.category.as_str() == cat.as_str())
-                .take(limit)
-                .cloned()
-                .collect()
-        } else {
-            iter.take(limit).cloned().collect()
-        }
+        buf.iter()
+            .rev()
+            .filter(|e| {
+                params
+                    .category
+                    .as_deref()
+                    .is_none_or(|category| e.category.as_str() == category)
+            })
+            .filter(|e| {
+                names
+                    .as_ref()
+                    .is_none_or(|names| names.covers(&e.route_hostname))
+            })
+            .take(limit)
+            .cloned()
+            .collect()
     } else {
         vec![]
     };
@@ -164,13 +186,14 @@ pub async fn get_waf_events(
 pub async fn get_waf_stats(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    waf_stats(&state, Some(DASHBOARD_WAF_STATS_MAX_AGE)).await
+    waf_stats(&state, Some(DASHBOARD_WAF_STATS_MAX_AGE), None).await
 }
 
 /// The answer [`get_waf_stats`] gives, with the persistent aggregates
 /// reused while younger than `max_age` when one is given
 /// ([`crate::log_store::LogStore::waf_event_stats_within`]) and
-/// recomputed on every call otherwise.
+/// recomputed on every call otherwise. With `names`, the counters are of
+/// the events whose host they cover.
 ///
 /// # Errors
 ///
@@ -179,6 +202,7 @@ pub async fn get_waf_stats(
 pub(crate) async fn waf_stats(
     state: &AppState,
     max_age: Option<std::time::Duration>,
+    names: Option<GrantedNames>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rule_count = state.waf_rule_count.unwrap_or(0);
 
@@ -190,13 +214,21 @@ pub(crate) async fn waf_stats(
         // error still answers empty stats; only a join failure is a
         // hard error, as before.
         let stats = log_db_blocking(store, move |s| {
-            Ok(match max_age {
-                Some(max_age) => s.waf_event_stats_within(max_age),
-                None => s.waf_event_stats(),
+            Ok(match (names, max_age) {
+                (Some(names), max_age) => {
+                    s.granted_waf_event_stats_within(&names, max_age.unwrap_or_default())
+                }
+                (None, Some(max_age)) => s.waf_event_stats_within(max_age),
+                (None, None) => s.waf_event_stats(),
             })
         })
         .await?;
         (stats.unwrap_or_default(), StoredIn::LogStore)
+    } else if let (Some(waf_buffer), Some(names)) = (&state.waf_event_buffer, &names) {
+        (
+            granted_ring_stats(&waf_buffer.lock(), names),
+            StoredIn::Memory,
+        )
     } else if let Some(ref waf_buffer) = state.waf_event_buffer {
         let (total, by_category) = {
             let buf = waf_buffer.lock();
@@ -242,6 +274,42 @@ pub(crate) async fn waf_stats(
         by_category_1h: category_counts(stats.by_category_1h),
         stored_in,
     }))
+}
+
+/// The counters of the ring's events whose host `names` cover. The
+/// windows come from the ring too: the engine's per-minute counters name
+/// no host. They are therefore a lower bound once the ring has dropped
+/// events.
+fn granted_ring_stats(
+    ring: &std::collections::VecDeque<WafEvent>,
+    names: &GrantedNames,
+) -> crate::log_store::WafEventStats {
+    let now = chrono::Utc::now();
+    let mut counts = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+    let mut stats = crate::log_store::WafEventStats::default();
+    for event in ring.iter().filter(|e| names.covers(&e.route_hostname)) {
+        let age = chrono::DateTime::parse_from_rfc3339(&event.timestamp)
+            .ok()
+            .and_then(|at| (now - at.with_timezone(&chrono::Utc)).to_std().ok())
+            .unwrap_or_default();
+        let in_last_hour = u64::from(age <= LAST_HOUR);
+        stats.total += 1;
+        stats.total_24h += u64::from(age <= LAST_DAY);
+        stats.total_1h += in_last_hour;
+        let count = counts.entry(event.category.as_str()).or_default();
+        count.0 += 1;
+        count.1 += in_last_hour;
+    }
+    for (category, (all, hour)) in counts {
+        stats.by_category.push((category.to_string(), all));
+        if hour > 0 {
+            stats.by_category_1h.push((category.to_string(), hour));
+        }
+    }
+    for list in [&mut stats.by_category, &mut stats.by_category_1h] {
+        list.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    }
+    stats
 }
 
 /// GET /api/v1/waf/rules - list all WAF rules with enabled/disabled status,
@@ -1297,7 +1365,7 @@ mod tests {
     }
 
     async fn stats_of(state: &AppState) -> serde_json::Value {
-        let Json(body) = waf_stats(state, None).await.expect("stats");
+        let Json(body) = waf_stats(state, None, None).await.expect("stats");
         body["data"].clone()
     }
 

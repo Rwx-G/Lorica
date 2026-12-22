@@ -19,7 +19,7 @@ use crate::extract::{JsonBody, PathParams, QueryParams};
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 use lorica_config::models::{
-    default_compression_encodings, CompressionEncoding, LoadBalancing, WafMode,
+    default_compression_encodings, CompressionEncoding, LoadBalancing, Role, WafMode,
     ACCESS_LOG_ENABLED_DEFAULT, AUTO_BAN_DURATION_S_DEFAULT, CACHE_ENABLED_DEFAULT,
     CACHE_MAX_BYTES_DEFAULT, CACHE_TTL_S_DEFAULT, CASE_INSENSITIVE_PATHS_DEFAULT,
     COMPRESSION_ENABLED_DEFAULT, CONNECT_TIMEOUT_S_DEFAULT, DEFAULT_COMPRESSION_LEVEL,
@@ -3507,16 +3507,34 @@ pub struct ListRoutesQuery {
     pub group: Option<String>,
 }
 
-/// GET /api/v1/routes - list every configured route with its linked backend ids.
+/// `view` as a session of `role` may read it: below Operator, the
+/// values that can carry a credential withheld
+/// ([`crate::automation::redact::route_row`], the mask the automation
+/// plane answers with).
+fn as_read_by(view: RouteResponse, role: Role) -> Result<serde_json::Value, ApiError> {
+    let mut row =
+        serde_json::to_value(view).map_err(|e| ApiError::Internal(format!("route encode: {e}")))?;
+    if role < Role::Operator {
+        crate::automation::redact::route_row(&mut row);
+    }
+    Ok(row)
+}
+
+/// GET /api/v1/routes - list every configured route with its linked
+/// backend ids. A Viewer session reads the values that can carry a
+/// credential masked (see `as_read_by`).
 pub async fn list_routes(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
     QueryParams(query): QueryParams<ListRoutesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let responses: Vec<RouteResponse> = routes_with_links(&state, query)
+    let responses = routes_with_links(&state, query)
         .await?
         .into_iter()
-        .map(|(route, backend_ids)| route_to_response(&route, backend_ids))
-        .collect();
+        .map(|(route, backend_ids)| {
+            as_read_by(route_to_response(&route, backend_ids), session.role)
+        })
+        .collect::<Result<Vec<serde_json::Value>, ApiError>>()?;
     Ok(json_data(serde_json::json!({ "routes": responses })))
 }
 
@@ -4096,9 +4114,11 @@ async fn record_settled(
     }
 }
 
-/// GET /api/v1/routes/:id - fetch a single route by id.
+/// GET /api/v1/routes/:id - fetch a single route by id, masked for a
+/// Viewer session as the listing is.
 pub async fn get_route(
     Extension(state): Extension<AppState>,
+    Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (route, backend_ids) = db_blocking(&state.store, move |store| {
@@ -4109,7 +4129,10 @@ pub async fn get_route(
         Ok::<_, ApiError>((route, backend_ids))
     })
     .await?;
-    Ok(json_data(route_to_response(&route, backend_ids)))
+    Ok(json_data(as_read_by(
+        route_to_response(&route, backend_ids),
+        session.role,
+    )?))
 }
 
 /// PUT /api/v1/routes/:id - patch route fields and trigger a proxy reload.

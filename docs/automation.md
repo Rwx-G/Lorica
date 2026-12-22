@@ -874,7 +874,7 @@ gives up is creating streams from CI. What to know about the reads:
 - **A credential with grants reads no stream.** A stream has no hostname
   and no backend address of its own to weigh against a grant, so a
   principal carrying a grant-bounded scope gets an empty page on all
-  three paths. The MCP tier rule keeps `streams:read` off a config-tier
+  three paths and no stream SLA. The MCP tier rule keeps `streams:read` off a config-tier
   token anyway.
 - **Stream rows need both scopes**, `logs:read` because they are
   access-log rows and `streams:read` because each one names a stream.
@@ -892,7 +892,7 @@ that compute one answer independently drift, and on a read surface the
 drift takes the shape of a field one of them stopped stripping, which
 no test on either side notices. What this plane does add is two things
 the management plane has no reason to do, both below: it withholds a
-short list of values, and it narrows three listings to a credential's
+short list of values, and it narrows what it answers to a credential's
 grants.
 
 **A credential with grants lists what its grants cover.** For a
@@ -905,9 +905,28 @@ write guard applies, so what such a credential can see and what it can
 act on are one set, and text another principal wrote outside that set
 (an error page, a rewrite, a backend name) never reaches it. The window
 pages over the filtered set. A credential carrying no bounded scope
-lists every row. None of these resources has a single-row read here;
-a write naming an id outside the grant is refused with a 403 naming the
-id and nothing about the row.
+lists every row.
+
+**What traffic left behind follows the same names.** For such a
+principal, `/logs` answers the rows and `/waf/events` the events whose
+host is inside `allowed_hostnames`, whatever its spelling or port;
+every counter of `/waf/stats`, totals included, is over those events
+alone (`rule_count` stays the node's); `/sla/overview` holds the rows of
+the routes `/routes` lists, and `/sla/routes/{id}` answers a route
+outside the grant with the 404 of a route the node does not hold. The
+names are weighed as the rows are read, so a page, `has_more` and
+`next_cursor` speak of the covered rows alone. A stream has no hostname
+to weigh: `/sla/streams` is empty and `/sla/streams/{id}` a 404, as
+`/streams` and `/stream-logs` are empty. A request that named no host is
+read by an unbounded credential only. Without a log store, the 24 h and 1 h
+counts of `/waf/stats` come from the in-memory ring for such a
+principal, and are a lower bound once the ring has dropped events. To
+watch the whole node, mint a token that carries read scopes and no
+grant.
+
+No route, backend or certificate has a single-row read here; a write
+naming an id outside the grant is refused with a 403 naming the id and
+nothing about the row.
 
 **The cap is the server's, and it counts bytes as well as rows.** Every
 collection answers `{"data": {"items": [...], "page": {...}}}` where
@@ -1227,11 +1246,17 @@ management plane. The check runs
 inside the store closure that performs the write, on the row the write
 reads, so nothing can move between the two, and a refused row is named
 by its id alone: the refusal does not echo a hostname or an address the
-token was not granted. Every backend a route write links anew, at the
-top level or inside `path_rules`, `header_rules` or `traffic_splits`,
-must point inside the CIDR grant and belong to no other principal's
-environment; a backend the route already carries is not re-weighed by
-a patch that leaves the links alone. The fields of
+token was not granted. Every backend a route write sends new requests
+to, at the top level or inside `path_rules`, `header_rules` or
+`traffic_splits`, must point inside the CIDR grant and belong to no
+other principal's environment. A link is weighed by what it reaches:
+the route's names, its path prefix, the position and its selector, and
+the share a split or the mirror takes. So a patch that leaves the links
+and the route's names and paths alone is not re-weighed, while one that
+promotes to the route's own backends a backend an operator linked in a
+header rule, raises its split, adds an alias it would serve, or enables
+a disabled route it is linked to, is (since 1.12.1; before, a backend linked anywhere on the route could be
+moved anywhere on it). The fields of
 `WITHHELD_ROUTE_FIELDS` (`lorica-automation-policy/src/protections.rs`) are
 refused (403) when an automation token sends them, whatever the value,
 each for the reason beside it there: `basic_auth_password`, a

@@ -42,7 +42,8 @@
 //!   endpoint;
 //! - for a principal whose grants mean something
 //!   ([`AutomationPrincipal::carries_grants`]), it answers only the
-//!   routes, backends and certificates inside those grants.
+//!   routes, backends and certificates inside those grants, and only the
+//!   log rows, WAF events and SLA figures of the names they cover.
 //!
 //! # A granted principal sees what it may act on, and nothing else
 //!
@@ -58,6 +59,11 @@
 //! check), so what a granted token sees and what it may change are one
 //! set. Paging walks the filtered set. A principal whose grants bound
 //! nothing (the read tier) sees every row, as before.
+//!
+//! What traffic left behind follows the same names: a path, a client
+//! address or an attack against another tenant's host is not this
+//! credential's to read. The names are weighed where the rows are read,
+//! so a page, a cursor and a total speak of the covered rows alone.
 //!
 //! No read on this plane fetches a route, a backend or a certificate by
 //! id; the single-row management paths are not mounted. The one place
@@ -479,11 +485,15 @@ fn without_the_callers_echo(error: ApiError, kind: &str) -> ApiError {
 /// after `before_id` when both are sent. `after_id` bounds the other
 /// end, for a caller tailing a log that is still growing.
 ///
+/// A principal carrying grants reads the rows whose host is inside its
+/// `allowed_hostnames`, and no other.
+///
 /// # Errors
 ///
 /// `BadRequest` for an unreachable offset or an oversized filter, then
 /// whatever [`crate::logs::get_logs`] answers.
 pub async fn list_logs(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     QueryParams(page): QueryParams<PageQuery>,
     QueryParams(filters): QueryParams<crate::logs::LogsQuery>,
@@ -498,7 +508,7 @@ pub async fn list_logs(
     };
     // The rows alone: this surface answers no total, so the match count
     // the dashboard's answer carries is never computed.
-    let mut rows = crate::logs::log_rows(&state, filters)
+    let mut rows = crate::logs::log_rows(&state, filters, principal.granted_names())
         .await?
         .iter()
         .map(serde_json::to_value)
@@ -526,13 +536,16 @@ pub async fn list_logs(
 /// the dashboard does. A matched payload is attacker-controlled text
 /// and travels as the field the WAF recorded it in, unchanged and
 /// uninterpreted. `offset` reaches as deep as
-/// [`crate::waf::WAF_EVENTS_MAX_ROWS`] and no deeper.
+/// [`crate::waf::WAF_EVENTS_MAX_ROWS`] and no deeper. A principal
+/// carrying grants reads the events whose host is inside its
+/// `allowed_hostnames`, and no other.
 ///
 /// # Errors
 ///
 /// `BadRequest` for an unreachable offset, then whatever
 /// [`crate::waf::get_waf_events`] answers.
 pub async fn list_waf_events(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     QueryParams(page): QueryParams<PageQuery>,
     QueryParams(filters): QueryParams<crate::waf::WafEventsQuery>,
@@ -543,7 +556,7 @@ pub async fn list_waf_events(
         limit: Some(page.scan()),
         ..filters
     };
-    let answer = crate::waf::get_waf_events(Extension(state), QueryParams(filters)).await?;
+    let answer = crate::waf::waf_events(&state, filters, principal.granted_names()).await?;
     page.of(rows(answer, Some("events"))?)
 }
 
@@ -562,13 +575,34 @@ pub const WAF_STATS_MAX_AGE: std::time::Duration = std::time::Duration::from_sec
 /// One summary object, the dashboard's, with its persistent counters
 /// up to [`WAF_STATS_MAX_AGE`] old. Not paginated and not a collection:
 /// its only arrays are counts per rule category, a fixed vocabulary of
-/// rule families rather than a row set that grows with traffic.
+/// rule families rather than a row set that grows with traffic. A
+/// principal carrying grants gets the counters of the events
+/// [`list_waf_events`] answers it, totals included.
 ///
 /// # Errors
 ///
 /// Whatever [`crate::waf::get_waf_stats`] answers.
-pub async fn waf_stats(Extension(state): Extension<AppState>) -> Result<Json<Value>, ApiError> {
-    crate::waf::waf_stats(&state, Some(WAF_STATS_MAX_AGE)).await
+pub async fn waf_stats(
+    principal: AutomationPrincipal,
+    Extension(state): Extension<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    crate::waf::waf_stats(&state, Some(WAF_STATS_MAX_AGE), principal.granted_names()).await
+}
+
+/// Whether `principal` reads a route's figures: every route for one
+/// whose grants bound nothing, and otherwise the routes [`list_routes`]
+/// answers it.
+fn route_readable_by(
+    principal: AutomationPrincipal,
+) -> impl Fn(&lorica_config::models::Route) -> bool + Send + 'static {
+    move |route| {
+        !principal.carries_grants()
+            || route_names_granted(
+                &principal,
+                &route.hostname,
+                route.hostname_aliases.iter().map(String::as_str),
+            )
+    }
 }
 
 /// `GET /automation/v1/sla/overview` (scope `sla:read`).
@@ -585,12 +619,14 @@ pub async fn waf_stats(Extension(state): Extension<AppState>) -> Result<Json<Val
 /// configuration write for no one's benefit. The routes before the
 /// window are skipped rather than computed, so `offset` costs nothing
 /// either, however deep: an offset past the end answers an empty page
-/// having computed no summary.
+/// having computed no summary. A principal carrying grants gets the rows
+/// of the routes [`list_routes`] answers it.
 ///
 /// # Errors
 ///
 /// Whatever [`crate::sla::local_sla_overview`] answers.
 pub async fn sla_overview(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
@@ -599,7 +635,8 @@ pub async fn sla_overview(
         skip: page.offset,
         take: page.limit.saturating_add(1),
     };
-    let summaries = crate::sla::local_sla_overview(&state, Some(window)).await?;
+    let summaries =
+        crate::sla::local_sla_overview(&state, Some(window), route_readable_by(principal)).await?;
     page.of_window(rows(json_data(summaries), None)?)
 }
 
@@ -611,14 +648,16 @@ pub async fn sla_overview(
 ///
 /// Whatever [`crate::sla::local_route_sla`] answers, including a 404
 /// for a route this node does not hold, with the caller's own id struck
-/// out of the message.
+/// out of the message. A route outside a principal's grants is the same
+/// 404.
 pub async fn route_sla(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     PathParams(route_id): PathParams<String>,
     QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
-    let summaries = crate::sla::local_route_sla(&state, route_id)
+    let summaries = crate::sla::local_route_sla(&state, route_id, route_readable_by(principal))
         .await
         .map_err(|e| without_the_callers_echo(e, "route"))?;
     page.of(rows(json_data(summaries), None)?)
@@ -630,16 +669,21 @@ pub async fn route_sla(
 /// summaries of every stream this node holds with a stored target or
 /// recorded data, two rows per stream, the window travelling down into
 /// the computation as there. Each row names its stream by id only, as
-/// [`stream_sla`] does, which is why `sla:read` alone reaches it.
+/// [`stream_sla`] does, which is why `sla:read` alone reaches it. Empty
+/// for a principal carrying grants, as [`list_streams`] is.
 ///
 /// # Errors
 ///
 /// Whatever [`crate::sla::local_stream_sla_overview`] answers.
 pub async fn stream_sla_overview(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
+    if principal.carries_grants() {
+        return page.of(Vec::new());
+    }
     let window = crate::sla::SlaWindow {
         skip: page.offset,
         take: page.limit.saturating_add(1),
@@ -659,16 +703,21 @@ pub async fn stream_sla_overview(
 ///
 /// Whatever [`crate::sla::local_stream_sla`] answers, including a 404
 /// for a stream this node does not hold, with the caller's own id
-/// struck out of the message.
+/// struck out of the message. A principal carrying grants gets that 404
+/// for every stream: none is inside a grant, as [`list_streams`] says.
 pub async fn stream_sla(
+    principal: AutomationPrincipal,
     Extension(state): Extension<AppState>,
     PathParams(stream_id): PathParams<String>,
     QueryParams(page): QueryParams<PageQuery>,
 ) -> Result<Response, ApiError> {
     let page = page.page();
-    let summaries = crate::sla::local_stream_sla(&state, stream_id)
-        .await
-        .map_err(|e| without_the_callers_echo(e, "stream"))?;
+    let summaries = if principal.carries_grants() {
+        Err(ApiError::NotFound(String::new()))
+    } else {
+        crate::sla::local_stream_sla(&state, stream_id).await
+    }
+    .map_err(|e| without_the_callers_echo(e, "stream"))?;
     page.of(rows(json_data(summaries), None)?)
 }
 

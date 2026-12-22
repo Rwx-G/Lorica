@@ -15,6 +15,8 @@ use tokio::sync::broadcast;
 use crate::db::log_db_blocking;
 use crate::error::{json_data, ApiError};
 use crate::extract::QueryParams;
+use crate::granted_names::GrantedNames;
+use crate::log_store::LogStore;
 use crate::middleware::auth::Session;
 use crate::server::AppState;
 
@@ -220,7 +222,7 @@ pub async fn get_logs(
         let (entries, total) = log_db_blocking(store, move |s| s.query(&params)).await?;
         return Ok(json_data(LogsResponse { entries, total }));
     }
-    let (entries, total) = buffered_entries(&state, &params);
+    let (entries, total) = buffered_entries(&state, &params, None);
     Ok(json_data(LogsResponse { entries, total }))
 }
 
@@ -228,7 +230,8 @@ pub async fn get_logs(
 /// the match count it answers beside them: the automation plane's
 /// `/logs` pages with `has_more` and reports no total, and on the
 /// persistent store the count is a second pass over every matching row
-/// under the connection mutex.
+/// under the connection mutex. With `names`, only the rows whose host
+/// they cover, the limit counting those.
 ///
 /// # Errors
 ///
@@ -236,16 +239,22 @@ pub async fn get_logs(
 pub(crate) async fn log_rows(
     state: &AppState,
     params: LogsQuery,
+    names: Option<GrantedNames>,
 ) -> Result<Vec<LogEntry>, ApiError> {
     if let Some(ref store) = state.log_store {
-        return log_db_blocking(store, move |s| s.query_rows(&params)).await;
+        return log_db_blocking(store, move |s| s.query_rows(&params, names.as_ref())).await;
     }
-    Ok(buffered_entries(state, &params).0)
+    Ok(buffered_entries(state, &params, names.as_ref()).0)
 }
 
 /// The in-memory fallback of [`get_logs`]: the newest `limit` buffered
-/// rows the filters match, oldest first, and how many matched.
-fn buffered_entries(state: &AppState, params: &LogsQuery) -> (Vec<LogEntry>, usize) {
+/// rows the filters match and `names`, when given, cover, oldest first,
+/// and how many matched.
+fn buffered_entries(
+    state: &AppState,
+    params: &LogsQuery,
+    names: Option<&GrantedNames>,
+) -> (Vec<LogEntry>, usize) {
     let all_entries = state.log_buffer.snapshot();
     let limit = params.limit.unwrap_or(200).min(LOGS_QUERY_MAX_ROWS);
     // Lowered once, not once per buffered row.
@@ -254,6 +263,9 @@ fn buffered_entries(state: &AppState, params: &LogsQuery) -> (Vec<LogEntry>, usi
     let filtered: Vec<LogEntry> = all_entries
         .into_iter()
         .filter(|e| {
+            if names.is_some_and(|names| !names.covers(&e.host)) {
+                return false;
+            }
             if let Some(after_id) = params.after_id {
                 if e.id <= after_id {
                     return false;
@@ -360,7 +372,7 @@ impl LogExportQuery {
             time_to: self.time_to.clone(),
             client_ip: self.client_ip.clone(),
             search: self.search.clone(),
-            limit: None,
+            limit: Some(EXPORT_MAX_ENTRIES),
             after_id: None,
             before_id: None,
         }
@@ -401,6 +413,72 @@ pub(crate) fn csv_escape(s: &str) -> String {
 /// Maximum number of entries for a single export request.
 pub(crate) const EXPORT_MAX_ENTRIES: usize = 100_000;
 
+/// How long an export waits for the one in progress before it is
+/// refused, and the `Retry-After` of the refusal.
+const EXPORT_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run a log export on the blocking pool, one at a time on this node:
+/// each holds up to [`EXPORT_MAX_ENTRIES`] rows and the file built from
+/// them, for the lowest role. `export` keeps the turn until it returns,
+/// the client that asked for it gone or not.
+///
+/// # Errors
+///
+/// 429 when another export is still running after [`EXPORT_TURN_WAIT`],
+/// then whatever `export` answers.
+pub(crate) async fn export_blocking<T: Send + 'static>(
+    store: &std::sync::Arc<LogStore>,
+    export: impl FnOnce(&LogStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, ApiError> {
+    let turn = std::sync::Arc::clone(store.export_turn()).acquire_owned();
+    let Ok(Ok(turn)) = tokio::time::timeout(EXPORT_TURN_WAIT, turn).await else {
+        return Err(ApiError::RateLimitedBecause {
+            retry_after_s: EXPORT_TURN_WAIT.as_secs(),
+            reason: "another log export is running on this node".into(),
+        });
+    };
+    log_db_blocking(store, move |store| {
+        let _turn = turn;
+        export(store)
+    })
+    .await
+}
+
+/// The body of an access-log export.
+fn export_body(entries: &[LogEntry], json: bool) -> Result<String, String> {
+    if json {
+        return serde_json::to_string(entries)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+    let mut csv = String::with_capacity(entries.len() * 120);
+    csv.push_str(
+        "timestamp,method,path,host,status,latency_ms,backend,client_ip,error,request_id\n",
+    );
+    for e in entries {
+        csv.push_str(&csv_escape(&e.timestamp));
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.method));
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.path));
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.host));
+        csv.push(',');
+        csv.push_str(&e.status.to_string());
+        csv.push(',');
+        csv.push_str(&e.latency_ms.to_string());
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.backend));
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.client_ip));
+        csv.push(',');
+        csv.push_str(&csv_escape(e.error.as_deref().unwrap_or("")));
+        csv.push(',');
+        csv.push_str(&csv_escape(&e.request_id));
+        csv.push('\n');
+    }
+    Ok(csv)
+}
+
 /// GET /api/v1/logs/export - download matching access logs as CSV (default) or JSON.
 pub async fn export_logs(
     Extension(state): Extension<AppState>,
@@ -416,123 +494,33 @@ pub async fn export_logs(
 
     let logs_query = params.to_logs_query();
 
-    // Collect entries from the persistent store or in-memory buffer.
-    let entries: Vec<LogEntry> = if let Some(ref store) = state.log_store {
-        // Off the tokio worker - the export query can scan up to
-        // EXPORT_MAX_ENTRIES (10 000) rows under WAL contention.
-        log_db_blocking(store, move |s| {
-            s.query_export(&logs_query, EXPORT_MAX_ENTRIES)
+    let json = format == "json";
+    let body = if let Some(ref store) = state.log_store {
+        export_blocking(store, move |s| {
+            export_body(&s.query_export(&logs_query, EXPORT_MAX_ENTRIES)?, json)
         })
         .await?
     } else {
-        // Fallback: filter in-memory buffer (same logic as get_logs but without limit).
-        let all = state.log_buffer.snapshot();
-        all.into_iter()
-            .filter(|e| {
-                if let Some(ref route) = logs_query.route {
-                    if !e.host.contains(route.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(status) = logs_query.status {
-                    if e.status != status {
-                        return false;
-                    }
-                }
-                if let Some(min) = logs_query.status_min {
-                    if e.status < min {
-                        return false;
-                    }
-                }
-                if let Some(max) = logs_query.status_max {
-                    if e.status > max {
-                        return false;
-                    }
-                }
-                if let Some(ref time_from) = logs_query.time_from {
-                    if e.timestamp.as_str() < time_from.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(ref time_to) = logs_query.time_to {
-                    if e.timestamp.as_str() > time_to.as_str() {
-                        return false;
-                    }
-                }
-                if let Some(ref search) = logs_query.search {
-                    let s = search.to_lowercase();
-                    let matches = e.method.to_lowercase().contains(&s)
-                        || e.path.to_lowercase().contains(&s)
-                        || e.host.to_lowercase().contains(&s)
-                        || e.backend.to_lowercase().contains(&s)
-                        || e.error
-                            .as_ref()
-                            .is_some_and(|err| err.to_lowercase().contains(&s));
-                    if !matches {
-                        return false;
-                    }
-                }
-                true
-            })
-            .take(EXPORT_MAX_ENTRIES)
-            .collect()
+        let (entries, _) = buffered_entries(&state, &logs_query, None);
+        export_body(&entries, json).map_err(ApiError::Internal)?
     };
 
-    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-
-    if format == "json" {
-        let body = serde_json::to_string(&entries)
-            .map_err(|e| ApiError::Internal(format!("JSON serialization failed: {e}")))?;
-        let filename = format!("lorica-logs-{today}.json");
-        Ok((
-            [
-                (header::CONTENT_TYPE, "application/json".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
-                ),
-            ],
-            body,
-        ))
+    let today = chrono::Utc::now().format("%Y-%m-%d");
+    let content_type = if json {
+        "application/json"
     } else {
-        let mut csv = String::with_capacity(entries.len() * 120);
-        csv.push_str(
-            "timestamp,method,path,host,status,latency_ms,backend,client_ip,error,request_id\n",
-        );
-        for e in &entries {
-            csv.push_str(&csv_escape(&e.timestamp));
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.method));
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.path));
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.host));
-            csv.push(',');
-            csv.push_str(&e.status.to_string());
-            csv.push(',');
-            csv.push_str(&e.latency_ms.to_string());
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.backend));
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.client_ip));
-            csv.push(',');
-            csv.push_str(&csv_escape(e.error.as_deref().unwrap_or("")));
-            csv.push(',');
-            csv.push_str(&csv_escape(&e.request_id));
-            csv.push('\n');
-        }
-        let filename = format!("lorica-logs-{today}.csv");
-        Ok((
-            [
-                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{filename}\""),
-                ),
-            ],
-            csv,
-        ))
-    }
+        "text/csv; charset=utf-8"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"lorica-logs-{today}.{format}\""),
+            ),
+        ],
+        body,
+    ))
 }
 
 /// DELETE /api/v1/logs - empty both the in-memory ring buffer and the persistent store.
@@ -826,9 +814,36 @@ mod tests {
         assert_eq!(lq.status_max, Some(299));
         assert_eq!(lq.time_from.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(lq.time_to.as_deref(), Some("2026-01-02T00:00:00Z"));
-        assert!(lq.limit.is_none());
+        assert_eq!(lq.limit, Some(EXPORT_MAX_ENTRIES));
         assert!(lq.after_id.is_none());
         assert!(lq.before_id.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_export_runs_at_a_time_and_the_next_is_told_when_to_come_back() {
+        let dir = tempfile::tempdir().expect("test setup: dir");
+        let store = std::sync::Arc::new(LogStore::open(dir.path()).expect("test setup: store"));
+        let running = std::sync::Arc::clone(store.export_turn())
+            .acquire_owned()
+            .await
+            .expect("the turn");
+        let refused = export_blocking(&store, |_| Ok(()))
+            .await
+            .expect_err("a second export while one runs")
+            .into_response();
+        assert_eq!(refused.status(), http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.headers()[header::RETRY_AFTER],
+            EXPORT_TURN_WAIT.as_secs().to_string()
+        );
+
+        // One that ends within the wait lets the next run.
+        let (next, ()) = tokio::join!(export_blocking(&store, |_| Ok(7)), async {
+            tokio::time::sleep(EXPORT_TURN_WAIT / 2).await;
+            drop(running);
+        });
+        assert_eq!(next.expect("the next export"), 7);
+        assert_eq!(store.export_turn().available_permits(), 1);
     }
 
     #[tokio::test]

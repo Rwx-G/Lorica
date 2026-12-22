@@ -292,12 +292,24 @@ fn validate_settings(data: &ImportData) -> Result<()> {
         .map_err(|reason| ConfigError::Validation(format!("global_settings: {reason}")))
 }
 
-/// Refuse a file whose users hold no enabled super admin, the rule the
-/// users handlers apply to a delete, a demotion or a disable: imported,
-/// it would leave nobody able to administer the node. A file listing no
-/// user at all does not carry the users table and leaves it as it is
-/// (see [`import_to_store`]).
+/// Refuse a user the users handlers would not have stored, by its name
+/// or its password hash ([`crate::validation::user`]); a hash the export
+/// redacted is left to [`validate`]. Then refuse a file whose users hold
+/// no enabled super admin, the rule those handlers apply to a delete, a
+/// demotion or a disable: imported, it would leave nobody able to
+/// administer the node. A file listing no user at all does not carry the
+/// users table and leaves it as it is (see [`import_to_store`]).
 fn validate_users(data: &ImportData) -> Result<()> {
+    for user in &data.users {
+        crate::validation::user::validate_username(&user.username)
+            .and_then(|()| match user.password_hash.as_str() {
+                crate::export::REDACTED => Ok(()),
+                hash => crate::validation::user::validate_password_hash(hash),
+            })
+            .map_err(|reason| {
+                ConfigError::Validation(format!("user '{}': {reason}", user.username))
+            })?;
+    }
     let administered = data
         .users
         .iter()
@@ -1410,6 +1422,33 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("certificate 'c-2': domain"), "{message}");
         assert!(message.contains("before 1.11.2"), "{message}");
+    }
+
+    /// A name the users handlers refuse, or a password in place of its
+    /// hash, is refused naming the user and never the value.
+    #[test]
+    fn a_user_no_handler_would_store_is_refused() {
+        let store = ConfigStore::open_in_memory().expect("test setup: store");
+        let mut data = parse_toml(&export_to_toml(&store).expect("export")).expect("parses");
+        for name in ["Admin", "a", "x\ty", "bad name"] {
+            data.users = vec![
+                user("u-1", "root", "super_admin"),
+                user("u-2", name, "viewer"),
+            ];
+            let err = import_to_store(&store, &data).expect_err(name).to_string();
+            assert!(err.contains("username must be"), "{name}: {err}");
+        }
+        data.users = vec![user("u-1", "root", "super_admin")];
+        data.users[0].password_hash = "Cleartext-Pass-42!".into();
+        let err = import_to_store(&store, &data)
+            .expect_err("a password")
+            .to_string();
+        assert!(
+            err.contains("user 'root'") && err.contains("Argon2"),
+            "{err}"
+        );
+        assert!(!err.contains("Cleartext"), "{err}");
+        assert!(store.list_users().expect("read").is_empty());
     }
 
     /// The same id twice: the "keep an enabled super admin" rule saw the

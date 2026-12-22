@@ -33,7 +33,9 @@ use chrono::{DateTime, Duration, Utc};
 use lorica_cluster::messages::{
     SlaBucketRow, SlaPull, SlaPullAck, SlaSummaryRow, StreamSlaBucketRow, StreamSlaSummaryRow,
 };
-use lorica_config::models::{Role, SlaBucket, SlaSummary, StreamSlaBucket, StreamSlaSummary};
+use lorica_config::models::{
+    Role, Route, SlaBucket, SlaSummary, StreamSlaBucket, StreamSlaSummary,
+};
 use serde::Deserialize;
 
 use crate::db::db_blocking;
@@ -467,15 +469,18 @@ pub fn bucket_from_wire(r: SlaBucketRow) -> Result<SlaBucket, String> {
 ///
 /// # Errors
 ///
-/// `NotFound` when this node holds no such route, or the store's error.
+/// `NotFound` when this node holds no such route or `admits` refuses it,
+/// so a caller it is narrowed for cannot tell the two apart; or the
+/// store's error.
 pub(crate) async fn local_route_sla(
     state: &AppState,
     route_id: String,
+    admits: impl Fn(&Route) -> bool + Send + 'static,
 ) -> Result<Vec<SlaSummary>, ApiError> {
     db_blocking(&state.store, move |store| {
-        // Verify route exists
         store
             .get_route(&route_id)?
+            .filter(|route| admits(route))
             .ok_or_else(|| ApiError::NotFound(format!("route {route_id}")))?;
 
         lorica_bench::results::compute_all_windows(store, &route_id, "passive")
@@ -502,7 +507,9 @@ pub async fn get_route_sla(
         let summaries: Vec<SlaSummary> = ack.summaries.into_iter().map(summary_from_wire).collect();
         return Ok(json_data(summaries));
     }
-    Ok(json_data(local_route_sla(&state, route_id).await?))
+    Ok(json_data(
+        local_route_sla(&state, route_id, |_| true).await?,
+    ))
 }
 
 /// Query parameters for bucket queries: `?from=&to=&source=passive|active&node=`.
@@ -888,7 +895,9 @@ pub async fn clear_route_sla(
 /// the rows at positions `skip..skip + take` of the full overview and
 /// no other, the routes before `skip` never computed, so neither a deep
 /// offset nor a large one costs a summary it does not answer. A caller
-/// that wants `has_more` asks for one row past its window.
+/// that wants `has_more` asks for one row past its window. The full
+/// overview is that of the routes `admits` keeps, so the window counts
+/// their rows alone.
 ///
 /// # Errors
 ///
@@ -896,8 +905,9 @@ pub async fn clear_route_sla(
 pub(crate) async fn local_sla_overview(
     state: &AppState,
     window: Option<SlaWindow>,
+    admits: impl Fn(&Route) -> bool + Send + 'static,
 ) -> Result<Vec<SlaSummary>, ApiError> {
-    local_sla_overview_over(state, window, &OVERVIEW_WINDOWS).await
+    local_sla_overview_over(state, window, &OVERVIEW_WINDOWS, admits).await
 }
 
 /// [`local_sla_overview`] over `periods` only, one row per route and
@@ -907,6 +917,7 @@ async fn local_sla_overview_over(
     state: &AppState,
     window: Option<SlaWindow>,
     periods: &'static [lorica_bench::results::SlaWindow],
+    admits: impl Fn(&Route) -> bool + Send + 'static,
 ) -> Result<Vec<SlaSummary>, ApiError> {
     let SlaWindow { skip, take } = window.unwrap_or(SlaWindow {
         skip: 0,
@@ -922,6 +933,7 @@ async fn local_sla_overview_over(
         let now = Utc::now();
         routes
             .iter()
+            .filter(|route| admits(route))
             .flat_map(|route| periods.iter().map(move |period| (route, period)))
             .skip(skip)
             .take(take)
@@ -1028,7 +1040,7 @@ pub async fn get_sla_overview(
         return Ok(json_data(summaries));
     }
     Ok(json_data(
-        local_sla_overview_over(&state, None, periods).await?,
+        local_sla_overview_over(&state, None, periods, |_| true).await?,
     ))
 }
 
