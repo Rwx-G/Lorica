@@ -24,7 +24,6 @@ use lorica_api::logs::{LogBuffer, LogEntry};
 use lorica_bench::SlaCollector;
 use lorica_cache::cache_control::CacheControl;
 use lorica_cache::eviction::simple_lru;
-use lorica_cache::filters::resp_cacheable;
 use lorica_cache::key::HashBinary;
 use lorica_cache::lock::CacheLock;
 use lorica_cache::predictor::Predictor;
@@ -283,6 +282,9 @@ pub(crate) use forward_auth::{
     verdict_identity,
 };
 pub(crate) use forward_auth::{run_forward_auth_keyed, ForwardAuthOutcome};
+
+mod cache_admission;
+use cache_admission::{cache_admission, over_cache_cap};
 
 mod compression;
 use compression::{compresses_response, rewrite_may_apply, route_response_compression};
@@ -1856,59 +1858,14 @@ impl ProxyHttp for LoricaProxy {
 
     /// Decide whether the upstream response should be admitted to cache.
     ///
-    /// When the origin sends Cache-Control, the standard resp_cacheable
-    /// logic is used (honouring max-age, no-store, private, etc.).
-    /// When the origin sends no cache directives, we build a [CacheMeta]
-    /// with the route's cache_ttl_s as the fresh duration.
+    /// The rule is [`cache_admission`], shared with the compression hook.
     fn response_cache_filter(
         &self,
         _session: &Session,
         resp: &ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> Result<RespCacheable> {
-        let ttl_s = ctx
-            .route_snapshot
-            .as_ref()
-            .map(|r| r.cache_ttl_s as u64)
-            .unwrap_or(300);
-
-        let cc = CacheControl::from_resp_headers(resp);
-
-        // If the origin sends explicit Cache-Control, honour it fully
-        if cc.is_some() {
-            return Ok(resp_cacheable(
-                cc.as_ref(),
-                resp.clone(),
-                false, // auth requests already filtered in request_cache_filter
-                &CACHE_DEFAULTS_5MIN,
-            ));
-        }
-
-        // No Cache-Control from origin: cache 200/301 with the route TTL
-        let status = resp.status.as_u16();
-        if status == 200 || status == 301 {
-            let now = std::time::SystemTime::now();
-            let fresh_until = now + Duration::from_secs(ttl_s);
-            let swr = ctx
-                .route_snapshot
-                .as_ref()
-                .map(|r| r.stale_while_revalidate_s.max(0) as u32)
-                .unwrap_or(10);
-            let sie = ctx
-                .route_snapshot
-                .as_ref()
-                .map(|r| r.stale_if_error_s.max(0) as u32)
-                .unwrap_or(60);
-            Ok(RespCacheable::Cacheable(CacheMeta::new(
-                fresh_until,
-                now,
-                swr,
-                sie,
-                resp.clone(),
-            )))
-        } else {
-            Ok(RespCacheable::Uncacheable(NoCacheReason::OriginNotCache))
-        }
+        Ok(cache_admission(ctx.route_snapshot.as_deref(), resp))
     }
 
     /// Serve stale cached responses when the upstream is unavailable.
@@ -2718,9 +2675,10 @@ impl ProxyHttp for LoricaProxy {
 
         // Route compression the hook held back for the rewrite runs on
         // the body the rewrite emits. A response the rewrite then passes
-        // over (the cache took it, or the route's header overrides moved
-        // it out of the rewrite's types) goes out unencoded, as every
-        // response of a route with a rewrite did before 1.11.0.
+        // over (the route's header overrides moved it out of the rewrite's
+        // types) goes out unencoded, as every response of a route with a
+        // rewrite did before 1.11.0. One the cache stores was not held
+        // back.
         if let Some(compression) = ctx.deferred_compression.take() {
             if ctx.response_rewrite_state.is_some() {
                 let mut after_rewrite =
@@ -2785,7 +2743,14 @@ impl ProxyHttp for LoricaProxy {
     /// refuses. Whether the rewrite fires is only settled in
     /// `response_filter`, after the cache has judged the response and the
     /// route's header overrides have applied, so the hold is decided on
-    /// what may happen there.
+    /// what may happen there. A response the cache is about to store is
+    /// the exception: the rewrite never runs on it, so it is compressed
+    /// here, as on a route without a rewrite.
+    ///
+    /// Compressing drops `Content-Length`, which is what the cache reads
+    /// next to refuse a response over the route's `cache_max_bytes`
+    /// before it starts storing it. Left to find out on the way, it fails
+    /// the request at the cap, so the refusal is made here.
     fn response_compression(
         &self,
         session: &mut Session,
@@ -2798,7 +2763,25 @@ impl ProxyHttp for LoricaProxy {
         }
         let compression =
             route_response_compression(route, session.req_header(), upstream_response);
-        if route.response_rewrite.is_some() {
+        if session.cache.enabled()
+            && over_cache_cap(session.cache.max_file_size_bytes(), upstream_response)
+        {
+            session
+                .cache
+                .response_became_uncacheable(NoCacheReason::ResponseTooLarge);
+            session.cache.disable(NoCacheReason::ResponseTooLarge);
+            // The cache had the backend asked for the whole body, so a
+            // client that asked for a range gets it whole.
+            session.ignore_downstream_range = true;
+        }
+        let cache_stores = || {
+            session.cache.enabled()
+                && matches!(
+                    cache_admission(Some(route), upstream_response),
+                    RespCacheable::Cacheable(_)
+                )
+        };
+        if route.response_rewrite.is_some() && !cache_stores() {
             let config = self.config.load();
             let preset = config
                 .security_presets

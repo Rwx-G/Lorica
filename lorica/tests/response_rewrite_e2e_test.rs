@@ -33,7 +33,7 @@ mod common;
 use common::reserve_port;
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1172,4 +1172,123 @@ async fn a_compressed_body_without_content_length_reaches_the_client_chunk_by_ch
         body.contains("\"line\":1") && body.contains("\"line\":2"),
         "{body}"
     );
+}
+
+/// `client`'s gzip-accepting GET of `path` on `harness`.
+async fn get_gzip(harness: &ProxyHarness, path: &str) -> reqwest::Response {
+    plain_client()
+        .get(format!("{}{path}", harness.url()))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_the_cache_takes_on_a_rewriting_route_is_compressed() {
+    const PAGE: &[u8] =
+        b"<html><body>backend at http://internal.svc:8080/api, again http://internal.svc:8080/</body></html>";
+    let hits = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&hits);
+    let origin = spawn_scripted_origin(Arc::new(move |_req| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        static_response("text/html", PAGE)
+    }))
+    .await;
+    let mut route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    route.cache_enabled = true;
+    let harness = harness_for(route, origin).await;
+
+    // The cache wins over the rewrite, so the page goes out as the
+    // backend wrote it, compressed on the miss and on the hit alike.
+    for request in ["miss", "hit"] {
+        let resp = get_gzip(&harness, "cached").await;
+        assert_eq!(content_encoding(&resp), Some("gzip"), "{request}");
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(gunzip(&body), PAGE.to_vec(), "{request}");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the second came from cache");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_the_cache_refuses_on_a_rewriting_route_is_rewritten_then_compressed() {
+    // The two ways the cache refuses a response on its header: the
+    // backend forbids storing it, or it declares more than the route
+    // caches. Compressing either before the rewrite would lose the
+    // rewrite.
+    const PAGE: &str = "<p>see http://internal.svc:8080 for the details, all of them</p>";
+    let origin = spawn_scripted_origin(Arc::new(|req| {
+        let plain = static_response("text/html", PAGE.as_bytes());
+        if req.starts_with("GET /private ") {
+            let head = b"HTTP/1.1 200 OK\r\n";
+            let mut out = head.to_vec();
+            out.extend_from_slice(b"Cache-Control: no-store\r\n");
+            out.extend_from_slice(&plain[head.len()..]);
+            out
+        } else {
+            plain
+        }
+    }))
+    .await;
+    let mut route = compressing(test_route(Some(simple_cfg(vec![literal(
+        "http://internal.svc:8080",
+        "https://api.example.com",
+    )]))));
+    route.cache_enabled = true;
+    let mut capped = route.clone();
+    capped.cache_max_bytes = PAGE.len() as i64 - 1;
+
+    for (route, path) in [(route, "private"), (capped, "large")] {
+        let harness = harness_for(route, origin).await;
+        // Twice: the second request meets the cache's memory of the
+        // first refusal, and is bypassed.
+        for _ in 0..2 {
+            let resp = get_gzip(&harness, path).await;
+            assert_eq!(content_encoding(&resp), Some("gzip"), "{path}");
+            let body = resp.bytes().await.unwrap();
+            assert_eq!(
+                String::from_utf8(gunzip(&body)).unwrap(),
+                "<p>see https://api.example.com for the details, all of them</p>",
+                "{path}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_larger_than_the_cache_takes_is_delivered_whole_when_compressed() {
+    // Text that gzip cannot bring under the cap: the cache must refuse
+    // it on the length the backend declared, not in the middle of the
+    // transfer, which cuts the client off.
+    const CAP: usize = 4_096;
+    let mut state: u32 = 0x9E37_79B9;
+    let page: Vec<u8> = (0..CAP * 32)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            b'!' + (state % 90) as u8
+        })
+        .collect();
+    let served = page.clone();
+    let origin =
+        spawn_scripted_origin(Arc::new(move |_req| static_response("text/plain", &served))).await;
+    let mut route = compressing(test_route(None));
+    route.cache_enabled = true;
+    route.cache_max_bytes = CAP as i64;
+    let harness = harness_for(route, origin).await;
+
+    for request in 1..=2 {
+        let resp = get_gzip(&harness, "oversize").await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(content_encoding(&resp), Some("gzip"), "request {request}");
+        let body = resp
+            .bytes()
+            .await
+            .unwrap_or_else(|e| panic!("request {request} was cut off: {e}"));
+        assert!(gunzip(&body) == page, "request {request}: another body");
+    }
 }

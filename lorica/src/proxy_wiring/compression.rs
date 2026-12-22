@@ -141,10 +141,10 @@ pub(crate) fn route_response_compression(
 /// is not in play. Here is the header as the backend sent it, so the
 /// answer leans to yes: whenever the route's own headers or its security
 /// preset (`preset_headers`) set or remove `Content-Type` or
-/// `Content-Encoding`, the two headers the rewrite reads, and whatever
-/// the cache will do. A wrong yes costs the compression of that one
-/// response; a wrong no would compress a body the rewrite then refuses,
-/// and the rewrite would not happen.
+/// `Content-Encoding`, the two headers the rewrite reads. The caller has
+/// already set aside a response the cache stores. A wrong yes costs the
+/// compression of that one response; a wrong no would compress a body the
+/// rewrite then refuses, and the rewrite would not happen.
 pub(crate) fn rewrite_may_apply(
     route: &Route,
     preset_headers: Option<&HashMap<String, String>>,

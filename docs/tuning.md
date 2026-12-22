@@ -180,13 +180,13 @@ level, and marks the response `Vary: Accept-Encoding`.
   `Content-Length` was not compressed.
 - **On a route with a response-body rewrite**, a response the rewrite
   may rewrite is compressed after it, on the rewritten body; any other
-  response of the route is compressed as on any route. A response held
-  back for the rewrite that the rewrite then passes over (the route's
-  cache took it, or the route's header overrides moved it out of the
-  rewrite's types) goes out uncompressed. A rewritten, compressed
-  response is compressed again for every request and never cached
-  compressed, since the rewrite and the cache never both apply to one
-  response. Before 1.11.0 a route with a rewrite compressed nothing.
+  response of the route is compressed as on any route, one the route's
+  cache stores included (since 1.12.1): the cache wins over the rewrite,
+  which never runs on it. A response held back for the rewrite that the
+  route's header overrides then move out of the rewrite's types goes out
+  uncompressed. A rewritten, compressed response is compressed again for
+  every request and never cached compressed, since the rewrite and the
+  cache never both apply to one response. Before 1.11.0 a route with a rewrite compressed nothing.
 - **With the cache on**, the compressed and plain variants of a URL are
   cached apart, per `Accept-Encoding`.
 - **The nginx import** maps `gzip on` and `brotli on` onto
