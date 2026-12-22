@@ -39,7 +39,7 @@ An audit of the whole product and what it found, fixed. There is no schema migra
 - **A cached route honours `Accept-Encoding` as written**: `gzip;q=0` refuses gzip, and two headers that accept the same codings share one copy.
 - **`lorica_cache_body_bytes` and `lorica_cache_storage_full_total`** show the memory cached bodies take and the responses not stored for lack of room.
 - **A log row keeps the first 4 KiB of a path and a WAF event the first 1 KiB of what matched.** Either could take as much as the client sent.
-- **Dependencies refreshed.** The dashboard builds with vite 8.4.5.
+- **Dependencies refreshed.** The dashboard builds with vite 8.4.5 and is linted with `@typescript-eslint/parser` 8.77.0.
 
 ### Fixed
 
