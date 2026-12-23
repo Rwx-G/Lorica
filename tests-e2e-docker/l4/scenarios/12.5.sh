@@ -213,8 +213,13 @@ scenario_12_5_ac2_byte_bound() {
 # benchmark range, RFC 2544), so every datagram is a new source and A's
 # rate table fills; A's backend answers past the byte bound, so nothing
 # is ever sent to those addresses. Stream B, on the same node, keeps
-# serving a client throughout, and A's refusals are session_table_full
-# only.
+# serving a client throughout, and A is held by its own limits only:
+# its full table, and its session ceiling when the backend lags. The
+# rate table has 4 slots per session of the ceiling, so no
+# `max_sessions` lets a flood fill the one with the other out of reach:
+# at the default 4,096 and 20,000 new sources per second, answers 0.2 s
+# late are enough (a CI run counted 1,405 session_cap refusals beside
+# 158,639 session_table_full).
 scenario_12_5_ac5_table_isolation() {
     local amp echo a b node_ip ca cb client full other spoof
     trap 'l4s_cleanup_streams l4e-ti-' EXIT
@@ -241,13 +246,13 @@ scenario_12_5_ac5_table_isolation() {
     cb=$(l4e_settled_counters "$b")
 
     full=$(l4e_count "$ca" refused session_table_full)
-    other=$(l4s_jq "$ca" -r '[(.refused // [])[] | select(.reason != "session_table_full")] | length')
+    other=$(l4s_jq "$ca" -r '[(.refused // [])[] | select(.reason != "session_table_full" and .reason != "session_cap")] | length')
     [ "$full" -gt 0 ] || fail "stream A refused nothing as session_table_full: refused $(l4e_reasons "$ca" refused), accepted $(l4s_jq "$ca" -r '.accepted_total // 0')"
-    [ "$other" -eq 0 ] || fail "stream A refused for other reasons too: $(l4e_reasons "$ca" refused)"
+    [ "$other" -eq 0 ] || fail "stream A refused for reasons other than its own table and session ceiling: $(l4e_reasons "$ca" refused)"
     [ "$(l4s_jq "$client" -r '.answered == .sent and .sent > 0')" = true ] \
         || fail "stream B's client was not answered every time during the flood: ${client}"
     [ "$(l4e_reasons "$cb" refused)" = - ] || fail "stream B refused sessions: $(l4e_reasons "$cb" refused)"
-    pass "stream A: $(l4s_jq "$spoof" -r .sent) datagrams from random sources, $(l4s_jq "$ca" -r '.accepted_total // 0') sessions accepted, refused $(l4e_reasons "$ca" refused) and nothing else; stream B: client $(l4s_jq "$client" -r '"\(.answered)/\(.sent)"') answered, no refusal"
+    pass "stream A: $(l4s_jq "$spoof" -r .sent) datagrams from random sources, $(l4s_jq "$ca" -r '.accepted_total // 0') sessions accepted, refused $(l4e_reasons "$ca" refused), its own limits only; stream B: client $(l4s_jq "$client" -r '"\(.answered)/\(.sent)"') answered, no refusal"
 }
 
 # ---- IV2 -------------------------------------------------------------

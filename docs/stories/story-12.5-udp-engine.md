@@ -1193,7 +1193,9 @@ itself, orphan containers torn down first.
       `response_byte_bound`.
 - [x] **Table isolation (AC #5).** The spoofer switches to random source
       addresses on stream A; a second UDP stream B keeps serving a
-      client, and A's refusals are `session_table_full` only.
+      client, and A's refusals are its own: `session_table_full`, and
+      `session_cap` when the backend's answers lag (accepted since
+      1.12.2's CI, where a slow runner produced some).
 - [x] **IV2.** Two DNS responders behind a UDP stream at default settings;
       the load generator sends at twice the capacity formula
       (`2 x 4,096 / 10` = 820 queries per second, under the default
