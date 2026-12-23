@@ -2402,15 +2402,27 @@ fn test_sanitize_html_encoded_javascript_bypass() {
 
 #[test]
 fn test_sanitize_html_keeps_no_namespace_switch_nor_comment() {
-    // The mutation XSS classes ammonia has fixed (RUSTSEC-2026-0533 the
-    // latest) are reached only through an element kept across an HTML /
+    // The mutation XSS classes ammonia has fixed (RUSTSEC-2026-0533 for
+    // one) are reached only through an element kept across an HTML /
     // SVG / MathML switch (`math` + a MathML text integration point,
-    // `svg` + `foreignObject`), with comments kept. This sanitizer keeps
-    // none of them; allowing one puts the error page back in that class.
+    // `svg` + `foreignObject`), with comments kept, and
+    // RUSTSEC-2026-0716 through `set` kept inside `math`. This sanitizer
+    // keeps none of them; allowing one puts the error page back in that
+    // class.
     let input = "<svg><foreignObject><p>a</p></foreignObject></svg>\
-                 <math><mi>b</mi><mtext>c</mtext></math><!--d-->";
+                 <math><mi>b</mi><mtext>c</mtext>\
+                 <set href=\"javascript:alert(1)\"><mi>e</mi></set></math><!--d-->";
     let sanitized = sanitize_html(input);
-    for kept in ["<svg", "<foreignObject", "<math", "<mi", "<mtext", "<!--"] {
+    for kept in [
+        "<svg",
+        "<foreignObject",
+        "<math",
+        "<mi",
+        "<mtext",
+        "<set",
+        "javascript:",
+        "<!--",
+    ] {
         assert!(!sanitized.contains(kept), "{kept} survived: {sanitized}");
     }
 }

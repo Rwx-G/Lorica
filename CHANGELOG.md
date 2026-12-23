@@ -19,6 +19,8 @@ Author: Rwx-G
 
 ### Security
 
+- **`ammonia` 4.2.7** ([RUSTSEC-2026-0716](https://rustsec.org/advisories/RUSTSEC-2026-0716), published 2026-12-22): a `javascript:` link could pass the sanitizer on a `set` element inside `math`. Lorica's error-page sanitizer allows neither element, so it was not reachable.
+
 ## [1.12.2] - 2026-12-22
 
 ### Added
