@@ -1745,11 +1745,12 @@ impl LoricaProxy {
     ///      spoof signal possible).
     /// 4. Map the verdict: `ApplyPolicy + Deny` -> 403 with
     ///    `Retry-After: 86400` + the route's `error_page_html`;
-    ///    `ApplyPolicy + Log` -> `log` counter, stage AC #11 headers,
-    ///    fall through; `Spoofed` -> per-route
+    ///    `ApplyPolicy + Log` -> `log` counter, access-log note, stage
+    ///    AC #11 headers, fall through; `Spoofed` -> per-route
     ///    `ai_bot_spoofed_fallback` (global
     ///    `ai_bot_treat_spoofed_as` when unset) with the
-    ///    `action="spoofed"` counter on Deny / Log.
+    ///    `action="spoofed"` counter in every case and the access-log
+    ///    note on Log.
     ///
     /// Terminal: 403 (Deny verdicts only).
     pub(super) async fn check_ai_bot(
@@ -1818,6 +1819,7 @@ impl LoricaProxy {
                 }
                 AiBotPolicy::Log => {
                     lorica_api::metrics::record_ai_bot(&crawler.name, route_id, "log");
+                    ctx.ai_crawler_note = Some(format!("ai_bot log {}", crawler.name));
                     stage_verified_bot_headers(ctx, crawler, config, verified);
                     Ok(None)
                 }
@@ -1845,6 +1847,7 @@ impl LoricaProxy {
                     }
                     SpoofedFallback::Log => {
                         lorica_api::metrics::record_ai_bot(&crawler.name, route_id, "spoofed");
+                        ctx.ai_crawler_note = Some(format!("ai_bot log spoofed {}", crawler.name));
                         Ok(None)
                     }
                     SpoofedFallback::Allow => {

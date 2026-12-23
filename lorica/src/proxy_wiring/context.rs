@@ -95,6 +95,10 @@ pub struct RequestCtx {
     /// Human-readable reason when the proxy short-circuits with an error status
     /// (e.g. "WAF blocked", "rate limited", "return_status rule", "IP banned").
     pub block_reason: Option<String>,
+    /// What the AI crawler policy recorded about a request it let
+    /// through under `log`. Goes to the access-log row beside any error;
+    /// it is not one, so it never makes the request count as refused.
+    pub ai_crawler_note: Option<String>,
     /// The security feature that refused the request, for the traffic
     /// history. `None` on a refusal that is access control or capacity.
     pub refusal: Option<Refusal>,
@@ -274,6 +278,15 @@ pub struct RequestCtx {
 }
 
 impl RequestCtx {
+    /// The `error` column of the access-log row: the request's `error`,
+    /// then what the AI crawler policy recorded about it.
+    pub(super) fn access_log_error(&self, error: Option<&str>) -> Option<String> {
+        match (error, self.ai_crawler_note.as_deref()) {
+            (Some(error), Some(note)) => Some(format!("{error}; {note}")),
+            (error, note) => error.or(note).map(str::to_string),
+        }
+    }
+
     /// This finished request as the traffic history counts it.
     ///
     /// On `matched_route_entry`, not `route_id`: that one is set in

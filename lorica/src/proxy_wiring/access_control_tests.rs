@@ -752,6 +752,48 @@ async fn the_access_log_keeps_the_start_of_a_very_long_path() {
     assert!(rows[0].path.len() <= 4096, "{}", rows[0].path.len());
 }
 
+/// A crawler let through under `log` is named on its access-log row, and
+/// the request is neither refused nor counted as such.
+#[tokio::test]
+async fn a_crawler_the_policy_only_logs_is_named_on_its_access_log_row() {
+    use lorica_config::models::{AiBotPolicy, SpoofedFallback};
+
+    // Bytespider has no verification to fail; GPTBot is spoofed from here.
+    for (agent, fallback, expected) in [
+        ("Bytespider", None, Some("ai_bot log Bytespider")),
+        (
+            "GPTBot/1.2",
+            Some(SpoofedFallback::Log),
+            Some("ai_bot log spoofed GPTBot"),
+        ),
+        ("GPTBot/1.2", Some(SpoofedFallback::Allow), None),
+        ("Mozilla/5.0", Some(SpoofedFallback::Log), None),
+    ] {
+        let mut watched = route();
+        watched.ai_bot_policy = Some(AiBotPolicy::Log);
+        watched.ai_bot_spoofed_fallback = fallback;
+        let proxy = proxy(vec![watched]);
+        let (mut session, _wire) = session(CLIENT, "GET /", &[("User-Agent", agent)]).await;
+        let mut ctx = proxy.new_ctx();
+        let answered = proxy.request_filter(&mut session, &mut ctx).await;
+        assert!(!answered.expect("the filter runs"), "{agent}");
+        assert!(ctx.block_reason.is_none(), "{agent}");
+        assert_eq!(ctx.refusal, None, "{agent}");
+
+        proxy.logging(&mut session, None, &mut ctx).await;
+        let rows = proxy.log_buffer.snapshot();
+        assert_eq!(rows.len(), 1, "{agent}");
+        assert_eq!(rows[0].error.as_deref(), expected, "{agent} {fallback:?}");
+
+        // A failure of the request stays readable beside the note.
+        let failed = ctx.access_log_error(Some("upstream down"));
+        let beside = expected.map_or("upstream down".to_string(), |note| {
+            format!("upstream down; {note}")
+        });
+        assert_eq!(failed, Some(beside), "{agent} {fallback:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_reads_nothing_is_waited_for_as_long_as_the_route_says() {
     let mut slow = route();

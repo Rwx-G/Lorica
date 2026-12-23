@@ -1010,6 +1010,7 @@ impl ProxyHttp for LoricaProxy {
             matched_backends: None,
             path_rule_literal_redirect: false,
             block_reason: None,
+            ai_crawler_note: None,
             refusal: None,
             cache_hit: None,
             body_bytes_received: 0,
@@ -2993,6 +2994,7 @@ impl ProxyHttp for LoricaProxy {
                 status = status,
                 latency_ms = latency_ms,
                 backend = backend_addr,
+                ai_crawler = ctx.ai_crawler_note.as_deref(),
                 error = %err,
                 "request completed with error"
             );
@@ -3005,6 +3007,7 @@ impl ProxyHttp for LoricaProxy {
                 status = status,
                 latency_ms = latency_ms,
                 backend = backend_addr,
+                ai_crawler = ctx.ai_crawler_note.as_deref(),
                 "request completed"
             );
         }
@@ -3081,7 +3084,7 @@ impl ProxyHttp for LoricaProxy {
                 status,
                 latency_ms,
                 backend: backend_addr.to_string(),
-                error: error_str,
+                error: ctx.access_log_error(error_str.as_deref()),
                 client_ip: client_ip.clone(),
                 is_xff: ctx.is_xff,
                 xff_proxy_ip: ctx.xff_proxy_ip.as_deref().unwrap_or("").to_string(),

@@ -854,8 +854,11 @@
     <ul>
       <li><em>Off</em> - no AI-crawler handling for this route.</li>
       <li><em>Deny</em> - block the request (403).</li>
-      <li><em>Log</em> - record the hit but let the request through.</li>
+      <li><em>Log</em> - let the request through and name the crawler in
+      the Error column of its log row.</li>
     </ul>
+    <p>Search the Logs page for <code>ai_bot</code> to list every request
+    this policy denied or logged.</p>
     <p>
       <strong>Spoofed fallback</strong> - a request whose User-Agent
       claims to be an AI bot but fails verification is treated

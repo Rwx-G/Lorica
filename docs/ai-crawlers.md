@@ -51,8 +51,13 @@ Three values for `Route.ai_bot_policy` :
 - **Off** (default) - filter is a no-op. Pre-Story-8.2 behaviour.
 - **Deny** - 403 + `Retry-After: 86400` + the route's
   `error_page_html` (if set, else a hardcoded plain-text fallback).
-- **Log** - allow + counter increment + structured-log entry. Use
+- **Log** - allow + counter increment + `ai_bot log <crawler>` in the
+  Error column of the request's access-log row (since v1.12.3). Use
   this to size up bot traffic before flipping to `Deny`.
+
+Searching the Logs page for `ai_bot` lists every request the policy
+denied or logged. On the console a logged crawler stays a `request
+completed` line, with an `ai_crawler` field: it is not an error.
 
 ## Spoofed-fallback (AC #3)
 
@@ -68,8 +73,10 @@ Three values :
 
 - **Deny** - reject with the same 403 / `Retry-After` shape as the
   matched-crawler Deny path. Default global value.
-- **Log** - allow + `lorica_ai_bot_total{action="spoofed"}`.
-- **Allow** - allow silently (no Decision, no spoofed counter).
+- **Log** - allow + `lorica_ai_bot_total{action="spoofed"}` +
+  `ai_bot log spoofed <crawler>` on the access-log row.
+- **Allow** - allow without a trace in the access log; only the
+  `spoofed` counter moves.
 
 ## False-positive policy
 

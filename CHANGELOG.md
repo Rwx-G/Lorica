@@ -21,7 +21,11 @@ Author: Rwx-G
 
 ## [1.12.3] - 2026-12-23
 
-The release of 1.12.2. Its tag was cut, but an advisory published the day before (see Security) stopped the release pipeline before it built anything, so no 1.12.2 package exists. A release tag is never moved, so the same changes ship as 1.12.3: everything listed under `[1.12.2]` is in this release.
+The release of 1.12.2. Its tag was cut, but an advisory published the day before (see Security) stopped the release pipeline before it built anything, so no 1.12.2 package exists. A release tag is never moved, so the same changes ship as 1.12.3: everything listed under `[1.12.2]` is in this release, with the fixes below.
+
+### Fixed
+
+- **A crawler the AI crawler policy only logs is named in the access log.** Under `Log`, the request was served and its row looked like any other. Its Error column now says `ai_bot log <crawler>`, or `ai_bot log spoofed <crawler>` when the spoofed fallback is `Log`. Searching the logs for `ai_bot` lists what the policy denied and logged.
 
 ### Security
 
