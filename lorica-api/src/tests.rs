@@ -71,6 +71,7 @@ pub(crate) async fn test_state() -> (AppState, SessionStore, RateLimiter) {
         alerts: None,
         adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
+        traffic_history: Default::default(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();
@@ -7591,6 +7592,7 @@ async fn test_state_with_waf() -> (AppState, SessionStore, RateLimiter) {
         alerts: None,
         adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
+        traffic_history: Default::default(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();
@@ -7652,6 +7654,7 @@ async fn test_state_with_workers() -> (AppState, SessionStore, RateLimiter) {
         alerts: None,
         adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
+        traffic_history: Default::default(),
     };
     let session_store = SessionStore::new(store).await;
     let rate_limiter = RateLimiter::new();

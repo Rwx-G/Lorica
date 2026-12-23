@@ -1914,6 +1914,7 @@ pub(crate) async fn spawn_cluster_runtime(
     bans: cluster_follower::BanApplier,
 ) -> ClusterStartup {
     let drain_logs = opts.log_store.clone();
+    let drain_traffic = opts.traffic_history.clone();
     let bans_for_drain = bans.clone();
     // Both roles need these; `opts` is consumed by the control-plane
     // path, so take the copies the follower needs first.
@@ -1968,6 +1969,7 @@ pub(crate) async fn spawn_cluster_runtime(
         let drain = telemetry_drain::spawn_telemetry_drain(
             Arc::clone(&follower.runtime),
             drain_logs,
+            drain_traffic,
             Arc::clone(store),
             bans_for_drain,
         );
@@ -2116,7 +2118,14 @@ pub(crate) struct ExitDrain {
 /// `tracker` end on every exit path, the hot-upgrade drain included,
 /// which has no shutdown signal: while they ran, `tracker.wait()` never
 /// returned and every exit waited out [`BACKGROUND_TASK_DRAIN_TIMEOUT`].
+///
+/// The traffic history this process has not written yet goes first: its
+/// thread writes on a period and nothing else stops it.
 pub(crate) async fn drain_for_exit(tracker: &tokio_util::task::TaskTracker) -> ExitDrain {
+    let flush = lorica_api::traffic_history::TrafficHistory::flush_at_exit;
+    if let Err(e) = tokio::task::spawn_blocking(flush).await {
+        warn!(error = %e, "the last traffic history flush failed");
+    }
     lorica_api::shutdown::begin();
     tracker.close();
     let (background_tasks, cluster_units) = tokio::join!(

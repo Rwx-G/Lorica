@@ -303,6 +303,9 @@ pub struct FleetQuery {
     /// column name from the caller rather than reading this field
     /// unconditionally.
     pub category: Option<String>,
+    /// First digit of the response status: `5` for the 5xx. Access
+    /// queries only, for the same reason.
+    pub status_class: Option<u8>,
     /// Return rows with an id strictly BELOW this one. Rows come back
     /// newest first, so this walks backwards through the table.
     pub before_id: Option<i64>,
@@ -393,6 +396,15 @@ impl ClusterTelemetryStore {
                 ON fleet_access_logs(node_id, timestamp);
             CREATE INDEX IF NOT EXISTS idx_fleet_access_ts
                 ON fleet_access_logs(timestamp);
+            -- The status filter, for the same reason and in the same
+            -- two shapes as the category filter below. Successes stay
+            -- out: they are most of the table, so a page of them is
+            -- found without an index, and leaving them out keeps these
+            -- two a fraction of its size.
+            CREATE INDEX IF NOT EXISTS idx_fleet_access_status
+                ON fleet_access_logs(node_id, status / 100, id) WHERE status / 100 <> 2;
+            CREATE INDEX IF NOT EXISTS idx_fleet_access_status_fleet
+                ON fleet_access_logs(status / 100, id) WHERE status / 100 <> 2;
 
             CREATE TABLE IF NOT EXISTS fleet_waf_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1011,14 +1023,7 @@ impl ClusterTelemetryStore {
     ///
     /// Returns the SQLite error text on a read failure.
     pub fn query_access(&self, params: &FleetQuery) -> Result<Vec<FleetAccessRow>, String> {
-        let (where_clause, binds) = params.build_where("host", None);
-        let sql = format!(
-            "SELECT id, node_id, timestamp, method, path, host, status, latency_ms,
-                    backend, error, client_ip, request_id
-             FROM fleet_access_logs {where_clause}
-             ORDER BY id DESC LIMIT {}",
-            params.page()
-        );
+        let (sql, binds) = Self::access_query_sql(params);
         let conn = self.conn.lock();
         let mut stmt = conn
             .prepare(&sql)
@@ -1047,6 +1052,20 @@ impl ClusterTelemetryStore {
             out.push(row.map_err(|e| format!("failed to read a fleet log row: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// The statement [`ClusterTelemetryStore::query_access`] runs, and
+    /// its binds; separate for the reason `waf_query_sql` is.
+    fn access_query_sql(params: &FleetQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+        let (where_clause, binds) = params.build_where("host", params.status_filter());
+        let sql = format!(
+            "SELECT id, node_id, timestamp, method, path, host, status, latency_ms,
+                    backend, error, client_ip, request_id
+             FROM fleet_access_logs {where_clause}
+             ORDER BY id DESC LIMIT {}",
+            params.page()
+        );
+        (sql, binds)
     }
 
     /// One page of fanned-in WAF events, newest first (AC #9).
@@ -1090,7 +1109,7 @@ impl ClusterTelemetryStore {
     /// binds. Separate so the query-plan tests inspect the exact SQL
     /// the read path issues rather than a copy that could drift from it.
     fn waf_query_sql(params: &FleetQuery) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
-        let (where_clause, binds) = params.build_where("route_hostname", Some("category"));
+        let (where_clause, binds) = params.build_where("route_hostname", params.category_filter());
         let sql = format!(
             "SELECT id, node_id, rule_id, description, category, severity, matched_field,
                     matched_value, timestamp, client_ip, route_hostname, action
@@ -1253,16 +1272,48 @@ impl TelemetryTable {
     }
 }
 
+/// A filter that only one of the two tables has.
+struct OwnFilter {
+    /// The condition, with one `?`.
+    condition: &'static str,
+    value: Box<dyn rusqlite::ToSql>,
+    /// Whether an index of the table serves it in `id` order.
+    indexed: bool,
+}
+
 impl FleetQuery {
+    fn category_filter(&self) -> Option<OwnFilter> {
+        self.category.clone().map(|category| OwnFilter {
+            condition: "category = ?",
+            value: Box::new(category),
+            indexed: true,
+        })
+    }
+
+    /// The second half of the indexed condition is what the partial
+    /// indexes are declared with: SQLite takes one only for a query that
+    /// carries its condition as written.
+    fn status_filter(&self) -> Option<OwnFilter> {
+        self.status_class.map(|class| OwnFilter {
+            condition: if class == 2 {
+                "status / 100 = ?"
+            } else {
+                "status / 100 = ? AND status / 100 <> 2"
+            },
+            value: Box::new(class),
+            indexed: class != 2,
+        })
+    }
+
     /// Build the shared `WHERE` clause. `route_column` differs between
-    /// the two tables and `category_column` exists only on the WAF one;
-    /// everything else is identical, and every value is bound rather
-    /// than interpolated. Both column names come from this module, not
-    /// from a request, which is why interpolating them is safe.
+    /// the two tables and `own` exists on one of them only; everything
+    /// else is identical, and every value is bound rather than
+    /// interpolated. The column names come from this module, not from a
+    /// request, which is why interpolating them is safe.
     fn build_where(
         &self,
         route_column: &str,
-        category_column: Option<&str>,
+        own: Option<OwnFilter>,
     ) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
         let mut conditions: Vec<String> = Vec::new();
         let mut binds: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -1274,18 +1325,20 @@ impl FleetQuery {
             conditions.push(format!("{route_column} LIKE ?"));
             binds.push(Box::new(format!("%{route}%")));
         }
-        // With a category filter the time bounds are written `+timestamp`,
+        // With an indexed filter the time bounds are written `+timestamp`,
         // which keeps them as filters but out of index selection. Without
         // statistics the planner otherwise prefers `(node_id, timestamp)`
         // or `(timestamp)` for a node plus a time bound, then reads every
         // row of the window and sorts it for `id DESC`: on a rare category
-        // that is the whole-quota walk under the ingest lock the category
-        // indexes exist to remove (backlog #70).
+        // or status that is the whole-quota walk under the ingest lock the
+        // indexes of these filters exist to remove (backlog #70).
         let mut timestamp = "timestamp";
-        if let (Some(column), Some(category)) = (category_column, &self.category) {
-            conditions.push(format!("{column} = ?"));
-            binds.push(Box::new(category.clone()));
-            timestamp = "+timestamp";
+        if let Some(own) = own {
+            conditions.push(own.condition.to_string());
+            binds.push(own.value);
+            if own.indexed {
+                timestamp = "+timestamp";
+            }
         }
         if let Some(from) = &self.from {
             conditions.push(format!("{timestamp} >= ?"));
@@ -1839,6 +1892,8 @@ mod tests {
             from: _,
             to: _,
             category: _,
+            // Not on the WAF table: `every_status_shape` adds it.
+            status_class: _,
             before_id: _,
             limit: _,
         } = FleetQuery::default();
@@ -1860,6 +1915,7 @@ mod tests {
                                 from: from.map(str::to_string),
                                 to: to.map(str::to_string),
                                 category: category.map(str::to_string),
+                                status_class: None,
                                 before_id,
                                 limit: 0,
                             });
@@ -1869,6 +1925,101 @@ mod tests {
             }
         }
         shapes
+    }
+
+    /// The access table's statement shapes that filter on `class`.
+    fn every_status_shape(class: u8) -> impl Iterator<Item = FleetQuery> {
+        every_waf_shape()
+            .into_iter()
+            .filter(|q| q.category.is_none())
+            .map(move |q| FleetQuery {
+                status_class: Some(class),
+                ..q
+            })
+    }
+
+    fn access_plan(store: &ClusterTelemetryStore, params: &FleetQuery) -> String {
+        let (sql, binds) = ClusterTelemetryStore::access_query_sql(params);
+        let refs: Vec<&dyn rusqlite::ToSql> = binds.iter().map(|b| b.as_ref()).collect();
+        plan_of(store, &sql, refs.as_slice())
+    }
+
+    /// Rows of three nodes, one in fifty a 502.
+    fn seed_access_fleet(store: &ClusterTelemetryStore) {
+        for node in ["node-0", "node-1", "node-2"] {
+            let rows: Vec<_> = (0..200)
+                .map(|i| TelemetryAccessRow {
+                    status: if i % 50 == 0 { 502 } else { 200 },
+                    ..access_row("shop.example.com", "2026-09-09T10:00:00Z")
+                })
+                .collect();
+            store.ingest(node, &rows, &[], &[]).expect("ingest");
+        }
+    }
+
+    #[test]
+    fn the_status_filter_keeps_one_class_and_leaves_the_waf_table_alone() {
+        let (store, _dir) = store();
+        let rows = [200, 204, 404, 502].map(|status| TelemetryAccessRow {
+            status,
+            ..access_row("shop.example.com", "2026-09-09T10:00:00Z")
+        });
+        let event = waf_row("shop.example.com", "2026-09-09T10:00:01Z");
+        store
+            .ingest("node-a", &rows, &[event], &[])
+            .expect("ingest");
+        let of_class = |class: u8| {
+            let query = FleetQuery {
+                status_class: Some(class),
+                ..Default::default()
+            };
+            assert_eq!(store.query_waf(&query).expect("query").len(), 1);
+            let rows = store.query_access(&query).expect("query");
+            rows.iter().map(|r| r.status).collect::<Vec<_>>()
+        };
+        assert_eq!(of_class(2), [204, 200]);
+        assert_eq!(of_class(4), [404]);
+        assert_eq!(of_class(5), [502]);
+        assert!(of_class(3).is_empty());
+    }
+
+    #[test]
+    fn a_rare_status_rides_an_index_in_every_shape() {
+        let (store, _dir) = store();
+        seed_access_fleet(&store);
+        for query in every_status_shape(5) {
+            let plan = access_plan(&store, &query);
+            let expected = if query.node_id.is_some() {
+                "USING INDEX idx_fleet_access_status ("
+            } else {
+                "USING INDEX idx_fleet_access_status_fleet ("
+            };
+            assert!(plan.contains(expected), "{query:?}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{query:?}: {plan}");
+        }
+    }
+
+    #[test]
+    fn the_status_indexes_change_no_other_plan() {
+        let (baseline, _baseline_dir) = store();
+        let (store, _dir) = store();
+        baseline
+            .conn
+            .lock()
+            .execute_batch(
+                "DROP INDEX idx_fleet_access_status;
+                 DROP INDEX idx_fleet_access_status_fleet;",
+            )
+            .expect("test setup: drop the status indexes");
+        seed_access_fleet(&store);
+        seed_access_fleet(&baseline);
+        let unfiltered = every_waf_shape()
+            .into_iter()
+            .filter(|q| q.category.is_none());
+        for query in unfiltered.chain(every_status_shape(2)) {
+            let plan = access_plan(&store, &query);
+            assert_eq!(plan, access_plan(&baseline, &query), "{query:?}");
+        }
     }
 
     const DOMINANT_CATEGORY: &str = "sqli";

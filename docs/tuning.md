@@ -261,7 +261,7 @@ rather than stored in the settings:
 
 ### Dashboard
 
-The Overview page shows this node's HTTP requests in flight, stream connections and their rates, and the route and stream SLA and latency over the last hour, and lists what needs attention (backends down, SLA breaches, a nearly full disk, unhealthy workers). It holds no per-route breakdown and no history: for those, the SLA page and Prometheus.
+The Overview page charts requests, 5xx errors, response time and blocked requests over up to 28 days, for the node, one route or a whole cluster, each against the period before, and lists what needs attention (backends down, SLA breaches, a nearly full disk, unhealthy workers). It needs no Prometheus: each node keeps 60 days of these figures. For anything finer, or longer, use Prometheus.
 
 ### NFR Validation
 

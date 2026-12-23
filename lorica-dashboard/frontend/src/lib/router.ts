@@ -1,4 +1,4 @@
-import { writable, derived } from 'svelte/store';
+import { get, writable, derived } from 'svelte/store';
 
 export const hash = writable(window.location.hash.slice(1) || '/');
 
@@ -20,6 +20,19 @@ export function splitHash(value: string): { path: string; query: URLSearchParams
   const path = at === -1 ? value : value.slice(0, at);
   const query = new URLSearchParams(at === -1 ? '' : value.slice(at + 1));
   return { path: path || '/', query };
+}
+
+/**
+ * Put `query` in the URL of the page on screen. The entry of the
+ * browser's history is replaced rather than added to, so a page that
+ * keeps its filters in its URL does not turn Back into an undo of each.
+ */
+export function replaceQuery(query: URLSearchParams) {
+  const { path } = splitHash(get(hash));
+  const text = query.toString();
+  const next = text ? `${path}?${text}` : path;
+  history.replaceState(history.state, '', `#${next}`);
+  hash.set(next);
 }
 
 export const currentPath = derived(hash, ($hash) => splitHash($hash).path);

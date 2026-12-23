@@ -13,8 +13,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use lorica_api::traffic_history::{Observation, Refusal};
 use lorica_config::models::{Backend, Route};
 
 use super::{
@@ -94,6 +95,12 @@ pub struct RequestCtx {
     /// Human-readable reason when the proxy short-circuits with an error status
     /// (e.g. "WAF blocked", "rate limited", "return_status rule", "IP banned").
     pub block_reason: Option<String>,
+    /// The security feature that refused the request, for the traffic
+    /// history. `None` on a refusal that is access control or capacity.
+    pub refusal: Option<Refusal>,
+    /// Whether the response cache answered, `None` when it was not
+    /// looked up.
+    pub cache_hit: Option<bool>,
     /// Accumulated request body bytes for chunked transfer size enforcement.
     pub body_bytes_received: u64,
     /// Buffered request body for WAF body scanning (only when the
@@ -264,6 +271,36 @@ pub struct RequestCtx {
     /// Counts the request in `LoricaProxy::requests_in_flight` for as
     /// long as this context lives.
     pub in_flight: InFlightRequest,
+}
+
+impl RequestCtx {
+    /// This finished request as the traffic history counts it.
+    ///
+    /// On `matched_route_entry`, not `route_id`: that one is set in
+    /// `upstream_peer`, which a refusal, a redirect and a cache hit never
+    /// reach.
+    pub(super) fn observation(
+        &self,
+        status: u16,
+        elapsed: Duration,
+        bytes_sent: u64,
+        sla_met: Option<bool>,
+    ) -> Observation<'_> {
+        let refused = self.block_reason.is_some() || self.waf_blocked;
+        Observation {
+            route_id: self
+                .matched_route_entry
+                .as_ref()
+                .map(|entry| entry.route.id.as_str()),
+            status,
+            elapsed,
+            served: !refused && (self.backend_addr.is_some() || self.cache_hit == Some(true)),
+            refusal: self.refusal,
+            bytes_sent,
+            cache_hit: self.cache_hit,
+            sla_met,
+        }
+    }
 }
 
 /// One request counted in a gauge, until dropped.

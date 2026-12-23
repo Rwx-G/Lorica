@@ -19,6 +19,24 @@ Author: Rwx-G
 
 ### Security
 
+## [1.12.2] - 2026-12-22
+
+### Added
+
+- **The Overview charts the traffic.** Requests, 5xx errors, response time (p50, p95, p99) and what security blocked, over the last hour, 6 hours, 24 hours, 7 days or 28 days, each against the period before it, for the whole cluster, one node or one route. A click on an interval zooms into it or opens its logs. Under the charts, the nodes and the routes, those below their SLA target first. "Needs attention" stays on top and names what is wrong; what the domain cards showed is under the charts, in "Health now" and two rows of figures.
+- **The fleet's logs filter on the status**, with the filter the Logs page has for this node's own; `GET /api/v1/cluster/logs` takes `status_class`.
+- **The traffic history: 60 days of figures, kept by Lorica itself.** Every node records its requests by status class, response times, what security refused and by which feature, bytes sent, cache hits and SLA verdicts, per route and per minute, in `traffic-history.db` beside its other databases. Kept by the minute for 3 days, then by the quarter of an hour and the hour. No client address or URL is recorded.
+- **A control plane holds the whole cluster's figures.** Followers send theirs with their logs, and go on sending them until they arrive. Upgrade the control plane as well: until it runs this release, its followers keep their figures to themselves. Viewers can read every node's figures; the logs of the other nodes stay reserved to Operators.
+- **`GET /api/v1/traffic/history`** answers the counts over any intervals of those 60 days, with the totals by route and by node.
+
+### Changed
+
+- **The request latency histogram has more buckets.** `lorica_http_request_duration_seconds` gains the bounds 2.5, 10 and 30 seconds, where a slow backend's requests all fell between 1 and 5 seconds or past the last bound. A query on `le` finds the bounds it had.
+
+### Fixed
+
+- **The node filter looks like the filters beside it** on the Logs, Security and SLA pages, where it kept the browser's own style.
+
 ## [1.12.1] - 2026-12-22
 
 An audit of the whole product and what it found, fixed. There is no schema migration and the configuration format does not change. Before upgrading a node with a WAF route in blocking mode, read the first entry of Security.
@@ -71,7 +89,15 @@ An audit of the whole product and what it found, fixed. There is no schema migra
 
 ### Security
 
-These come from an audit of the whole product.
+These come from an audit of the whole product. Five advisories cover them:
+
+- [GHSA-3xwf-6523-jp9w](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-3xwf-6523-jp9w) (high): the response cache served one client what belonged to another, or to a protected route.
+- [GHSA-3fq3-g8j8-j94c](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-3fq3-g8j8-j94c) (high): a client without an account could exhaust a node's memory through the cache, or its connections by not reading.
+- [GHSA-c43r-8x3h-ghjq](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-c43r-8x3h-ghjq) (high): behind forward authentication, a client could reach a refused path or pass for another user.
+- [GHSA-wjxp-27jv-7fqv](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-wjxp-27jv-7fqv) (medium): a Viewer could read credentials stored in routes, probes and load tests.
+- [GHSA-244x-qcpm-84gv](https://github.com/Rwx-G/Lorica/security/advisories/GHSA-244x-qcpm-84gv) (medium): several WAF rules never ran, and encoded request bodies went past the others.
+
+What changed:
 
 - **Every WAF rule runs on what it is written for.** A first pass chose the values worth examining from a list of fixed strings that had not followed the rules. Several rules could not fire at all (`%00`, backup files, `${IFS}`, PowerShell commands, GraphQL introspection, numeric internal addresses, serialized Java and PHP objects), and others missed common spellings such as `1 or 2=2` or `x && id`. That pass is now made of the rules themselves. **A route in blocking mode may refuse requests it used to let through:** check the WAF events after the upgrade; a rule can be disabled on its own.
 - **A request body can no longer hide from the WAF in its encoding.** JSON and XML escapes and UTF-16 or UTF-32 text are decoded before the rules read them. A body in a charset Lorica cannot read, such as UTF-7 or EBCDIC, trips the new rule 920160. A body sent with several `Content-Type` headers is read as each of them.

@@ -1012,6 +1012,7 @@ async fn serve_request(
                     waf_cursor: batch.waf_cursor,
                     audit_cursor: batch.audit_cursor,
                     stream_cursor: batch.stream_cursor,
+                    traffic_cursor: batch.traffic_cursor,
                     ..TelemetryPushAck::default()
                 };
                 return request

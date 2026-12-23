@@ -10,6 +10,7 @@ import { ALERT_TYPES, CERTIFICATE_SOURCE_LABELS, type CertificateSource } from '
 import type {
   AutomationTokenResponse,
   BackendHealthCounts,
+  BackendResponse,
   BlocklistStatus,
   CaptureRuleResponse,
   CertificateResponse,
@@ -32,12 +33,13 @@ import type {
   WorkerStatus,
 } from './api';
 import { certificateHref } from './cert-links';
-import type { CertThresholds } from './cert-tiers';
+import { certExpiryTier, daysLeft, type CertExpiryTier, type CertThresholds } from './cert-tiers';
 import { breakGlassActive, type ClusterStatus, type DriftReport, type ReplicationStatus } from './cluster';
 import { settingsSectionHref } from './settings-sections';
 import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
 import { bindFailures, describeBindFailure, ratesBetween, type CounterSample } from './streams';
+import { sinceText } from './traffic-periods';
 import { USAGE_CRITICAL_PERCENT } from './usage-tiers';
 
 /** How urgent a line is: red is broken now, orange will be or is risky. */
@@ -113,6 +115,7 @@ export interface AlertHistoryEntry {
   alert_type: string;
   timestamp: string;
   acknowledged: boolean;
+  details?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -124,12 +127,16 @@ export interface AlertHistoryEntry {
 export interface AttentionInputs {
   now: number;
   status?: StatusResponse | null;
+  /** To name the backends in trouble, which `status` only counts. */
+  backends?: readonly BackendResponse[] | null;
+  /** How to call a route, by id. */
+  routeNames?: ReadonlyMap<string, string> | null;
   system?: SystemResponse | null;
   workers?: readonly WorkerStatus[] | null;
   routeSla?: readonly SlaSummary[] | null;
   streamSla?: readonly StreamSlaSummary[] | null;
   streams?: readonly StreamStatus[] | null;
-  /** Read for the renewal lines alone; the expiry tiers come from `status`. */
+  /** Read for the renewal lines and to name a certificate; the expiry tiers come from `status`. */
   certificates?: readonly CertificateResponse[] | null;
   cluster?: ClusterStatus | null;
   /** Operator and above, control plane only. */
@@ -301,6 +308,33 @@ export function backendUseDetail(byUse: StatusResponse['backends_by_use']): stri
   return `${parts.join(', ')} healthy`;
 }
 
+/** A backend that is down or degraded. */
+export interface TroubledBackend {
+  name: string;
+  /** When it went down, from the alert raised then; `null` when the history holds none. */
+  since: number | null;
+}
+
+/**
+ * The backends whose health is `verdict`. An alert is raised once per
+ * transition, so the newest one of a backend that is still down dates
+ * the state it is in.
+ */
+export function troubledBackends(
+  backends: readonly BackendResponse[],
+  alerts: readonly AlertHistoryEntry[],
+  verdict: 'down' | 'degraded',
+): TroubledBackend[] {
+  return backends
+    .filter((backend) => backend.health_status === verdict)
+    .map((backend) => {
+      const raised = alerts
+        .filter((alert) => verdict === 'down' && alert.alert_type === 'backend_down' && alert.details?.backend_id === backend.id)
+        .map((alert) => Date.parse(alert.timestamp));
+      return { name: backend.name || backend.address, since: raised.length > 0 ? Math.max(...raised) : null };
+    });
+}
+
 /** The certificates by expiry tier, and the thresholds they were counted on. */
 export interface CertificateTiers {
   expired: number;
@@ -406,6 +440,11 @@ export function failingProbes(probes: readonly ProbeConfigResponse[]): FailingPr
   );
 }
 
+/** What a probe asks, a probe having no name: `GET app.example.com/health`. */
+export function probeText(probe: ProbeConfigResponse, routeNames?: ReadonlyMap<string, string> | null): string {
+  return `${probe.method} ${routeNames?.get(probe.route_id) ?? ''}${probe.path}`;
+}
+
 /** Whether a channel's newest send failed. */
 function lastSendFailed(channel: ChannelDeliveries): boolean {
   if (channel.last_failure_at === null) return false;
@@ -490,15 +529,31 @@ function alertLabelOf(type: string): string {
 
 type Draft = Omit<AttentionLine, 'level'>;
 
+/** `in 12 days`, `today`, `3 days ago`: a certificate's end seen from `now`. */
+export function expiryText(notAfter: string, now: number): string {
+  const days = daysLeft(notAfter, now);
+  if (days === 0) return 'today';
+  return days > 0 ? `in ${plural(days, 'day')}` : `${plural(-days, 'day')} ago`;
+}
+
 function certificateLines(inputs: AttentionInputs): Draft[] {
   if (!inputs.status) return [];
   const { thresholds, ...counts } = certificateTiers(inputs.status);
-  const line = (kind: AttentionKind, count: number, text: (n: number) => string): Draft[] =>
-    count > 0 ? [{ kind, text: text(count), href: '#/certificates' }] : [];
+  const line = (kind: AttentionKind, tier: CertExpiryTier, count: number, text: (n: number) => string): Draft[] => {
+    if (count === 0) return [];
+    // The count is the server's; the list only names what it counted.
+    const members = (inputs.certificates ?? []).filter((c) => certExpiryTier(c.not_after, thresholds, inputs.now) === tier);
+    if (count !== 1 || members.length !== 1) {
+      return [{ kind, text: text(count), href: '#/certificates', detail: members.map((c) => c.domain).join('\n') || undefined }];
+    }
+    const [cert] = members;
+    const verb = tier === 'expired' ? 'expired' : 'expires';
+    return [{ kind, text: `Certificate ${cert.domain} ${verb} ${expiryText(cert.not_after, inputs.now)}`, href: certificateHref(cert.id) }];
+  };
   return [
-    ...line('certs_expired', counts.expired, (n) => `${plural(n, 'certificate')} expired`),
-    ...line('certs_critical', counts.critical, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.criticalDays, 'day')}`),
-    ...line('certs_warning', counts.warning, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.warningDays, 'day')}`),
+    ...line('certs_expired', 'expired', counts.expired, (n) => `${plural(n, 'certificate')} expired`),
+    ...line('certs_critical', 'critical', counts.critical, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.criticalDays, 'day')}`),
+    ...line('certs_warning', 'warning', counts.warning, (n) => `${plural(n, 'certificate')} expiring within ${plural(thresholds.warningDays, 'day')}`),
   ];
 }
 
@@ -612,7 +667,7 @@ function deliveryLines(inputs: AttentionInputs): Draft[] {
   return [
     {
       kind: 'alert_delivery_failing',
-      text: `${plural(failing.length, 'alert channel')} failed to deliver in the last ${window}`,
+      text: `${failing.length === 1 ? `Alert channel ${failing[0].channel}` : `${failing.length} alert channels`} failed to deliver in the last ${window}`,
       href: settingsSectionHref('notifications'),
       detail,
     },
@@ -639,7 +694,10 @@ function streamLines(inputs: AttentionInputs): Draft[] {
     const names = new Map((inputs.streams ?? []).map((s) => [s.id, s.name]));
     drafts.push({
       kind: 'stream_sla_breach',
-      text: `${plural(breaches.length, 'stream')} below the SLA target over the last hour`,
+      text:
+        breaches.length === 1 && names.has(breaches[0].stream_id)
+          ? `Stream ${names.get(breaches[0].stream_id)} below its SLA target`
+          : `${plural(breaches.length, 'stream')} below the SLA target over the last hour`,
       href: breaches.length === 1 ? streamSlaHref(breaches[0].stream_id) : '#/sla',
       detail: breaches.map((s) => `${names.get(s.stream_id) ?? s.stream_id}: ${s.sla_pct.toFixed(2)}% for ${s.target_pct}%`).join('\n'),
     });
@@ -658,13 +716,15 @@ function clusterLines(inputs: AttentionInputs): Draft[] {
     });
   }
   if (cluster?.role === 'control_plane') {
+    const awayText = (node: { name: string; last_seen_at: string | null }) =>
+      `${node.name} not connected${node.last_seen_at ? ` since ${sinceText(Date.parse(node.last_seen_at), now)}` : ''}`;
     const away = cluster.fleet.filter((node) => node.status === 'active' && !node.connected);
     if (away.length > 0) {
       drafts.push({
         kind: 'nodes_disconnected',
-        text: `${plural(away.length, 'node')} not connected`,
+        text: away.length === 1 ? awayText(away[0]) : `${away.length} nodes not connected`,
         href: '#/cluster',
-        detail: away.map((node) => node.name).join(', '),
+        detail: away.map(awayText).join('\n'),
       });
     }
   }
@@ -672,13 +732,19 @@ function clusterLines(inputs: AttentionInputs): Draft[] {
   if (drifting.length > 0) {
     drafts.push({
       kind: 'nodes_drifting',
-      text: `${plural(drifting.length, 'node')} not on the current configuration`,
+      text: `${drifting.length === 1 ? drifting[0].name : `${drifting.length} nodes`} not on the current configuration`,
       href: '#/cluster',
       detail: drifting.map((entry) => entry.name).join(', '),
     });
   }
   if (drift && drift.quarantined.length > 0) {
-    drafts.push({ kind: 'nodes_quarantined', text: `${plural(drift.quarantined.length, 'node')} quarantined`, href: '#/cluster' });
+    const names = drift.quarantined.map((id) => cluster?.fleet.find((node) => node.node_id === id)?.name);
+    drafts.push({
+      kind: 'nodes_quarantined',
+      text: `${names.length === 1 && names[0] ? names[0] : plural(names.length, 'node')} quarantined`,
+      href: '#/cluster',
+      detail: names.filter((name) => name !== undefined).join(', ') || undefined,
+    });
   }
   if (replication?.last?.aborted) {
     drafts.push({
@@ -700,7 +766,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
   if (unhealthy.length > 0) {
     drafts.push({
       kind: 'worker_unhealthy',
-      text: `${plural(unhealthy.length, 'worker')} unhealthy`,
+      text: unhealthy.length === 1 ? `Worker ${unhealthy[0].worker_id} unhealthy` : `${unhealthy.length} workers unhealthy`,
       href: '#/system',
       detail: unhealthy.map((w) => `worker ${w.worker_id}: last heartbeat ${w.last_heartbeat_ago_s}s ago`).join('\n'),
     });
@@ -717,7 +783,7 @@ function operationLines(inputs: AttentionInputs): Draft[] {
   if (armed.length > 0) {
     drafts.push({
       kind: 'capture_armed',
-      text: `${plural(armed.length, 'capture rule')} recording`,
+      text: armed.length === 1 ? `Capture rule ${armed[0].name} recording` : `${armed.length} capture rules recording`,
       href: '#/capture',
       detail: armed.map((rule) => rule.name).join(', '),
     });
@@ -734,7 +800,10 @@ function operationLines(inputs: AttentionInputs): Draft[] {
   if (expiring.length > 0) {
     drafts.push({
       kind: 'tokens_expiring',
-      text: `${plural(expiring.length, 'automation token')} expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}`,
+      text:
+        expiring.length === 1
+          ? `Automation token ${expiring[0].name} expires in ${durationText(Date.parse(expiring[0].expires_at) - now)}`
+          : `${expiring.length} automation tokens expiring within ${plural(TOKEN_EXPIRY_NOTICE_DAYS, 'day')}`,
       href: settingsSectionHref('automation_tokens'),
       detail: expiring.map((token) => token.name).join(', '),
     });
@@ -770,10 +839,13 @@ function operationLines(inputs: AttentionInputs): Draft[] {
   if (failingRuns.length > 0) {
     drafts.push({
       kind: 'probes_failing',
-      text: `${plural(failingRuns.length, 'probe')} failing`,
+      text:
+        failingRuns.length === 1
+          ? `Probe ${probeText(failingRuns[0].probe, inputs.routeNames)} failing`
+          : `${failingRuns.length} probes failing`,
       href: '#/probes',
       detail: failingRuns
-        .map(({ probe, run }) => `${probe.method} ${probe.path}: ${run.error ?? `status ${run.status_code}, expected ${probe.expected_status}`}`)
+        .map(({ probe, run }) => `${probeText(probe, inputs.routeNames)}: ${run.error ?? `status ${run.status_code}, expected ${probe.expected_status}`}`)
         .join('\n'),
     });
   }
@@ -792,17 +864,32 @@ function trafficLines(inputs: AttentionInputs): Draft[] {
   const drafts: Draft[] = [];
   if (inputs.status) {
     const health = backendHealth(inputs.status);
-    if (health.down > 0) drafts.push({ kind: 'backends_down', text: `${plural(health.down, 'backend')} down`, href: '#/backends' });
-    if (health.degraded > 0) {
-      drafts.push({ kind: 'backends_degraded', text: `${plural(health.degraded, 'backend')} degraded`, href: '#/backends' });
-    }
+    const line = (kind: AttentionKind, verdict: 'down' | 'degraded', count: number) => {
+      if (count === 0) return;
+      const texts = troubledBackends(inputs.backends ?? [], inputs.alerts ?? [], verdict).map(
+        ({ name, since }) => `${name} ${verdict}${since === null ? '' : ` since ${sinceText(since, inputs.now)}`}`,
+      );
+      drafts.push({
+        kind,
+        text: count === 1 && texts.length === 1 ? `Backend ${texts[0]}` : `${plural(count, 'backend')} ${verdict}`,
+        href: '#/backends',
+        detail: texts.join('\n') || undefined,
+      });
+    };
+    line('backends_down', 'down', health.down);
+    line('backends_degraded', 'degraded', health.degraded);
   }
   const routeBreaches = inputs.routeSla ? routeSlaHour(inputs.routeSla).breaches : [];
   if (routeBreaches.length > 0) {
+    const name = (id: string) => inputs.routeNames?.get(id);
+    const only = routeBreaches.length === 1 ? name(routeBreaches[0].route_id) : undefined;
     drafts.push({
       kind: 'route_sla_breach',
-      text: `${plural(routeBreaches.length, 'route')} below the SLA target over the last hour`,
+      text: only ? `${only} below its SLA target` : `${plural(routeBreaches.length, 'route')} below the SLA target over the last hour`,
       href: routeBreaches.length === 1 ? routeSlaHref(routeBreaches[0].route_id) : '#/sla',
+      detail: routeBreaches
+        .map((s) => `${name(s.route_id) ?? s.route_id}: ${s.sla_pct.toFixed(2)}% for ${s.target_pct}% over the last hour`)
+        .join('\n'),
     });
   }
   return drafts;

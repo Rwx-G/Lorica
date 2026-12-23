@@ -980,3 +980,22 @@ fn a_revocation_whose_refresh_failed_still_names_the_certificates_to_reissue() {
     assert_eq!(response.certificates_to_reissue, vec!["cert-a".to_string()]);
     assert!(!response.revocation_list_refreshed);
 }
+
+#[tokio::test]
+async fn the_fleet_logs_refuse_a_status_class_no_status_has() {
+    let fixture = Fixture::new().await;
+    for (class, refused) in [(0, true), (1, false), (5, false), (6, true)] {
+        let answer = super::fleet_logs(
+            Extension(fixture.state.clone()),
+            crate::extract::QueryParams(super::FleetLogsQuery {
+                status_class: Some(class),
+                ..Default::default()
+            }),
+        )
+        .await;
+        // Past the check, the fixture's control plane has no telemetry
+        // database to read.
+        let bad_request = matches!(answer.err(), Some(crate::error::ApiError::BadRequest(_)));
+        assert_eq!(bad_request, refused, "status_class {class}");
+    }
+}

@@ -584,6 +584,16 @@ PY
         fail "Clean request should pass (got $CLEAN_STATUS)"
     fi
 
+    # What the Overview's charts read says who refused, on the route.
+    for _ in $(seq 1 20); do
+        MINUTE=$(( $(date +%s) / 60 * 60 ))
+        HISTORY=$(api_get "/api/v1/traffic/history?edges=$((MINUTE - 3600)),$((MINUTE + 60))&route=$R1_ID")
+        [ "$(echo "$HISTORY" | jq '.data.total.blocked.waf // 0')" -ge 2 ] && break
+        sleep 2
+    done
+    assert_json_gt "$HISTORY" ".data.total.blocked.waf" "1" "Traffic history counts the WAF refusals"
+    assert_json_gt "$HISTORY" ".data.total.latency.count" "0" "Traffic history times the requests served"
+
     # No-WAF route should not block
     NOWAF_SQLI=$(curl -s -o /dev/null -w '%{http_code}' \
         -H "Host: nowaf.local" \

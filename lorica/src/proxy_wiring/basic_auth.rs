@@ -12,6 +12,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+use lorica_api::traffic_history::Refusal;
 use lorica_error::Result;
 use lorica_http::ResponseHeader;
 use lorica_proxy::Session;
@@ -180,6 +181,7 @@ impl LoricaProxy {
             }
             Attempt::NotVerified { retry_after } => {
                 ctx.block_reason = Some("basic auth attempts limited".to_string());
+                ctx.refusal = Some(Refusal::RateLimit);
                 // Rounded up: sooner than that is refused again.
                 let retry_after = retry_after.as_millis().div_ceil(1000).max(1);
                 self.write_error_response(

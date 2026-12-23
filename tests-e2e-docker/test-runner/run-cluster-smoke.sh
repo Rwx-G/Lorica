@@ -394,6 +394,21 @@ done
 assert_json_gt "$FLEET_WAF" '.data.rows | length' '0' \
     "edge-a's WAF events reached the control plane"
 
+# The Overview's figures: edge-a's requests are in its own line of the
+# history, and the lines add up to the cluster's total.
+for attempt in $(seq 1 45); do
+    MINUTE=$(( $(date +%s) / 60 * 60 ))
+    HISTORY=$(api_get "/api/v1/traffic/history?edges=$((MINUTE - 3600)),$((MINUTE + 60))")
+    EDGE_A_REQUESTS=$(echo "$HISTORY" | jq --arg id "$EDGE_A_ID" \
+        '[.data.nodes[] | select(.node_id == $id) | .requests] | add // 0')
+    [ "${EDGE_A_REQUESTS:-0}" -ge 5 ] && break
+    sleep 2
+done
+assert_json_gt "{\"n\":${EDGE_A_REQUESTS:-0}}" '.n' '4' \
+    "edge-a's traffic history reached the control plane"
+assert_json "$HISTORY" '(.data.total.requests == ([.data.nodes[].requests] | add))' 'true' \
+    "the nodes' requests add up to the cluster's"
+
 # ---------------------------------------------------------------------
 # Story 9.5: a real issuance through the selected follower, and the
 # key goes only to the node the selector names.

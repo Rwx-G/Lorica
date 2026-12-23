@@ -70,6 +70,7 @@ pub mod stream_metrics;
 pub mod streams;
 pub mod system;
 pub mod target;
+pub mod traffic_history;
 /// Hot binary-upgrade verification + staging (Story 8.4).
 pub mod upgrade;
 pub mod users;

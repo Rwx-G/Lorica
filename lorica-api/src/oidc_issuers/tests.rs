@@ -90,6 +90,7 @@ async fn test_state(issuer: Arc<MockIssuer>) -> (AppState, SessionStore, RateLim
         alerts: None,
         adcs: crate::adcs::AdcsRuntime::new(),
         stream_plane: crate::stream_budget::StreamPlaneState::unbound_at_packaged_limit(),
+        traffic_history: Default::default(),
     };
     let session_store = SessionStore::new(store).await;
     (state, session_store, RateLimiter::new())

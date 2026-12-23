@@ -992,8 +992,9 @@ fleet at 03:14" without three SSH sessions.
 
 Access-log rows and WAF events travel; so do stream log rows (since
 1.11.0, one per stream connection or UDP session, and the refusal rows
-the stream limiter writes) and a snapshot of the live bans. Nothing
-else. Audit entries are Story 9.9's, and they need a different
+the stream limiter writes), a snapshot of the live bans, and since
+1.12.2 the traffic history the Overview charts read. Nothing else.
+Audit entries are Story 9.9's, and they need a different
 mechanism because the audit chain cannot simply be copied.
 
 Stream rows matter on a fleet in particular: a stream targeted at
@@ -1004,6 +1005,15 @@ are admitted as access rows are (charged to the per-node quota on the
 traffic side, shed by the storage watermark, counted under the same
 drop reasons), and land in `fleet_stream_logs` in
 `cluster-telemetry.db`, under the same per-node retention.
+
+The traffic history is counts per route and per minute, not log rows: no
+client address, no URL. It is therefore never shed by the log quota, a
+node sends it again until the control plane has it, and Viewers read
+every node's figures, while the logs of other nodes stay reserved to
+Operators. The control plane keeps it 60 days in `traffic-history.db`,
+a node that left the cluster included, since its requests were served
+(`docs/architecture/traffic-history.md`). A follower on 1.12.2 keeps its
+rows until its control plane is on 1.12.2 too.
 
 **No message carries a node identity.** The control plane stamps every
 row it stores with the `node_id` that node's mutual-TLS session
@@ -1190,14 +1200,15 @@ retention pass also logs it at WARN.
 ### Reading it
 
 ```
-GET /api/v1/cluster/logs?node=<node_id>&route=shop.example.com&from=...&to=...
+GET /api/v1/cluster/logs?node=<node_id>&route=shop.example.com&status_class=5&from=...&to=...
 GET /api/v1/cluster/waf-events?node=<node_id>
 GET /api/v1/stream-logs?node=<node_id>&stream_id=<UUID>
 ```
 
 All three are cursor-paginated and return no total. Pass the previous
 page's `next_cursor` as `before_id`; a null `next_cursor` is the last
-page. The absent total is deliberate: a `COUNT(*)` per page on an
+page. `status_class` (since 1.12.2) is the first digit of the status, `5`
+for the 5xx. The absent total is deliberate: a `COUNT(*)` per page on an
 aggregated table is a full scan under the store lock, so a dashboard
 polling it would stall the ingest writer.
 
@@ -1830,7 +1841,7 @@ for the five things that go wrong:
 | Partition shorter than local retention | as above, on reconnect | nothing: the rows waited locally | no | nothing |
 | Partition longer than local retention | as above | rows retention evicted before the drain sent them never reach the fleet view | no | those rows, counted on the follower by `lorica_cluster_telemetry_lost_to_retention_total{kind}` |
 | Control plane machine lost | nothing converges: no changes, no renewals, no fleet actions until it is back; traffic keeps flowing | stops | **yes**, see below | see below |
-| Node re-enrolled under a new id | the new id is a new node; the old row must be revoked first because names are unique | the old id's rows are reclaimed by the hourly pass; the new id starts at the present | yes: revoke the dead row before re-enrolling under the same name | nothing that was not already on the dead node |
+| Node re-enrolled under a new id | the new id is a new node; the old row must be revoked first because names are unique | the old id's log rows are reclaimed by the hourly pass, its traffic figures stay until they age out; the new id starts at the present | yes: revoke the dead row before re-enrolling under the same name | nothing that was not already on the dead node |
 
 ### Replacing the control plane
 

@@ -118,7 +118,7 @@
 >   not once per field, guarded by a shape digest rather than by the
 >   integer alone.
 >
-> Two further SQLite databases exist outside `lorica-config` and are
+> Further SQLite databases exist outside `lorica-config` and are
 > not migrated by `MIGRATIONS`. They create their tables with
 > `CREATE TABLE IF NOT EXISTS` at open time:
 >
@@ -131,6 +131,10 @@
 > - `cluster-telemetry.db` via `lorica-fleet/src/telemetry_store.rs`
 >   on a control-plane node: `fleet_access_logs`, `fleet_waf_events`,
 >   `fleet_bans`, and since v1.11.0 `fleet_stream_logs`.
+> - `traffic-history.db` via `lorica-api/src/traffic_history/store.rs`,
+>   since v1.12.2: `traffic`, counts per route, node and time span, and
+>   on a control plane its followers' too
+>   ([Traffic History](./traffic-history.md)).
 >
 > ## Notable additions since v1.0, by cycle
 >

@@ -60,9 +60,10 @@ impl SlaCollector {
     /// Record a request metric from the proxy logging callback.
     ///
     /// This is called in the hot path - it only touches atomic counters
-    /// and a brief mutex for the bucket lookup.
-    pub fn record(&self, route_id: &str, status: u16, latency_ms: u64) {
-        self.record_at(route_id, status, latency_ms, current_bucket_start());
+    /// and a brief mutex for the bucket lookup. Returns whether the
+    /// request met the route's target.
+    pub fn record(&self, route_id: &str, status: u16, latency_ms: u64) -> bool {
+        self.record_at(route_id, status, latency_ms, current_bucket_start())
     }
 
     pub(super) fn record_at(
@@ -71,9 +72,10 @@ impl SlaCollector {
         status: u16,
         latency_ms: u64,
         bucket_start: DateTime<Utc>,
-    ) {
+    ) -> bool {
         let is_success = self.is_success(route_id, status, latency_ms);
         self.record_outcome_at(route_id, latency_ms, is_success, bucket_start);
+        is_success
     }
 
     /// Record a request the backend failed: a connect failure, a

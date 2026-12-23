@@ -747,6 +747,7 @@ describe('fleetQuery', () => {
       node: 'node a/b',
       route: 'shop.example.com',
       category: 'sql_injection',
+      status_class: 5,
       from: '2026-09-09T09:00:00Z',
       to: '2026-09-09T10:00:00Z',
       before_id: 42,
@@ -755,6 +756,7 @@ describe('fleetQuery', () => {
     expect(q.get('node')).toBe('node a/b');
     expect(q.get('route')).toBe('shop.example.com');
     expect(q.get('category')).toBe('sql_injection');
+    expect(q.get('status_class')).toBe('5');
     expect(q.get('from')).toBe('2026-09-09T09:00:00Z');
     expect(q.get('to')).toBe('2026-09-09T10:00:00Z');
     expect(q.get('before_id')).toBe('42');
@@ -768,5 +770,19 @@ describe('fleetQuery', () => {
     const q = new URLSearchParams(fleetQuery({ before_id: 0, limit: 0 }).slice(1));
     expect(q.get('before_id')).toBe('0');
     expect(q.get('limit')).toBe('0');
+  });
+});
+
+describe('api.getTrafficHistory', () => {
+  it('sends the edges in one list, and only the filters that were chosen', async () => {
+    mockFetch({ available: true });
+    const sent = () => new URL(String(vi.mocked(fetch).mock.calls.at(-1)?.[0]), 'http://lorica.example.com');
+
+    await api.getTrafficHistory({ edges: [60, 120, 180] });
+    expect(sent().pathname).toBe('/api/v1/traffic/history');
+    expect([...sent().searchParams]).toEqual([['edges', '60,120,180']]);
+
+    await api.getTrafficHistory({ edges: [60, 120], until: 60, route: '_unknown', node: 'local' });
+    expect(Object.fromEntries(sent().searchParams)).toEqual({ edges: '60,120', until: '60', route: '_unknown', node: 'local' });
   });
 });

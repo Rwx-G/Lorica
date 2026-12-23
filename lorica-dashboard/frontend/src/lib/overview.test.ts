@@ -3,6 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { ALERT_TYPES } from './adcs.generated';
 import type {
   AutomationTokenResponse,
+  BackendResponse,
   BackendHealthCounts,
   BlocklistStatus,
   CaptureRuleResponse,
@@ -36,15 +37,19 @@ import {
   certificateSources,
   certificateTiers,
   durationText,
+  expiryText,
   needsAttention,
+  probeText,
   securityWindowLabel,
   routeSlaHour,
   streamSamples,
   summedStreamRates,
+  troubledBackends,
   type AttentionInputs,
   type AttentionKind,
 } from './overview';
 import { splitHash } from './router';
+import { sinceText } from './traffic-periods';
 import { settingsSectionHref, settingsSectionOf, type SettingsSection } from './settings-sections';
 import { routeSlaHref } from './route-links';
 import { streamSlaHref } from './stream-links';
@@ -667,5 +672,84 @@ describe('the acknowledgement of the problem alerts', () => {
       const [line] = needsAttention({ now: NOW, ...RAISES[kind] });
       expect(line.acknowledge !== undefined, kind).toBe(kind === 'problem_alerts');
     }
+  });
+});
+
+describe('what the lines name', () => {
+  const only = (kind: AttentionKind, inputs: Omit<AttentionInputs, 'now'>) =>
+    needsAttention({ now: NOW, ...inputs }).find((line) => line.kind === kind);
+  const backend = (id: string, health_status: string, name = id): BackendResponse =>
+    ({ id, name, address: '10.0.0.10:8080', health_status }) as BackendResponse;
+  const down = (backend_id: string, offsetMs: number) => ({
+    alert_type: 'backend_down',
+    timestamp: iso(offsetMs),
+    details: { backend_id },
+    acknowledged: true,
+  });
+  const NAMES = new Map([['r1', 'app.example.com']]);
+
+  it('names the one backend down and dates it from its newest alert', () => {
+    const inputs = {
+      status: status({ backends_healthy: 3, backends_down: 1 }),
+      backends: [backend('a', 'healthy'), backend('b', 'down', 'api-2')],
+      alerts: [down('b', -DAY_MS), down('b', -HOUR_MS), down('a', -60_000)],
+    };
+    expect(only('backends_down', inputs)?.text).toBe(`Backend api-2 down since ${sinceText(NOW - HOUR_MS, NOW)}`);
+    expect(only('backends_down', { ...inputs, alerts: [] })?.text).toBe('Backend api-2 down');
+  });
+
+  it('counts several of a kind, naming each in the detail', () => {
+    const line = only('backends_down', {
+      status: status({ backends_healthy: 2, backends_down: 2 }),
+      backends: [backend('a', 'down'), backend('b', 'down')],
+    });
+    expect(line?.text).toBe('2 backends down');
+    expect(line?.detail?.split('\n')).toEqual(['a down', 'b down']);
+  });
+
+  it("keeps the server's count when the list does not agree with it", () => {
+    const inputs = { status: status({ backends_healthy: 3, backends_down: 1 }) };
+    expect(only('backends_down', { ...inputs, backends: null })?.text).toBe('1 backend down');
+    expect(only('backends_down', { ...inputs, backends: [backend('a', 'healthy')] })?.text).toBe('1 backend down');
+  });
+
+  it('never dates a degraded backend from an alert about it being down', () => {
+    expect(troubledBackends([backend('a', 'degraded')], [down('a', -HOUR_MS)], 'degraded')).toEqual([{ name: 'a', since: null }]);
+  });
+
+  it('names a backend without a name by its address', () => {
+    expect(troubledBackends([backend('a', 'down', '')], [], 'down')[0].name).toBe('10.0.0.10:8080');
+  });
+
+  it('names the one certificate about to expire and links to it', () => {
+    const line = only('certs_warning', {
+      status: status({ certificates_count: 2, certificates_warning: 1 }),
+      certificates: [
+        { ...certificate(12 * DAY_MS + HOUR_MS), id: 'c1', domain: 'shop.example.com' },
+        { ...certificate(200 * DAY_MS), id: 'c2', domain: 'app.example.com' },
+      ],
+    });
+    expect(line?.text).toBe('Certificate shop.example.com expires in 12 days');
+    expect(line?.href).toBe(certificateHref('c1'));
+  });
+
+  it('says how far an expiry is, on either side of it', () => {
+    expect(expiryText(iso(DAY_MS + HOUR_MS), NOW)).toBe('in 1 day');
+    expect(expiryText(iso(-3 * DAY_MS), NOW)).toBe('3 days ago');
+  });
+
+  it('names the one failing probe by what it asks', () => {
+    const failing = probe({ path: '/health', last_result: failedRun() });
+    expect(only('probes_failing', { probes: [failing], routeNames: NAMES })?.text).toBe('Probe GET app.example.com/health failing');
+    expect(probeText(failing)).toBe('GET /health');
+  });
+
+  it('names the one node away and since when, and the one drifting', () => {
+    const away = { node_id: 'n', name: 'web-03', status: 'active', connected: false, last_seen_at: iso(-HOUR_MS), version: '1.11.2', applied_config_generation: 3 } as const;
+    expect(only('nodes_disconnected', { cluster: cluster({ fleet: [away] }) })?.text).toBe(
+      `web-03 not connected since ${sinceText(NOW - HOUR_MS, NOW)}`,
+    );
+    const two = cluster({ fleet: [away, { ...away, node_id: 'm', name: 'web-04' }] });
+    expect(only('nodes_disconnected', { cluster: two })?.text).toBe('2 nodes not connected');
   });
 });
