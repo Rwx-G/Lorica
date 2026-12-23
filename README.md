@@ -15,7 +15,12 @@
 
 ---
 
-Lorica is a production-ready reverse proxy with a built-in web dashboard, WAF, SLA monitoring, and HTTP caching. One binary, no external service to run. Install it, open your browser, and manage everything from the UI - routes, backends, certificates, security rules, and performance metrics. Since 1.7.0 the same binary runs as a fleet: one control plane pushes configuration and certificates to any number of followers over mutual TLS, and their logs, WAF events and audit trails fan back in. Since 1.8.0 a CI pipeline can bind a review app's hostname, backends and certificate in one call on a separate automation listener, and an operator can capture the full exchange for the one request in twenty that fails. Since 1.9.0 an operator can drive Lorica from an MCP client in three tiers, read, config and admin, each with the authority its task needs and no more: a token that spans two tiers cannot start a server. Since 1.11.0 it also proxies TCP and UDP at layer 4, with TLS passthrough or termination and PROXY protocol, on ports it opens and closes without a restart.
+<p align="center">
+  <img src="docs/screenshots/hero.png" alt="The Lorica dashboard: 24 hours of a three-node cluster, with requests, 5xx errors, response time and blocked requests charted against the day before" width="100%"><br>
+  <em>A three-node cluster over 24 hours, in the built-in dashboard. <a href="docs/dashboard.md">More screenshots</a></em>
+</p>
+
+Lorica is a production-ready reverse proxy you run from your browser: routes, backends, certificates, WAF rules and traffic history all live in the built-in dashboard. It ships as one binary, with no external service to run. Start with a single node, then grow to a fleet managed from one control plane, proxy TCP and UDP next to HTTP, and automate it from CI or an MCP client.
 
 Built on [Cloudflare Pingora](https://github.com/cloudflare/pingora), the engine that powers a significant portion of Cloudflare's CDN traffic.
 
