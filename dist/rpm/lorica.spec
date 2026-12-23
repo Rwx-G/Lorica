@@ -1,5 +1,5 @@
 Name:           lorica
-Version:        1.12.2
+Version:        1.12.3
 Release:        1%{?dist}
 Summary:        Modern reverse proxy with built-in dashboard
 License:        Apache-2.0

@@ -19,6 +19,12 @@ Author: Rwx-G
 
 ### Security
 
+## [1.12.3] - 2026-12-23
+
+The release of 1.12.2. Its tag was cut, but an advisory published the day before (see Security) stopped the release pipeline before it built anything, so no 1.12.2 package exists. A release tag is never moved, so the same changes ship as 1.12.3: everything listed under `[1.12.2]` is in this release.
+
+### Security
+
 - **`ammonia` 4.2.7** ([RUSTSEC-2026-0716](https://rustsec.org/advisories/RUSTSEC-2026-0716), published 2026-12-22): a `javascript:` link could pass the sanitizer on a `set` element inside `math`. Lorica's error-page sanitizer allows neither element, so it was not reachable.
 
 ## [1.12.2] - 2026-12-22
