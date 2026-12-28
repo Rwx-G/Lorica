@@ -15,6 +15,8 @@ Author: Rwx-G
 
 ### Fixed
 
+- **The Basic auth fields in a route's Security tab opt out of browser autofill.** The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
+
 ### Removed
 
 ### Security
