@@ -121,3 +121,13 @@ describe('SecurityTab audit fixes', () => {
     expect(screen.getByText(/an address in both is denied/)).toBeInTheDocument();
   });
 });
+
+describe('SecurityTab Basic auth autocomplete', () => {
+  it('does not let the browser autofill dashboard login credentials into Basic auth', () => {
+    render(SecurityTab, { props: { form: routeForm() } });
+    expect((document.getElementById('basic-auth-user') as HTMLInputElement).autocomplete).toBe('off');
+    expect((document.getElementById('basic-auth-pass') as HTMLInputElement).autocomplete).toBe('new-password');
+    expect((document.getElementById('basic-auth-user') as HTMLInputElement).name).toBe('route-basic-auth-username');
+    expect((document.getElementById('basic-auth-pass') as HTMLInputElement).name).toBe('route-basic-auth-password');
+  });
+});

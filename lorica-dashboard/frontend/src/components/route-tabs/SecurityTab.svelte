@@ -304,12 +304,12 @@
       <div class="form-row">
         <div class="form-group" class:modified={isModified('basic_auth_username')}>
           <label for="basic-auth-user">Username</label>
-          <input id="basic-auth-user" type="text" bind:value={form.basic_auth_username} placeholder="Leave empty to disable" />
+          <input id="basic-auth-user" name="route-basic-auth-username" type="text" bind:value={form.basic_auth_username} autocomplete="off" placeholder="Leave empty to disable" />
           <span class="hint">Nginx: <code>auth_basic</code> | Traefik: BasicAuth middleware.</span>
         </div>
         <div class="form-group" class:modified={isModified('basic_auth_password')}>
           <label for="basic-auth-pass">Password</label>
-          <input id="basic-auth-pass" type="password" bind:value={form.basic_auth_password} placeholder={form.basic_auth_has_password ? '(unchanged)' : 'Required with a username'} />
+          <input id="basic-auth-pass" name="route-basic-auth-password" type="password" bind:value={form.basic_auth_password} autocomplete="new-password" placeholder={form.basic_auth_has_password ? '(unchanged)' : 'Required with a username'} />
           {#if basicAuthPasswordMissing}<span class="field-error" role="alert">A username needs a password; clear the username to turn Basic auth off.</span>{/if}
           <span class="hint">Send a new value to change it. Stored as Argon2id hash.</span>
         </div>
