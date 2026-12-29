@@ -1011,7 +1011,7 @@ pub async fn upgrade_binary(
         "sha256": sha256,
         "handoff": handoff.as_str(),
     });
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

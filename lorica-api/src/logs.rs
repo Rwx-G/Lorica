@@ -554,7 +554,7 @@ pub async fn clear_logs(
         log_db_blocking(store, |s| s.clear()).await?;
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(&state, &audit_ctx, "logs.clear", ("logs", ""), None, None).await;
 
     Ok(json_data(serde_json::json!({ "message": "logs cleared" })))

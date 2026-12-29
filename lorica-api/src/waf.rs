@@ -385,7 +385,7 @@ pub async fn toggle_waf_rule(
         "rule_id": rule_id,
         "enabled": body.enabled,
     });
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -437,7 +437,7 @@ pub async fn clear_waf_events(
         .await?;
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -572,7 +572,7 @@ pub async fn create_custom_rule(
 
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -636,7 +636,7 @@ pub async fn delete_custom_rule(
     engine.remove_custom_rule(rule_id);
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -990,7 +990,7 @@ pub async fn toggle_blocklist(
         payload["load_error"] = serde_json::Value::String(failure.message());
         payload["load_error_class"] = serde_json::Value::String(failure.class().to_string());
     }
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -1254,7 +1254,7 @@ pub async fn reload_blocklist(
         ));
     };
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

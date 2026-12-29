@@ -297,7 +297,7 @@ pub async fn create_config(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&config).ok();
     crate::audit::record(
         &state,
@@ -409,7 +409,7 @@ pub async fn update_config(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_config).ok();
     let after = serde_json::to_value(&config).ok();
     crate::audit::record(
@@ -442,7 +442,7 @@ pub async fn delete_config(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_config).ok();
     crate::audit::record(
         &state,
@@ -500,7 +500,7 @@ pub async fn start_test(
 
     // Recorded only on the actual launch path, not on the
     // requires_confirmation early return above.
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -566,7 +566,7 @@ pub async fn start_test_confirmed(
 
     launch(&state, engine, config).await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -624,7 +624,7 @@ pub async fn abort_test(
         return Err(ApiError::Conflict("no load test is running".into()));
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -766,7 +766,7 @@ pub async fn clone_config(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&cloned).ok();
     crate::audit::record(
         &state,

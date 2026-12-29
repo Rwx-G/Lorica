@@ -535,7 +535,7 @@ pub async fn adopt_certificate(
         )
     })
     .await??;
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     Ok(finish(&state, &ctx, "adcs.certificate.adopt", written).await)
 }
 
@@ -563,7 +563,7 @@ pub async fn revert_certificate(
     })
     .await?;
     state.adcs.renewals.forget_failures(&id);
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     Ok(finish(&state, &ctx, "adcs.certificate.revert", written).await)
 }
 

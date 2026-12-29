@@ -229,7 +229,7 @@ pub async fn provision_dns_manual(
     // The pending challenge (order + account credentials) is state
     // this handler just created; the audit payload stays None so the
     // key authorization values never reach the audit hash input.
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -639,7 +639,7 @@ pub async fn provision_dns_manual_confirm(
         },
     };
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&response).ok();
     crate::audit::record(
         &state,

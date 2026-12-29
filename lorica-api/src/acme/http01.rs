@@ -120,8 +120,7 @@ pub async fn provision_certificate(
                 ),
             };
 
-            let audit_ctx =
-                crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+            let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
             let after = serde_json::to_value(&response).ok();
             crate::audit::record(
                 &state,

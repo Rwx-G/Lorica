@@ -158,7 +158,7 @@ pub async fn create_custom_crawler(
     state.notify_config_changed();
 
     let response = CustomCrawlerResponse::from(saved);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&response).ok();
     crate::audit::record(
         &state,
@@ -202,7 +202,7 @@ pub async fn update_custom_crawler(
     state.notify_config_changed();
 
     let response = CustomCrawlerResponse::from(saved);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(CustomCrawlerResponse::from(before_row)).ok();
     let after = serde_json::to_value(&response).ok();
     crate::audit::record(
@@ -231,7 +231,7 @@ pub async fn delete_custom_crawler(
     drop(store);
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

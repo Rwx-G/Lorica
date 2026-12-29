@@ -215,7 +215,7 @@ async fn audit_mutation(
     issuer: &OidcIssuer,
     before: bool,
 ) {
-    let audit_ctx = crate::audit::AuditContext::new(session, connect_info.as_ref(), headers);
+    let audit_ctx = crate::audit::AuditContext::new(session, connect_info, headers);
     let payload = audit_payload(issuer);
     let (before, after) = if before {
         (Some(&payload), None)

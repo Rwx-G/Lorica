@@ -577,7 +577,7 @@ pub async fn create_certificate(
     state.notify_config_changed();
 
     let response = cert_to_response(&cert);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // `after` uses the PEM-free response view, never the stored model
     // (the model carries `key_pem`).
     let after = serde_json::to_value(&response).ok();
@@ -777,7 +777,7 @@ pub async fn update_certificate(
     }
 
     let response = cert_to_response(&cert);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // Both payloads use the PEM-free response view, never the stored
     // model (the model carries `key_pem`).
     let before = serde_json::to_value(cert_to_response(&before_cert)).ok();
@@ -884,7 +884,7 @@ pub async fn delete_certificate(
     .await?;
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -966,7 +966,7 @@ pub async fn generate_self_signed(
     state.notify_config_changed();
 
     let response = cert_to_response(&certificate);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // `after` uses the PEM-free response view, never the stored model
     // (the model carries `key_pem`).
     let after = serde_json::to_value(&response).ok();
@@ -1105,7 +1105,7 @@ pub async fn download_certificate(
         part = %suffix,
         "certificate download",
     );
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

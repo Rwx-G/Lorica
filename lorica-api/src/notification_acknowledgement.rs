@@ -136,7 +136,7 @@ pub async fn acknowledge_notification_history(
     .await?;
 
     if moved {
-        let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+        let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
         let after = serde_json::json!({ "up_to": acknowledgement.up_to });
         crate::audit::record(
             &state,

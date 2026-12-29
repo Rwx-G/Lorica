@@ -689,8 +689,8 @@ pub async fn renew_certificate(
     PathParams(id): PathParams<String>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let client_ip: String = connect_info
-        .0
-        .map_or_else(|| "127.0.0.1".to_string(), |ci| ci.0.ip().to_string());
+        .peer_ip()
+        .map_or_else(|| "127.0.0.1".to_string(), |ip| ip.to_string());
     let looked_up: String = id.clone();
     let source: Option<CertificateSource> = db_blocking(&state.store, move |store| {
         Ok::<_, ApiError>(store.get_certificate(&looked_up)?.map(|cert| cert.source()))
@@ -709,7 +709,7 @@ pub async fn renew_certificate(
         )
         .await
         .map_err(ApiError::RateLimited)?;
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     renew_certificate_as(
         &state,
         &audit_ctx,

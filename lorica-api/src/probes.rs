@@ -212,7 +212,7 @@ pub async fn create_probe(
 
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&probe).ok();
     crate::audit::record(
         &state,
@@ -294,7 +294,7 @@ pub async fn update_probe(
 
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_probe).ok();
     let after = serde_json::to_value(&probe).ok();
     crate::audit::record(
@@ -331,7 +331,7 @@ pub async fn delete_probe(
     .await?;
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_probe).ok();
     crate::audit::record(
         &state,

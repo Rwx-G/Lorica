@@ -165,7 +165,7 @@ pub async fn create_acl(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let after = serde_json::to_value(&acl).ok();
     crate::audit::record(
         &state,
@@ -221,7 +221,7 @@ pub async fn delete_acl(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -255,7 +255,7 @@ pub async fn reapply(
     .await?;
     let summary = crate::cert_export::reexport_all(&settings, &acls, &certs).await;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -351,7 +351,7 @@ pub async fn delete_orphan(
         "cert export: orphan deletion requested"
     );
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

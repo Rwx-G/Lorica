@@ -232,7 +232,7 @@ async fn audit_mutation(
     rule_id: &str,
     payload: Option<&serde_json::Value>,
 ) {
-    let audit_ctx = crate::audit::AuditContext::new(session, connect_info.as_ref(), headers);
+    let audit_ctx = crate::audit::AuditContext::new(session, connect_info, headers);
     crate::audit::record(
         state,
         &audit_ctx,

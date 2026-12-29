@@ -185,7 +185,7 @@ pub async fn create_user(
     .await?;
 
     let response = UserResponse::from(created);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // `after` uses the hash-free response view, never the stored model
     // (the model carries `password_hash`).
     let after = serde_json::to_value(&response).ok();
@@ -284,7 +284,7 @@ pub async fn update_user(
     };
 
     let response = UserResponse::from(updated);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // Both payloads use the hash-free response view, never the stored
     // model (the model carries `password_hash`).
     let before = serde_json::to_value(UserResponse::from(before_user)).ok();
@@ -347,7 +347,7 @@ pub async fn delete_user(
     // revocation is reported.
     let revoked = session_store.remove_all_for_user(&id).await;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // `before` uses the hash-free response view, never the stored model
     // (the model carries `password_hash`).
     let before = serde_json::to_value(UserResponse::from(deleted)).ok();

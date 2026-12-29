@@ -302,7 +302,7 @@ pub async fn issue_certificate(
     JsonBody(body): JsonBody<AdcsIssueRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     refuse_on_follower(&state)?;
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     let request: IssueRequest = IssueRequest {
         sans: body.sans,
         template: body.template,

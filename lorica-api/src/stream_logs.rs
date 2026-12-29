@@ -1260,7 +1260,7 @@ pub async fn clear_stream_logs(
         }
         log_db_blocking(store, LogStore::clear_stream_logs).await?;
     }
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

@@ -432,7 +432,7 @@ pub async fn create_backend(
     Extension(session): Extension<Session>,
     JsonBody(body): JsonBody<CreateBackendRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     create_backend_as(
         &state,
         &audit_ctx,
@@ -584,7 +584,7 @@ pub async fn update_backend(
     PathParams(id): PathParams<String>,
     JsonBody(body): JsonBody<UpdateBackendRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     update_backend_as(
         &state,
         &audit_ctx,
@@ -849,7 +849,7 @@ pub async fn delete_backend(
     Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     delete_backend_as(
         &state,
         &audit_ctx,

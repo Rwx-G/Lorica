@@ -62,7 +62,7 @@ use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 
 use axum::extract::{ConnectInfo, Extension, FromRequestParts, Request, State};
-use axum::http::{self, request::Parts, HeaderMap, HeaderValue};
+use axum::http::{self, request::Parts, HeaderMap};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
@@ -341,14 +341,17 @@ pub fn recompute_chain_hash(row: &AuditRecord) -> String {
     compute_chain_hash(&row.prev_chain_hash, &ChainInput::from(row))
 }
 
-pub(crate) const RESOLVED_CLIENT_IP_HEADER: &str = "x-lorica-resolved-client-ip";
+/// Effective client IP resolved from the TCP peer and trusted forwarding
+/// configuration for this request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedClientIp(pub IpAddr);
 
 /// Resolve the effective management-plane client IP.
 ///
 /// `X-Forwarded-For` is honored only while the TCP peer is in the
 /// configured trusted-proxy networks. Invalid or untrusted peers retain
 /// the TCP peer address.
-pub fn resolve_effective_client_ip(
+pub(crate) fn resolve_effective_client_ip(
     peer: Option<IpAddr>,
     headers: &HeaderMap,
     trusted_proxies: &[String],
@@ -365,18 +368,24 @@ pub fn resolve_effective_client_ip(
         .to_string()
 }
 
-/// Read trusted proxies and resolve the effective client IP for a handler.
-pub async fn effective_client_ip(
+/// Return the effective client IP from the typed request provenance.
+pub(crate) fn effective_client_ip(connect_info: &ClientConnectInfo) -> String {
+    if let Some(resolved) = connect_info.resolved {
+        return resolved.0.to_string();
+    }
+    connect_info
+        .peer_ip()
+        .map(|peer| peer.to_string())
+        .unwrap_or_default()
+}
+
+/// Resolve effective IP from the peer and headers when no typed request
+/// extension is available (unit tests and direct handler calls).
+pub(crate) async fn effective_client_ip_from_peer(
     state: &AppState,
     peer: Option<IpAddr>,
     headers: &HeaderMap,
 ) -> String {
-    if let Some(ip) = headers
-        .get(RESOLVED_CLIENT_IP_HEADER)
-        .and_then(|value| value.to_str().ok())
-    {
-        return ip.to_owned();
-    }
     let trusted = crate::db::db_blocking(&state.store, |store| {
         store
             .get_global_settings()
@@ -387,10 +396,9 @@ pub async fn effective_client_ip(
     resolve_effective_client_ip(peer, headers, &trusted)
 }
 
-/// Attach the resolved client IP to every management request.
-///
-/// The private header is overwritten on each request, so a client cannot
-/// forge the effective IP even if its TCP peer is untrusted.
+/// Attach the resolved client IP to every management request as a typed
+/// request extension. Management traffic is low, so reading trusted
+/// proxies once per request is acceptable.
 pub async fn resolve_request_client_ip(
     State(state): State<AppState>,
     mut request: Request,
@@ -400,13 +408,13 @@ pub async fn resolve_request_client_ip(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|connect| connect.0.ip());
-    request.headers_mut().remove(RESOLVED_CLIENT_IP_HEADER);
-    let ip = effective_client_ip(&state, peer, request.headers()).await;
-    if let Ok(value) = HeaderValue::from_str(&ip) {
-        request
-            .headers_mut()
-            .insert(RESOLVED_CLIENT_IP_HEADER, value);
-    }
+    // Low-traffic management API: read the persisted trust setting once
+    // per request so audit and login rate limiting share one typed result.
+    let ip = effective_client_ip_from_peer(&state, peer, request.headers()).await;
+    let ip = ip
+        .parse::<IpAddr>()
+        .unwrap_or_else(|_| peer.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+    request.extensions_mut().insert(ResolvedClientIp(ip));
     next.run(request).await
 }
 
@@ -428,14 +436,13 @@ impl AuditContext {
     /// Build the context from the handler's extractors.
     pub fn new(
         session: &Session,
-        connect_info: Option<&ConnectInfo<SocketAddr>>,
+        connect_info: &ClientConnectInfo,
         headers: &http::HeaderMap,
     ) -> Self {
-        let ip = headers
-            .get(RESOLVED_CLIENT_IP_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .or_else(|| connect_info.map(|ci| ci.0.ip().to_string()))
+        let ip = connect_info
+            .resolved
+            .map(|resolved| resolved.0.to_string())
+            .or_else(|| connect_info.peer_ip().map(|ip| ip.to_string()))
             .unwrap_or_default();
         Self {
             username: session.username.clone(),
@@ -483,13 +490,28 @@ impl AuditContext {
 /// the fallible `FromRequestParts`, so this restores the never-rejecting
 /// behavior without changing any call site.
 #[derive(Debug, Clone)]
-pub struct ClientConnectInfo(pub Option<ConnectInfo<SocketAddr>>);
+pub struct ClientConnectInfo {
+    peer: Option<ConnectInfo<SocketAddr>>,
+    resolved: Option<ResolvedClientIp>,
+}
 
 impl ClientConnectInfo {
-    /// Borrow the inner `ConnectInfo`, matching the shape
-    /// [`AuditContext::new`] expects.
+    /// Construct connection provenance with an optional peer and resolved IP.
+    pub fn new(peer: Option<ConnectInfo<SocketAddr>>) -> Self {
+        Self {
+            peer,
+            resolved: None,
+        }
+    }
+
+    /// Borrow the raw TCP peer for callers that consume connect provenance.
     pub fn as_ref(&self) -> Option<&ConnectInfo<SocketAddr>> {
-        self.0.as_ref()
+        self.peer.as_ref()
+    }
+
+    /// Return the TCP peer IP, if attached.
+    pub fn peer_ip(&self) -> Option<IpAddr> {
+        self.peer.as_ref().map(|ci| ci.0.ip())
     }
 }
 
@@ -500,9 +522,10 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts.extensions.get::<ConnectInfo<SocketAddr>>().cloned(),
-        ))
+        Ok(Self {
+            peer: parts.extensions.get::<ConnectInfo<SocketAddr>>().cloned(),
+            resolved: parts.extensions.get::<ResolvedClientIp>().copied(),
+        })
     }
 }
 
@@ -955,14 +978,47 @@ mod tests {
     }
 
     #[test]
-    fn effective_ip_ignores_a_forged_resolution_header() {
+    fn resolved_extension_takes_priority_over_peer() {
+        let peer = ConnectInfo("198.51.100.9:9443".parse::<SocketAddr>().unwrap());
+        let connect_info = ClientConnectInfo {
+            peer: Some(peer),
+            resolved: Some(ResolvedClientIp("203.0.113.7".parse().unwrap())),
+        };
+        assert_eq!(connect_info.resolved.unwrap().0.to_string(), "203.0.113.7");
+        assert_eq!(connect_info.peer_ip().unwrap().to_string(), "198.51.100.9");
+        assert_eq!(effective_client_ip(&connect_info), "203.0.113.7");
+    }
+
+    #[test]
+    fn missing_resolved_extension_falls_back_to_peer() {
+        let peer = ConnectInfo("198.51.100.9:9443".parse::<SocketAddr>().unwrap());
+        let connect_info = ClientConnectInfo::new(Some(peer));
+        assert_eq!(connect_info.resolved, None);
+        assert_eq!(connect_info.peer_ip().unwrap().to_string(), "198.51.100.9");
+    }
+
+    #[test]
+    fn missing_resolved_extension_ignores_forged_xff() {
+        let peer = ConnectInfo("198.51.100.9:9443".parse::<SocketAddr>().unwrap());
+        let connect_info = ClientConnectInfo::new(Some(peer));
         let mut headers = HeaderMap::new();
-        headers.insert(RESOLVED_CLIENT_IP_HEADER, "203.0.113.7".parse().unwrap());
-        let peer = Some("198.51.100.9".parse().unwrap());
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+
+        assert_eq!(effective_client_ip(&connect_info), "198.51.100.9");
         assert_eq!(
-            resolve_effective_client_ip(peer, &headers, &[]),
+            resolve_effective_client_ip(
+                connect_info.peer_ip(),
+                &headers,
+                &["127.0.0.1".to_string()],
+            ),
             "198.51.100.9"
         );
+    }
+
+    #[test]
+    fn missing_resolved_extension_without_peer_is_empty() {
+        let connect_info = ClientConnectInfo::new(None);
+        assert_eq!(effective_client_ip(&connect_info), "");
     }
 
     #[test]

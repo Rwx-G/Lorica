@@ -52,7 +52,7 @@ pub async fn purge_route_cache(
         "entries_cleared": entries_cleared,
     });
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -192,7 +192,7 @@ pub async fn delete_ban(
     if !removed {
         return Err(ApiError::NotFound(format!("IP {ip} not in ban list")));
     }
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(&state, &audit_ctx, "ban.delete", ("ban", &ip), None, None).await;
     Ok(json_data(serde_json::json!({
         "unbanned": true,

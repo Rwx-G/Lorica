@@ -89,6 +89,17 @@ ok "admin logged in"
 
 # --- Issue 82: self-proxy login attributes the forwarded client IP -------
 log "=== Issue 82: dashboard self-proxy login IP ==="
+SP_SAVED_PROXIES=$(api_get "/api/v1/settings" | jq -c '.data.trusted_proxies // []')
+SP_BACKEND_ID=""
+SP_ROUTE_ID=""
+cleanup_issue82() {
+    set +e
+    [ -n "${SP_ROUTE_ID:-}" ] && api_del "/api/v1/routes/$SP_ROUTE_ID" >/dev/null
+    [ -n "${SP_BACKEND_ID:-}" ] && api_del "/api/v1/backends/$SP_BACKEND_ID" >/dev/null
+    [ -n "${SP_SAVED_PROXIES:-}" ] &&
+        api_put "/api/v1/settings" "{\"trusted_proxies\":$SP_SAVED_PROXIES}" >/dev/null
+}
+trap cleanup_issue82 EXIT
 api_put "/api/v1/settings" '{"trusted_proxies":["127.0.0.0/8"]}' >/dev/null
 sleep 1
 
@@ -132,9 +143,8 @@ else
 fi
 
 rm -f "$SP_LOGIN_HEADERS" "$SP_LOGIN_BODY"
-api_del "/api/v1/routes/$SP_ROUTE_ID" >/dev/null
-api_del "/api/v1/backends/$SP_BACKEND_ID" >/dev/null
-api_put "/api/v1/settings" '{"trusted_proxies":[]}' >/dev/null
+cleanup_issue82
+trap - EXIT
 
 # --- IV1: a real mutation produces a correct audit row -------------------
 log "=== audit smoke: IV1 mutation -> audit row ==="

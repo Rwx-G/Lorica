@@ -476,7 +476,7 @@ pub async fn put_adcs_authority(
     })
     .await??;
 
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     let target: (&str, &str) = (AUDIT_TARGET, outcome.view.authority.id.as_str());
     // Field names only: the body carries the password, and the audit
     // row hashes whatever payload it is given.
@@ -655,7 +655,7 @@ pub async fn delete_adcs_authority(
         }
     }
 
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &ctx,
@@ -699,7 +699,7 @@ pub async fn test_adcs_authority(
     Extension(session): Extension<Session>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     refuse_on_follower(&state)?;
-    let ctx: AuditContext = AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let ctx: AuditContext = AuditContext::new(&session, &connect_info, &headers);
     let task_state: AppState = state.clone();
     let task_ctx: AuditContext = ctx.clone();
     let test = async move { run_connection_test(&task_state, &task_ctx).await };

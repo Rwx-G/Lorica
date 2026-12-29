@@ -3602,7 +3602,7 @@ pub async fn create_route(
     Extension(session): Extension<Session>,
     JsonBody(body): JsonBody<CreateRouteRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     create_route_as(
         &state,
         &audit_ctx,
@@ -4144,7 +4144,7 @@ pub async fn update_route(
     PathParams(id): PathParams<String>,
     JsonBody(body): JsonBody<UpdateRouteRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     update_route_as(
         &state,
         &audit_ctx,
@@ -4851,7 +4851,7 @@ pub async fn delete_route(
     Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     delete_route_as(
         &state,
         &audit_ctx,

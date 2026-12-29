@@ -1632,7 +1632,7 @@ pub async fn create_stream(
     Extension(session): Extension<Session>,
     JsonBody(body): JsonBody<CreateStreamRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     create_stream_as(&state, &audit_ctx, body).await
 }
 
@@ -1826,7 +1826,7 @@ pub async fn update_stream(
     PathParams(id): PathParams<String>,
     JsonBody(body): JsonBody<UpdateStreamRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     update_stream_as(&state, &audit_ctx, id, body).await
 }
 
@@ -2060,7 +2060,7 @@ pub async fn delete_stream(
     Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     delete_stream_as(&state, &audit_ctx, id).await
 }
 

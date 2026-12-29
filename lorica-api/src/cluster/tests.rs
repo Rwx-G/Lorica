@@ -188,7 +188,7 @@ async fn a_revoke_whose_client_is_dropped_after_the_commit_is_still_audited_and_
     let dropped = tokio::time::timeout(
         Duration::from_millis(50),
         super::revoke_node(
-            crate::audit::ClientConnectInfo(None),
+            crate::audit::ClientConnectInfo::new(None),
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
@@ -237,7 +237,7 @@ async fn an_activation_whose_client_is_dropped_after_the_commit_is_still_audited
     let dropped = tokio::time::timeout(
         Duration::from_millis(50),
         super::activate_node(
-            crate::audit::ClientConnectInfo(None),
+            crate::audit::ClientConnectInfo::new(None),
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
@@ -277,7 +277,7 @@ async fn an_activation_dropped_before_its_write_still_writes_and_refreshes() {
     let dropped = tokio::time::timeout(
         Duration::from_millis(50),
         super::activate_node(
-            crate::audit::ClientConnectInfo(None),
+            crate::audit::ClientConnectInfo::new(None),
             http::HeaderMap::new(),
             Extension(fixture.state.clone()),
             Extension(super_admin()),
@@ -377,7 +377,7 @@ async fn follower_fixture() -> (
 
 async fn open_window(state: &crate::server::AppState) -> bool {
     super::open_break_glass(
-        crate::audit::ClientConnectInfo(None),
+        crate::audit::ClientConnectInfo::new(None),
         http::HeaderMap::new(),
         Extension(state.clone()),
         Extension(super_admin()),
@@ -732,7 +732,7 @@ async fn an_activation_records_the_stream_ports_the_node_starts_binding() {
     }
 
     let response = super::activate_node(
-        crate::audit::ClientConnectInfo(None),
+        crate::audit::ClientConnectInfo::new(None),
         http::HeaderMap::new(),
         Extension(fixture.state.clone()),
         Extension(super_admin()),

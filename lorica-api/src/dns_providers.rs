@@ -198,7 +198,7 @@ pub async fn create_dns_provider(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // body carries credentials: not even a hash
     crate::audit::record(
         &state,
@@ -238,7 +238,7 @@ pub async fn update_dns_provider(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // body carries credentials: not even a hash
     crate::audit::record(
         &state,
@@ -316,7 +316,7 @@ pub async fn delete_dns_provider(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -362,7 +362,7 @@ pub async fn test_dns_provider(
         .await
         .map_err(|e| ApiError::Internal(format!("DNS provider test failed: {e}")))?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

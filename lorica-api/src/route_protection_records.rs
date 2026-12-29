@@ -265,7 +265,7 @@ pub async fn clear_route_protection_record(
     Extension(session): Extension<Session>,
     PathParams(id): PathParams<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let actor = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let actor = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let cleared = db_blocking(&state.store, move |store| {
         let record = store
             .get_route_protection_record(&id)?

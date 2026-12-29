@@ -52,7 +52,7 @@ pub async fn export_config(
     })
     .await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // The export body carries private keys and credentials: not even a
     // hash lands in the audit row.
     crate::audit::record(
@@ -419,7 +419,7 @@ pub async fn import_config(
         }
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // The import body carries private keys and credentials: not even a
     // hash lands in the audit row.
     crate::audit::record(

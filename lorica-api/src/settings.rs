@@ -554,7 +554,7 @@ pub async fn update_settings(
     Extension(session): Extension<Session>,
     JsonBody(body): JsonBody<UpdateSettingsRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // The management router runs this request as one unit a hung-up
     // client cannot split (`db::detach_mutations`), so the commit, the
     // reload signal and the audit row land together.
@@ -1871,7 +1871,7 @@ pub async fn test_syslog_connection(
     // The test opens a socket to an operator-configured host and
     // writes a real frame: an unrecorded network side effect would be
     // a gap in the tamper-evident trail (QA finding).
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -1942,7 +1942,7 @@ pub async fn test_otlp_logs_connection(
 
     // The probe transmits the stored bearer credential to the stored
     // URL: record who triggered it (QA finding).
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -2029,7 +2029,7 @@ pub async fn create_notification(
     // channel received no alert until something else triggered one.
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // body carries credentials: not even a hash
     crate::audit::record(
         &state,
@@ -2118,7 +2118,7 @@ pub async fn test_notification(
         }
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -2462,7 +2462,7 @@ pub async fn update_notification(
     // endpoint changed, forgets what the previous one achieved.
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // body carries credentials: not even a hash
     crate::audit::record(
         &state,
@@ -2492,7 +2492,7 @@ pub async fn delete_notification(
     .await?;
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -2584,7 +2584,7 @@ pub async fn update_preference(
     } else {
         ("preference.create", StatusCode::CREATED)
     };
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = before_pref
         .as_ref()
         .and_then(|pref| serde_json::to_value(pref).ok());
@@ -2613,7 +2613,7 @@ pub async fn delete_preference(
     let preference_id = id.clone();
     db_blocking(&state.store, move |store| store.delete_user_preference(&id)).await?;
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

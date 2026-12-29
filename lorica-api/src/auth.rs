@@ -132,8 +132,7 @@ pub async fn login(
     headers: http::HeaderMap,
     JsonBody(body): JsonBody<LoginRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let peer = connect_info.0.map(|ci| ci.0.ip());
-    let client_ip = crate::audit::effective_client_ip(&state, peer, &headers).await;
+    let client_ip = crate::audit::effective_client_ip(&connect_info);
     let client_ip = if client_ip.is_empty() {
         "127.0.0.1".to_string()
     } else {
@@ -246,7 +245,7 @@ pub async fn logout(
     if let Some(session_id) = session_cookie_value(&headers) {
         if let Some(session) = session_store.get(&session_id).await {
             audit_identity = Some((
-                crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers),
+                crate::audit::AuditContext::new(&session, &connect_info, &headers),
                 session.user_id.clone(),
             ));
         }
@@ -376,7 +375,7 @@ pub async fn change_password(
 
     // Passwords never reach the audit payloads, not even as a hash:
     // before/after stay explicitly None.
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

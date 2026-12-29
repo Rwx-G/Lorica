@@ -197,7 +197,7 @@ pub async fn mint_token(
     let now = Utc::now();
     let expires_at = now + chrono::Duration::seconds(i64::try_from(ttl).unwrap_or(i64::MAX));
     let created_by = session.username.clone();
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // The write, the window it opens and its audit row as one unit: a
     // token that exists with no row saying who minted it is the worst
     // kind of hole, because it is a credential.
@@ -297,7 +297,7 @@ pub async fn revoke_token(
     PathParams(public_id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let control = control_plane(&state)?;
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     const ACTION: &str = "cluster.token.revoke";
     let owed = owed_audit(
         &state,
@@ -941,7 +941,7 @@ pub async fn activate_node(
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
     let control = Arc::clone(&runtime.control);
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // The write, the refresh that admits the node and the audit row as
     // one detached unit, so a client that disconnects cannot leave an
     // activated row the acceptor does not know about, or one no audit
@@ -1086,7 +1086,7 @@ pub async fn revoke_node(
     PathParams(id): PathParams<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let runtime = control_plane_runtime(&state)?;
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let node_id = id.clone();
     // `lorica_fleet::runtime::revoke_node` already finishes the enforcement whatever
     // happens to its caller. The journal line and the audit row ride in
@@ -1352,7 +1352,7 @@ pub async fn leave(
     Extension(session): Extension<Session>,
 ) -> Result<impl IntoResponse, ApiError> {
     let follower = follower_runtime(&state)?;
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // Detached as a whole: once the control plane may
     // have revoked this node, the wipe, the `left` flag and the audit
     // row must follow whether or not the operator's client is still
@@ -1763,7 +1763,7 @@ pub async fn fleet_ban(
             "duration_s must be between 1 and {MAX_FLEET_BAN_DURATION_S}"
         )));
     }
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     // Nodes start enforcing as the push reaches them, so the push and
     // its audit row run detached: a client that gives up mid-push must
     // not leave a ban in force on part of the fleet with no record.
@@ -1897,7 +1897,7 @@ pub async fn open_break_glass(
     // configuration, never a window with no audit row and no
     // reconciliation owed. Both under one store lock hold, so a replica
     // apply cannot record a generation between them.
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let operator = session.username.clone();
     let opened = Arc::clone(&follower);
     let owed = owed_audit(
@@ -1962,7 +1962,7 @@ pub async fn close_break_glass(
     Extension(session): Extension<Session>,
 ) -> Result<impl IntoResponse, ApiError> {
     let follower = follower_runtime(&state)?;
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let operator = session.username.clone();
     let closed = Arc::clone(&follower);
     // Detached for the same reason as the open: the store, this

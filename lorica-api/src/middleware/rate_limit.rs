@@ -244,8 +244,8 @@ pub async fn rate_limit_middleware(
     next: Next,
 ) -> Result<Response, ApiError> {
     let client_ip = connect_info
-        .0
-        .map(|ci| ci.0.ip().to_string())
+        .peer_ip()
+        .map(|ip| ip.to_string())
         .unwrap_or_else(|| "127.0.0.1".to_string());
     let key = caller_key(request.extensions().get(), &client_ip);
     match limiter

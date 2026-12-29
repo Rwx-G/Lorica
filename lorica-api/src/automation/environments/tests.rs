@@ -2781,7 +2781,7 @@ mod audit_context_bounds {
             header::USER_AGENT,
             HeaderValue::from_bytes(flood.as_bytes()).expect("a header value"),
         );
-        let ctx = audit_context(&principal, &ClientConnectInfo(None), &headers);
+        let ctx = audit_context(&principal, &ClientConnectInfo::new(None), &headers);
         assert!(
             ctx.user_agent.len() <= crate::automation::audit::USER_AGENT_MAX_BYTES,
             "{} bytes",

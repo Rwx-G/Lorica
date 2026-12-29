@@ -698,7 +698,7 @@ pub async fn update_sla_config(
     }
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_config).ok();
     let after = serde_json::to_value(&config).ok();
     crate::audit::record(
@@ -861,7 +861,7 @@ pub async fn clear_route_sla(
         collector.clear_route(&route_id);
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,
@@ -1345,7 +1345,7 @@ pub async fn update_stream_sla_config(
     }
     state.notify_config_changed();
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     let before = serde_json::to_value(&before_config).ok();
     let after = serde_json::to_value(&config).ok();
     crate::audit::record(
@@ -1482,7 +1482,7 @@ pub async fn clear_stream_sla(
         collector.clear_stream(&stream_id);
     }
 
-    let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+    let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
     crate::audit::record(
         &state,
         &audit_ctx,

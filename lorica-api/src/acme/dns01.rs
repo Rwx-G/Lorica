@@ -160,8 +160,7 @@ pub async fn provision_certificate_dns(
 
             // `after` uses the credential-free response view; the
             // request body may carry inline DNS credentials.
-            let audit_ctx =
-                crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
+            let audit_ctx = crate::audit::AuditContext::new(&session, &connect_info, &headers);
             if let Some(provider_id) = &saved_provider_id {
                 // The credentials themselves: not even a hash.
                 crate::audit::record(
