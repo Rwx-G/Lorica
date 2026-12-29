@@ -15,6 +15,7 @@ Author: Rwx-G
 
 ### Fixed
 
+- **Management API audit and login rate limits now use trusted forwarded client IPs.** `X-Forwarded-For` is honored only when the TCP peer is in `trusted_proxies`; untrusted peers keep the socket address.
 - **The Basic auth fields in a route's Security tab opt out of browser autofill.** The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
 
 ### Removed

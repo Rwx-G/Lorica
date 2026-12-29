@@ -132,10 +132,13 @@ pub async fn login(
     headers: http::HeaderMap,
     JsonBody(body): JsonBody<LoginRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let client_ip = connect_info
-        .0
-        .map(|ci| ci.0.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let peer = connect_info.0.map(|ci| ci.0.ip());
+    let client_ip = crate::audit::effective_client_ip(&state, peer, &headers).await;
+    let client_ip = if client_ip.is_empty() {
+        "127.0.0.1".to_string()
+    } else {
+        client_ip
+    };
     // Legacy `{password}` body shim: route to the migrated single-admin
     // account (Story 8.3 AC #3).
     let username = body.username.unwrap_or_else(|| "admin".to_string());

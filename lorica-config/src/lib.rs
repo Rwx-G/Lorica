@@ -54,7 +54,8 @@ pub use canonical::{
     CanonicalConfig, CanonicalGlobalSettings, CanonicalWafRule, CANONICAL_FORMAT_VERSION,
 };
 pub use connection_filter::{
-    parse_cidr, validate_cidr, validate_cidr_list, ConnectionFilterPolicy,
+    parse_cidr, resolve_forwarded_client_ip, resolve_forwarded_client_ip_strings, validate_cidr,
+    validate_cidr_list, ConnectionFilterPolicy,
 };
 pub use crypto::EncryptionKey;
 pub use error::{ConfigError, Result};

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -232,6 +233,105 @@ async fn test_login_invalid_credentials() {
         .expect("test setup");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("test setup");
     assert_eq!(json["error"]["code"], "unauthorized");
+}
+
+#[tokio::test]
+async fn login_audit_uses_trusted_forwarded_ip() {
+    let (mut state, session_store, rate_limiter) = test_state().await;
+    let password = {
+        let store = state.store.lock().await;
+        let password = ensure_admin_user(&store)
+            .expect("test setup")
+            .expect("test setup");
+        let mut settings = store.get_global_settings().expect("test setup");
+        settings.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        store.update_global_settings(&settings).expect("test setup");
+        password
+    };
+    let dir = tempfile::tempdir().expect("test setup");
+    let log_store = Arc::new(crate::log_store::LogStore::open(dir.path()).expect("test setup"));
+    state.log_store = Some(Arc::clone(&log_store));
+
+    let router = app(state.clone(), session_store, rate_limiter);
+    let body = serde_json::json!({"username":"admin","password":password});
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .header("X-Forwarded-For", "203.0.113.7")
+        .body(Body::from(
+            serde_json::to_string(&body).expect("test setup"),
+        ))
+        .expect("test setup");
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:9443".parse::<SocketAddr>().expect("test setup"),
+    ));
+
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::OK);
+    log_store.flush_audit().await.expect("test setup");
+    let (rows, _) = log_store
+        .query_audit(&crate::audit::AuditQuery {
+            operator: None,
+            action_prefix: Some("auth.login".to_string()),
+            from: None,
+            to: None,
+            limit: 10,
+            before_id: None,
+            node_id: None,
+        })
+        .expect("test setup");
+    assert_eq!(rows[0].ip, "203.0.113.7");
+}
+
+#[tokio::test]
+async fn login_rate_limit_isolated_by_trusted_forwarded_ip() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    {
+        let store = state.store.lock().await;
+        ensure_admin_user(&store).expect("test setup");
+        let mut settings = store.get_global_settings().expect("test setup");
+        settings.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+        store.update_global_settings(&settings).expect("test setup");
+    }
+
+    let router = app(state, session_store, rate_limiter);
+    let body = serde_json::json!({"username":"admin","password":"wrongpassword"});
+    for i in 0..6 {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("Content-Type", "application/json")
+            .header("X-Forwarded-For", "203.0.113.7")
+            .body(Body::from(
+                serde_json::to_string(&body).expect("test setup"),
+            ))
+            .expect("test setup");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:9443".parse::<SocketAddr>().expect("test setup"),
+        ));
+        let response = router.clone().oneshot(req).await.expect("test setup");
+        if i < 5 {
+            assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        } else {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .header("X-Forwarded-For", "203.0.113.8")
+        .body(Body::from(
+            serde_json::to_string(&body).expect("test setup"),
+        ))
+        .expect("test setup");
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:9443".parse::<SocketAddr>().expect("test setup"),
+    ));
+    let response = router.oneshot(req).await.expect("test setup");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

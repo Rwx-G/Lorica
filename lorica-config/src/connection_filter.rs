@@ -81,6 +81,75 @@ pub fn parse_cidr(entry: &str) -> std::result::Result<IpNet, String> {
         .map_err(|_| format!("`{entry}` is not a valid IP or CIDR"))
 }
 
+/// Resolve the client address represented by `X-Forwarded-For`.
+///
+/// The TCP peer must belong to `trusted`. Each field line is walked from
+/// right to left; the first untrusted address is the effective client.
+/// Invalid entries stop the walk at the last valid trusted hop, or at the
+/// peer when no valid forwarded entry has been reached.
+///
+/// Returns `(effective_ip, from_forwarded_for)`.
+pub fn resolve_forwarded_client_ip(
+    peer: IpAddr,
+    trusted: &[IpNet],
+    field_lines: &[&[u8]],
+) -> (IpAddr, bool) {
+    let peer = peer.to_canonical();
+    let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(&ip.to_canonical()));
+    if !is_trusted(&peer) {
+        return (peer, false);
+    }
+
+    let mut entries = Vec::new();
+    for line in field_lines.iter().rev() {
+        entries.extend(
+            line.rsplit(|byte| *byte == b',')
+                .map(|entry| entry.trim_ascii()),
+        );
+    }
+    let mut client = peer;
+    let mut from_forwarded_for = false;
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(ip) = parse_forwarded_entry(entry) else {
+            break;
+        };
+        client = ip;
+        from_forwarded_for = true;
+        if !is_trusted(&ip) {
+            break;
+        }
+    }
+    (client, from_forwarded_for)
+}
+
+/// Resolve `X-Forwarded-For` using persisted trusted-proxy strings.
+///
+/// Invalid entries are ignored, matching the existing trusted-proxy
+/// settings validation and data-plane behavior.
+pub fn resolve_forwarded_client_ip_strings(
+    peer: IpAddr,
+    trusted_proxies: &[String],
+    field_lines: &[&[u8]],
+) -> (IpAddr, bool) {
+    let trusted: Vec<IpNet> = trusted_proxies
+        .iter()
+        .filter_map(|entry| parse_cidr(entry).ok())
+        .collect();
+    resolve_forwarded_client_ip(peer, &trusted, field_lines)
+}
+
+fn parse_forwarded_entry(entry: &[u8]) -> Option<IpAddr> {
+    let entry = std::str::from_utf8(entry).ok()?;
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
 /// Refuse one entry [`parse_cidr`] cannot read, naming the setting it
 /// came from.
 ///
@@ -289,6 +358,154 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::CIDR_CORPUS as CORPUS;
+
+    #[test]
+    fn forwarded_client_requires_a_trusted_peer() {
+        let peer = "198.51.100.9".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        let line = b"203.0.113.7";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "198.51.100.9".parse::<IpAddr>().unwrap());
+        assert!(!via);
+    }
+
+    #[test]
+    fn forwarded_client_uses_the_rightmost_untrusted_entry() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string(), "10.0.0.0/8".to_string()];
+        let line = b"203.0.113.7, 10.0.0.9";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_supports_ipv6_peer_and_entries() {
+        let peer = "2001:db8::1".parse().unwrap();
+        let trusted = vec!["2001:db8::/64".to_string()];
+        let line = b"2001:db8:1::7";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "2001:db8:1::7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_supports_ipv6_port_entries() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        let line = b"[2001:db8::7]:4711";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "2001:db8::7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_uses_rightmost_untrusted_entry_in_a_mixed_chain() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string(), "10.0.0.0/8".to_string()];
+        let line = b"203.0.113.2, 10.0.0.5, 203.0.113.1";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "203.0.113.1".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_traverses_trusted_middle_entries_then_stops_left() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string(), "192.168.0.0/16".to_string()];
+        let line = b"203.0.113.2, 192.168.1.20, 192.168.1.30";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "203.0.113.2".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_falls_back_to_peer_without_header() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[]);
+        assert_eq!(ip, peer);
+        assert!(!via);
+    }
+
+    #[test]
+    fn forwarded_client_all_trusted_hops_end_at_leftmost_entry() {
+        let peer = "10.0.0.2".parse().unwrap();
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let line = b"10.0.0.9, 10.0.0.5";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "10.0.0.9".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_entries_may_have_ports() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        for (line, expected) in [
+            ("203.0.113.7:4711", "203.0.113.7"),
+            ("[2001:db8::7]:4711", "2001:db8::7"),
+        ] {
+            let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_bytes()]);
+            assert_eq!(ip, expected.parse::<IpAddr>().unwrap());
+            assert!(via);
+        }
+    }
+
+    #[test]
+    fn forwarded_client_ipv4_mapped_entries_are_canonicalized() {
+        let peer = "::ffff:127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.0/8".to_string()];
+        let line = b"203.0.113.7, ::ffff:127.0.0.2";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_multiple_field_lines_are_read_right_to_left() {
+        let peer = "10.0.0.2".parse().unwrap();
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let left = b"192.0.2.66";
+        let right = b"203.0.113.7";
+        let (ip, via) = resolve_forwarded_client_ip_strings(
+            peer,
+            &trusted,
+            &[left.as_slice(), right.as_slice()],
+        );
+        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_non_text_entry_only_spoils_its_own_side() {
+        let peer = "10.0.0.2".parse().unwrap();
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let line = b"\xff, 203.0.113.7";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_invalid_entry_stops_at_previous_trusted_hop() {
+        let peer = "10.0.0.2".parse().unwrap();
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        let line = b"203.0.113.7, unknown, 10.0.0.5";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, "10.0.0.5".parse::<IpAddr>().unwrap());
+        assert!(via);
+    }
+
+    #[test]
+    fn forwarded_client_invalid_entry_stops_the_walk() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        let line = b"203.0.113.7, unknown";
+        let (ip, via) = resolve_forwarded_client_ip_strings(peer, &trusted, &[line.as_slice()]);
+        assert_eq!(ip, peer);
+        assert!(!via);
+    }
 
     #[test]
     fn parser_corpus() {

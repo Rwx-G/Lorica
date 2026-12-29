@@ -46,6 +46,17 @@ Before proceeding, make sure you will:
 - [x] **Fallback access** - keep `localhost:9443` available via SSH tunnel
 - [x] **Disable health checks** - avoid the dashboard backend checking itself
 
+### Trusted proxy setting
+
+When Lorica reaches its own management API through this route, the
+`127.0.0.1` TCP peer is a trusted proxy only when `127.0.0.1` or
+`127.0.0.0/8` is listed in Settings -> Network -> Trusted proxies. Add
+the loopback proxy range only; do not add LAN, Docker or public-client
+ranges as proxies merely because they should be able to reach the dashboard.
+The management API uses the same right-to-left `X-Forwarded-For` rule as
+the data plane for audit rows and login rate-limit buckets. A direct
+management-port client outside the trust list cannot forge that header.
+
 ## Common Private Network CIDRs
 
 | Network type | CIDR | Description |

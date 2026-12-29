@@ -3,9 +3,10 @@
 //! **Login.** [`RateLimiter::check_login`] holds an address to
 //! [`LOGIN_MAX`] attempts per window on one username, under a looser
 //! ceiling over every username it tries. The listener binds loopback, so
-//! behind the tunnel or the proxy that exposes it every operator shares
-//! one address: keyed on the address alone (up to 1.12.0), five wrong
-//! passwords from anyone kept everyone out for a minute.
+//! behind the tunnel or the proxy that exposes it, the effective client
+//! address replaces the loopback peer. Only a configured trusted proxy
+//! makes `X-Forwarded-For` usable, so separate remote operators no longer
+//! share one loopback bucket or inherit failed attempts from each other.
 //!
 //! **Named buckets (v1.5.0 audit A.3).** The state-mutating
 //! endpoints on the management plane (`PUT /settings`,

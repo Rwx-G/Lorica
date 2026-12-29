@@ -87,6 +87,55 @@ fi
 rm -f "$LOGIN_HEADERS" "$LOGIN_BODY"
 ok "admin logged in"
 
+# --- Issue 82: self-proxy login attributes the forwarded client IP -------
+log "=== Issue 82: dashboard self-proxy login IP ==="
+api_put "/api/v1/settings" '{"trusted_proxies":["127.0.0.0/8"]}' >/dev/null
+sleep 1
+
+SP_BACKEND=$(api_post "/api/v1/backends" \
+    '{"address":"127.0.0.1:9443","name":"issue82-dashboard","tls_upstream":true,"tls_skip_verify":true,"health_check_enabled":false}')
+SP_BACKEND_ID=$(echo "$SP_BACKEND" | jq -r '.data.id')
+[ -n "$SP_BACKEND_ID" ] && [ "$SP_BACKEND_ID" != "null" ] || { fail "Issue 82 self-proxy backend returned no id"; exit 1; }
+
+SP_ROUTE=$(api_post "/api/v1/routes" \
+    "{\"hostname\":\"issue82.test\",\"path_prefix\":\"/\",\"backend_ids\":[\"$SP_BACKEND_ID\"]}")
+SP_ROUTE_ID=$(echo "$SP_ROUTE" | jq -r '.data.id')
+[ -n "$SP_ROUTE_ID" ] && [ "$SP_ROUTE_ID" != "null" ] || { fail "Issue 82 self-proxy route returned no id"; exit 1; }
+sleep 2
+
+SP_LOGIN_HEADERS=$(mktemp)
+SP_LOGIN_BODY=$(mktemp)
+SP_LOGIN_STATUS=$(curl -s -o "$SP_LOGIN_BODY" -D "$SP_LOGIN_HEADERS" \
+    -w '%{http_code}' "$LORICA_PROXY/api/v1/auth/login" \
+    -X POST -H "Host: issue82.test" \
+    -H "Content-Type: application/json" \
+    -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PW}\"}" 2>/dev/null || true)
+
+if [ "$SP_LOGIN_STATUS" = "200" ]; then
+    ok "Issue 82 self-proxy login reached the management API"
+else
+    fail "Issue 82 self-proxy login returned HTTP $SP_LOGIN_STATUS"
+fi
+
+SP_REAL_IP=$(hostname -i | tr ' ' '\n' | grep -v '^127\.' | head -1)
+SP_LOGIN_IP=""
+for i in $(seq 1 20); do
+    SP_LOGIN_AUDIT=$(api_get "/api/v1/audit?action=auth.login&limit=10")
+    SP_LOGIN_IP=$(echo "$SP_LOGIN_AUDIT" | jq -r '.data.entries[] | select(.action == "auth.login") | .ip' | head -1)
+    [ "$SP_LOGIN_IP" = "$SP_REAL_IP" ] && break
+    sleep 0.1
+done
+if [ "$SP_LOGIN_IP" = "$SP_REAL_IP" ]; then
+    ok "Issue 82 self-proxy login audit IP is the Docker runner peer $SP_REAL_IP"
+else
+    fail "Issue 82 self-proxy login audit IP is '${SP_LOGIN_IP}', expected runner peer $SP_REAL_IP"
+fi
+
+rm -f "$SP_LOGIN_HEADERS" "$SP_LOGIN_BODY"
+api_del "/api/v1/routes/$SP_ROUTE_ID" >/dev/null
+api_del "/api/v1/backends/$SP_BACKEND_ID" >/dev/null
+api_put "/api/v1/settings" '{"trusted_proxies":[]}' >/dev/null
+
 # --- IV1: a real mutation produces a correct audit row -------------------
 log "=== audit smoke: IV1 mutation -> audit row ==="
 CREATE=$(api_post "/api/v1/routes" \

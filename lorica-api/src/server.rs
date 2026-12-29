@@ -1837,6 +1837,12 @@ pub fn build_router(
         .layer(axum::Extension(state.clone()))
         .layer(axum::Extension(session_store))
         .layer(axum::Extension(rate_limiter))
+        // Resolve trusted forwarding headers once for the request so
+        // audit emission and login rate limiting share the effective IP.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::audit::resolve_request_client_ip,
+        ))
         // Every request that is not a read runs, from the session check
         // to its audit row, as one unit a client hanging up cannot cut
         // (`crate::db::detach_mutations`), inside the request span.

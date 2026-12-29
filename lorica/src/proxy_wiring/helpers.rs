@@ -283,41 +283,17 @@ pub(crate) fn forwarded_client(
     req: &lorica_http::RequestHeader,
     trusted: &[ipnet::IpNet],
 ) -> ForwardedClient {
-    let is_trusted = |ip: &std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
-    let mut client = ForwardedClient::peer(peer);
-    if !is_trusted(&client.ip) {
-        return client;
-    }
-    let entries = req
+    let lines: Vec<&[u8]> = req
         .headers
         .get_all("x-forwarded-for")
         .iter()
-        .rev()
-        .flat_map(|line| line.as_bytes().rsplit(|byte| *byte == b','))
-        .map(<[u8]>::trim_ascii)
-        .filter(|entry| !entry.is_empty());
-    for entry in entries {
-        let Some(ip) = parse_forwarded_entry(entry) else {
-            break;
-        };
-        client = ForwardedClient {
-            ip,
-            via_forwarded_for: true,
-        };
-        if !is_trusted(&ip) {
-            break;
-        }
+        .map(|line| line.as_bytes())
+        .collect();
+    let (ip, via_forwarded_for) = lorica_config::resolve_forwarded_client_ip(peer, trusted, &lines);
+    ForwardedClient {
+        ip,
+        via_forwarded_for,
     }
-    client
-}
-
-fn parse_forwarded_entry(entry: &[u8]) -> Option<std::net::IpAddr> {
-    let entry = std::str::from_utf8(entry).ok()?;
-    entry
-        .parse::<std::net::IpAddr>()
-        .or_else(|_| entry.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
-        .ok()
-        .map(|ip| ip.to_canonical())
 }
 
 /// The `X-Forwarded-For` value sent upstream: every field line the

@@ -1059,6 +1059,14 @@ The result is only as narrow as `trusted_proxies`: a range clients can
 also connect from, or a front proxy that passes the header through
 without appending, lets a client choose its address again.
 
+The management API uses the same trust rule. Management audit rows and
+login rate-limit buckets use the resolved address only when the TCP peer
+is in `trusted_proxies`; a direct management connection outside the trust
+list keeps its socket address and ignores `X-Forwarded-For`. Lorica also
+uses this rule for a route that proxies the dashboard back to the
+loopback management API, so list the loopback proxy range rather than
+ordinary LAN client ranges.
+
 **What counts as one IPv6 client (v1.12.1).** One subscriber holds a /64
 at least and can use any address in it, so whatever is counted or
 decided automatically per client is counted per /64: the per-IP scope of

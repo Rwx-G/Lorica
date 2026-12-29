@@ -59,10 +59,11 @@
 //! the log-writer stance already refuses.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts};
-use axum::http::request::Parts;
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Request, State};
+use axum::http::{self, request::Parts, HeaderMap, HeaderValue};
+use axum::middleware::Next;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
@@ -340,6 +341,75 @@ pub fn recompute_chain_hash(row: &AuditRecord) -> String {
     compute_chain_hash(&row.prev_chain_hash, &ChainInput::from(row))
 }
 
+pub(crate) const RESOLVED_CLIENT_IP_HEADER: &str = "x-lorica-resolved-client-ip";
+
+/// Resolve the effective management-plane client IP.
+///
+/// `X-Forwarded-For` is honored only while the TCP peer is in the
+/// configured trusted-proxy networks. Invalid or untrusted peers retain
+/// the TCP peer address.
+pub fn resolve_effective_client_ip(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
+    let Some(peer) = peer else {
+        return String::new();
+    };
+    let mut xff_lines: Vec<&[u8]> = Vec::new();
+    for line in headers.get_all("x-forwarded-for").iter() {
+        xff_lines.push(line.as_bytes());
+    }
+    lorica_config::resolve_forwarded_client_ip_strings(peer, trusted_proxies, &xff_lines)
+        .0
+        .to_string()
+}
+
+/// Read trusted proxies and resolve the effective client IP for a handler.
+pub async fn effective_client_ip(
+    state: &AppState,
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> String {
+    if let Some(ip) = headers
+        .get(RESOLVED_CLIENT_IP_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        return ip.to_owned();
+    }
+    let trusted = crate::db::db_blocking(&state.store, |store| {
+        store
+            .get_global_settings()
+            .map(|settings| settings.trusted_proxies)
+    })
+    .await
+    .unwrap_or_default();
+    resolve_effective_client_ip(peer, headers, &trusted)
+}
+
+/// Attach the resolved client IP to every management request.
+///
+/// The private header is overwritten on each request, so a client cannot
+/// forge the effective IP even if its TCP peer is untrusted.
+pub async fn resolve_request_client_ip(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect| connect.0.ip());
+    request.headers_mut().remove(RESOLVED_CLIENT_IP_HEADER);
+    let ip = effective_client_ip(&state, peer, request.headers()).await;
+    if let Ok(value) = HeaderValue::from_str(&ip) {
+        request
+            .headers_mut()
+            .insert(RESOLVED_CLIENT_IP_HEADER, value);
+    }
+    next.run(request).await
+}
+
 /// Operator identity + request provenance for one audit emission,
 /// captured once at the top of a handler.
 #[derive(Debug, Clone)]
@@ -361,12 +431,16 @@ impl AuditContext {
         connect_info: Option<&ConnectInfo<SocketAddr>>,
         headers: &http::HeaderMap,
     ) -> Self {
+        let ip = headers
+            .get(RESOLVED_CLIENT_IP_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .or_else(|| connect_info.map(|ci| ci.0.ip().to_string()))
+            .unwrap_or_default();
         Self {
             username: session.username.clone(),
             role: session.role.as_str().to_string(),
-            ip: connect_info
-                .map(|ci| ci.0.ip().to_string())
-                .unwrap_or_default(),
+            ip,
             user_agent: headers
                 .get(http::header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
@@ -857,6 +931,57 @@ pub async fn verify_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_ip_ignores_forged_xff_from_untrusted_peer() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let peer = Some("198.51.100.9".parse().unwrap());
+        assert_eq!(
+            resolve_effective_client_ip(peer, &headers, &["127.0.0.1".to_string()]),
+            "198.51.100.9"
+        );
+    }
+
+    #[test]
+    fn effective_ip_uses_xff_from_trusted_peer() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let peer = Some("127.0.0.1".parse().unwrap());
+        assert_eq!(
+            resolve_effective_client_ip(peer, &headers, &["127.0.0.0/8".to_string()]),
+            "203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn effective_ip_ignores_a_forged_resolution_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RESOLVED_CLIENT_IP_HEADER, "203.0.113.7".parse().unwrap());
+        let peer = Some("198.51.100.9".parse().unwrap());
+        assert_eq!(
+            resolve_effective_client_ip(peer, &headers, &[]),
+            "198.51.100.9"
+        );
+    }
+
+    #[test]
+    fn effective_ip_supports_ipv6_and_mixed_forwarding_chains() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            "2001:db8:1::2, 127.0.0.1, 2001:db8:1::1".parse().unwrap(),
+        );
+        let peer = Some("2001:db8::1".parse().unwrap());
+        assert_eq!(
+            resolve_effective_client_ip(
+                peer,
+                &headers,
+                &["2001:db8::/64".to_string(), "127.0.0.1".to_string()],
+            ),
+            "2001:db8:1::1"
+        );
+    }
 
     #[test]
     fn genesis_hash_is_32_zero_bytes_hex() {
