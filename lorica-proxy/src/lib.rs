@@ -1327,7 +1327,10 @@ where
                 .on_connection_reuse(&mut session, &mut ctx, prev_ctx);
         }
 
-        self.process_request(session, ctx).await
+        // Boxed so that this future stays small. On a reused HTTP/1 connection it spends the
+        // keep-alive idle time waiting in `handle_new_request`, and without the box it would be
+        // sized for all of `process_request` for that whole wait.
+        Box::pin(self.process_request(session, ctx)).await
     }
 
     async fn http_cleanup(&self) {
@@ -1647,6 +1650,28 @@ mod tests {
         let mut session = HttpSession::new_http1(Box::new(stream));
         session.set_connection_reused();
         Box::new(session)
+    }
+
+    /// A reused HTTP/1 connection waits for its next request inside `process_new_http`, so the
+    /// size of that future is what every idle keep-alive connection holds. Request processing is
+    /// boxed separately and must not count towards it.
+    #[test]
+    fn an_idle_connection_holds_only_the_request_read() {
+        // If a toolchain or session change trips this while `process_request` is still boxed,
+        // measure both sizes again and set the limit between them.
+        const IDLE_FUTURE_LIMIT: usize = 4096;
+
+        let proxy = Arc::new(HttpProxy::new(NoopProxy, Arc::new(ServerConf::default())));
+        let stream = L4Stream::from(VirtualSocketStream::new(Box::new(PendingVirtualSocket)));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let waiting = proxy.process_new_http(HttpSession::new_http1(Box::new(stream)), &shutdown);
+
+        let size = std::mem::size_of_val(&*waiting);
+        assert!(
+            size <= IDLE_FUTURE_LIMIT,
+            "an idle connection holds a {size}-byte future, over {IDLE_FUTURE_LIMIT}"
+        );
     }
 
     #[tokio::test]

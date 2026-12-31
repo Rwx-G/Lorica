@@ -404,6 +404,7 @@ pub mod rate_limit;
 pub use rate_limit::SupervisorRateLimits;
 
 pub mod error_pages;
+use error_pages::failure_status;
 pub(crate) use error_pages::render_error_body;
 
 pub mod config;
@@ -2123,23 +2124,7 @@ impl ProxyHttp for LoricaProxy {
             }
         }
 
-        let code = match e.etype() {
-            ErrorType::HTTPStatus(code) => *code,
-            _ => match e.esource() {
-                ErrorSource::Upstream => 502,
-                ErrorSource::Downstream => {
-                    // Connection already dead - skip response writing
-                    match e.etype() {
-                        ErrorType::WriteError
-                        | ErrorType::WriteTimedout
-                        | ErrorType::ReadError
-                        | ErrorType::ConnectionClosed => 0,
-                        _ => 400,
-                    }
-                }
-                _ => 500,
-            },
-        };
+        let code = failure_status(e);
 
         if code > 0 {
             // Always render an HTML error page: per-route `error_page_html`

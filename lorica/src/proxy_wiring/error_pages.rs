@@ -24,6 +24,8 @@
 //! than identifies. The Host tier label is the request's `Host`
 //! header (already known to the requester) - no extra surface.
 
+use lorica_error::{Error, ErrorSource, ErrorType};
+
 use super::{escape_html, sanitize_html};
 
 /// Which of the three diagnostic tiers (You / Network / Host) is
@@ -363,9 +365,68 @@ fn badge(is_broken: bool) -> (&'static str, &'static str, &'static str, &'static
     }
 }
 
+/// The status a failed request is answered with, or 0 when the client's
+/// connection is already dead and nothing can be written to it.
+///
+/// A backend that did not answer in time is a 504 (RFC 9110 section
+/// 15.6.6), any other backend failure a 502.
+pub(super) fn failure_status(e: &Error) -> u16 {
+    if let ErrorType::HTTPStatus(code) = e.etype() {
+        return *code;
+    }
+    match e.esource() {
+        ErrorSource::Upstream => match e.etype() {
+            ErrorType::ConnectTimedout
+            | ErrorType::TLSHandshakeTimedout
+            | ErrorType::ReadTimedout
+            | ErrorType::WriteTimedout => 504,
+            _ => 502,
+        },
+        ErrorSource::Downstream => match e.etype() {
+            ErrorType::WriteError
+            | ErrorType::WriteTimedout
+            | ErrorType::ReadError
+            | ErrorType::ConnectionClosed => 0,
+            _ => 400,
+        },
+        _ => 500,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backend_timeout_is_a_504_and_any_other_backend_failure_a_502() {
+        for (etype, status) in [
+            (ErrorType::ConnectTimedout, 504),
+            (ErrorType::TLSHandshakeTimedout, 504),
+            (ErrorType::ReadTimedout, 504),
+            (ErrorType::WriteTimedout, 504),
+            (ErrorType::ConnectRefused, 502),
+            (ErrorType::ConnectError, 502),
+            (ErrorType::HTTPStatus(503), 503),
+        ] {
+            let error = Error::explain(etype.clone(), "backend").into_up();
+            assert_eq!(failure_status(&error), status, "{etype:?}");
+        }
+    }
+
+    /// The client's own timeouts are no fault of the backend.
+    #[test]
+    fn a_client_timeout_is_no_504() {
+        for (etype, status) in [
+            (ErrorType::ReadTimedout, 400),
+            (ErrorType::WriteTimedout, 0),
+            (ErrorType::ConnectionClosed, 0),
+        ] {
+            let error = Error::explain(etype.clone(), "client").into_down();
+            assert_eq!(failure_status(&error), status, "{etype:?}");
+        }
+        let internal = Error::explain(ErrorType::InternalError, "lorica");
+        assert_eq!(failure_status(&internal), 500);
+    }
 
     #[test]
     fn renders_502_with_host_broken_tier() {

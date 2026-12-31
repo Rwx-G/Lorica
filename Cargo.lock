@@ -3062,7 +3062,6 @@ dependencies = [
  "brotli",
  "bstr",
  "bytes",
- "chrono",
  "clap",
  "daggy",
  "env_logger",

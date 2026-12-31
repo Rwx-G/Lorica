@@ -13,6 +13,9 @@ Author: Rwx-G
 
 ### Changed
 
+- **A backend that does not answer in time is a 504.** A connection, TLS handshake, read or write that times out against the backend was answered 502 like any other backend failure; it is now 504 Gateway Timeout, on its error page, in the access log and in the metrics. A backend that refuses or breaks the connection stays a 502, and the SLA and the circuit breaker count both as before. An alert or a dashboard that watches 502 alone should watch 504 too.
+- **An idle keep-alive connection takes less memory.** While it waited for its next request, it held an allocation sized for the whole processing of one.
+
 ### Fixed
 
 - **The audit log names who used a dashboard published through Lorica** ([#82](https://github.com/Rwx-G/Lorica/issues/82)). Every row said `127.0.0.1`, and all remote operators shared one login rate limit. The management API now follows `trusted_proxies` as the proxy does: with `127.0.0.1` in it, the audit rows and the login limits use the client in `X-Forwarded-For`. From any other peer the header is ignored. The automation API's audit rows follow the same rule. Thanks to @moechs for the report, the end-to-end test and a first version of the fix.

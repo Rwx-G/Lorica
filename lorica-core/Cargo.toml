@@ -42,7 +42,6 @@ once_cell = { workspace = true }
 strum = "0.28"
 strum_macros = "0.28"
 libc = "0.2.70"
-chrono = { version = "~0.4.31", features = ["alloc"], default-features = false }
 prometheus = { version = "0.14", optional = true }
 regex = "1"
 percent-encoding = "2.1"
