@@ -15,6 +15,7 @@ Author: Rwx-G
 
 - **A backend that does not answer in time is a 504.** A connection, TLS handshake, read or write that times out against the backend was answered 502 like any other backend failure; it is now 504 Gateway Timeout, on its error page, in the access log and in the metrics. A backend that refuses or breaks the connection stays a 502, and the SLA and the circuit breaker count both as before. An alert or a dashboard that watches 502 alone should watch 504 too.
 - **An idle keep-alive connection takes less memory.** While it waited for its next request, it held an allocation sized for the whole processing of one.
+- Dependencies refreshed: maxminddb 0.35, with faster GeoIP lookups, tokio 1.55.1, reqwest 0.13.6, lettre 0.11.27, the AWS Route 53 client; dashboard svelte 5.64.0, vite 8.4.6; the Rust toolchain pinned to 1.101.0. TypeScript 7 stays out.
 
 ### Fixed
 
