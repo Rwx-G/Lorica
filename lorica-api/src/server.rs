@@ -1837,6 +1837,12 @@ pub fn build_router(
         .layer(axum::Extension(state.clone()))
         .layer(axum::Extension(session_store))
         .layer(axum::Extension(rate_limiter))
+        // Outside every handler and every rate-limit layer, so all of them
+        // see the client a trusted proxy names.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::audit::resolve_client_address,
+        ))
         // Every request that is not a read runs, from the session check
         // to its audit row, as one unit a client hanging up cannot cut
         // (`crate::db::detach_mutations`), inside the request span.

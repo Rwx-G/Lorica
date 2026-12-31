@@ -2168,7 +2168,7 @@ pub mod range_filter {
             let multipart_idx = self.multipart_idx.expect("must be set on multirange");
             let final_range = multi_part_info.ranges.last()?;
 
-            let (_, remaining_ranges) = multi_part_info.ranges.as_slice().split_at(multipart_idx);
+            let (_, remaining_ranges) = multi_part_info.ranges.split_at(multipart_idx);
             // NOTE: current invariant is that the multipart info ranges are disjoint ascending
             // this code is invalid if this invariant is not upheld
             for range in remaining_ranges {

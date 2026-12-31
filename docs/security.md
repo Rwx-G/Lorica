@@ -1059,11 +1059,19 @@ The result is only as narrow as `trusted_proxies`: a range clients can
 also connect from, or a front proxy that passes the header through
 without appending, lets a client choose its address again.
 
+The management API and the automation API follow the first two rules for
+the address in their audit rows and, on the management API, for the login
+and per-address rate limits (v1.12.4), so an operator who reaches the
+dashboard through Lorica itself is recorded as themselves once
+`127.0.0.1` is a trusted proxy. The automation listener's source
+allowlist and connection budgets always judge the TCP peer.
+
 **What counts as one IPv6 client (v1.12.1).** One subscriber holds a /64
 at least and can use any address in it, so whatever is counted or
 decided automatically per client is counted per /64: the per-IP scope of
 a rate limit, the rate-limit and WAF violations behind an automatic ban,
-the failed Basic auth attempts. The ban then holds on the network and is
+the failed Basic auth attempts, the dashboard login attempts (v1.12.4).
+The ban then holds on the network and is
 listed under its first address (`2001:db8:1:2::`), which lifts it when
 unbanned. An IPv4 address counts by itself, written as IPv4-mapped IPv6
 or not. A ban an operator sets on a full IPv6 address stays on that

@@ -59,11 +59,12 @@
 //! the log-writer stance already refuses.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
-use axum::extract::{ConnectInfo, Extension, FromRequestParts};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::response::IntoResponse;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{json_data, ApiError};
@@ -398,10 +399,74 @@ impl AuditContext {
     }
 }
 
-/// Optional peer-address extractor for management-plane handlers.
+/// The client address [`resolve_client_address`] read from
+/// `X-Forwarded-For`, as a request extension: no client can write one,
+/// where a header of ours could be forged on a path that skips the layer.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedClientIp(IpAddr);
+
+/// Name the client behind a trusted proxy for everything below: the audit
+/// rows, the login limits, the per-address buckets (issue #82).
+///
+/// Lorica proxying its own dashboard connects from loopback, so without
+/// this every remote operator is recorded, and rate limited, as
+/// `127.0.0.1`. The rule is the proxy's own
+/// ([`lorica_config::ForwardedClient::resolve`]): the header counts only
+/// when the TCP peer is in `trusted_proxies`. The setting is read only
+/// for a request that carries the header, and when it cannot be read the
+/// peer address stands.
+pub(crate) async fn resolve_client_address(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    if let Some(peer) = peer.filter(|_| request.headers().contains_key("x-forwarded-for")) {
+        match crate::db::db_blocking(&state.store, |store| store.get_global_settings()).await {
+            Ok(settings) => {
+                let trusted: Vec<_> = settings
+                    .trusted_proxies
+                    .iter()
+                    .filter_map(|entry| lorica_config::parse_cidr(entry).ok())
+                    .collect();
+                let lines = request.headers().get_all("x-forwarded-for");
+                let client = lorica_config::ForwardedClient::resolve(
+                    peer,
+                    &trusted,
+                    lines.iter().map(|line| line.as_bytes()),
+                );
+                if client.via_forwarded_for {
+                    request.extensions_mut().insert(ResolvedClientIp(client.ip));
+                }
+            }
+            Err(e) => tracing::warn!(
+                error = %e,
+                "trusted proxies unreadable; the request keeps its TCP peer address"
+            ),
+        }
+    }
+    next.run(request).await
+}
+
+/// The client address of a request: the one [`resolve_client_address`]
+/// resolved, or else the TCP peer. A resolved address has no port of its
+/// own and carries 0.
+pub(crate) fn client_address(extensions: &http::Extensions) -> Option<ConnectInfo<SocketAddr>> {
+    match extensions.get::<ResolvedClientIp>() {
+        Some(resolved) => Some(ConnectInfo(SocketAddr::new(resolved.0, 0))),
+        None => extensions.get::<ConnectInfo<SocketAddr>>().copied(),
+    }
+}
+
+/// Optional client-address extractor for management-plane handlers:
+/// [`client_address`], so what a handler records or limits is the client
+/// and not the trusted proxy in front of it.
 ///
 /// Mirrors the axum 0.7 behavior of `Option<ConnectInfo<SocketAddr>>`:
-/// yields the peer address when the server was started with
+/// yields an address when the server was started with
 /// `into_make_service_with_connect_info` (production), and `None`
 /// otherwise (unit tests driving the router via Tower `oneshot`, which
 /// do not attach `ConnectInfo`). axum 0.8 dropped the blanket
@@ -426,9 +491,7 @@ where
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts.extensions.get::<ConnectInfo<SocketAddr>>().cloned(),
-        ))
+        Ok(Self(client_address(&parts.extensions)))
     }
 }
 

@@ -1017,9 +1017,7 @@ impl HttpSession {
     }
 
     pub fn retry_buffer_truncated(&self) -> bool {
-        self.retry_buffer
-            .as_ref()
-            .map_or_else(|| false, |r| r.is_truncated())
+        self.retry_buffer.as_ref().is_some_and(|r| r.is_truncated())
     }
 
     pub fn enable_retry_buffering(&mut self) {

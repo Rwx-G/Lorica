@@ -256,11 +256,11 @@
       </div>
       <div class="settings-form-row">
         <label for="dp-ovh-appsecret">Application secret <span class="settings-required">*</span></label>
-        <input id="dp-ovh-appsecret" type="password" bind:value={dpOvhAppSecret} placeholder="OVH Application Secret" />
+        <input id="dp-ovh-appsecret" type="password" autocomplete="new-password" bind:value={dpOvhAppSecret} placeholder="OVH Application Secret" />
       </div>
       <div class="settings-form-row">
         <label for="dp-ovh-ck">Consumer key <span class="settings-required">*</span></label>
-        <input id="dp-ovh-ck" type="password" bind:value={dpOvhConsumerKey} placeholder="OVH Consumer Key" />
+        <input id="dp-ovh-ck" type="password" autocomplete="new-password" bind:value={dpOvhConsumerKey} placeholder="OVH Consumer Key" />
       </div>
       <div class="settings-form-row">
         <label for="dp-ovh-endpoint">API endpoint <span class="settings-required">*</span></label>
@@ -276,7 +276,7 @@
     {:else if dnsProviderType === 'cloudflare'}
       <div class="settings-form-row">
         <label for="dp-cf-token">API token <span class="settings-required">*</span></label>
-        <input id="dp-cf-token" type="password" bind:value={dpCfApiToken} placeholder="Cloudflare API token" />
+        <input id="dp-cf-token" type="password" autocomplete="new-password" bind:value={dpCfApiToken} placeholder="Cloudflare API token" />
       </div>
       <div class="settings-form-row">
         <label for="dp-cf-zone">Zone ID <span class="settings-required">*</span></label>
@@ -289,7 +289,7 @@
       </div>
       <div class="settings-form-row">
         <label for="dp-r53-secret">AWS secret access key <span class="settings-required">*</span></label>
-        <input id="dp-r53-secret" type="password" bind:value={dpR53SecretKey} placeholder="Secret access key" />
+        <input id="dp-r53-secret" type="password" autocomplete="new-password" bind:value={dpR53SecretKey} placeholder="Secret access key" />
       </div>
       <div class="settings-form-row">
         <label for="dp-r53-zone">Hosted zone ID <span class="settings-required">*</span></label>
@@ -302,7 +302,7 @@
       </div>
       <div class="settings-form-row">
         <label for="dp-ali-key-secret">AccessKey Secret <span class="settings-required">*</span></label>
-        <input id="dp-ali-key-secret" type="password" bind:value={dpAliAccessKeySecret} placeholder="Alibaba Cloud DNS AccessKey secret" />
+        <input id="dp-ali-key-secret" type="password" autocomplete="new-password" bind:value={dpAliAccessKeySecret} placeholder="Alibaba Cloud DNS AccessKey secret" />
       </div>
     {/if}
 

@@ -793,7 +793,7 @@ mod tests {
         let wakes = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
         let mut cx = Context::from_waker(&waker);
-        let mut ended = Box::pin(tracker.binding_ended("s", 1));
+        let mut ended = std::pin::pin!(tracker.binding_ended("s", 1));
         assert!(ended.as_mut().poll(&mut cx).is_pending());
         for _ in 0..100 {
             drop(tracker.register(2, stream("s")));

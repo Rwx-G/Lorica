@@ -15,11 +15,24 @@ Author: Rwx-G
 
 ### Fixed
 
-- **The Basic auth fields in a route's Security tab opt out of browser autofill.** The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
-
 ### Removed
 
 ### Security
+
+## [1.12.4] - 2026-12-31
+
+### Changed
+
+- **A backend that does not answer in time is a 504.** A connection, TLS handshake, read or write that times out against the backend was answered 502 like any other backend failure; it is now 504 Gateway Timeout, on its error page, in the access log and in the metrics. A backend that refuses or breaks the connection stays a 502, and the SLA and the circuit breaker count both as before. An alert or a dashboard that watches 502 alone should watch 504 too.
+- **An idle keep-alive connection takes less memory.** While it waited for its next request, it held an allocation sized for the whole processing of one.
+- Dependencies refreshed: maxminddb 0.35, with faster GeoIP lookups, tokio 1.55.1, reqwest 0.13.6, lettre 0.11.27, the AWS Route 53 client; dashboard svelte 5.64.0, vite 8.4.6; the Rust toolchain pinned to 1.101.0. TypeScript 7 stays out.
+
+### Fixed
+
+- **The audit log names who used a dashboard published through Lorica** ([#82](https://github.com/Rwx-G/Lorica/issues/82)). Every row said `127.0.0.1`, and all remote operators shared one login rate limit. The management API now follows `trusted_proxies` as the proxy does: with `127.0.0.1` in it, the audit rows and the login limits use the client in `X-Forwarded-For`. From any other peer the header is ignored. The automation API's audit rows follow the same rule. Thanks to @moechs for the report, the end-to-end test and a first version of the fix.
+- **Dashboard login attempts from IPv6 count per /64**, like every other per-client limit since 1.12.1.
+- **The Basic auth fields in a route's Security tab opt out of browser autofill** ([#83](https://github.com/Rwx-G/Lorica/issues/83)). The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
+- **So do the other secrets of the dashboard**: the SMTP password of a notification channel and the DNS provider credentials. An autofilled SMTP password replaced the stored one on save.
 
 ## [1.12.3] - 2026-12-23
 

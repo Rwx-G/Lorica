@@ -6,7 +6,7 @@ Thank you for considering contributing to Lorica! This document explains how to 
 
 ### Prerequisites
 
-- Rust 1.100.1. `rust-toolchain.toml` pins it for local builds and CI both, and rustup installs it on first use; do not override it locally, a version skew is exactly what the pin exists to prevent
+- Rust 1.101.0. `rust-toolchain.toml` pins it for local builds and CI both, and rustup installs it on first use; do not override it locally, a version skew is exactly what the pin exists to prevent
 - Node.js 22+ (for dashboard frontend; Vite 8 rejects Node 18)
 - Linux x86_64 (native builds) or Docker (for development on other platforms)
 - The GSS-API headers and libclang, for the AD CS client's bindings:
@@ -48,11 +48,11 @@ cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check
 cd tests-e2e-docker && ./run.sh --build
 ```
 
-At 1.12.3 the two product-crate steps run 6014 Rust tests and the
-forked-crate step 1067; the rustls build runs 623 more, most of them the
+At 1.12.4 the two product-crate steps run 6021 Rust tests and the
+forked-crate step 1070; the rustls build runs 625 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 2998
-Vitest cases across 149 files.
+so they are left out of the forked figure. The frontend suite is 3001
+Vitest cases across 150 files.
 
 The `lorica` binary crate carries 39 end-to-end binaries under
 `lorica/tests/` that drive a real Pingora `Server` against mock backends
@@ -95,7 +95,7 @@ runners reads `a + b`, one figure per runner.
 | ai-bot-workers | 48 | the same under `--workers 2`, the custom-crawler hot reload crossing the supervisor to worker RPC; the per-worker Prometheus counters are not summed, so their check is skipped |
 | rbac | 41 | per-role 403 matrix, user CRUD, session invalidation, the first sign-in password change |
 | rbac-workers | 41 | the same under `--workers 2` |
-| audit | 17 | the hash chain, tamper localisation, role floors |
+| audit | 19 | the hash chain, tamper localisation, role floors, the client address of a login through the self-proxied dashboard |
 | hot-upgrade | 108 | signature verification, socket handover, rollback of a failing binary; stream connections drained across an upgrade, the live transfer of TCP and UDP connections (netem loss and reordering included, the fault paths, the switch and the per-stream opt-out), and a hot rollback to 1.11.2 and the upgrade back |
 | log-sinks | 23 | RFC 5424 syslog over TCP and OTLP logs, delivered to real collectors |
 | log-sinks-workers | 21 | the same sinks under `--workers 2`: frames from both worker PIDs reach the collector, and the supervisor's sent, truncated and dropped counters are the sum across workers |

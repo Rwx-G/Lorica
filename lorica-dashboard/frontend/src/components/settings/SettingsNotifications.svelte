@@ -426,11 +426,11 @@
         </div>
         <div class="settings-form-row">
           <label for="notif-smtp-user">Username</label>
-          <input id="notif-smtp-user" type="text" bind:value={notifSmtpUsername} placeholder="user@example.com" />
+          <input id="notif-smtp-user" type="text" autocomplete="off" bind:value={notifSmtpUsername} placeholder="user@example.com" />
         </div>
         <div class="settings-form-row">
           <label for="notif-smtp-pass">Password</label>
-          <input id="notif-smtp-pass" type="password" bind:value={notifSmtpPassword} placeholder={keepsSecret('smtp_password') ? 'Leave empty to keep current' : ''} disabled={clearSmtpPassword} />
+          <input id="notif-smtp-pass" type="password" autocomplete="new-password" bind:value={notifSmtpPassword} placeholder={keepsSecret('smtp_password') ? 'Leave empty to keep current' : ''} disabled={clearSmtpPassword} />
           {#if keepsSecret('smtp_password')}
             <label>
               <input type="checkbox" bind:checked={clearSmtpPassword} onchange={() => { notifSmtpPassword = ''; }} />

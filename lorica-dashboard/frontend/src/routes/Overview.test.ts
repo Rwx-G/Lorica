@@ -32,6 +32,13 @@ import Overview, { MISSES_SHOWN, NODE_SCOPE, REFRESH_MS, SLOW_REFRESH_MS } from 
 
 const DAY_MS = 86_400_000;
 
+/**
+ * When every test starts: well inside a bar. In the first minute of one,
+ * the last bar has nothing reported yet and so no logs to lead to, which
+ * failed the runs that started there.
+ */
+const NOW = new Date('2026-06-17T10:52:30').getTime();
+
 /** A blocklist status with every field the server sends, `over` laid on top. */
 function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
   return {
@@ -224,7 +231,7 @@ function hour(routeId: string, total: number, successful: number, avgLatency: nu
 }
 
 /** The bars of the default range. */
-const RANGE_BARS = rangePeriod('24h', Date.now()).edges.length - 1;
+const RANGE_BARS = rangePeriod('24h', NOW).edges.length - 1;
 
 const FAILURE = { error: { code: 'internal', message: 'store busy' } };
 
@@ -255,7 +262,7 @@ const fleet = (over: Partial<ClusterStatus> = {}) =>
 
 beforeEach(() => {
   vi.restoreAllMocks();
-  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.useFakeTimers({ shouldAdvanceTime: true, now: NOW });
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   localStorage.setItem('lorica_helper_dismissed', 'true');
   hash.set('/');

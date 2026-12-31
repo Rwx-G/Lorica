@@ -33,6 +33,7 @@ use std::sync::Arc;
 use lorica_cache::key::HashBinary;
 use lorica_cache::{CacheMeta, VarianceBuilder};
 use lorica_config::models::{organizations_admitted, Route};
+use lorica_config::ForwardedClient;
 use lorica_proxy::Session;
 use once_cell::sync::Lazy;
 use std::borrow::Cow;
@@ -231,93 +232,19 @@ pub(crate) fn host_without_port(authority: &str) -> &str {
         .map_or(authority, |(host, _port)| host)
 }
 
-/// The address a request is attributed to, and whether it was read
-/// from `X-Forwarded-For` rather than taken from the TCP peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ForwardedClient {
-    /// The client address every per-IP control keys on.
-    pub ip: std::net::IpAddr,
-    /// Whether `ip` came from an `X-Forwarded-For` entry.
-    pub via_forwarded_for: bool,
-}
-
-impl ForwardedClient {
-    /// The connection's own client address, `X-Forwarded-For` unread.
-    /// An IPv4-mapped address is the IPv4 address it carries.
-    pub(crate) fn peer(peer: std::net::IpAddr) -> Self {
-        Self {
-            ip: peer.to_canonical(),
-            via_forwarded_for: false,
-        }
-    }
-}
-
-/// Resolve the client of a request that reached Lorica from `peer`.
+/// Resolve the client of a request that reached Lorica from `peer`, by
+/// the walk both planes share ([`ForwardedClient::resolve`]).
 ///
 /// A request reaches this walk only once `filters::forwarded_for_is_trusted`
 /// admits its connection, which also refuses one whose client address
 /// came from a PROXY header (Story 12.8 D-g).
-///
-/// `X-Forwarded-For` is read only when `peer` is in `trusted`, and then
-/// from the right: each entry was written by the hop to its right, so an
-/// entry is believed only while its writer is trusted. The walk stops at
-/// the first entry that is not a trusted proxy, which is the client. The
-/// leftmost entry is never taken on its own: a proxy that appends to the
-/// header (nginx `$proxy_add_x_forwarded_for`, most load balancers)
-/// leaves whatever the client sent on the left, so reading it there
-/// would let any client choose the address its bans, rate limits and
-/// WAF whitelist are checked against.
-///
-/// Every `X-Forwarded-For` field line counts, in order, as one list, and
-/// each comma-separated entry is decoded on its own: proxies merge the
-/// client's value and their own append into one line, so a byte the
-/// client sent that is not text must spoil only the client's entries,
-/// never the trusted hop's. An entry is an IP literal, optionally with a
-/// port (`192.0.2.1:4711`, `[2001:db8::1]:4711`); an IPv4-mapped IPv6
-/// entry is read as the IPv4 address it carries. An entry that is not an
-/// address ends the walk at the trusted hop that wrote it: that hop is
-/// the last address known not to come from the client. Only the entries
-/// the walk reaches are parsed.
 pub(crate) fn forwarded_client(
     peer: std::net::IpAddr,
     req: &lorica_http::RequestHeader,
     trusted: &[ipnet::IpNet],
 ) -> ForwardedClient {
-    let is_trusted = |ip: &std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
-    let mut client = ForwardedClient::peer(peer);
-    if !is_trusted(&client.ip) {
-        return client;
-    }
-    let entries = req
-        .headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .rev()
-        .flat_map(|line| line.as_bytes().rsplit(|byte| *byte == b','))
-        .map(<[u8]>::trim_ascii)
-        .filter(|entry| !entry.is_empty());
-    for entry in entries {
-        let Some(ip) = parse_forwarded_entry(entry) else {
-            break;
-        };
-        client = ForwardedClient {
-            ip,
-            via_forwarded_for: true,
-        };
-        if !is_trusted(&ip) {
-            break;
-        }
-    }
-    client
-}
-
-fn parse_forwarded_entry(entry: &[u8]) -> Option<std::net::IpAddr> {
-    let entry = std::str::from_utf8(entry).ok()?;
-    entry
-        .parse::<std::net::IpAddr>()
-        .or_else(|_| entry.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
-        .ok()
-        .map(|ip| ip.to_canonical())
+    let lines = req.headers.get_all("x-forwarded-for");
+    ForwardedClient::resolve(peer, trusted, lines.iter().map(|line| line.as_bytes()))
 }
 
 /// The `X-Forwarded-For` value sent upstream: every field line the

@@ -131,10 +131,9 @@
 //! either reaches a row, and the request path and `User-Agent` are cut
 //! to a fixed length for the same reason.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
-use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -603,9 +602,7 @@ pub async fn audit_automation_request(
     } else {
         asserted_clause(req.headers())
     };
-    let ip: String = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
+    let ip: String = crate::audit::client_address(req.extensions())
         .map(|info| info.0.ip().to_string())
         .unwrap_or_default();
     let user_agent: String = req
@@ -1719,6 +1716,48 @@ mod tests {
             "automation.request.unauthenticated:not_a_credential"
         );
         assert_eq!(mine[0].reason, "not_a_credential");
+    }
+
+    /// Behind a proxy `trusted_proxies` lists, the row names the client
+    /// that proxy names; from any other peer the header is the caller's
+    /// own claim and the row keeps the TCP peer (issue #82).
+    #[tokio::test]
+    async fn a_row_names_the_client_behind_a_trusted_proxy() {
+        let dir = tempfile::tempdir().expect("test setup: temp dir");
+        let log_store =
+            Arc::new(crate::log_store::LogStore::open(dir.path()).expect("test setup: log store"));
+        let state = test_state(Arc::clone(&log_store));
+        {
+            let store = state.store.lock().await;
+            let mut settings = store.get_global_settings().expect("test setup: settings");
+            settings.trusted_proxies = vec!["10.0.0.0/8".to_string()];
+            store
+                .update_global_settings(&settings)
+                .expect("test setup: settings");
+        }
+        let router = crate::automation::router::build_automation_router(state);
+
+        for peer in ["10.0.0.2:40000", "198.51.100.9:40000"] {
+            let peer: std::net::SocketAddr = peer.parse().expect("test setup: address");
+            let mut request = HttpRequest::builder()
+                .method(Method::GET)
+                .uri("/automation/v1/whoami")
+                .header("X-Forwarded-For", "203.0.113.7")
+                .body(Body::empty())
+                .expect("test setup: request builds");
+            request
+                .extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            router.clone().oneshot(request).await.expect("an answer");
+        }
+
+        let mut addresses: Vec<String> = automation_rows(&log_store)
+            .await
+            .into_iter()
+            .map(|row| row.ip)
+            .collect();
+        addresses.sort();
+        assert_eq!(addresses, ["198.51.100.9", "203.0.113.7"]);
     }
 
     /// The bug this stands in for: any handler that unwinds. Named

@@ -46,6 +46,20 @@ Before proceeding, make sure you will:
 - [x] **Fallback access** - keep `localhost:9443` available via SSH tunnel
 - [x] **Disable health checks** - avoid the dashboard backend checking itself
 
+### Trusted proxy setting
+
+Lorica reaches its own management API from `127.0.0.1`. Until that
+address is a trusted proxy, every login and every change made through the
+route is recorded in the audit log as `127.0.0.1`, and all remote
+operators share one login rate limit. Add `127.0.0.1` in Settings ->
+Network -> Trusted proxies: since v1.12.4 the management API then
+records, and limits, the client the proxy names in `X-Forwarded-For`.
+
+Add the loopback address only. A range listed there may name any client
+address it likes, so do not add the LAN, Docker or public ranges the
+operators connect from. On the host itself, any local process can connect
+from `127.0.0.1` and send the header as well.
+
 ## Common Private Network CIDRs
 
 | Network type | CIDR | Description |
