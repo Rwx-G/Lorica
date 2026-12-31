@@ -425,11 +425,11 @@
           </div>
           <div class="form-group">
             <label for="acme-ovh-app-secret">Application Secret <span class="required">*</span></label>
-            <input id="acme-ovh-app-secret" type="password" bind:value={acmeDnsApiSecret} placeholder="OVH Application Secret" />
+            <input id="acme-ovh-app-secret" type="password" autocomplete="new-password" bind:value={acmeDnsApiSecret} placeholder="OVH Application Secret" />
           </div>
           <div class="form-group">
             <label for="acme-ovh-consumer-key">Consumer Key <span class="required">*</span></label>
-            <input id="acme-ovh-consumer-key" type="password" bind:value={acmeOvhConsumerKey} placeholder="OVH Consumer Key" />
+            <input id="acme-ovh-consumer-key" type="password" autocomplete="new-password" bind:value={acmeOvhConsumerKey} placeholder="OVH Consumer Key" />
           </div>
           <div class="form-group">
             <label for="acme-ovh-endpoint">API Endpoint</label>
@@ -446,7 +446,7 @@
           </div>
           <div class="form-group">
             <label for="acme-aliyun-key-secret">AccessKey Secret <span class="required">*</span></label>
-            <input id="acme-aliyun-key-secret" type="password" bind:value={acmeDnsApiSecret} placeholder="Alibaba Cloud DNS AccessKey secret" />
+            <input id="acme-aliyun-key-secret" type="password" autocomplete="new-password" bind:value={acmeDnsApiSecret} placeholder="Alibaba Cloud DNS AccessKey secret" />
           </div>
         {:else}
           <!-- Route53 carries the access key id in `api_token` and the secret in `api_secret` (`DnsChallengeConfig`). -->
@@ -456,12 +456,12 @@
           </div>
           <div class="form-group">
             <label for="acme-dns-api-token">{acmeDnsProvider === 'route53' ? 'AWS Access Key ID' : 'API Token'} <span class="required">*</span></label>
-            <input id="acme-dns-api-token" type="password" bind:value={acmeDnsApiToken} placeholder={acmeDnsProvider === 'route53' ? 'AKIA...' : 'API token'} />
+            <input id="acme-dns-api-token" type="password" autocomplete="new-password" bind:value={acmeDnsApiToken} placeholder={acmeDnsProvider === 'route53' ? 'AKIA...' : 'API token'} />
           </div>
           {#if acmeDnsProvider === 'route53'}
             <div class="form-group">
               <label for="acme-route53-secret-key">AWS Secret Access Key <span class="required">*</span></label>
-              <input id="acme-route53-secret-key" type="password" bind:value={acmeDnsApiSecret} placeholder="Secret key" />
+              <input id="acme-route53-secret-key" type="password" autocomplete="new-password" bind:value={acmeDnsApiSecret} placeholder="Secret key" />
             </div>
           {/if}
         {/if}

@@ -17,7 +17,8 @@ Author: Rwx-G
 
 - **The audit log names who used a dashboard published through Lorica** ([#82](https://github.com/Rwx-G/Lorica/issues/82)). Every row said `127.0.0.1`, and all remote operators shared one login rate limit. The management API now follows `trusted_proxies` as the proxy does: with `127.0.0.1` in it, the audit rows and the login limits use the client in `X-Forwarded-For`. From any other peer the header is ignored. The automation API's audit rows follow the same rule. Thanks to @moechs for the report, the end-to-end test and a first version of the fix.
 - **Dashboard login attempts from IPv6 count per /64**, like every other per-client limit since 1.12.1.
-- **The Basic auth fields in a route's Security tab opt out of browser autofill.** The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
+- **The Basic auth fields in a route's Security tab opt out of browser autofill** ([#83](https://github.com/Rwx-G/Lorica/issues/83)). The username and password inputs use route-specific field names and autocomplete hints to avoid filling the dashboard's saved login credentials when switching to the Security tab.
+- **So do the other secrets of the dashboard**: the SMTP password of a notification channel and the DNS provider credentials. An autofilled SMTP password replaced the stored one on save.
 
 ### Removed
 
