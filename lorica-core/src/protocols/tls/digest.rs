@@ -228,6 +228,29 @@ impl Clone for PeerChainVerdicts {
     }
 }
 
+/// The user-defined TLS data
+#[derive(Clone, Debug, Default)]
+pub struct SslDigestExtension {
+    value: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl SslDigestExtension {
+    /// Retrieves a reference to the user-defined TLS data if it matches the specified type.
+    ///
+    /// Returns `None` if no data has been set or if the data is not of type `T`.
+    pub fn get<T>(&self) -> Option<&T>
+    where
+        T: Send + Sync + 'static,
+    {
+        self.value.as_ref().and_then(|v| v.downcast_ref::<T>())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set(&mut self, value: Arc<dyn Any + Send + Sync>) {
+        self.value = Some(value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,28 +350,5 @@ mod tests {
             format!("{chain:?}"),
             "PeerCertChain { certificates: 1, bytes: 15, truncated: false }"
         );
-    }
-}
-
-/// The user-defined TLS data
-#[derive(Clone, Debug, Default)]
-pub struct SslDigestExtension {
-    value: Option<Arc<dyn Any + Send + Sync>>,
-}
-
-impl SslDigestExtension {
-    /// Retrieves a reference to the user-defined TLS data if it matches the specified type.
-    ///
-    /// Returns `None` if no data has been set or if the data is not of type `T`.
-    pub fn get<T>(&self) -> Option<&T>
-    where
-        T: Send + Sync + 'static,
-    {
-        self.value.as_ref().and_then(|v| v.downcast_ref::<T>())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set(&mut self, value: Arc<dyn Any + Send + Sync>) {
-        self.value = Some(value);
     }
 }
