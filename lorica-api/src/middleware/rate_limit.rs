@@ -3,9 +3,12 @@
 //! **Login.** [`RateLimiter::check_login`] holds an address to
 //! [`LOGIN_MAX`] attempts per window on one username, under a looser
 //! ceiling over every username it tries. The listener binds loopback, so
-//! behind the tunnel or the proxy that exposes it every operator shares
-//! one address: keyed on the address alone (up to 1.12.0), five wrong
-//! passwords from anyone kept everyone out for a minute.
+//! behind a tunnel, or a proxy `trusted_proxies` does not list, every
+//! operator shares one address: keyed on the address alone (up to
+//! 1.12.0), five wrong passwords from anyone kept everyone out for a
+//! minute. Behind a listed proxy the address is the client's own
+//! ([`crate::audit::ClientConnectInfo`]), and an IPv6 one counts as its
+//! /64, as everywhere else in Lorica ([`counted_address`]).
 //!
 //! **Named buckets (v1.5.0 audit A.3).** The state-mutating
 //! endpoints on the management plane (`PUT /settings`,
@@ -26,7 +29,9 @@
 //! the window rolls over, which the middleware layer surfaces as
 //! a `Retry-After` header alongside the 429 response (RFC 6585).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
 use axum::extract::{Extension, Request};
@@ -52,6 +57,19 @@ const LOGIN_WINDOW_SECONDS: u64 = 60;
 /// unauthenticated caller sends does not size the map.
 const LOGIN_KEY_USERNAME_CHARS: usize = 64;
 
+/// The address a client is counted under: its own for IPv4, its /64 for
+/// IPv6, since one host holds a whole /64 and would walk out of a budget
+/// keyed on the full address. Text that is no address stays as it is.
+fn counted_address(client_ip: &str) -> Cow<'_, str> {
+    match client_ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V6(ip)) => {
+            let network = Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX));
+            Cow::Owned(network.to_string())
+        }
+        _ => Cow::Borrowed(client_ip),
+    }
+}
+
 /// The key a rate-limit bucket counts a caller under: the account behind
 /// `session`, or else `client_ip`. One account cannot spend another's
 /// budget from the address they share, nor widen its own by changing
@@ -62,7 +80,7 @@ pub(crate) fn caller_key(
 ) -> String {
     match session {
         Some(session) => format!("user:{}", session.user_id),
-        None => client_ip.to_string(),
+        None => counted_address(client_ip).into_owned(),
     }
 }
 
@@ -127,9 +145,10 @@ impl RateLimiter {
     ///
     /// The seconds until the exhausted window rolls over.
     pub async fn check_login(&self, client_ip: &str, username: &str) -> Result<(), u64> {
+        let address = counted_address(client_ip);
         self.check_bucket(
             LOGIN_ADDRESS_BUCKET,
-            client_ip,
+            &address,
             LOGIN_ADDRESS_MAX,
             LOGIN_WINDOW_SECONDS,
         )
@@ -141,7 +160,7 @@ impl RateLimiter {
             .collect();
         self.check_bucket(
             LOGIN_BUCKET,
-            &format!("{client_ip}|{username}"),
+            &format!("{address}|{username}"),
             LOGIN_MAX,
             LOGIN_WINDOW_SECONDS,
         )
@@ -231,7 +250,8 @@ pub struct RateLimitConfig {
 /// [`RateLimiter`] installed as an `Extension`.
 ///
 /// Keys buckets by the account behind the session `require_auth`
-/// installed, or by the client IP (from `ConnectInfo<SocketAddr>`) on a
+/// installed, or by the client IP
+/// ([`ClientConnectInfo`](crate::audit::ClientConnectInfo)) on a
 /// route that has none. Falls back to `"127.0.0.1"` when the connection
 /// info is absent (unit-test / Tower `oneshot` path) so tests that
 /// don't attach `ConnectInfo` still see deterministic bucketing.
@@ -273,6 +293,19 @@ mod tests {
         assert!((1..=LOGIN_WINDOW_SECONDS).contains(&retry_after));
         assert!(limiter.check_login("192.0.2.1", "bob").await.is_ok());
         assert!(limiter.check_login("192.0.2.2", "alice").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_client_is_held_per_network_at_login() {
+        let limiter = RateLimiter::new();
+        for host in 1..=LOGIN_MAX {
+            let client = format!("2001:db8:1:2::{host}");
+            assert!(limiter.check_login(&client, "alice").await.is_ok());
+        }
+        let another_host = limiter.check_login("2001:db8:1:2:ffff::9", "alice").await;
+        assert!(another_host.is_err(), "same /64, same budget");
+        let another_network = limiter.check_login("2001:db8:1:3::1", "alice").await;
+        assert!(another_network.is_ok());
     }
 
     #[tokio::test]

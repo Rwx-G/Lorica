@@ -140,8 +140,15 @@ pub(super) fn with_audit_and_panic_net(router: Router, state: AppState) -> Route
         // layer is outermost, so it runs BEFORE any extension a layer
         // below inserts into the request on the way down.
         .layer(axum::middleware::from_fn_with_state(
-            state,
+            state.clone(),
             super::audit::audit_automation_request,
+        ))
+        // Outside the audit layer, so the request row and the rows the
+        // handlers write name the same client. The source allowlist and
+        // the connection budgets judge the TCP peer, in the listener.
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            crate::audit::resolve_client_address,
         ))
 }
 

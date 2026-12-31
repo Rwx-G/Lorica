@@ -81,6 +81,104 @@ pub fn parse_cidr(entry: &str) -> std::result::Result<IpNet, String> {
         .map_err(|_| format!("`{entry}` is not a valid IP or CIDR"))
 }
 
+/// The client of a request, and whether its address was resolved from
+/// `X-Forwarded-For` rather than taken from the TCP peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForwardedClient {
+    /// The client address every per-IP control keys on.
+    pub ip: IpAddr,
+    /// Whether `ip` came from an `X-Forwarded-For` entry.
+    pub via_forwarded_for: bool,
+}
+
+impl ForwardedClient {
+    /// The connection's own client address, `X-Forwarded-For` unread.
+    /// An IPv4-mapped address is the IPv4 address it carries.
+    pub fn peer(peer: IpAddr) -> Self {
+        Self {
+            ip: peer.to_canonical(),
+            via_forwarded_for: false,
+        }
+    }
+
+    /// Resolve the client of a request that arrived from `peer` with the
+    /// `X-Forwarded-For` field lines `lines`, in the order received. The
+    /// proxy and the management API both answer to this walk.
+    ///
+    /// `X-Forwarded-For` is read only when `peer` is in `trusted`, and then
+    /// from the right: each entry was written by the hop to its right, so an
+    /// entry is believed only while its writer is trusted. The walk stops at
+    /// the first entry that is not a trusted proxy, which is the client. The
+    /// leftmost entry is never taken on its own: a proxy that appends to the
+    /// header (nginx `$proxy_add_x_forwarded_for`, most load balancers)
+    /// leaves whatever the client sent on the left, so reading it there
+    /// would let any client choose the address its bans, rate limits and
+    /// WAF whitelist are checked against.
+    ///
+    /// Every field line counts as one list, and each comma-separated entry
+    /// is decoded on its own: proxies merge the client's value and their own
+    /// append into one line, so a byte the client sent that is not text must
+    /// spoil only the client's entries, never the trusted hop's. An entry is
+    /// an IP literal, optionally with a port (`192.0.2.1:4711`,
+    /// `[2001:db8::1]:4711`); an IPv4-mapped IPv6 entry is read as the IPv4
+    /// address it carries. An entry that is not an address ends the walk at
+    /// the trusted hop that wrote it: that hop is the last address known not
+    /// to come from the client. Only the entries the walk reaches are
+    /// parsed.
+    ///
+    /// ```
+    /// use lorica_config::{parse_cidr, ForwardedClient};
+    ///
+    /// let trusted = [parse_cidr("127.0.0.0/8").unwrap()];
+    /// let line: &[u8] = b"203.0.113.7";
+    ///
+    /// let proxied = ForwardedClient::resolve("127.0.0.1".parse().unwrap(), &trusted, [line]);
+    /// assert_eq!(proxied.ip.to_string(), "203.0.113.7");
+    ///
+    /// let direct = ForwardedClient::resolve("198.51.100.9".parse().unwrap(), &trusted, [line]);
+    /// assert_eq!(direct.ip.to_string(), "198.51.100.9");
+    /// ```
+    pub fn resolve<'a, L>(peer: IpAddr, trusted: &[IpNet], lines: L) -> Self
+    where
+        L: IntoIterator<Item = &'a [u8]>,
+        L::IntoIter: DoubleEndedIterator,
+    {
+        let is_trusted = |ip: &IpAddr| trusted.iter().any(|net| net.contains(ip));
+        let mut client = Self::peer(peer);
+        if !is_trusted(&client.ip) {
+            return client;
+        }
+        let entries = lines
+            .into_iter()
+            .rev()
+            .flat_map(|line| line.rsplit(|byte| *byte == b','))
+            .map(<[u8]>::trim_ascii)
+            .filter(|entry| !entry.is_empty());
+        for entry in entries {
+            let Some(ip) = parse_forwarded_entry(entry) else {
+                break;
+            };
+            client = Self {
+                ip,
+                via_forwarded_for: true,
+            };
+            if !is_trusted(&ip) {
+                break;
+            }
+        }
+        client
+    }
+}
+
+fn parse_forwarded_entry(entry: &[u8]) -> Option<IpAddr> {
+    let entry = std::str::from_utf8(entry).ok()?;
+    entry
+        .parse::<IpAddr>()
+        .or_else(|_| entry.parse::<std::net::SocketAddr>().map(|addr| addr.ip()))
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
 /// Refuse one entry [`parse_cidr`] cannot read, naming the setting it
 /// came from.
 ///

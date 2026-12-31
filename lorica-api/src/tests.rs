@@ -234,6 +234,106 @@ async fn test_login_invalid_credentials() {
     assert_eq!(json["error"]["code"], "unauthorized");
 }
 
+/// A login from the TCP peer `peer`, carrying `X-Forwarded-For: xff`.
+fn login_from(peer: &str, xff: &str, password: &str) -> Request<Body> {
+    let body = serde_json::json!({ "username": "admin", "password": password });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/auth/login")
+        .header("Content-Type", "application/json")
+        .header("X-Forwarded-For", xff)
+        .body(Body::from(body.to_string()))
+        .expect("test setup");
+    let peer: std::net::SocketAddr = format!("{peer}:40000").parse().expect("test setup");
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    request
+}
+
+/// Create the admin account and trust the loopback proxies, as behind the
+/// self-proxied dashboard. Returns the admin's password.
+async fn behind_a_loopback_proxy(state: &AppState) -> String {
+    let store = state.store.lock().await;
+    let password = ensure_admin_user(&store)
+        .expect("test setup")
+        .expect("test setup");
+    let mut settings = store.get_global_settings().expect("test setup");
+    settings.trusted_proxies = vec!["127.0.0.0/8".to_string()];
+    store.update_global_settings(&settings).expect("test setup");
+    password
+}
+
+/// Issue #82: the audit row of a login names the client behind the
+/// self-proxied dashboard, and the TCP peer for whoever is no trusted
+/// proxy, whatever the header claims.
+#[tokio::test]
+async fn a_login_is_audited_under_the_client_a_trusted_proxy_names() {
+    for (peer, xff, audited) in [
+        ("127.0.0.1", "203.0.113.7", "203.0.113.7"),
+        ("127.0.0.1", "192.0.2.66, 203.0.113.7", "203.0.113.7"),
+        ("127.0.0.1", "unknown", "127.0.0.1"),
+        ("198.51.100.9", "203.0.113.7", "198.51.100.9"),
+    ] {
+        let (mut state, session_store, rate_limiter) = test_state().await;
+        let password = behind_a_loopback_proxy(&state).await;
+        let dir = tempfile::tempdir().expect("test setup");
+        let log_store = Arc::new(crate::log_store::LogStore::open(dir.path()).expect("test setup"));
+        state.log_store = Some(Arc::clone(&log_store));
+
+        let response = app(state, session_store, rate_limiter)
+            .oneshot(login_from(peer, xff, &password))
+            .await
+            .expect("test setup");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        log_store.flush_audit().await.expect("test setup");
+        let (rows, _) = log_store
+            .query_audit(&crate::audit::AuditQuery {
+                operator: None,
+                action_prefix: Some("auth.login".to_string()),
+                from: None,
+                to: None,
+                limit: 10,
+                before_id: None,
+                node_id: None,
+            })
+            .expect("test setup");
+        assert_eq!(rows[0].ip, audited, "peer {peer}, X-Forwarded-For {xff}");
+    }
+}
+
+/// Issue #82: operators behind the same proxy do not spend each other's
+/// login attempts, and a direct client gains none by varying the header.
+#[tokio::test]
+async fn login_attempts_are_counted_per_client_behind_a_trusted_proxy() {
+    let (state, session_store, rate_limiter) = test_state().await;
+    behind_a_loopback_proxy(&state).await;
+    let router = app(state, session_store, rate_limiter);
+    let attempt = |peer: &'static str, xff: String| {
+        let router = router.clone();
+        async move {
+            let request = login_from(peer, &xff, "wrongpassword");
+            router.oneshot(request).await.expect("test setup").status()
+        }
+    };
+
+    for _ in 0..crate::middleware::rate_limit::LOGIN_MAX {
+        let status = attempt("127.0.0.1", "203.0.113.7".into()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let status = attempt("127.0.0.1", "203.0.113.7".into()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let status = attempt("127.0.0.1", "203.0.113.8".into()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for host in 1..=crate::middleware::rate_limit::LOGIN_MAX {
+        attempt("198.51.100.9", format!("203.0.113.{}", 100 + host)).await;
+    }
+    let status = attempt("198.51.100.9", "203.0.113.200".into()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 async fn test_unauthenticated_request_returns_401() {
     let (state, session_store, rate_limiter) = test_state().await;

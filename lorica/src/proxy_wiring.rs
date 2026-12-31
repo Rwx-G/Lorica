@@ -31,6 +31,7 @@ use lorica_cache::{
     CacheKey, CacheMeta, CacheOptionOverrides, CachePhase, MemCache, NoCacheReason, RespCacheable,
 };
 use lorica_config::models::{Backend, HealthStatus, LifecycleState, WafMode};
+use lorica_config::ForwardedClient;
 use lorica_core::protocols::Digest;
 use lorica_core::upstreams::peer::HttpPeer;
 use lorica_error::{Error, ErrorSource, ErrorType, Result};
@@ -384,7 +385,6 @@ pub(crate) use helpers::{
     assemble_response_headers, cache_vary_for_request, cors_allow_origin, downstream_ssl_digest,
     extract_host, forwarded_client, forwarded_proto, host_without_port, path_after_strip,
     pick_consistent_hash, request_host, route_upstream_attempts, sanitize_html, vary_covers,
-    ForwardedClient,
 };
 pub use helpers::{
     canary_bucket, evaluate_mtls, mtls_refusal_status, route_client_cert, HandshakeName,
