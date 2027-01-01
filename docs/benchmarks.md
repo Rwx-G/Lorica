@@ -349,15 +349,18 @@ hour and a half.
 
 ### What CI runs
 
-The e2e suite is three jobs of `.github/workflows/ci.yml`, on pull
+The e2e suite is these jobs of `.github/workflows/ci.yml`, on pull
 requests to `main` and on pushes of `main` and of tags:
 
 - **E2E (Docker)**, the pre-existing profiles with their stream
-  sections, and **E2E (L4)**, the L4 phase ([Parity
+  sections, in two jobs cut by the build of Lorica they run
+  (`run.sh --group`), and **E2E (L4)**, the L4 phase ([Parity
   verification](streams.md#parity-verification) in `docs/streams.md`).
   Both gate the release, and **E2E scenario report** then checks their
-  two logs together, so that every scenario of the registry reported.
-- **E2E (performance)**, this phase with `--perf-advisory`, never gating:
+  logs together, so that every scenario of the registry reported.
+- **E2E (performance)**, this phase with `--perf-advisory`, never gating,
+  in two jobs, the streams and HTTP (`PERF_MEASUREMENTS` and
+  `PERF_SKIP_MEASUREMENTS`; each summary reads `NOT-RUN` for the other's):
   a shared runner is too noisy for these ratios. It takes the small
   layout of the hosted runner, writes `perf-summary.md` to the job
   summary, and uploads `results/` as an artifact. The release waits for
