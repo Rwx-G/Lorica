@@ -1489,6 +1489,67 @@ fn every_rule_reaches_the_payloads_it_is_written_for() {
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
+/// The rules on what is asked for judge the path alone: the same text in
+/// a query, a header or a body is a mention of it.
+#[test]
+fn a_probe_for_an_exposed_file_is_judged_by_the_path() {
+    let e = engine();
+    let on = |path: &str, query: Option<&str>, headers: &[(&str, &str)]| {
+        rules_of(e.evaluate(
+            WafMode::Blocking,
+            path,
+            query,
+            headers,
+            "example.com",
+            "192.0.2.10",
+        ))
+    };
+    for (rule, paths) in [
+        (
+            913110,
+            [
+                "//wordpress/wp-includes/wlwmanifest.xml",
+                "/wp-includes/%77lwmanifest.xml",
+                "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+                "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php/x",
+                "/phpunit/src//eval-stdin.php",
+                "/wp-includes//wlwmanifest.xml",
+                "/_ignition/execute-solution",
+                "/boaform/admin/formLogin",
+                "/HNAP1/",
+            ]
+            .as_slice(),
+        ),
+        (
+            930140,
+            &[
+                "/.git/HEAD",
+                "//app/.svn/entries",
+                "/.aws/credentials",
+                "/.aws//credentials",
+                "/.ssh/id_ed25519",
+                "/.ssh/./id_rsa",
+                "/.htpasswd",
+            ],
+        ),
+    ] {
+        for path in paths {
+            assert_eq!(on(path, None, &[]), vec![rule], "{path}");
+            let referer = format!("https://example.com{path}");
+            assert!(
+                !on("/", Some(&format!("q={path}")), &[("referer", &referer)]).contains(&rule),
+                "{path} as a mention"
+            );
+            assert!(
+                !rules_on_body(&e, path.as_bytes()).contains(&rule),
+                "{path}"
+            );
+        }
+        assert!(e.disable_rule(rule));
+        assert!(!on(paths[0], None, &[]).contains(&rule));
+    }
+}
+
 /// What browsers, API clients and users send all day. A rule that trips
 /// on one of these takes a Blocking route down.
 #[test]
@@ -1503,6 +1564,13 @@ fn ordinary_traffic_trips_no_rule() {
         "/files/client.conf",
         "/api/chat.delete",
         "/api/object.save",
+        "/team/app.git/info/refs",
+        "/.well-known/acme-challenge/token",
+        "/wp-login.php",
+        "/xmlrpc.php",
+        "/wp-admin/admin-ajax.php",
+        "/wp-includes/js/jquery/jquery.min.js",
+        "/docs/wlwmanifest.xml.html",
         "/dist/app.min.js",
         "/caf%C3%A9/menu%20du%20jour",
     ] {

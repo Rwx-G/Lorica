@@ -47,5 +47,5 @@ pub use engine::{
 pub use ip_blocklist::IpBlocklist;
 pub use rules::{
     HeaderScopedRule, RuleCategory, RuleSet, WafRule, DEFAULT_CUSTOM_RULE_SEVERITY, METHOD_FIELD,
-    SEVERITY_SCALE,
+    PATH_FIELD, SEVERITY_SCALE,
 };

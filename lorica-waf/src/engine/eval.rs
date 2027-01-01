@@ -23,7 +23,7 @@ use tracing::{info, warn};
 
 use super::{CustomRule, WafEngine, WafEvent, WafMode, WafVerdict};
 use crate::body_text::{body_text, unescaped};
-use crate::rules::UNREADABLE_ENCODING_RULE;
+use crate::rules::{PATH_FIELD, UNREADABLE_ENCODING_RULE};
 
 /// The part of a client's `text` that an event keeps: a rule may match a
 /// whole header or body, and events are stored by number.
@@ -121,7 +121,8 @@ impl WafEngine {
                 if disabled.contains(&scoped.id) {
                     continue;
                 }
-                for (name, value) in headers {
+                let path_field = std::iter::once((PATH_FIELD, &*decoded_path));
+                for (name, value) in path_field.chain(headers.iter().copied()) {
                     if !scoped
                         .target_headers
                         .iter()
@@ -136,7 +137,11 @@ impl WafEngine {
                             description: scoped.description.to_string(),
                             category: scoped.category.clone(),
                             severity: scoped.severity,
-                            matched_field: format!("header:{name}"),
+                            matched_field: if name == PATH_FIELD {
+                                "path".to_string()
+                            } else {
+                                format!("header:{name}")
+                            },
                             matched_value: as_recorded(found),
                             // Stamped post-scan in the !events.is_empty()
                             // branch (audit L-20 - chrono call deferred).

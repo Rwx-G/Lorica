@@ -191,7 +191,7 @@ pub struct HeaderScopedRule {
     /// Severity score on [`SEVERITY_SCALE`], higher = more severe.
     pub severity: u8,
     /// Header names this rule applies to (case-insensitive,
-    /// lowercase). Multi-element when the same protection applies
+    /// lowercase), or [`METHOD_FIELD`] or [`PATH_FIELD`]. Multi-element when the same protection applies
     /// to several similarly-shaped headers (e.g. the trio
     /// `x-forwarded-host` / `x-original-url` / `x-rewrite-url`
     /// for proxy-header-injection detection).
@@ -231,6 +231,12 @@ impl std::fmt::Debug for HeaderScopedRule {
 /// The name a caller passes the request method under, among the headers
 /// it hands [`crate::engine::WafEngine::evaluate`], for the rules on it.
 pub const METHOD_FIELD: &str = ":method";
+
+/// The name of the request path among the fields a [`HeaderScopedRule`]
+/// targets, for the rules on what is asked for rather than on a payload:
+/// the same text in a query, a header or a body is a mention of it. The
+/// engine supplies the field itself, percent-decoded.
+pub const PATH_FIELD: &str = ":path";
 
 /// The rule on a body whose encoding hides it from the other rules,
 /// declared in its `Content-Type` or in the body itself.
@@ -742,6 +748,37 @@ impl RuleSet {
                     .expect("CRS pattern is a compile-time constant and compiles"),
                 severity: 3,
                 target_headers: &[METHOD_FIELD],
+                spares: None,
+            },
+            HeaderScopedRule {
+                id: 930140,
+                description: "Version control or credential file access",
+                category: RuleCategory::PathTraversal,
+                // Backends merge `//` and `/./`, which reach the rules as
+                // sent. A repository served by name (`/team/app.git/info/refs`)
+                // has no slash before `.git`.
+                pattern: Regex::new(
+                    r"(?i)/\.(git|svn|hg|bzr)/|/\.(aws/(\.?/)*credentials|ssh/(\.?/)*(id_(rsa|dsa|ecdsa|ed25519)|authorized_keys)|htpasswd|netrc|pgpass|git-credentials)$",
+                )
+                .expect("CRS pattern is a compile-time constant and compiles"),
+                severity: 5,
+                target_headers: &[PATH_FIELD],
+                spares: None,
+            },
+            HeaderScopedRule {
+                id: 913110,
+                description: "Vulnerability scanner probe for a known exposed file",
+                category: RuleCategory::ProtocolViolation,
+                // Only what no site is visited for, a WordPress one
+                // included: its login page, `xmlrpc.php` and `wp-admin` are
+                // in use there and stay out. PHP runs `x.php/anything` as
+                // `x.php`.
+                pattern: Regex::new(
+                    r"(?is)/wp-includes/(\.?/)*wlwmanifest\.xml$|/phpunit/(.*/)?eval-stdin\.php(/|$)|/_ignition/(\.?/)*execute-solution/?$|/(boaform|gponform)/|/hnap1/?$",
+                )
+                .expect("CRS pattern is a compile-time constant and compiles"),
+                severity: 3,
+                target_headers: &[PATH_FIELD],
                 spares: None,
             },
             HeaderScopedRule {

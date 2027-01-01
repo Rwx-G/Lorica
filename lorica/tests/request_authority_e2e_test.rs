@@ -398,3 +398,48 @@ async fn an_absolute_form_target_never_reaches_the_authority_check() {
     assert_eq!(status, 400);
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
+
+/// A target starting with two slashes, what WordPress scanners send, is
+/// relayed as it came: neither its first segment read as an authority nor
+/// its slashes merged, so a backend that fails on it fails on what the
+/// client asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_starting_with_two_slashes_is_relayed_as_it_came() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    let received = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert_ne!(stream.read_buf(&mut head).await.unwrap(), 0);
+        }
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        String::from_utf8(head).unwrap()
+    });
+    let config = ProxyConfig::from_store(
+        vec![passthrough_route()],
+        vec![test_backend("b-primary", origin)],
+        vec![],
+        vec![("r-authority".into(), "b-primary".into())],
+        ProxyConfigGlobals::default(),
+    );
+    let harness = ProxyHarness::start(Arc::new(ArcSwap::from_pointee(config))).await;
+    let status = send_raw(
+        harness.port,
+        "GET //web/wp-includes/wlwmanifest.xml?a=//b HTTP/1.1\r\nHost: one.example\r\n\
+         Connection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let head = received.await.unwrap();
+    assert!(
+        head.starts_with("GET //web/wp-includes/wlwmanifest.xml?a=//b HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.to_lowercase().contains("host: one.example\r\n"),
+        "{head}"
+    );
+}
