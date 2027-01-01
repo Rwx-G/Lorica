@@ -780,7 +780,9 @@ first part always starts a list over on the worker. A new command
 task, a respawned worker's included, starts by sending the list in
 place. Up to 1.11.1 each worker fetched its own copy, so a node sent
 the source one request per process and its workers could enforce
-different lists. The supervisor also saves each list it loads for its
+different lists. With several sources (since v1.12.5) the supervisor
+merges them: the workers receive the merged set and know nothing of the
+sources. The supervisor also saves what each source brought for its
 next start (`docs/security.md`, "IP blocklist source").
 
 The legacy command channel carries frames larger than a socket buffer

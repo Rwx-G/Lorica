@@ -337,6 +337,11 @@ pub struct CanonicalGlobalSettings {
     /// blob, which lacks the field, decodable to the built-in feed.
     #[serde(default)]
     pub ip_blocklist_source_url: Option<String>,
+    /// The sources fetched beside it (issue #88, 1.12.5). Replicated and
+    /// checked on its reasoning. The serde default keeps a 1.12.4 control
+    /// plane's blob decodable, to the one source it fetches.
+    #[serde(default)]
+    pub ip_blocklist_extra_source_urls: Vec<String>,
     /// Seconds between two blocklist fetches by one process (issue #74,
     /// 1.11.2). Replicated and defaulted on the source's reasoning.
     #[serde(default = "default_ip_blocklist_refresh_interval_s")]
@@ -452,6 +457,7 @@ impl From<&GlobalSettings> for CanonicalGlobalSettings {
             loadtest_max_rps: s.loadtest_max_rps,
             ip_blocklist_enabled: s.ip_blocklist_enabled,
             ip_blocklist_source_url: s.ip_blocklist_source_url.clone(),
+            ip_blocklist_extra_source_urls: s.ip_blocklist_extra_source_urls.clone(),
             ip_blocklist_refresh_interval_s: s.ip_blocklist_refresh_interval_s,
             max_global_connections: s.max_global_connections,
             flood_threshold_rps: s.flood_threshold_rps,
@@ -511,6 +517,7 @@ impl CanonicalGlobalSettings {
         settings.loadtest_max_rps = self.loadtest_max_rps;
         settings.ip_blocklist_enabled = self.ip_blocklist_enabled;
         settings.ip_blocklist_source_url = self.ip_blocklist_source_url.clone();
+        settings.ip_blocklist_extra_source_urls = self.ip_blocklist_extra_source_urls.clone();
         settings.ip_blocklist_refresh_interval_s = self.ip_blocklist_refresh_interval_s;
         settings.max_global_connections = self.max_global_connections;
         settings.flood_threshold_rps = self.flood_threshold_rps;
@@ -597,6 +604,9 @@ impl CanonicalGlobalSettings {
         {
             crate::validation::settings::validate_ip_blocklist_source_url(source)?;
         }
+        crate::validation::settings::validate_ip_blocklist_extra_source_urls(
+            &self.ip_blocklist_extra_source_urls,
+        )?;
         let interval = IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN..=IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX;
         if !interval.contains(&self.ip_blocklist_refresh_interval_s) {
             return Err(format!(
@@ -2188,6 +2198,30 @@ mod tests {
     }
 
     #[test]
+    fn a_1_12_4_blob_without_the_extra_blocklist_sources_decodes_to_none() {
+        let extra = vec!["https://lists.example.com/v4.txt".to_string()];
+        let mut cfg = fleet_config();
+        cfg.global.ip_blocklist_extra_source_urls = extra.clone();
+        let bytes = encode_canonical(&cfg).expect("test setup: encode");
+        let carried = decode_canonical(&bytes).expect("the current blob decodes");
+        let mut applied = GlobalSettings::default();
+        carried.global.apply_to(&mut applied);
+        assert_eq!(applied.ip_blocklist_extra_source_urls, extra);
+
+        let mut root: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("test setup: the blob is JSON");
+        root["global"]
+            .as_object_mut()
+            .expect("test setup: global is an object")
+            .remove("ip_blocklist_extra_source_urls")
+            .expect("the field is on the wire");
+        let older = serde_json::to_vec(&root).expect("test setup: re-encode");
+        let decoded = decode_canonical(&older).expect("a 1.12.4-shaped blob still decodes");
+        decoded.global.apply_to(&mut applied);
+        assert!(applied.ip_blocklist_extra_source_urls.is_empty());
+    }
+
+    #[test]
     fn a_1_10_2_blob_without_case_insensitive_paths_decodes_to_case_sensitive_routes() {
         let mut cfg = fleet_config();
         for route in &mut cfg.routes {
@@ -2789,8 +2823,17 @@ mod tests {
     /// 1.12.0 decoder refuses it by version before reading any field, the
     /// issuer included, as it refuses every 1.11.x blob. Pinned by
     /// `a_1_11_3_blob_is_refused_by_version_and_its_issuer_rides_four`.
+    ///
+    /// 1.12.5 moved it, on the 1.11.2 argument: `CanonicalGlobalSettings`
+    /// gained `ip_blocklist_extra_source_urls` (issue #88), whose serde
+    /// default, none, is what 1.12.4 fetches. Version 4 has shipped and
+    /// stays: a 1.12.5 follower decodes its 1.12.4 control plane's blob
+    /// until that control plane is upgraded last, and a 1.12.4 follower
+    /// never receives the new shape, because migration 91 puts it behind
+    /// on schema and the handshake refuses it first. Pinned by
+    /// `a_1_12_4_blob_without_the_extra_blocklist_sources_decodes_to_none`.
     const CANONICAL_SHAPE_DIGEST: &str =
-        "633a90e8f3f3c3035dadf82d8bb6e1c9778be914796fa76ea9b219b99e51f91d";
+        "ef2e79bf3dcaa60056b347c8a15e999eaab9fc26637b5aec904c652bacf319c6";
 
     /// Every field name `T` accepts, read from the type itself rather
     /// than from the JSON of some fixture.
@@ -3942,6 +3985,7 @@ fleet_bytes={fleet_bytes} per_recipient_mean_bytes={mean_bytes}",
             max_global_connections: _,
             ip_blocklist_enabled: _,
             ip_blocklist_source_url: _,
+            ip_blocklist_extra_source_urls: _,
             ip_blocklist_refresh_interval_s: _,
             flood_threshold_rps: _,
             flood_strict_rps: _,

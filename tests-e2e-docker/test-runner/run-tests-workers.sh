@@ -337,6 +337,16 @@ else
     fail "Worker WAF: SQLi should be blocked (got $SQLI_STATUS)"
 fi
 
+# A scanner's probe is judged by its path, the doubled slash included
+PROBE_STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+    -H "Host: app1.test" \
+    "$PROXY//wordpress/wp-includes/wlwmanifest.xml" 2>/dev/null || true)
+if [ "$PROBE_STATUS" = "403" ]; then
+    ok "Worker WAF: wlwmanifest.xml probe blocked (403)"
+else
+    fail "Worker WAF: wlwmanifest.xml probe should be blocked (got $PROBE_STATUS)"
+fi
+
 # XSS should be blocked
 XSS_STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
     -H "Host: app1.test" \
@@ -394,6 +404,65 @@ done
 # Also disable WAF auto-ban for remaining tests
 api_put "/api/v1/settings" '{"waf_ban_threshold":0}' >/dev/null 2>&1 || true
 sleep 3
+
+# =============================================================================
+# 6b. IP BLOCKLIST FROM SEVERAL SOURCES (issue #88)
+# =============================================================================
+log "=== 6b. IP Blocklist Sources ==="
+
+# The supervisor fetches three sources: one address nobody has, this
+# runner's own, and one that answers 500. Every worker enforces the union.
+RUNNER_IPS=$(hostname -i | tr ' ' '\n' | grep -E '^[0-9.]+$' | sort -u | paste -sd, -)
+RUNNER_IP_COUNT=$(echo "$RUNNER_IPS" | tr ',' '\n' | wc -l)
+
+# The distinct status codes of 20 connections: both workers take some.
+app1_codes() {
+    for _ in $(seq 1 20); do
+        curl -s -o /dev/null -w '%{http_code}\n' --max-time 5 -H "Host: app1.test" "$PROXY/identity" 2>/dev/null || true
+    done | sort -u | paste -sd, -
+}
+
+# Poll app1_codes until every connection is answered $1, for 20 s.
+wait_app1_codes() {
+    for _ in $(seq 1 20); do
+        CODES=$(app1_codes)
+        [ "$CODES" = "$1" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+api_put "/api/v1/settings" "{
+    \"ip_blocklist_source_url\":\"http://$BACKEND1/blocklist/192.0.2.1\",
+    \"ip_blocklist_extra_source_urls\":[\"http://$BACKEND2/blocklist/$RUNNER_IPS\",\"http://$BACKEND1/error\"]
+}" >/dev/null
+sleep 2
+BL_ON=$(api_put "/api/v1/waf/blocklist" '{"enabled": true}')
+if echo "$BL_ON" | jq -e --argjson n "$((RUNNER_IP_COUNT + 1))" '.data.ip_count == $n and .data.failed_sources == 1' >/dev/null 2>&1; then
+    ok "Worker blocklist: the sources that answer load together, the failed one is counted"
+else
+    fail "Worker blocklist: toggle answered $(echo "$BL_ON" | head -c 300)"
+fi
+BL_STATUS=$(api_get "/api/v1/waf/blocklist")
+if echo "$BL_STATUS" | jq -e '[.data.sources[].last_error.class] == [null, null, "http_status"]' >/dev/null 2>&1; then
+    ok "Worker blocklist: the status names the source that failed"
+else
+    fail "Worker blocklist: status answered $(echo "$BL_STATUS" | head -c 600)"
+fi
+if wait_app1_codes 403; then
+    ok "Worker blocklist: every worker refuses an address only the extra source lists"
+else
+    fail "Worker blocklist: expected 403 from every worker, got $CODES"
+fi
+api_put "/api/v1/settings" '{"ip_blocklist_extra_source_urls":[]}' >/dev/null
+if wait_app1_codes 200; then
+    ok "Worker blocklist: removing the source lets its addresses through again"
+else
+    fail "Worker blocklist: expected 200 once the source is removed, got $CODES"
+fi
+api_put "/api/v1/waf/blocklist" '{"enabled": false}' >/dev/null
+api_put "/api/v1/settings" '{"ip_blocklist_source_url":""}' >/dev/null
+sleep 2
 
 # =============================================================================
 # 7. HEALTH CHECKS IN WORKER MODE

@@ -35,16 +35,16 @@
 //! until the first fetch lands, or for a whole interval when the source
 //! is down then.
 
-use std::collections::HashSet;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use lorica_command::BlocklistChunk;
-use lorica_waf::ip_blocklist::{InstalledList, ListOrigin, LoadOutcome};
+use lorica_config::validation::settings::bounds::IP_BLOCKLIST_EXTRA_SOURCES_MAX;
+use lorica_waf::ip_blocklist::{InstalledList, LoadOutcome, SourceAddresses};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -77,8 +77,9 @@ pub fn share_with_workers(
     follow
 }
 
-/// The file under the data directory that holds the last list the node
-/// installed.
+/// The file under the data directory that holds the last list each source
+/// brought, one saved list after the other. With one source it is the file
+/// 1.12.4 writes and reads; that release leaves one of several aside.
 pub const SAVED_BLOCKLIST_FILE: &str = "ip-blocklist.saved";
 
 /// First line of a saved list: the format and its version.
@@ -102,20 +103,19 @@ struct SavedHeader {
     ipv6: usize,
 }
 
-/// A list read back from its file.
+/// One source's list read back from the file.
 #[derive(Debug, PartialEq)]
 struct SavedList {
     origin: String,
-    loaded_at: DateTime<Utc>,
-    excluded: usize,
-    addresses: HashSet<IpAddr>,
+    list: SourceAddresses,
 }
 
-/// SHA-256, in hex, of the URL and the protected networks of `origin`.
-fn origin_digest(origin: &ListOrigin) -> String {
+/// SHA-256, in hex, of `url` and of the networks left out of what it
+/// brought.
+fn origin_digest(url: &str, protected: &[String]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(origin.url().as_bytes());
-    for network in origin.protected() {
+    hasher.update(url.as_bytes());
+    for network in protected {
         hasher.update(b"\n");
         hasher.update(network.as_bytes());
     }
@@ -127,34 +127,57 @@ fn origin_digest(origin: &ListOrigin) -> String {
 }
 
 /// The file bytes of `list`, `None` for a list this process did not
-/// fetch (no origin) or before any load.
+/// fetch (no origin) or while no source has brought one.
 fn encode_saved(list: &InstalledList<'_>) -> Option<Vec<u8>> {
-    let origin = list.origin?;
-    let loaded_at = list.loaded_at?;
+    let protected = list.origin?.protected();
+    let mut bytes = Vec::new();
+    for source in list.sources {
+        if let Some(brought) = &source.list {
+            encode_source(&origin_digest(&source.url, protected), brought, &mut bytes)?;
+        }
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn encode_source(origin: &str, list: &SourceAddresses, bytes: &mut Vec<u8>) -> Option<()> {
     let (mut ipv4, mut ipv6) = (Vec::new(), Vec::new());
-    for address in list.addresses {
+    for address in list.addresses.iter() {
         match address {
             IpAddr::V4(v4) => ipv4.extend_from_slice(&v4.octets()),
             IpAddr::V6(v6) => ipv6.extend_from_slice(&v6.octets()),
         }
     }
     let header = SavedHeader {
-        origin: origin_digest(origin),
-        loaded_at,
+        origin: origin.to_string(),
+        loaded_at: list.loaded_at,
         excluded: list.excluded,
         ipv4: ipv4.len() / 4,
         ipv6: ipv6.len() / 16,
     };
-    let mut bytes = SAVED_MAGIC.to_vec();
+    bytes.extend_from_slice(SAVED_MAGIC);
     bytes.extend_from_slice(&serde_json::to_vec(&header).ok()?);
     bytes.push(b'\n');
     bytes.extend_from_slice(&ipv4);
     bytes.extend_from_slice(&ipv6);
-    Some(bytes)
+    Some(())
 }
 
-/// Read a saved list back, refusing anything that is not one whole.
-fn decode_saved(bytes: &[u8]) -> Result<SavedList, &'static str> {
+/// Read every saved list back, refusing a file that is not whole lists
+/// from end to end.
+fn decode_saved(mut bytes: &[u8]) -> Result<Vec<SavedList>, &'static str> {
+    let mut lists = Vec::new();
+    loop {
+        let (list, rest) = decode_source(bytes)?;
+        lists.push(list);
+        if rest.is_empty() {
+            return Ok(lists);
+        }
+        bytes = rest;
+    }
+}
+
+/// The saved list `bytes` start with, and what follows it.
+fn decode_source(bytes: &[u8]) -> Result<(SavedList, &[u8]), &'static str> {
     let rest = bytes
         .strip_prefix(SAVED_MAGIC)
         .ok_or("not a saved blocklist of this format")?;
@@ -168,10 +191,9 @@ fn decode_saved(bytes: &[u8]) -> Result<SavedList, &'static str> {
     if header.ipv4.saturating_add(header.ipv6) > lorica_api::waf::BLOCKLIST_MAX_ADDRESSES {
         return Err("more addresses than a node holds");
     }
-    let body = &rest[header_end + 1..];
-    if body.len() != header.ipv4 * 4 + header.ipv6 * 16 {
-        return Err("the addresses do not match the header");
-    }
+    let (body, rest) = rest[header_end + 1..]
+        .split_at_checked(header.ipv4 * 4 + header.ipv6 * 16)
+        .ok_or("the addresses do not match the header")?;
     let (ipv4, ipv6) = body.split_at(header.ipv4 * 4);
     let addresses = ipv4
         .as_chunks::<4>()
@@ -185,21 +207,24 @@ fn decode_saved(bytes: &[u8]) -> Result<SavedList, &'static str> {
                 .map(|octets| IpAddr::V6(Ipv6Addr::from(*octets))),
         )
         .collect();
-    Ok(SavedList {
+    let list = SavedList {
         origin: header.origin,
-        loaded_at: header.loaded_at,
-        excluded: header.excluded,
-        addresses,
-    })
+        list: SourceAddresses {
+            addresses: Arc::new(addresses),
+            excluded: header.excluded,
+            loaded_at: header.loaded_at,
+        },
+    };
+    Ok((list, rest))
 }
 
-/// The list saved at `path`, `None` when there is none. A file too
+/// The lists saved at `path`, none when there is no file. A file too
 /// large to be one is refused before it is read.
-fn read_saved(path: &Path) -> Result<Option<SavedList>, String> {
-    let largest =
-        SAVED_MAGIC.len() + SAVED_HEADER_MAX + lorica_api::waf::BLOCKLIST_MAX_ADDRESSES * 16;
+fn read_saved(path: &Path) -> Result<Vec<SavedList>, String> {
+    let largest = (1 + IP_BLOCKLIST_EXTRA_SOURCES_MAX)
+        * (SAVED_MAGIC.len() + SAVED_HEADER_MAX + lorica_api::waf::BLOCKLIST_MAX_ADDRESSES * 16);
     match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.to_string()),
         Ok(meta) if meta.len() > largest as u64 => {
             return Err("larger than any saved list".to_string())
@@ -207,7 +232,7 @@ fn read_saved(path: &Path) -> Result<Option<SavedList>, String> {
         Ok(_) => {}
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    decode_saved(&bytes).map(Some).map_err(str::to_string)
+    decode_saved(&bytes).map_err(str::to_string)
 }
 
 /// Write `bytes` to `path` whole or not at all: a sibling file written,
@@ -233,18 +258,18 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Put the list saved under `data_dir` back in `blocklist`, then save
-/// every list `blocklist` installs from a fetch there from now on. For
-/// the process that fetches the list, once its WAF state is applied
-/// (enable flag and origin) and before its first fetch is spawned.
+/// Put the lists saved under `data_dir` back in `blocklist`, then save
+/// what `blocklist` installs from a fetch there from now on. For the
+/// process that fetches the lists, once its WAF state is applied (enable
+/// flag and origin) and before its first fetch is spawned.
 ///
-/// The saved list is put back only when the blocklist is on and the
-/// list was fetched for the origin `source` describes now: the same URL
-/// and the same protected networks, whose addresses it already leaves
-/// out. It keeps the time it was loaded, so the status shows its age,
-/// and the first fetch that lands replaces it. A file that is missing,
-/// for another origin, or unreadable is left aside, the last two
-/// logged; the next list fetched overwrites it.
+/// A saved list is put back only when the blocklist is on and the list
+/// was fetched for what `source` describes now: one of its URLs and the
+/// same protected networks, whose addresses it already leaves out. It
+/// keeps the time it was loaded, so the status shows its age, and the
+/// first fetch of its source that lands replaces it. A file that is
+/// missing, for other sources, or unreadable is left aside, the last two
+/// logged; the next lists fetched overwrite it.
 ///
 /// Must run inside a tokio runtime: the file is written by a task.
 pub fn keep_across_restarts(
@@ -253,11 +278,13 @@ pub fn keep_across_restarts(
     data_dir: &Path,
 ) {
     let path = data_dir.join(SAVED_BLOCKLIST_FILE);
-    let restored_at = restore_saved(blocklist, source, &path);
+    restore_saved(blocklist, source, &path);
 
     let (publish, mut follow) = tokio::sync::watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    // The first call is the list in place, which came from the file.
+    let in_place = AtomicBool::new(true);
     blocklist.observe_loads(move |list| {
-        if list.loaded_at.is_none() || list.loaded_at == restored_at {
+        if in_place.swap(false, Ordering::Relaxed) {
             return;
         }
         if let Some(bytes) = encode_saved(list) {
@@ -284,45 +311,55 @@ pub fn keep_across_restarts(
     });
 }
 
-/// Put the list saved at `path` back, when it applies; the load time of
-/// the list put back.
+/// Put the lists saved at `path` back, those that apply. Returns how many
+/// addresses that enforces, `None` when none was put back.
 fn restore_saved(
     blocklist: &lorica_waf::IpBlocklist,
     source: &lorica_api::waf::BlocklistSource,
     path: &Path,
-) -> Option<DateTime<Utc>> {
+) -> Option<usize> {
     if !blocklist.is_enabled() {
         return None;
     }
-    let saved = match read_saved(path) {
-        Ok(saved) => saved?,
+    let mut saved = match read_saved(path) {
+        Ok(saved) if saved.is_empty() => return None,
+        Ok(saved) => saved,
         Err(reason) => {
             warn!(path = %path.display(), %reason, "IP blocklist: saved list unreadable, left aside");
             return None;
         }
     };
     let origin = source.origin();
-    if saved.origin != origin_digest(&origin) {
+    let applicable: Vec<(String, SourceAddresses)> = origin
+        .urls()
+        .iter()
+        .filter_map(|url| {
+            let digest = origin_digest(url, origin.protected());
+            let at = saved.iter().position(|list| list.origin == digest)?;
+            Some((url.clone(), saved.swap_remove(at).list))
+        })
+        .collect();
+    if applicable.is_empty() {
         info!(
             "IP blocklist: the saved list was fetched from another source or with other \
              trusted networks, left aside until the first fetch"
         );
         return None;
     }
-    let count = saved.addresses.len();
+    let sources = applicable.len();
     match blocklist.install_saved(
         &blocklist.begin_load(&origin),
-        saved.addresses,
-        saved.excluded,
-        saved.loaded_at,
+        applicable,
+        lorica_api::waf::BLOCKLIST_MAX_ADDRESSES,
     ) {
-        LoadOutcome::Loaded(_) => {
+        LoadOutcome::Loaded(count) => {
             info!(
                 count,
-                loaded_at = %saved.loaded_at,
+                sources,
+                loaded_at = ?blocklist.loaded_at(),
                 "IP blocklist: the list saved before this start is enforced until the first fetch"
             );
-            Some(saved.loaded_at)
+            Some(count)
         }
         LoadOutcome::Superseded => None,
     }
@@ -330,6 +367,8 @@ fn restore_saved(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     fn assemble(parts: Vec<lorica_command::BlocklistChunk>) -> Option<HashSet<IpAddr>> {
@@ -363,7 +402,7 @@ mod tests {
     /// The source a node with default settings fetches from `url`.
     fn source_at(url: &str) -> lorica_api::waf::BlocklistSource {
         lorica_api::waf::BlocklistSource {
-            url: url.to_string(),
+            urls: vec![url.to_string()],
             ..lorica_api::waf::BlocklistSource::from_settings(
                 &lorica_config::models::GlobalSettings::default(),
             )
@@ -386,13 +425,36 @@ mod tests {
             .collect()
     }
 
-    /// The bytes a node saves after a fetch of `addresses` for `source`.
+    /// Load `lists`, one per URL of `source`, as a fetch would.
+    fn fetch_into(
+        blocklist: &lorica_waf::IpBlocklist,
+        source: &lorica_api::waf::BlocklistSource,
+        lists: Vec<HashSet<IpAddr>>,
+    ) {
+        blocklist.install(
+            &blocklist.begin_load(&source.origin()),
+            lists
+                .into_iter()
+                .map(|addresses| Ok(SourceAddresses::fetched(addresses, 2)))
+                .collect(),
+            &lorica_waf::ip_blocklist::InstallRules {
+                max_addresses: lorica_api::waf::BLOCKLIST_MAX_ADDRESSES,
+                past_max: lorica_waf::ip_blocklist::LoadFailure {
+                    class: "too_large",
+                    message: String::new(),
+                },
+                never_blocked: &|_| false,
+            },
+        );
+    }
+
+    /// The bytes a node saves after a fetch of `lists` for `source`.
     fn saved_bytes(
         source: &lorica_api::waf::BlocklistSource,
-        addresses: HashSet<IpAddr>,
+        lists: Vec<HashSet<IpAddr>>,
     ) -> Vec<u8> {
         let fetched = started(source);
-        fetched.install(&fetched.begin_load(&source.origin()), addresses, 2);
+        fetch_into(&fetched, source, lists);
         let bytes = Arc::new(parking_lot::Mutex::new(None));
         let kept = Arc::clone(&bytes);
         fetched.observe_loads(move |list| *kept.lock() = encode_saved(list));
@@ -405,14 +467,72 @@ mod tests {
         let dir = tempfile::tempdir().expect("test setup");
         let path = dir.path().join(SAVED_BLOCKLIST_FILE);
         let source = source_at("https://feed.example.com/v4.txt");
-        write_saved(&path, &saved_bytes(&source, sample())).expect("write");
+        write_saved(&path, &saved_bytes(&source, vec![sample()])).expect("write");
+        let saved_at = read_saved(&path).expect("readable")[0].list.loaded_at;
 
         let next_start = started(&source);
-        let restored_at = restore_saved(&next_start, &source, &path).expect("put back");
-        assert_eq!(next_start.loaded_at(), Some(restored_at));
+        assert_eq!(
+            restore_saved(&next_start, &source, &path),
+            Some(sample().len())
+        );
+        assert_eq!(next_start.loaded_at(), Some(saved_at));
         assert_eq!(next_start.excluded_count(), 2);
         assert!(next_start.is_blocked_str("2001:db8::1"));
-        assert_eq!(next_start.len(), sample().len());
+    }
+
+    /// Issue #88: each source's list is saved on its own, so changing one
+    /// source between two starts leaves the others' enforced at once.
+    #[test]
+    fn the_lists_of_the_sources_still_configured_are_put_back() {
+        let dir = tempfile::tempdir().expect("test setup");
+        let path = dir.path().join(SAVED_BLOCKLIST_FILE);
+        let with_urls = |urls: &[&str]| lorica_api::waf::BlocklistSource {
+            urls: urls.iter().map(|url| url.to_string()).collect(),
+            ..source_at("")
+        };
+        let (feed, second, third) = (
+            "https://feed.example.com/v4.txt",
+            "https://lists.example.com/v4.txt",
+            "https://other.example.com/v4.txt",
+        );
+        let only = |ip: &str| HashSet::from([ip.parse::<IpAddr>().expect("test setup")]);
+        let bytes = saved_bytes(
+            &with_urls(&[feed, second]),
+            vec![only("192.0.2.1"), only("2001:db8::2")],
+        );
+        write_saved(&path, &bytes).expect("write");
+
+        let now = with_urls(&[third, second]);
+        let next_start = started(&now);
+        assert_eq!(restore_saved(&next_start, &now, &path), Some(1));
+        assert!(next_start.is_blocked_str("2001:db8::2"));
+        assert!(!next_start.is_blocked_str("192.0.2.1"));
+        assert_eq!(next_start.sources()[0].list, None);
+    }
+
+    /// The file of one source, byte for byte what 1.12.4 writes: an
+    /// upgrade puts it back and a rollback does too.
+    #[test]
+    fn the_file_of_one_source_is_the_1_12_4_format() {
+        let digest = "0".repeat(64);
+        let list = SourceAddresses {
+            addresses: Arc::new(HashSet::from([IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))])),
+            excluded: 3,
+            loaded_at: "2026-12-31T12:00:00Z".parse().expect("test setup"),
+        };
+        let mut bytes = Vec::new();
+        encode_source(&digest, &list, &mut bytes).expect("encodes");
+        let mut expected = format!(
+            "lorica-ip-blocklist 1\n{{\"origin\":\"{digest}\",\
+             \"loaded_at\":\"2026-12-31T12:00:00Z\",\"excluded\":3,\"ipv4\":1,\"ipv6\":0}}\n"
+        )
+        .into_bytes();
+        expected.extend_from_slice(&[192, 0, 2, 1]);
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            origin_digest("https://feed.example.com/v4.txt", &["192.0.2.0/24".into()]),
+            "61bbbee256024931c9ba730019635dffb5173795013245f022dbbd353918cf6a"
+        );
     }
 
     #[test]
@@ -420,7 +540,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("test setup");
         let path = dir.path().join(SAVED_BLOCKLIST_FILE);
         let source = source_at("https://feed.example.com/v4.txt");
-        write_saved(&path, &saved_bytes(&source, sample())).expect("write");
+        write_saved(&path, &saved_bytes(&source, vec![sample()])).expect("write");
 
         let moved = source_at("https://mirror.example.com/v4.txt");
         let next_start = started(&moved);
@@ -459,7 +579,7 @@ mod tests {
             "no file"
         );
 
-        let whole = saved_bytes(&source, sample());
+        let whole = saved_bytes(&source, vec![sample()]);
         for corrupt in [
             whole[..whole.len() - 1].to_vec(),
             b"something else entirely".to_vec(),
@@ -484,15 +604,16 @@ mod tests {
         keep_across_restarts(&blocklist, &source, dir.path());
         assert!(!path.exists(), "nothing loaded, nothing saved");
 
-        blocklist.install(&blocklist.begin_load(&source.origin()), sample(), 0);
+        fetch_into(&blocklist, &source, vec![sample()]);
         for _ in 0..500 {
             if path.exists() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let saved = read_saved(&path).expect("readable").expect("saved");
-        assert_eq!(saved.addresses, sample());
-        assert_eq!(saved.origin, origin_digest(&source.origin()));
+        let saved = read_saved(&path).expect("readable");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(*saved[0].list.addresses, sample());
+        assert_eq!(saved[0].origin, origin_digest(&source.urls[0], &[]));
     }
 }

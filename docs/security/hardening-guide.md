@@ -370,6 +370,7 @@ Lorica uses **rustls** exclusively (no OpenSSL). This provides:
 - Enable the IPv4 blocklist (known malicious IPs, from the Data-Shield feed by default)
 - The list refreshes on its own, every six hours by default (`ip_blocklist_refresh_interval_s`)
 - To serve it from a mirror of your own, set `ip_blocklist_source_url` on the Security page; every node fetches it, so every node must reach it (see `docs/security.md`, "IP blocklist source"). Prefer `https://`: over plain `http` anyone on the path can choose who is blocked. Do not put a key in the URL: Operators read it
+- More lists can be fetched beside it ("More sources", `ip_blocklist_extra_source_urls`). An address is blocked as soon as one of them lists it, so every list added is one more party that decides who is refused: add only those you trust, and remove one that stops answering, since its last list stays enforced
 - Declare the load balancers in front of the node in `trusted_proxies`: a listed address inside them is never blocked
 - Outbound fetches carry `User-Agent: Lorica/<major>.<minor>` (`Lorica/1.11`, no patch number), so an egress proxy can allow them by name (see `docs/security.md`, "Outbound requests and their User-Agent")
 - Manual reload available via dashboard or API

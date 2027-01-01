@@ -104,6 +104,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
         elif self.path.startswith("/echo"):
             self._echo_response()
+        elif self.path.startswith("/blocklist/"):
+            # An IP blocklist source: the comma-separated addresses of the
+            # path, one per line.
+            listed = self.path.removeprefix("/blocklist/").replace(",", "\n")
+            self._text_response(200, listed + "\n")
         elif self.path == "/error":
             self._json_response(500, {"error": "intentional error"})
         elif self.path.startswith("/fail"):
@@ -191,9 +196,15 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _json_response(self, status, data):
-        body = json.dumps(data).encode("utf-8")
+        self._respond(status, "application/json", json.dumps(data))
+
+    def _text_response(self, status, text):
+        self._respond(status, "text/plain", text)
+
+    def _respond(self, status, content_type, text):
+        body = text.encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("X-Backend-Id", BACKEND_ID)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

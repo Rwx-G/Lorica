@@ -380,7 +380,7 @@ pub async fn follow_blocklist_source(
 
 /// Publish the source `applied` read from the store on `publisher`, and
 /// say which source the reload must fetch now, if any: the stored one
-/// when the store just turned the blocklist on, or when the URL or the
+/// when the store just turned the blocklist on, or when the URLs or the
 /// networks the list must leave out moved while it is on: the list in
 /// place came from somewhere the operator no longer points at, or still
 /// holds a proxy the operator just declared trusted. An interval change
@@ -2686,7 +2686,7 @@ mod blocklist_source_tests {
 
     fn source(url: &str, refresh_interval: std::time::Duration) -> BlocklistSource {
         BlocklistSource {
-            url: url.to_string(),
+            urls: vec![url.to_string()],
             refresh_interval,
             ..BlocklistSource::from_settings(&lorica_config::models::GlobalSettings::default())
         }
@@ -2705,7 +2705,7 @@ mod blocklist_source_tests {
         publisher: &tokio::sync::watch::Sender<BlocklistSource>,
         enabled: bool,
     ) -> Option<String> {
-        blocklist_source_to_fetch(applied, publisher, enabled).map(|source| source.url)
+        blocklist_source_to_fetch(applied, publisher, enabled).map(|source| source.urls.concat())
     }
 
     #[test]
@@ -2733,8 +2733,8 @@ mod blocklist_source_tests {
             "a new URL is fetched at once"
         );
         assert_eq!(
-            follower.borrow_and_update().url,
-            "https://mirror.example.com/v4.txt"
+            follower.borrow_and_update().urls,
+            ["https://mirror.example.com/v4.txt"]
         );
 
         let moved_while_off = read("https://other.example.com/v4.txt", HOUR, false);
@@ -2743,7 +2743,7 @@ mod blocklist_source_tests {
             None,
             "a blocklist that is off fetches nothing"
         );
-        assert_eq!(follower.borrow().url, "https://other.example.com/v4.txt");
+        assert_eq!(follower.borrow().urls, ["https://other.example.com/v4.txt"]);
 
         let turned_on = read("https://other.example.com/v4.txt", HOUR, true);
         assert_eq!(
@@ -2766,7 +2766,7 @@ mod blocklist_source_tests {
         let trusted = WafStateApplied {
             blocklist_turned_on: false,
             blocklist_source: Some(BlocklistSource {
-                url: "https://feed.example.com/v4.txt".into(),
+                urls: vec!["https://feed.example.com/v4.txt".into()],
                 refresh_interval: HOUR,
                 ..BlocklistSource::from_settings(&settings)
             }),

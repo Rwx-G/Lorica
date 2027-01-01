@@ -9,9 +9,16 @@ Author: Rwx-G
 
 ## [Unreleased]
 
+In a cluster, upgrade the followers first and the control plane last: once the control plane runs this release, it refuses a follower on an older one until it is upgraded. Traffic keeps flowing on such a follower meanwhile.
+
 ### Added
 
+- **The IP blocklist can be fetched from several sources** ([#88](https://github.com/Rwx-G/Lorica/issues/88)). On the Security page, "More sources" takes more URLs beside the first, and a node blocks an address as soon as one of them lists it. Each source keeps its last good list, across restarts too, so one that stops answering does not empty the others; the page shows the count, the age and the last failure of each, and the Overview warns on one that cannot be loaded or has gone stale. Nothing changes until one is added. Super admin only, and not writable by an automation token. Thanks to @slavaolesik for the request
+- **Two WAF rules on what scanners ask for.** 913110 matches requests for files no visitor opens: the `wlwmanifest.xml` WordPress scanners look for under every folder, PHPUnit's `eval-stdin.php`, Laravel Ignition's `execute-solution`, router administration pages. 930140 matches version control directories and credential files (`/.git/`, `/.svn/`, `/.aws/credentials`, SSH keys, `.htpasswd`). In Blocking mode the request stops at Lorica and counts toward the auto-ban; until now most of such a scan went to the backend. They read the path alone, and leave the pages of a WordPress site that are in use (`wp-login.php`, `xmlrpc.php`, `wp-admin`) alone. If Lorica fronts a Git hosting site, 930140 also refuses pages that show a file of those names, such as a dotfiles repository: disable it from the Security page there.
+
 ### Changed
+
+- Dependencies refreshed: ammonia 4.2.9, serde_json 1.0.158 and other patch releases; dashboard eslint-plugin-svelte 3.25.0. Nothing to take from Pingora, whose main branch has not moved since 1.12.4.
 
 ### Fixed
 

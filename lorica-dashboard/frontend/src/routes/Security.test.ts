@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { auth } from '../lib/auth';
 import { toasts } from '../lib/toast';
-import { api, type BlocklistStatus, type GlobalSettingsResponse, type NodeVerifyResult, type WafEvent } from '../lib/api';
+import { api, type BlocklistStatus, type BlocklistSourceStatus, type GlobalSettingsResponse, type NodeVerifyResult, type WafEvent } from '../lib/api';
 import {
   ALL_FOLLOWERS,
   clusterStatus,
@@ -79,13 +79,32 @@ function fanInWafRow(id: number, nodeId: string, matched: string): FleetWafRow {
 
 const DEFAULT_FEED = 'https://feed.example.com/v4.txt';
 
+function blocklistSource(url: string | null, over: Partial<BlocklistSourceStatus> = {}): BlocklistSourceStatus {
+  return {
+    url,
+    plaintext: false,
+    ip_count: 0,
+    excluded_count: 0,
+    last_refreshed_at: null,
+    last_error: null,
+    ...over,
+  };
+}
+
 /** A blocklist status on the built-in feed, with `over` laid on top. */
 function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
+  const url = over.source === undefined ? DEFAULT_FEED : over.source;
   return {
     enabled: false,
     ip_count: 0,
     excluded_count: 0,
     source: DEFAULT_FEED,
+    sources: [
+      blocklistSource(url, {
+        last_error: over.last_error ?? null,
+        last_refreshed_at: over.last_refreshed_at ?? null,
+      }),
+    ],
     source_plaintext: false,
     default_source: DEFAULT_FEED,
     refresh_interval_s: 21600,
@@ -132,7 +151,10 @@ beforeEach(() => {
   });
   vi.spyOn(api, 'getBlocklistStatus').mockResolvedValue({ data: blocklistStatus() });
   vi.spyOn(api, 'getSettingsSchema').mockResolvedValue({
-    data: { ip_blocklist_refresh_interval_s: { type: 'integer', min: 900, max: 604800, default: 21600 } },
+    data: {
+      ip_blocklist_refresh_interval_s: { type: 'integer', min: 900, max: 604800, default: 21600 },
+      ip_blocklist_extra_source_urls: { type: 'list', max_items: 4, default: [] },
+    },
   });
   vi.spyOn(api, 'listCustomRules').mockResolvedValue({
     data: { rules: [], total: 0, categories: ['sql_injection', 'SSRF', 'XXE'] },
@@ -495,6 +517,7 @@ describe('Security page, blocklist source (issue #74)', () => {
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith({
         ip_blocklist_source_url: 'https://mirror.example.com/v4.txt',
+        ip_blocklist_extra_source_urls: [],
         ip_blocklist_refresh_interval_s: 3600,
       }),
     );
@@ -520,9 +543,74 @@ describe('Security page, blocklist source (issue #74)', () => {
     await waitFor(() =>
       expect(update).toHaveBeenCalledWith({
         ip_blocklist_source_url: '',
+        ip_blocklist_extra_source_urls: [],
         ip_blocklist_refresh_interval_s: 21600,
       }),
     );
+  });
+
+  it('saves the extra sources, one per line, and clears them on reset', async () => {
+    const extra = 'https://lists.example.com/v4.txt';
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({ sources: [blocklistSource(DEFAULT_FEED), blocklistSource(extra)] }),
+    });
+    const update = vi
+      .spyOn(api, 'updateSettings')
+      .mockResolvedValue({ data: {} as GlobalSettingsResponse });
+    await openBlocklist();
+    const more = (await screen.findByLabelText('More sources')) as HTMLTextAreaElement;
+    expect(more.value).toBe(extra);
+    await screen.findByText(/At most 4, one URL per line/);
+    await fireEvent.input(more, { target: { value: `${extra}\n\n https://other.example.com/v4.txt \n` } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+    await waitFor(() =>
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          ip_blocklist_source_url: '',
+          ip_blocklist_extra_source_urls: [extra, 'https://other.example.com/v4.txt'],
+        }),
+      ),
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Reset to default' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Save source' }));
+    await waitFor(() =>
+      expect(update).toHaveBeenLastCalledWith(
+        expect.objectContaining({ ip_blocklist_extra_source_urls: [] }),
+      ),
+    );
+  });
+
+  it('shows the count, the age and the failure of each source', async () => {
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({
+      data: blocklistStatus({
+        enabled: true,
+        ip_count: 1500,
+        sources: [
+          blocklistSource(DEFAULT_FEED, { ip_count: 1200, last_refreshed_at: new Date().toISOString() }),
+          blocklistSource('https://lists.example.com/v4.txt', {
+            last_error: { class: 'timeout', message: 'the blocklist source did not answer' },
+          }),
+        ],
+      }),
+    });
+    await openBlocklist();
+    expect(screen.getByText(/1,200 addresses/)).toBeInTheDocument();
+    expect(screen.getByText(/never loaded/)).toBeInTheDocument();
+    const alerts = screen.getAllByText(/Last fetch failed/);
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].textContent).toContain('(timeout)');
+    expect(alerts[0].textContent).not.toContain('The list in place stays');
+  });
+
+  it('says so when a reload left some sources out', async () => {
+    vi.spyOn(api, 'reloadBlocklist').mockResolvedValue({
+      data: { reloaded: true, ip_count: 10, source: DEFAULT_FEED, failed_sources: 1 },
+    });
+    vi.mocked(api.getBlocklistStatus).mockResolvedValue({ data: blocklistStatus({ enabled: true }) });
+    await openBlocklist();
+    await fireEvent.click(screen.getByRole('button', { name: 'Reload Now' }));
+    await waitFor(() => expect(lastToast()?.type).toBe('warning'));
+    expect(lastToast()?.message).toContain('1 source');
   });
 
   it('says why a source was refused and keeps what was typed', async () => {
@@ -553,6 +641,7 @@ describe('Security page, blocklist source (issue #74)', () => {
       data: blocklistStatus({
         enabled: true,
         ip_count: 12,
+        last_refreshed_at: new Date().toISOString(),
         last_error: { class: 'too_large', message: 'the blocklist source is larger than the cap' },
       }),
     });

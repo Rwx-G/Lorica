@@ -33,7 +33,7 @@ import {
   backendHealth,
   backendHealthDetail,
   backendUseDetail,
-  blocklistStaleFor,
+  blocklistTrouble,
   certificateSources,
   certificateTiers,
   durationText,
@@ -272,6 +272,16 @@ function blocklist(lastRefreshedAt: string | null): BlocklistStatus {
     excluded_count: 0,
     source: 'https://lists.example.com/ipv4.txt',
     source_plaintext: false,
+    sources: [
+      {
+        url: 'https://lists.example.com/ipv4.txt',
+        plaintext: false,
+        ip_count: 1000,
+        excluded_count: 0,
+        last_refreshed_at: lastRefreshedAt,
+        last_error: null,
+      },
+    ],
     default_source: 'https://lists.example.com/ipv4.txt',
     refresh_interval_s: BLOCKLIST_REFRESH_INTERVAL_S,
     last_error: null,
@@ -586,19 +596,39 @@ describe('figures', () => {
     expect(securityWindowLabel(windowCounts(), '1h', 3600)).toBe('1h');
   });
 
-  it('counts a blocklist never loaded from the process start, and an off one never', () => {
-    const uptime = (BLOCKLIST_STALE_MS + HOUR_MS) / 1000;
-    expect(blocklistStaleFor(blocklist(null), uptime, NOW)).toBe(uptime * 1000);
-    expect(blocklistStaleFor(blocklist(null), 60, NOW)).toBeNull();
-    expect(blocklistStaleFor(blocklist(null), null, NOW)).toBeNull();
-    const off = { ...blocklist(iso(-10 * DAY_MS)), enabled: false };
-    expect(blocklistStaleFor(off, uptime, NOW)).toBeNull();
+  it('names a blocklist source never loaded once it has failed, and an off list never', () => {
+    const waiting = blocklist(null);
+    expect(blocklistTrouble(waiting, NOW)).toBeNull();
+    const failed = {
+      ...waiting,
+      sources: [{ ...waiting.sources[0], last_error: { class: 'timeout', message: 'no answer' } as const }],
+    };
+    expect(blocklistTrouble(failed, NOW)).toBe('IP blocklist could not be loaded');
+    const old = blocklist(iso(-10 * DAY_MS));
+    expect(blocklistTrouble({ ...old, sources: [...old.sources, ...failed.sources] }, NOW)).toBe(
+      'An IP blocklist source could not be loaded',
+    );
+    expect(blocklistTrouble({ ...failed, enabled: false }, NOW)).toBeNull();
+    expect(blocklistTrouble({ ...old, enabled: false }, NOW)).toBeNull();
+  });
+
+  it('judges the blocklist by its stalest source, one just added aside', () => {
+    const fresh = blocklist(iso(-HOUR_MS));
+    const dead = blocklist(iso(-BLOCKLIST_STALE_MS - HOUR_MS));
+    const all = [...fresh.sources, ...dead.sources, ...blocklist(null).sources];
+    expect(blocklistTrouble({ ...fresh, sources: all }, NOW)).toBe(
+      `An IP blocklist source not refreshed for ${durationText(BLOCKLIST_STALE_MS + HOUR_MS)}`,
+    );
+    const added = [...fresh.sources, ...blocklist(null).sources];
+    expect(blocklistTrouble({ ...fresh, sources: added }, NOW)).toBeNull();
   });
 
   it('judges the blocklist by the interval its status reports', () => {
-    const hourly = { ...blocklist(iso(-3 * HOUR_MS)), refresh_interval_s: 3600 };
-    expect(blocklistStaleFor(hourly, null, NOW)).toBe(3 * HOUR_MS);
-    expect(blocklistStaleFor(blocklist(iso(-3 * HOUR_MS)), null, NOW)).toBeNull();
+    const list = blocklist(iso(-3 * HOUR_MS));
+    expect(blocklistTrouble({ ...list, refresh_interval_s: 3600 }, NOW)).toBe(
+      `IP blocklist not refreshed for ${durationText(3 * HOUR_MS)}`,
+    );
+    expect(blocklistTrouble(list, NOW)).toBeNull();
   });
 
   it('weighs every request the same across routes and counts the breaches', () => {

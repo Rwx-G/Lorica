@@ -875,17 +875,19 @@ sent the list in place, so every process of a node enforces the same
 list and `GET /api/v1/waf/blocklist` describes all of them. Up to
 1.11.1 the supervisor and each worker fetched their own copy on their
 own schedule. Up to 1.11.1 its URL was also a constant; since 1.11.2
-two settings decide it (issue #74):
+settings decide it (issue #74), and since 1.12.5 a node may fetch
+several lists (issue #88):
 
 | Setting | Meaning | Bounds |
 |---|---|---|
 | `ip_blocklist_source_url` | The URL fetched. Empty is the built-in Data-Shield feed (`GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL`) | `http` or `https`, a host, no `user:password@`, at most `IP_BLOCKLIST_SOURCE_URL_MAX_LEN` characters |
+| `ip_blocklist_extra_source_urls` | More URLs fetched beside it. Empty by default | Each as above, at most `IP_BLOCKLIST_EXTRA_SOURCES_MAX` |
 | `ip_blocklist_refresh_interval_s` | Seconds between two fetches by one node | `IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN` to `IP_BLOCKLIST_REFRESH_INTERVAL_S_MAX` |
 
 The bounds are the constants in `lorica_config::validation::settings`,
 which `GET /api/v1/settings/schema` publishes and the dashboard, the
 settings write, the configuration import and a follower's check of a
-replicated blob all enforce. A super admin edits both on the Security
+replicated blob all enforce. A super admin edits them on the Security
 page; a change reaches every process on the reload it signals, without
 a restart: a new interval reschedules the refresh, a new URL is fetched
 at once when the blocklist is on. The status reports the interval the
@@ -893,21 +895,36 @@ refresh runs on, the stored one held to its bounds. The first fetch
 after a start runs in the background: an unreachable source delays the
 list, never the start of the node.
 
+**Several sources.** The node blocks an address as soon as one source
+lists it, so each list added can block a visitor no other one would:
+add only lists you trust. The sources are fetched together and each
+keeps its own last good list. One that fails goes on blocking what it
+brought before, whatever the others do; one removed from the settings
+takes its addresses with it, except those another still lists. Only
+when every source is replaced at once does the old list stay until one
+of the new ones answers. The
+status gives each its count, its age and its last failure (`sources`),
+and the Overview warns on one that could not be loaded, or on the
+stalest one. A source that fails at every
+fetch never withdraws its old list by itself: remove it.
+
 **Between a start and the first fetch.** The process that fetches (the
-supervisor, or the single process) saves every list it installs in the
-data directory, `ip-blocklist.saved` (written whole or not at all,
+supervisor, or the single process) saves what each source last brought
+in the data directory, `ip-blocklist.saved` (written whole or not at all,
 mode `0600`), and puts it back at the next start, a hot upgrade
 included, before the first fetch is spawned. Until that fetch lands the
 node enforces the list it had, and the status reports its age through
 `last_refreshed_at`; if the source is down at start, it keeps enforcing
 it, as after any failed refresh. Up to this release a start enforced an
 empty list until the first fetch landed, a whole interval when the
-source was down then. The saved list is put back only when the
-blocklist is on and the list was fetched for the source and the
+source was down then. A saved list is put back only when the
+blocklist is on and the list was fetched for a source and the
 protected networks the settings hold now: a change of either leaves it
-aside, since it holds the old source's addresses or an address now
-trusted. The file names its source by a SHA-256 digest of the URL and
-the networks, not by the URL, which may carry a key. A missing,
+aside, since it holds an old source's addresses or an address now
+trusted. The file names each source by a SHA-256 digest of the URL and
+the networks, not by the URL, which may carry a key. With one source it
+is the file 1.12.4 writes; a rollback to that release leaves one of
+several aside until its first fetch. A missing,
 unreadable or foreign file is left aside (logged) and overwritten by
 the next fetch (`lorica/src/blocklist_share.rs`).
 
@@ -922,14 +939,14 @@ holds an address the operator just declared trusted
 of the fetch). A manual reload that loses that race answers 409
 `blocklist_fetch_superseded`.
 
-**Both settings are fleet policy.** They replicate with the enable
+**These settings are fleet policy.** They replicate with the enable
 flag, so the nodes behind one load balancer refuse the same addresses.
 Every node fetches the URL from its own network, so it must be one
 every node reaches; a site whose egress differs serves the list from a
 mirror. A follower holds a replicated URL to the same rule as the API
 before applying the blob, and refuses the round otherwise.
 
-**The fetch is blind.** Whoever can set the URL can make every node
+**The fetch is blind.** Whoever can set a URL can make every node
 send a GET to an address of their choosing, so what comes back is
 fenced so that the request can only ever download a list:
 
@@ -940,7 +957,8 @@ fenced so that the request can only ever download a list:
   times the default feed), whatever length it declares, within a
   timeout of `BLOCKLIST_FETCH_TIMEOUT`;
 - the fetch also fails past `BLOCKLIST_MAX_ADDRESSES` distinct
-  addresses (class `too_large`): short IPv6 forms fit about three times
+  addresses (class `too_large`), a cap on every source together: the
+  source that passes it is the one that fails. Short IPv6 forms fit about three times
   as many addresses in the byte cap as IPv4 lines do, and every node
   holds the whole set in memory;
 - a listed address the node must never block is left out and counted:
@@ -955,12 +973,14 @@ fenced so that the request can only ever download a list:
   class from a closed vocabulary (`BlocklistFetchError::CLASSES`) and a
   sentence of the node's own: `last_error` on
   `GET /api/v1/waf/blocklist`, `load_error` on the toggle and
-  `error.step` on the reload's 502. Nothing the source answered is
+  `error.step` on the reload's 502, both when no source loaded; when
+  some did, `failed_sources` counts the others. Nothing the source answered is
   echoed, logged or stored, so the URL cannot be used to read a page
   the node can reach and the operator cannot.
 
 **The URL is not a secret store.** It is stored as typed and shown to
-Operators and above. A Viewer reads `null` for a stored source, on
+Operators and above. A Viewer reads `null` for a stored source (an
+empty list for the extra ones in the settings), on
 `GET /api/v1/waf/blocklist` and `GET /api/v1/settings` alike, as for
 the log pipeline's topology: an internal mirror's address, or a feed
 whose query string carries a key, is not shown to the least-trusted
@@ -974,7 +994,7 @@ can then rewrite the list and choose who the fleet blocks. Saving one
 logs a warning, and the status (`source_plaintext`) and the Security
 page flag it.
 
-**Not writable by automation.** Neither key is on the admin tier's
+**Not writable by automation.** None of these keys is on the admin tier's
 settings allowlist: an automation token or an MCP tool that names one
 is refused (403 on the plane, an invalid-params error from the tool)
 before anything is written. The family is held out by prefix, so a

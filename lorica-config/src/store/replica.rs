@@ -2110,6 +2110,10 @@ mod tests {
                 serde_json::json!("https://user:pw@mirror.example.com/v4.txt"),
             ),
             (
+                "ip_blocklist_extra_source_urls",
+                serde_json::json!(["file:///var/lib/lorica/lorica.db"]),
+            ),
+            (
                 "ip_blocklist_refresh_interval_s",
                 serde_json::json!(IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN - 1),
             ),
