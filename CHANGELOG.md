@@ -9,6 +9,18 @@ Author: Rwx-G
 
 ## [Unreleased]
 
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+### Security
+
+## [1.12.5] - 2027-01-01
+
 In a cluster, upgrade the followers first and the control plane last: once the control plane runs this release, it refuses a follower on an older one until it is upgraded. Traffic keeps flowing on such a follower meanwhile.
 
 ### Added
@@ -19,12 +31,6 @@ In a cluster, upgrade the followers first and the control plane last: once the c
 ### Changed
 
 - Dependencies refreshed: ammonia 4.2.9, serde_json 1.0.158 and other patch releases; dashboard eslint-plugin-svelte 3.25.0. Nothing to take from Pingora, whose main branch has not moved since 1.12.4.
-
-### Fixed
-
-### Removed
-
-### Security
 
 ## [1.12.4] - 2026-12-31
 
