@@ -18,7 +18,7 @@ info:
     parameter, or a query key the operation does not know where it
     refuses unknown keys, is 400 `bad_request` naming it; so is an
     upload that is not `multipart/form-data`.
-  version: "1.12.4"
+  version: "1.12.5"
   license:
     name: Apache-2.0
     url: https://www.apache.org/licenses/LICENSE-2.0
@@ -3643,11 +3643,12 @@ paths:
       tags: [WAF]
       summary: Get blocklist status
       description: >-
-        `source` and `refresh_interval_s` come from the stored settings
-        (issue #74), written through `PUT /api/v1/settings`. `enabled`,
-        `ip_count`, `excluded_count`, `last_error` and `last_refreshed_at`
-        describe the list this node enforces: under `--workers` the
-        supervisor is the one process that fetches it, and it hands every
+        `source`, the URLs in `sources` and `refresh_interval_s` come from
+        the stored settings (issues #74 and #88), written through
+        `PUT /api/v1/settings`. `enabled`, `ip_count`, `excluded_count`,
+        `last_error` and `last_refreshed_at` describe the list this node
+        enforces, every source merged: under `--workers` the supervisor is
+        the one process that fetches it, and it hands every
         worker a copy, a worker started later included. Nothing the source
         answered is ever reported: a failure is its class and a sentence of
         this node's.
@@ -3663,7 +3664,7 @@ paths:
                 properties:
                   data:
                     type: object
-                    required: [enabled, ip_count, excluded_count, source, source_plaintext, default_source, refresh_interval_s, last_error, last_refreshed_at]
+                    required: [enabled, ip_count, excluded_count, source, source_plaintext, sources, default_source, refresh_interval_s, last_error, last_refreshed_at]
                     properties:
                       enabled:
                         type: boolean
@@ -3672,7 +3673,7 @@ paths:
                       excluded_count:
                         type: integer
                         description: >-
-                          How many addresses the source listed that were
+                          How many addresses the sources listed that were
                           left out of the list: loopback, unspecified and
                           link-local addresses, and addresses inside
                           `trusted_proxies` or `proxy_protocol_trusted_cidrs`,
@@ -3681,15 +3682,24 @@ paths:
                         type: string
                         nullable: true
                         description: >-
-                          The URL the list is fetched from, the stored one
+                          The first URL fetched, the stored one
                           resolved to `default_source` when none is stored.
                           `null` for a Viewer when a source is stored: the
                           URL is shown to Operators and above.
                       source_plaintext:
                         type: boolean
                         description: >-
-                          The source is fetched over plaintext `http`, so
-                          anyone on the path can rewrite the list.
+                          One source at least is fetched over plaintext
+                          `http`, so anyone on the path can rewrite its list.
+                      sources:
+                        type: array
+                        description: >-
+                          Issue #88. Every source, in the order they are
+                          fetched: the first, then
+                          `ip_blocklist_extra_source_urls`. The node
+                          enforces the union of what they bring.
+                        items:
+                          $ref: "#/components/schemas/BlocklistSourceStatus"
                       default_source:
                         type: string
                         description: >-
@@ -3706,15 +3716,16 @@ paths:
                           - $ref: "#/components/schemas/BlocklistLoadError"
                         nullable: true
                         description: >-
-                          Why the last fetch failed, `null` once a fetch
-                          loaded the list. The list in place stays on a
-                          failure.
+                          Why the first failing source failed, `null` once
+                          every source loaded. What a source brought before
+                          stays on a failure.
                       last_refreshed_at:
                         type: string
                         format: date-time
                         nullable: true
                         description: >
-                          When the list was last loaded, null before the
+                          When the list was last loaded, the oldest source's
+                          time when there are several, null before the
                           first load. A failed refresh keeps the previous
                           list and leaves this time where it was. After a
                           start, until the first fetch lands, the list
@@ -3726,9 +3737,9 @@ paths:
       tags: [WAF]
       summary: Toggle blocklist on/off
       description: >
-        Turning it on fetches the list from the stored source before
-        answering, so `ip_count` is what is enforced; a failed fetch leaves
-        it on with the list it had and says why in `load_error` and
+        Turning it on fetches the list from every stored source before
+        answering, so `ip_count` is what is enforced; when every fetch fails
+        it stays on with the list it had and says why in `load_error` and
         `load_error_class`. Under `--workers` the list reaches every worker
         from the supervisor; a follower fetches its own when the
         configuration reload reaches it. Turning it off while a fetch runs
@@ -3764,19 +3775,24 @@ paths:
                         type: string
                         description: >-
                           Why the list could not be fetched, when it was
-                          turned on: a sentence of this node's, never text
-                          the source answered.
+                          turned on and no source loaded: a sentence of
+                          this node's, never text the source answered.
                       load_error_class:
                         $ref: "#/components/schemas/BlocklistLoadErrorClass"
+                      failed_sources:
+                        type: integer
+                        description: >-
+                          How many sources failed, when it was turned on;
+                          the status says which.
         "401":
           $ref: "#/components/responses/Unauthorized"
 
   /api/v1/waf/blocklist/reload:
     post:
       tags: [WAF]
-      summary: Reload blocklist from source
+      summary: Reload blocklist from its sources
       description: >
-        Fetches the list from the stored source into the list this node
+        Fetches the list from every stored source into the list this node
         enforces; under `--workers` the supervisor hands the new list to
         every worker. Rate limited (6 per minute).
       security:
@@ -3798,13 +3814,19 @@ paths:
                         type: integer
                       source:
                         type: string
+                        description: The first URL fetched.
+                      failed_sources:
+                        type: integer
+                        description: >-
+                          How many sources failed while others loaded; the
+                          status says which.
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
           description: Rate limit exceeded
         "502":
           description: >-
-            The source could not be fetched (`blocklist_fetch_failed`).
+            No source could be fetched (`blocklist_fetch_failed`).
             `error.step` is the failure's class (see
             `BlocklistLoadErrorClass`) and `error.message` a sentence of
             this node's; nothing the source answered is echoed. The list in
@@ -15411,6 +15433,18 @@ components:
             Withheld (`null`) from a Viewer; stored and shown to Operators
             and above, so not a place for a secret. Not writable by an
             automation token or the MCP tools.
+        ip_blocklist_extra_source_urls:
+          type: array
+          items:
+            type: string
+          description: >-
+            Issue #88. More sources fetched beside
+            `ip_blocklist_source_url`, each held to its rules; the node
+            enforces the union. The list written replaces the stored one,
+            an empty one clears it; blank entries and repeats are dropped,
+            and a URL that breaks the rules or more entries than the schema
+            endpoint's `max_items` is a 400. Empty for a Viewer. Not
+            writable by an automation token or the MCP tools.
         ip_blocklist_refresh_interval_s:
           type: integer
           description: >-
@@ -15439,6 +15473,38 @@ components:
         message:
           type: string
           description: A sentence of this node's, never text the source answered.
+
+    BlocklistSourceStatus:
+      type: object
+      required: [url, plaintext, ip_count, excluded_count, last_refreshed_at, last_error]
+      properties:
+        url:
+          type: string
+          nullable: true
+          description: "`null` for a Viewer, unless it is the built-in feed."
+        plaintext:
+          type: boolean
+          description: Fetched over plaintext `http`.
+        ip_count:
+          type: integer
+          description: >-
+            How many addresses it brings. Another source may list some of
+            them too, so the counts can add up to more than the total.
+        excluded_count:
+          type: integer
+          description: How many it listed that this node never blocks.
+        last_refreshed_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When it last brought a list, null before the first time.
+        last_error:
+          allOf:
+            - $ref: "#/components/schemas/BlocklistLoadError"
+          nullable: true
+          description: >-
+            Why its last fetch failed; what it brought before stays
+            enforced.
 
     SettingsDocument:
       type: object

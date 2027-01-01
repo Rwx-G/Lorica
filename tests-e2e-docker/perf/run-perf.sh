@@ -32,6 +32,9 @@
 #                      of a p99 one that came back with too few runs (default 3)
 #   PERF_MEASUREMENTS  comma list, default every one (the default below);
 #                      a measurement left out reports NOT-RUN, which gates
+#   PERF_SKIP_MEASUREMENTS  comma list taken out of PERF_MEASUREMENTS: how
+#                      CI cuts the phase in two jobs without a second copy of
+#                      the default list
 #   L4_IMAGE_TAG       the Lorica and perf-tools image tag (default local)
 #
 # Output: results/perf-<ts>.runs.jsonl (every run, appended as it lands),
@@ -71,6 +74,14 @@ PERF_P99_REPS="${PERF_P99_REPS:-20}"
 PERF_BOOTSTRAP_SEED="${PERF_BOOTSTRAP_SEED:-12012}"
 PERF_MAX_RERUNS="${PERF_MAX_RERUNS:-3}"
 PERF_MEASUREMENTS="${PERF_MEASUREMENTS:-tcp-up,tcp-down,connect,udp,nfr1-http,nfr1-https,tcp-upgrade}"
+IFS=, read -ra perf_skipped <<< "${PERF_SKIP_MEASUREMENTS:-}"
+for m in "${perf_skipped[@]}"; do
+    case ",${PERF_MEASUREMENTS}," in
+        *",${m},"*) ;;
+        *) echo "run-perf.sh: PERF_SKIP_MEASUREMENTS names '${m}', not one of ${PERF_MEASUREMENTS}" >&2; exit 2 ;;
+    esac
+    PERF_MEASUREMENTS=$(tr , '\n' <<< "$PERF_MEASUREMENTS" | grep -vxF "$m" | paste -sd, -) || true
+done
 if [ "$PERF_REPS" -lt 5 ]; then
     echo "run-perf.sh: PERF_REPS must be at least 5 (Story 12.12 AC #2)" >&2
     exit 2

@@ -142,6 +142,15 @@ pub struct GlobalSettings {
     /// write (issue #74).
     #[serde(default)]
     pub ip_blocklist_source_url: Option<String>,
+    /// More sources of the IP blocklist, fetched beside
+    /// [`Self::ip_blocklist_source_url`] under the same rule and the same
+    /// bounds: what a node enforces is the union of every source, at most
+    /// `validation::settings::bounds::IP_BLOCKLIST_EXTRA_SOURCES_MAX`
+    /// more. Empty by default: which reputation lists to trust beyond the
+    /// built-in one is the operator's choice. Replicated fleet policy, and
+    /// outside what an automation token may write (issue #88).
+    #[serde(default)]
+    pub ip_blocklist_extra_source_urls: Vec<String>,
     /// Seconds between two fetches of the IP blocklist by one process.
     /// Default [`Self::DEFAULT_IP_BLOCKLIST_REFRESH_INTERVAL_S`], bounded
     /// by `validation::settings::bounds::IP_BLOCKLIST_REFRESH_INTERVAL_S_MIN`
@@ -760,6 +769,32 @@ impl GlobalSettings {
             .unwrap_or(Self::DEFAULT_IP_BLOCKLIST_SOURCE_URL)
     }
 
+    /// Every URL the IP blocklist is fetched from, in order:
+    /// [`Self::ip_blocklist_source`], then the extra ones, each named
+    /// once.
+    ///
+    /// ```
+    /// use lorica_config::models::GlobalSettings;
+    /// let more = "https://lists.example.com/v4.txt".to_string();
+    /// let settings = GlobalSettings {
+    ///     ip_blocklist_extra_source_urls: vec![more.clone(), more.clone()],
+    ///     ..GlobalSettings::default()
+    /// };
+    /// assert_eq!(
+    ///     settings.ip_blocklist_sources(),
+    ///     [GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL, more.as_str()]
+    /// );
+    /// ```
+    pub fn ip_blocklist_sources(&self) -> Vec<&str> {
+        let mut sources = vec![self.ip_blocklist_source()];
+        for extra in &self.ip_blocklist_extra_source_urls {
+            if !sources.contains(&extra.as_str()) {
+                sources.push(extra);
+            }
+        }
+        sources
+    }
+
     /// The smallest [`GlobalSettings::password_min_length`] the API and an
     /// import accept: the NIST SP 800-63B floor for a memorised secret.
     /// Below it the policy stops being one, and an administrator
@@ -1068,6 +1103,7 @@ impl Default for GlobalSettings {
             loadtest_max_rps: 1000,
             ip_blocklist_enabled: false,
             ip_blocklist_source_url: None,
+            ip_blocklist_extra_source_urls: Vec::new(),
             ip_blocklist_refresh_interval_s: default_ip_blocklist_refresh_interval_s(),
             max_global_connections: 0,
             flood_threshold_rps: 0,
@@ -1189,7 +1225,8 @@ mod tests {
     /// Every OTHER list-shaped setting must be enumerated by
     /// [`GlobalSettings::cidr_lists`], which is what
     /// `every_cidr_bearing_setting_is_enumerated` enforces.
-    const NOT_ADDRESS_LISTS: &[&str] = &["custom_security_presets"];
+    const NOT_ADDRESS_LISTS: &[&str] =
+        &["custom_security_presets", "ip_blocklist_extra_source_urls"];
 
     /// A `GlobalSettings` whose `field` holds one malformed entry, set
     /// by name so a test can walk every enumerated list without a

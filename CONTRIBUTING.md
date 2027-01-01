@@ -48,10 +48,10 @@ cd lorica-dashboard/frontend && pnpm install --frozen-lockfile && pnpm run check
 cd tests-e2e-docker && ./run.sh --build
 ```
 
-At 1.12.4 the two product-crate steps run 6021 Rust tests and the
+At 1.12.5 the two product-crate steps run 6039 Rust tests and the
 forked-crate step 1070; the rustls build runs 625 more, most of them the
 default-feature tests of `lorica-core` and `lorica-lb` again with TLS on,
-so they are left out of the forked figure. The frontend suite is 3001
+so they are left out of the forked figure. The frontend suite is 3005
 Vitest cases across 150 files.
 
 The `lorica` binary crate carries 39 end-to-end binaries under
@@ -88,7 +88,7 @@ runners reads `a + b`, one figure per runner.
 | Profile | Assertions | What it proves |
 |---|---|---|
 | default | 422 | one process: routing, TLS, WAF, rate limits, cache, SLA, load tests, ACME challenge path, `/metrics` gated by default |
-| workers | 102 | the same under `--workers 2`: two-phase reload, cross-worker breaker, shmem auto-ban, metrics pull-on-scrape, forward-auth cache; then the PROXY protocol settings carried by the reload RPC, whose scenario reports an `L4-SCENARIO` line to the scenario report and is not in this count (a failure adds one) |
+| workers | 107 | the same under `--workers 2`: two-phase reload, the IP blocklist merged from several sources, cross-worker breaker, shmem auto-ban, metrics pull-on-scrape, forward-auth cache; then the PROXY protocol settings carried by the reload RPC, whose scenario reports an `L4-SCENARIO` line to the scenario report and is not in this count (a failure adds one) |
 | geoip | 16 | route GeoIP allow and deny lists against the MaxMind test database; then PROXY protocol on the HTTP listeners with a carried address the database knows, whose two scenarios report `L4-SCENARIO` lines to the scenario report and are not in this count (a failure adds one) |
 | cert-export | 39 | PEM disk export, ACL, reapply, orphans |
 | ai-bot | 52 | AI crawler verdicts, robots.txt, verified-bot headers |

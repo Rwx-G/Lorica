@@ -229,6 +229,11 @@
 >   warning (`tls_to_columns` and `tls_from_columns` in
 >   `lorica-config/src/store/streams.rs`). The canonical blob carries the
 >   one logical `tls_mode`, `detect` included, not the columns.
+>   Migration 91 (issue #88) runs no statement: the setting it stands
+>   for, `ip_blocklist_extra_source_urls`, is a key of the
+>   `global_settings` key-value table. It replicates, and a follower
+>   refuses a setting it does not know, so the version moves for the
+>   handshake to turn an older follower away first.
 >   Migration 90 (Story 12.16) adds `streams.transfer_on_upgrade`,
 >   `INTEGER NOT NULL DEFAULT 1`: whether a hot upgrade hands the
 >   stream's connections to the new generation, on for every existing

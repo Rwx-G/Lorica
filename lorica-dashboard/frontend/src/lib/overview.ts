@@ -478,22 +478,25 @@ export function databaseAgeMs(database: GeoDatabaseFreshness, now: number): numb
 }
 
 /**
- * How long the enabled blocklist has gone without a refresh, or `null`
- * when it is off or within its interval. The interval is the one the
- * status reports, the one the refresh applies (issue #74). A list never
- * loaded counts from the process start, so a feed unreachable since boot
- * is listed too, once the process has been up long enough to have
- * refreshed.
+ * What is wrong with the sources of the enabled blocklist, or `null`. One
+ * that failed and never brought a list comes first, without a duration:
+ * nothing says when it was configured, and the age of the process is not
+ * its own. Otherwise the stalest one past the interval the status reports,
+ * which is the one the refresh applies (issue #74): the others refreshing
+ * does not make up for it (issue #88).
  */
-export function blocklistStaleFor(blocklist: BlocklistStatus, uptimeSeconds: number | null, now: number): number | null {
+export function blocklistTrouble(blocklist: BlocklistStatus, now: number): string | null {
   if (!blocklist.enabled) return null;
+  const what = blocklist.sources.length > 1 ? 'An IP blocklist source' : 'IP blocklist';
+  if (blocklist.sources.some((source) => source.last_refreshed_at === null && source.last_error !== null)) {
+    return `${what} could not be loaded`;
+  }
+  const ages = blocklist.sources.flatMap(({ last_refreshed_at }) =>
+    last_refreshed_at === null ? [] : [now - Date.parse(last_refreshed_at)],
+  );
+  const stalest = Math.max(0, ...ages);
   const limit = BLOCKLIST_STALE_INTERVALS * blocklist.refresh_interval_s * 1000;
-  const since = blocklist.last_refreshed_at
-    ? now - Date.parse(blocklist.last_refreshed_at)
-    : uptimeSeconds === null
-      ? null
-      : uptimeSeconds * 1000;
-  return since !== null && since > limit ? since : null;
+  return stalest > limit ? `${what} not refreshed for ${durationText(stalest)}` : null;
 }
 
 /** The disks of the host at or above the critical usage, the data disk once when it is the root one. */
@@ -638,15 +641,9 @@ function securityLines(inputs: AttentionInputs): Draft[] {
     });
   }
   if (blocklist) {
-    const staleFor = blocklistStaleFor(blocklist, inputs.system?.proxy.uptime_seconds ?? null, now);
-    if (staleFor !== null) {
-      drafts.push({
-        kind: 'blocklist_stale',
-        text: blocklist.last_refreshed_at
-          ? `IP blocklist not refreshed for ${durationText(staleFor)}`
-          : `IP blocklist not loaded in the ${durationText(staleFor)} since this node started`,
-        href: '#/security',
-      });
+    const text = blocklistTrouble(blocklist, now);
+    if (text !== null) {
+      drafts.push({ kind: 'blocklist_stale', text, href: '#/security' });
     }
   }
   return drafts;

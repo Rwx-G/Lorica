@@ -356,7 +356,7 @@ jobs:
           retention-days: 30
 
   e2e-docker:
-    name: E2E (Docker)
+    name: E2E (Docker, ${{ matrix.group }})
     needs: lint
     runs-on: ubuntu-latest
     # The tests-e2e-docker/ suite drives Lorica against real backend
@@ -368,18 +368,25 @@ jobs:
     # the workflow triggers keep it to PRs against main plus main/tag pushes,
     # not every feature-branch push. run.sh exits non-zero if any phase fails
     # and its per-assertion output lands in this job log.
-    # The suite runs in three jobs (Story 12.12 D-m), because the L4 and
+    # The suite runs in several jobs (Story 12.12 D-m), because the L4 and
     # performance phases on top of this one would not fit one job's time:
     # this one runs every pre-existing profile with the stream sections
     # appended to them, E2E (L4) the L4 phase, E2E (performance) the
-    # performance phase. Each builds its own images.
+    # performance phase. This one is cut in two by what has to be compiled:
+    # a third of it went into building three variants of Lorica. Each job
+    # builds its own images: one job building them all for the others would
+    # hold every test back until the last variant is compiled.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [plain, feature-builds]
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Run the Docker e2e suite
         run: |
           cd tests-e2e-docker
-          ./run.sh --build --skip-l4 --skip-perf
+          ./run.sh --build --skip-l4 --skip-perf --group=${{ matrix.group }}
       - name: Publish the stream scenarios of the pre-existing profiles
         if: always()
         run: |
@@ -393,7 +400,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-docker-results
+          name: e2e-docker-${{ matrix.group }}-results
           path: tests-e2e-docker/results/
           retention-days: 30
 
@@ -431,9 +438,11 @@ jobs:
   # Each e2e job's report judges only the profiles that job ran, so no
   # job alone checks that every registry row reported. The release run
   # does (run.sh with no --skip-* or --only-* flag passes --strict);
-  # here the two logs together are held to the same rule, so a phase
+  # here their logs together are held to the same rule, so a phase
   # that silently stopped announcing its profile fails the release
-  # instead of reading as "did not run" in both jobs.
+  # instead of reading as "did not run" in every job. The 12.8 IV3 line,
+  # which run.sh prints when one run covers every pre-existing phase, is
+  # printed here once the logs show that the jobs covered them together.
   e2e-report:
     name: E2E scenario report (every row)
     needs: [e2e-docker, e2e-l4]
@@ -443,23 +452,33 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: e2e-docker-results
+          pattern: e2e-docker-*-results
           path: e2e-docker-results/
       - uses: actions/download-artifact@v8
         with:
           name: e2e-l4-results
           path: e2e-l4-results/
-      - name: Every registry row reports across both jobs
+      - name: Every registry row reports across the jobs
         run: |
           set -euo pipefail
           shopt -s nullglob
-          docker_logs=(e2e-docker-results/e2e-*.log)
+          docker_jobs=(e2e-docker-results/*/)
+          docker_logs=(e2e-docker-results/*/e2e-*.log)
           l4_logs=(e2e-l4-results/e2e-*.log)
-          if [ "${#docker_logs[@]}" != 1 ] || [ "${#l4_logs[@]}" != 1 ]; then
+          if [ "${#docker_jobs[@]}" = 0 ] || [ "${#docker_logs[@]}" != "${#docker_jobs[@]}" ] || [ "${#l4_logs[@]}" != 1 ]; then
             echo "::error::expected one run log per job, found: ${docker_logs[*]} ${l4_logs[*]}"
             exit 1
           fi
-          cat "${docker_logs[0]}" "${l4_logs[0]}" > e2e-union.log
+          cat "${docker_logs[@]}" "${l4_logs[0]}" > e2e-union.log
+          announced=$(grep -oP '^\s*announce_profile \K[a-z0-9-]+' tests-e2e-docker/run.sh | grep -vxE 'suite|perf' | sort -u)
+          missing=$(comm -23 <(echo "$announced") <(grep -oP '^L4-PROFILE \K\S+' e2e-union.log | sort -u))
+          if [ -z "$announced" ] || [ -n "$missing" ]; then
+            echo "::error::phases of run.sh that ran in no job:" $missing
+            exit 1
+          fi
+          echo "L4-PROFILE suite" >> e2e-union.log
+          python3 tests-e2e-docker/test-runner/l4/unchanged.py --harness tests-e2e-docker \
+            --context "every pre-existing profile passed with PROXY accept off" >> e2e-union.log
           rc=0
           python3 tests-e2e-docker/test-runner/l4/report.py --strict --log e2e-union.log \
             --registry tests-e2e-docker/l4/scenarios.tsv \
@@ -469,7 +488,7 @@ jobs:
           exit "$rc"
 
   e2e-perf:
-    name: E2E (performance)
+    name: E2E (performance, ${{ matrix.half.name }})
     needs: lint
     runs-on: ubuntu-latest
     # The performance phase of Story 12.12: Lorica against nginx `stream`
@@ -485,8 +504,17 @@ jobs:
     # 2026-11-25 amendment add 80 runs of about 22 s (connect 2 arms,
     # NFR1 HTTP and HTTPS p99 3 arms each), about 29 min, before the
     # image builds and any re-run of an incomplete p99 attempt.
+    # Two jobs, a half of the measurements each: every ratio is taken
+    # between arms on one machine, so no number compares the two runners.
+    # Each summary reads NOT-RUN for the other half's.
+    strategy:
+      fail-fast: false
+      matrix:
+        half:
+          - { name: streams, only: "", skip: "nfr1-http,nfr1-https" }
+          - { name: http, only: "nfr1-http,nfr1-https", skip: "" }
     continue-on-error: true
-    timeout-minutes: 180
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@v7
       - name: Run the performance phase (advisory)
@@ -494,13 +522,17 @@ jobs:
         # time fails, which continue-on-error absorbs, and the two steps
         # below still publish what the run measured. A job that runs out
         # of time is cancelled instead, and so is the workflow run.
-        timeout-minutes: 170
+        timeout-minutes: 120
+        env:
+          PERF_MEASUREMENTS: ${{ matrix.half.only }}
+          PERF_SKIP_MEASUREMENTS: ${{ matrix.half.skip }}
         run: |
           cd tests-e2e-docker
           ./run.sh --build --only-perf --perf-advisory
       - name: Publish the verdict table
         if: always()
         run: |
+          echo "# Performance, ${{ matrix.half.name }} half" >> "$GITHUB_STEP_SUMMARY"
           if [ -f tests-e2e-docker/results/perf-summary.md ]; then
             cat tests-e2e-docker/results/perf-summary.md >> "$GITHUB_STEP_SUMMARY"
           else
@@ -510,7 +542,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-perf-results
+          name: e2e-perf-${{ matrix.half.name }}-results
           path: tests-e2e-docker/results/
           retention-days: 30
 

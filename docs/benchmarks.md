@@ -173,7 +173,7 @@ Compose project `lorica-e2e-perf` (`tests-e2e-docker/docker-compose.perf.yml`):
 - **Three proxies on one cpuset**: Lorica as built from the tree, a
   released binary, the version `NFR1_BASELINE` names in `perf/analyse.py`
   (1.10.10 for 1.11.0, 1.11.2 for 1.12.0, 1.12.0 for 1.12.1, 1.12.1 for
-  1.12.2 and 1.12.3, 1.12.3 for 1.12.4; the signed
+  1.12.2 and 1.12.3, 1.12.3 for 1.12.4, 1.12.4 for 1.12.5; the signed
   `.deb`, verified with `gpgv` against the published key when the image
   is built by the `perf-lorica-baseline` service), and nginx with its
   `stream` module. Each runs as many workers as the proxy cpuset has cores, and
@@ -349,15 +349,18 @@ hour and a half.
 
 ### What CI runs
 
-The e2e suite is three jobs of `.github/workflows/ci.yml`, on pull
+The e2e suite is these jobs of `.github/workflows/ci.yml`, on pull
 requests to `main` and on pushes of `main` and of tags:
 
 - **E2E (Docker)**, the pre-existing profiles with their stream
-  sections, and **E2E (L4)**, the L4 phase ([Parity
+  sections, in two jobs cut by the build of Lorica they run
+  (`run.sh --group`), and **E2E (L4)**, the L4 phase ([Parity
   verification](streams.md#parity-verification) in `docs/streams.md`).
   Both gate the release, and **E2E scenario report** then checks their
-  two logs together, so that every scenario of the registry reported.
-- **E2E (performance)**, this phase with `--perf-advisory`, never gating:
+  logs together, so that every scenario of the registry reported.
+- **E2E (performance)**, this phase with `--perf-advisory`, never gating,
+  in two jobs, the streams and HTTP (`PERF_MEASUREMENTS` and
+  `PERF_SKIP_MEASUREMENTS`; each summary reads `NOT-RUN` for the other's):
   a shared runner is too noisy for these ratios. It takes the small
   layout of the hosted runner, writes `perf-summary.md` to the job
   summary, and uploads `results/` as an artifact. The release waits for

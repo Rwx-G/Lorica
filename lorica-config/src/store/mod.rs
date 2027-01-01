@@ -284,6 +284,12 @@ enum Replayed {
         table: &'static str,
         columns: &'static str,
     },
+    /// No statement: a version that says the replicated configuration
+    /// gained a field whose storage needs no DDL (a `global_settings`
+    /// key). A follower's decoder refuses a field it does not know, so
+    /// the handshake has to see that a build is behind before one
+    /// reaches it ([`ConfigStore::handshake_schema_version`]).
+    SettingsOnly,
 }
 
 impl Replayed {
@@ -316,6 +322,7 @@ impl Replayed {
                     [],
                 )
                 .map(drop),
+            Replayed::SettingsOnly => Ok(()),
         }
     }
 }
@@ -465,6 +472,10 @@ const REPLAYED: &[(i64, Replayed)] = &[
             definition: "INTEGER NOT NULL DEFAULT 1",
         },
     ),
+    // `ip_blocklist_extra_source_urls` (issue #88), a `global_settings`
+    // key that replicates. A 1.12.4 binary rolled back onto this database
+    // leaves the key unread and fetches the main source alone.
+    (91, Replayed::SettingsOnly),
 ];
 
 /// The `streams` columns migration 89 adds, with their DDL. Frozen here
@@ -3746,6 +3757,7 @@ mod migration_tests {
                     |row| row.get(0),
                 )
                 .expect("sqlite_master read"),
+            Replayed::SettingsOnly => true,
         }
     }
 

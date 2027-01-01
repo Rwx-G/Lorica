@@ -664,10 +664,12 @@ pub async fn delete_custom_rule(
 /// all.
 pub const BLOCKLIST_MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// The most distinct addresses one list may hold.
+/// The most distinct addresses a node blocks, every source together, and
+/// so the most one source may list.
 ///
-/// Past it the fetch fails as [`BlocklistFetchError::TooManyAddresses`]
-/// and the list in place stays. About ten times the default feed's
+/// The source that passes it fails as
+/// [`BlocklistFetchError::TooManyAddresses`] and keeps what it brought
+/// before. About ten times the default feed's
 /// 107 000 addresses, the same room to grow [`BLOCKLIST_MAX_BYTES`]
 /// leaves, and about what that many bytes hold in IPv4 lines. The byte
 /// cap alone does not bound the set: short IPv6 forms put three times
@@ -697,7 +699,8 @@ pub enum BlocklistFetchError {
     HttpStatus(u16),
     /// The body is larger than [`BLOCKLIST_MAX_BYTES`].
     TooLarge,
-    /// The body holds more than [`BLOCKLIST_MAX_ADDRESSES`] addresses.
+    /// The body holds more than [`BLOCKLIST_MAX_ADDRESSES`] addresses,
+    /// alone or with those of the sources before it.
     /// Classed with [`Self::TooLarge`]: both are a list past what this
     /// node holds.
     TooManyAddresses,
@@ -752,8 +755,8 @@ impl BlocklistFetchError {
                 BLOCKLIST_MAX_BYTES / (1024 * 1024)
             ),
             BlocklistFetchError::TooManyAddresses => format!(
-                "the blocklist source lists more than the {BLOCKLIST_MAX_ADDRESSES} addresses \
-                 a node holds"
+                "the blocklist source brings more than the {BLOCKLIST_MAX_ADDRESSES} addresses \
+                 a node holds, every source together"
             ),
             BlocklistFetchError::NoAddress => {
                 "the blocklist source holds no IP address this node would block".to_string()
@@ -761,6 +764,13 @@ impl BlocklistFetchError {
             BlocklistFetchError::Internal => {
                 "this node could not build the client that fetches the blocklist".to_string()
             }
+        }
+    }
+
+    fn as_failure(self) -> lorica_waf::ip_blocklist::LoadFailure {
+        lorica_waf::ip_blocklist::LoadFailure {
+            class: self.class(),
+            message: self.message(),
         }
     }
 
@@ -790,8 +800,9 @@ impl std::error::Error for BlocklistFetchError {}
 /// never blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlocklistSource {
-    /// The URL fetched: the stored source, or the built-in feed.
-    pub url: String,
+    /// The URLs fetched, in order: the stored source or the built-in
+    /// feed, then the extra ones.
+    pub urls: Vec<String>,
     /// The wait between two periodic fetches.
     pub refresh_interval: std::time::Duration,
     /// The networks of `trusted_proxies` and
@@ -824,18 +835,22 @@ impl BlocklistSource {
             .filter_map(|entry| lorica_config::connection_filter::parse_cidr(entry).ok())
             .collect();
         Self {
-            url: settings.ip_blocklist_source().to_string(),
+            urls: settings
+                .ip_blocklist_sources()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             refresh_interval: std::time::Duration::from_secs(u64::from(interval_s)),
             protected,
         }
     }
 
-    /// What a list fetched from this source is installed for: the URL
+    /// What the lists fetched from this source are installed for: the URLs
     /// and the protected networks. A change of either supersedes the
     /// fetches in flight ([`lorica_waf::ip_blocklist::ListOrigin`]).
     pub fn origin(&self) -> lorica_waf::ip_blocklist::ListOrigin {
         lorica_waf::ip_blocklist::ListOrigin::new(
-            &self.url,
+            &self.urls,
             self.protected.iter().map(ipnet::IpNet::trunc),
         )
     }
@@ -881,6 +896,14 @@ pub fn is_never_blocked(ip: &std::net::IpAddr, protected: &[ipnet::IpNet]) -> bo
 /// `refresh_interval_s` is the interval the refresh runs on, the stored
 /// one held to its bounds.
 ///
+/// `sources` holds one entry per URL fetched (issue #88), in order, each
+/// with its own count, age and last failure, so one dead source does not
+/// hide behind the others; its `url` is `null` for a Viewer unless it is
+/// the built-in feed. The fields beside it describe them together:
+/// `source` is the first, `source_plaintext` is true when any is fetched
+/// over `http`, `last_refreshed_at` is the oldest one's and `last_error`
+/// the first failing one's.
+///
 /// `enabled`, `ip_count`, `excluded_count`, `last_refreshed_at` and
 /// `last_error` describe the list this node enforces. Under `--workers`
 /// the supervisor fetches it and hands each worker a copy, a worker
@@ -912,23 +935,58 @@ pub async fn get_blocklist_status(
             (false, 0, 0, None, None)
         };
     let source = BlocklistSource::from_settings(&settings);
-    let withheld = session.role < lorica_config::models::Role::Operator
-        && settings.ip_blocklist_source_url.is_some();
+    let default_source = lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL;
+    let is_viewer = session.role < lorica_config::models::Role::Operator;
+    let withheld = is_viewer && settings.ip_blocklist_source_url.is_some();
+    let is_plaintext = lorica_config::validation::settings::ip_blocklist_source_is_plaintext;
+    let loaded = state
+        .waf_engine
+        .as_ref()
+        .map(|engine| engine.ip_blocklist().sources())
+        .unwrap_or_default();
+    let sources: Vec<serde_json::Value> = source
+        .urls
+        .iter()
+        .map(|url| {
+            let of_url = loaded.iter().find(|loaded| loaded.url == *url);
+            let list = of_url.and_then(|source| source.list.as_ref());
+            let failure = of_url.and_then(|source| source.last_failure.as_ref());
+            let shown = !is_viewer || url == default_source;
+            serde_json::json!({
+                "url": shown.then_some(url),
+                "plaintext": is_plaintext(url),
+                "ip_count": list.map_or(0, |list| list.addresses.len()),
+                "excluded_count": list.map_or(0, |list| list.excluded),
+                "last_refreshed_at": list.map(|list| list.loaded_at),
+                "last_error": failure.map(load_failure_json),
+            })
+        })
+        .collect();
     Ok(json_data(serde_json::json!({
         "enabled": enabled,
         "ip_count": count,
         "excluded_count": excluded,
-        "source": (!withheld).then_some(&source.url),
-        "source_plaintext":
-            lorica_config::validation::settings::ip_blocklist_source_is_plaintext(&source.url),
-        "default_source": lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL,
+        "source": (!withheld).then(|| source.urls.first()).flatten(),
+        "source_plaintext": source.urls.iter().any(|url| is_plaintext(url)),
+        "sources": sources,
+        "default_source": default_source,
         "refresh_interval_s": source.refresh_interval.as_secs(),
         "last_refreshed_at": last_refreshed_at,
-        "last_error": last_error.map(|failure| serde_json::json!({
-            "class": failure.class,
-            "message": failure.message,
-        })),
+        "last_error": last_error.as_ref().map(load_failure_json),
     })))
+}
+
+fn load_failure_json(failure: &lorica_waf::ip_blocklist::LoadFailure) -> serde_json::Value {
+    serde_json::json!({ "class": failure.class, "message": failure.message })
+}
+
+/// How many sources of `blocklist` failed their last fetch.
+fn failed_sources(blocklist: &lorica_waf::IpBlocklist) -> usize {
+    blocklist
+        .sources()
+        .iter()
+        .filter(|source| source.last_failure.is_some())
+        .count()
 }
 
 /// JSON body for toggling the IP blocklist on or off.
@@ -945,7 +1003,8 @@ pub struct BlocklistToggleRequest {
 /// until the next periodic refresh. Under `--workers` the supervisor's
 /// fetch reaches every worker. A failed fetch leaves the blocklist on,
 /// with the list it had, and says why in `load_error` and
-/// `load_error_class`. Turning it off while that fetch runs drops what
+/// `load_error_class`; when some sources loaded and others did not,
+/// `failed_sources` counts the latter and the status says which. Turning it off while that fetch runs drops what
 /// the fetch brings.
 pub async fn toggle_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
@@ -989,6 +1048,9 @@ pub async fn toggle_blocklist(
     if let Some(failure) = load_error {
         payload["load_error"] = serde_json::Value::String(failure.message());
         payload["load_error_class"] = serde_json::Value::String(failure.class().to_string());
+    }
+    if turned_on {
+        payload["failed_sources"] = failed_sources(blocklist).into();
     }
     let audit_ctx = crate::audit::AuditContext::new(&session, connect_info.as_ref(), &headers);
     crate::audit::record(
@@ -1086,68 +1148,93 @@ pub fn apply_waf_state(
     }
 }
 
-/// Fetch the blocklist from `source` and load it into `blocklist`.
-/// Shared by the toggle and reload endpoints, the reload bundle and the
-/// background refresh, the one place this node's list is fetched.
+/// Fetch every URL of `source` at once and load what they bring into
+/// `blocklist`. Shared by the toggle and reload endpoints, the reload
+/// bundle and the background refresh, the one place this node's list is
+/// fetched.
 ///
-/// The URL is the operator's `ip_blocklist_source_url`, or the built-in
-/// feed. The fetch is fenced so that a URL can only download a list: no
-/// redirect is followed (one to an internal address would let whoever
-/// controls the source pivot into the node's loopback, audit L-7), it
-/// gives up after [`BLOCKLIST_FETCH_TIMEOUT`] and past
-/// [`BLOCKLIST_MAX_BYTES`] or [`BLOCKLIST_MAX_ADDRESSES`], an address
-/// [`is_never_blocked`] keeps is left out and counted, and a body that
-/// holds no other address loads nothing. On any failure the list in
-/// place stays and the failure is recorded on `blocklist` by class; the
-/// body is never returned, logged or recorded.
+/// The URLs are the operator's, or the built-in feed. Each fetch is
+/// fenced so that a URL can only download a list: no redirect is followed
+/// (one to an internal address would let whoever controls the source
+/// pivot into the node's loopback, audit L-7), it gives up after
+/// [`BLOCKLIST_FETCH_TIMEOUT`] and past [`BLOCKLIST_MAX_BYTES`] or
+/// [`BLOCKLIST_MAX_ADDRESSES`], an address [`is_never_blocked`] keeps is
+/// left out and counted, and a body that holds no other address loads
+/// nothing. A source that fails keeps what it brought before and its
+/// failure is recorded on `blocklist` by class; the body is never
+/// returned, logged or recorded.
 ///
-/// The list is installed only if the blocklist was neither toggled nor
-/// pointed at another source, nor given other protected networks, while
-/// it was fetched ([`lorica_waf::ip_blocklist::LoadOutcome::Superseded`]
-/// otherwise).
+/// The lists are installed together, and only if the blocklist was
+/// neither toggled nor pointed at other sources, nor given other
+/// protected networks, while they were fetched
+/// ([`lorica_waf::ip_blocklist::LoadOutcome::Superseded`] otherwise).
 ///
 /// # Errors
 ///
-/// The [`BlocklistFetchError`] that ended the fetch.
+/// The first source's [`BlocklistFetchError`], when every fetch failed.
+/// When some succeeded, which failed is in
+/// [`lorica_waf::IpBlocklist::sources`].
 pub async fn fetch_and_load_blocklist(
     blocklist: &lorica_waf::IpBlocklist,
     source: &BlocklistSource,
 ) -> Result<lorica_waf::ip_blocklist::LoadOutcome, BlocklistFetchError> {
+    use lorica_waf::ip_blocklist::{InstallRules, SourceAddresses};
     let ticket = blocklist.begin_load(&source.origin());
-    let fetched =
-        fetch_blocklist_addresses(&source.url, BLOCKLIST_MAX_BYTES, BLOCKLIST_MAX_ADDRESSES)
-            .await
-            .and_then(|mut addresses| {
-                let listed = addresses.len();
-                addresses.retain(|ip| !is_never_blocked(ip, &source.protected));
-                if addresses.is_empty() {
-                    return Err(BlocklistFetchError::NoAddress);
-                }
-                Ok((addresses, listed))
-            });
-    match fetched {
-        Ok((addresses, listed)) => {
-            let excluded = listed - addresses.len();
-            if excluded > 0 {
-                tracing::warn!(
-                    excluded,
-                    "IP blocklist: left out listed addresses this node never blocks \
-                     (loopback, unspecified, link-local, trusted proxies, PROXY protocol peers)"
-                );
-            }
-            Ok(blocklist.install(&ticket, addresses, excluded))
+    let fetched = futures_util::future::join_all(source.urls.iter().map(|url| async move {
+        let mut addresses =
+            fetch_blocklist_addresses(url, BLOCKLIST_MAX_BYTES, BLOCKLIST_MAX_ADDRESSES).await?;
+        let listed = addresses.len();
+        addresses.retain(|ip| !is_never_blocked(ip, &source.protected));
+        if addresses.is_empty() {
+            return Err(BlocklistFetchError::NoAddress);
         }
-        Err(failure) => {
-            blocklist.record_failure(
-                &ticket,
-                lorica_waf::ip_blocklist::LoadFailure {
-                    class: failure.class(),
-                    message: failure.message(),
-                },
+        let excluded = listed - addresses.len();
+        Ok(SourceAddresses::fetched(addresses, excluded))
+    }))
+    .await;
+
+    let excluded: usize = fetched.iter().flatten().map(|list| list.excluded).sum();
+    if excluded > 0 {
+        tracing::warn!(
+            excluded,
+            "IP blocklist: left out listed addresses this node never blocks \
+             (loopback, unspecified, link-local, trusted proxies, PROXY protocol peers)"
+        );
+    }
+    let all_failed = fetched
+        .iter()
+        .all(Result::is_err)
+        .then(|| fetched.iter().find_map(|result| result.as_ref().err()))
+        .flatten()
+        .copied();
+    let outcome = blocklist.install(
+        &ticket,
+        fetched
+            .into_iter()
+            .map(|result| result.map_err(BlocklistFetchError::as_failure))
+            .collect(),
+        &InstallRules {
+            max_addresses: BLOCKLIST_MAX_ADDRESSES,
+            past_max: BlocklistFetchError::TooManyAddresses.as_failure(),
+            never_blocked: &|ip| is_never_blocked(ip, &source.protected),
+        },
+    );
+    if let Some(failure) = all_failed {
+        return Err(failure);
+    }
+    // By rank: the URL may carry what its owner considers a token.
+    for (rank, source) in blocklist.sources().iter().enumerate() {
+        if let Some(failure) = &source.last_failure {
+            tracing::warn!(
+                source = rank + 1,
+                class = failure.class,
+                error = %failure.message,
+                kept = source.list.as_ref().map_or(0, |list| list.addresses.len()),
+                "IP blocklist: a source failed; what it still blocks is `kept` addresses"
             );
-            Err(failure)
         }
     }
+    Ok(outcome)
 }
 
 /// The addresses the list at `url` holds, read up to `max_bytes` and
@@ -1218,10 +1305,12 @@ pub const BLOCKLIST_FETCH_FAILED: &str = "blocklist_fetch_failed";
 /// (409): the load that change started is the one that counts.
 pub const BLOCKLIST_FETCH_SUPERSEDED: &str = "blocklist_fetch_superseded";
 
-/// POST /api/v1/waf/blocklist/reload - reload the IP blocklist from its source
+/// POST /api/v1/waf/blocklist/reload - reload the IP blocklist from its sources
 ///
-/// Fetched from the stored source into the list this node enforces;
+/// Fetched from the stored sources into the list this node enforces;
 /// under `--workers` the supervisor hands the new list to every worker.
+/// A 502 when no source could be fetched; when some could,
+/// `failed_sources` counts the others and the status says which.
 pub async fn reload_blocklist(
     connect_info: crate::audit::ClientConnectInfo,
     headers: http::HeaderMap,
@@ -1268,7 +1357,8 @@ pub async fn reload_blocklist(
     Ok(json_data(serde_json::json!({
         "reloaded": true,
         "ip_count": count,
-        "source": source.url,
+        "source": source.urls.first(),
+        "failed_sources": failed_sources(engine.ip_blocklist()),
     })))
 }
 
@@ -1328,7 +1418,7 @@ pub fn spawn_blocklist_refresh(
 async fn refresh_once(engine: &lorica_waf::WafEngine, source: &BlocklistSource) {
     match fetch_and_load_blocklist(engine.ip_blocklist(), source).await {
         Ok(lorica_waf::ip_blocklist::LoadOutcome::Loaded(count)) => {
-            tracing::info!(count, "IP blocklist refreshed from its source");
+            tracing::info!(count, "IP blocklist refreshed");
         }
         Ok(lorica_waf::ip_blocklist::LoadOutcome::Superseded) => {
             tracing::info!("IP blocklist refresh superseded by a change of state or source");
@@ -1515,7 +1605,7 @@ mod tests {
     /// A source of the default settings at `url`.
     fn source_at(url: &str) -> BlocklistSource {
         BlocklistSource {
-            url: url.to_string(),
+            urls: vec![url.to_string()],
             ..BlocklistSource::from_settings(&lorica_config::models::GlobalSettings::default())
         }
     }
@@ -1987,6 +2077,90 @@ mod tests {
         );
     }
 
+    /// Issue #88: two sources are enforced together, and the one that
+    /// dies shows its own error and age while the other refreshes.
+    #[tokio::test]
+    async fn each_source_reports_its_own_count_and_failure() {
+        let (state, sessions, limiter, cookie) = node_with_waf().await;
+        let viewer = crate::tests::create_user_and_login(
+            &state,
+            &sessions,
+            &limiter,
+            "viewer-sources",
+            lorica_config::models::Role::Viewer,
+        )
+        .await;
+        let first = serve_list(Answer::ok("192.0.2.1\n192.0.2.2\n")).await;
+        let second = serve_list(Answer::ok("192.0.2.2\n192.0.2.3\n127.0.0.1\n")).await;
+        let dead = serve_list(Answer {
+            status: 404,
+            body: Vec::new(),
+            declared_length: Some(0),
+        })
+        .await;
+        {
+            let store = state.store.lock().await;
+            let mut settings = store.get_global_settings().expect("settings");
+            settings.ip_blocklist_source_url = Some(first.clone());
+            settings.ip_blocklist_extra_source_urls = vec![second.clone(), dead.clone()];
+            store.update_global_settings(&settings).expect("write");
+        }
+        let reload = || async {
+            let answer = crate::tests::send(
+                &state,
+                &sessions,
+                &limiter,
+                "POST",
+                "/api/v1/waf/blocklist/reload",
+                &cookie,
+                None,
+            )
+            .await;
+            assert_eq!(answer.status(), http::StatusCode::OK);
+            crate::tests::parse_data(answer).await
+        };
+        let reloaded = reload().await;
+        assert_eq!(reloaded["ip_count"], 3);
+        assert_eq!(reloaded["failed_sources"], 1);
+
+        let status = blocklist_status_as(&state, &sessions, &limiter, &cookie).await;
+        assert_eq!(status["source"], first);
+        assert_eq!(status["source_plaintext"], true);
+        assert_eq!(status["excluded_count"], 1);
+        assert_eq!(status["last_error"]["class"], "http_status");
+        let sources = status["sources"].as_array().expect("sources");
+        let urls: Vec<&serde_json::Value> = sources.iter().map(|source| &source["url"]).collect();
+        assert_eq!(urls, [&first, &second, &dead]);
+        for (at, count) in [2, 2, 0].into_iter().enumerate() {
+            assert_eq!(sources[at]["ip_count"], count, "source {at}");
+            assert_eq!(sources[at]["last_error"].is_null(), at != 2, "source {at}");
+            assert_eq!(
+                sources[at]["last_refreshed_at"].is_null(),
+                at == 2,
+                "source {at}"
+            );
+        }
+
+        let seen = blocklist_status_as(&state, &sessions, &limiter, &viewer).await;
+        assert!(!seen.to_string().contains("http://"), "{seen}");
+        assert_eq!(seen["sources"][1]["ip_count"], 2);
+        let settings = crate::tests::send(
+            &state,
+            &sessions,
+            &limiter,
+            "GET",
+            "/api/v1/settings",
+            &viewer,
+            None,
+        )
+        .await;
+        let settings = crate::tests::parse_data(settings).await;
+        assert_eq!(
+            settings["ip_blocklist_extra_source_urls"],
+            serde_json::json!([])
+        );
+    }
+
     /// A list past the address cap fails as `too_large` and the list in
     /// place stays, whatever its size in bytes (finding 6).
     #[tokio::test]
@@ -2019,7 +2193,7 @@ mod tests {
             ..Default::default()
         };
         let source = BlocklistSource {
-            url: url.clone(),
+            urls: vec![url.clone()],
             ..BlocklistSource::from_settings(&settings)
         };
         let blocklist = lorica_waf::IpBlocklist::new();
@@ -2036,7 +2210,7 @@ mod tests {
             fetch_and_load_blocklist(
                 &blocklist,
                 &BlocklistSource {
-                    url: only_protected,
+                    urls: vec![only_protected],
                     ..source.clone()
                 }
             )
@@ -2069,17 +2243,24 @@ mod tests {
         let after = apply_waf_state(&store, &engine)
             .blocklist_source
             .expect("readable");
-        assert_eq!(after.url, before.url);
+        assert_eq!(after.urls, before.urls);
         assert_eq!(
             after.origin(),
-            lorica_waf::ip_blocklist::ListOrigin::new(&url, ["203.0.113.0/24"]),
+            lorica_waf::ip_blocklist::ListOrigin::new([&url], ["203.0.113.0/24"]),
             "the network compared in its canonical form"
         );
+        let stale = lorica_waf::ip_blocklist::parse_addresses("192.0.2.10\n203.0.113.7\n");
         assert_eq!(
             engine.ip_blocklist().install(
                 &ticket,
-                lorica_waf::ip_blocklist::parse_addresses("192.0.2.10\n203.0.113.7\n"),
-                0
+                vec![Ok(lorica_waf::ip_blocklist::SourceAddresses::fetched(
+                    stale, 0
+                ))],
+                &lorica_waf::ip_blocklist::InstallRules {
+                    max_addresses: BLOCKLIST_MAX_ADDRESSES,
+                    past_max: BlocklistFetchError::TooManyAddresses.as_failure(),
+                    never_blocked: &|_| false,
+                },
             ),
             LoadOutcome::Superseded
         );
@@ -2164,10 +2345,10 @@ mod tests {
         let engine = lorica_waf::WafEngine::new();
         let applied = apply_waf_state(&store, &engine);
         assert_eq!(
-            applied.blocklist_source.map(|source| source.url),
-            Some(
+            applied.blocklist_source.map(|source| source.urls),
+            Some(vec![
                 lorica_config::models::GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL.to_string()
-            )
+            ])
         );
         let mut settings = store.get_global_settings().expect("settings");
         settings.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
@@ -2176,7 +2357,7 @@ mod tests {
         let source = apply_waf_state(&store, &engine)
             .blocklist_source
             .expect("settings readable");
-        assert_eq!(source.url, "https://mirror.example.com/v4.txt");
+        assert_eq!(source.urls, ["https://mirror.example.com/v4.txt"]);
         assert_eq!(
             source.refresh_interval.as_secs(),
             u64::from(

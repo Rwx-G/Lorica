@@ -1767,6 +1767,8 @@ export interface UpdateSettingsRequest {
   // Issue #74. "" returns to the built-in feed. Never in an automation
   // write: the server refuses both keys to every token.
   ip_blocklist_source_url?: string;
+  // Issue #88. The whole list: what is left out is removed.
+  ip_blocklist_extra_source_urls?: string[];
   ip_blocklist_refresh_interval_s?: number;
 }
 
@@ -1779,11 +1781,13 @@ export interface UpdateSettingsRequest {
  * server default.
  */
 export interface SettingsFieldSchema {
-  type: 'integer' | 'number' | 'boolean' | 'string' | 'enum';
+  type: 'integer' | 'number' | 'boolean' | 'string' | 'enum' | 'list';
   min?: number;
   max?: number;
   max_length?: number;
-  default?: number | string | boolean;
+  /** The most entries of a `list`. */
+  max_items?: number;
+  default?: number | string | boolean | string[];
   choices?: string[];
 }
 
@@ -2839,7 +2843,7 @@ export const api = {
     request<BlocklistToggleResult>('PUT', '/waf/blocklist', { enabled }),
 
   reloadBlocklist: () =>
-    request<{ reloaded: boolean; ip_count: number; source: string }>('POST', '/waf/blocklist/reload'),
+    request<{ reloaded: boolean; ip_count: number; source: string; failed_sources: number }>('POST', '/waf/blocklist/reload'),
 
   // WAF Custom Rules
   listCustomRules: () =>
@@ -3392,6 +3396,8 @@ export interface BlocklistToggleResult {
   load_error?: string;
   /** The class of that failure, as `BlocklistLoadError.class`. */
   load_error_class?: string;
+  /** How many sources failed, when it was turned on. */
+  failed_sources?: number;
 }
 
 /** Body of `POST /api/v1/cluster/bans`. */
@@ -3512,6 +3518,21 @@ export interface BlocklistLoadError {
   message: string;
 }
 
+/** One source of the IP blocklist, with a count, an age and a failure of its own. */
+export interface BlocklistSourceStatus {
+  /** `null` for a Viewer, unless it is the built-in feed. */
+  url: string | null;
+  /** Fetched over plaintext `http`. */
+  plaintext: boolean;
+  /** How many addresses it brings; another source may list some of them too. */
+  ip_count: number;
+  excluded_count: number;
+  /** When it last answered with a list (RFC 3339), null before the first time. */
+  last_refreshed_at: string | null;
+  /** Why its last fetch failed; what it brought before stays enforced. */
+  last_error: BlocklistLoadError | null;
+}
+
 /**
  * The IP blocklist this node enforces. Under `--workers` the supervisor
  * fetches the list and hands every worker a copy, so the counts describe
@@ -3532,15 +3553,17 @@ export interface BlocklistStatus {
    * it to the roles that act on the blocklist only.
    */
   source: string | null;
-  /** The source is fetched over plaintext `http`. */
+  /** One source at least is fetched over plaintext `http`. */
   source_plaintext: boolean;
+  /** Every source, in the order they are fetched; `source` is the first. */
+  sources: BlocklistSourceStatus[];
   /** The built-in feed, fetched when no source is stored. */
   default_source: string;
   /** Seconds between two fetches, as the refresh runs it: the stored interval held to its bounds. */
   refresh_interval_s: number;
-  /** Why the last fetch failed, null once a fetch loaded the list. */
+  /** Why the first failing source failed, null when every one loaded. */
   last_error: BlocklistLoadError | null;
-  /** When the list was last loaded (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
+  /** When the oldest source loaded was last loaded (RFC 3339), null before the first load; a failed refresh leaves it unchanged. */
   last_refreshed_at: string | null;
 }
 

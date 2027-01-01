@@ -718,13 +718,19 @@ async fn every_ip_blocklist_setting_is_refused_by_the_plane_and_by_the_mcp_tool(
                 serde_json::json!(true)
             } else if default.is_number() {
                 schema[key.as_str()]["min"].clone()
+            } else if default.is_array() {
+                serde_json::json!(["https://mirror.example.com/v4.txt"])
             } else {
                 serde_json::json!("https://mirror.example.com/v4.txt")
             };
             (key.clone(), accepted)
         })
         .collect();
-    for key in ["ip_blocklist_source_url", "ip_blocklist_refresh_interval_s"] {
+    for key in [
+        "ip_blocklist_source_url",
+        "ip_blocklist_extra_source_urls",
+        "ip_blocklist_refresh_interval_s",
+    ] {
         assert!(
             family.iter().any(|(name, _)| name == key),
             "the settings document lost {key}"

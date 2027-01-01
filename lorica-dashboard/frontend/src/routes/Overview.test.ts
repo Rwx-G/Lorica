@@ -42,6 +42,16 @@ const NOW = new Date('2026-06-17T10:52:30').getTime();
 /** A blocklist status with every field the server sends, `over` laid on top. */
 function blocklistStatus(over: Partial<BlocklistStatus> = {}): BlocklistStatus {
   return {
+    sources: [
+      {
+        url: 'x',
+        plaintext: false,
+        ip_count: over.ip_count ?? 0,
+        excluded_count: 0,
+        last_refreshed_at: over.last_refreshed_at ?? null,
+        last_error: null,
+      },
+    ],
     enabled: false,
     ip_count: 0,
     excluded_count: 0,

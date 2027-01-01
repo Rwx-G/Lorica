@@ -182,6 +182,11 @@ pub mod bounds {
     /// Longest `ip_blocklist_source_url`, the bound the OTLP endpoint
     /// uses.
     pub const IP_BLOCKLIST_SOURCE_URL_MAX_LEN: usize = 2048;
+    /// The most `ip_blocklist_extra_source_urls` a node fetches beside
+    /// its main source. Each is a download and a list kept in memory on
+    /// every node, and past a handful the merge belongs on a host that
+    /// serves one file.
+    pub const IP_BLOCKLIST_EXTRA_SOURCES_MAX: usize = 4;
     /// The schemes an `ip_blocklist_source_url` may use.
     pub const IP_BLOCKLIST_SOURCE_SCHEMES: [&str; 2] = ["http", "https"];
     /// Longest `otlp_service_name`, in bytes.
@@ -514,28 +519,60 @@ pub fn validate_otlp_endpoint(endpoint: &str) -> Result<(), String> {
 /// assert!(validate_ip_blocklist_source_url("https://user:pw@example.com/list.txt").is_err());
 /// ```
 pub fn validate_ip_blocklist_source_url(url: &str) -> Result<(), String> {
-    if url.len() > IP_BLOCKLIST_SOURCE_URL_MAX_LEN {
+    validate_blocklist_url(url, "ip_blocklist_source_url")
+}
+
+/// Refuse `ip_blocklist_extra_source_urls` when there are more than
+/// [`IP_BLOCKLIST_EXTRA_SOURCES_MAX`], or when one breaks the rule of
+/// [`validate_ip_blocklist_source_url`]. Each is already trimmed; an
+/// empty one is refused, since only the main source has a built-in feed
+/// to fall back to.
+///
+/// # Errors
+///
+/// The rule broken. No URL is repeated back.
+///
+/// # Examples
+///
+/// ```
+/// use lorica_config::validation::settings::validate_ip_blocklist_extra_source_urls;
+/// let one = ["https://lists.example.com/v4.txt".to_string()];
+/// assert!(validate_ip_blocklist_extra_source_urls(&one).is_ok());
+/// assert!(validate_ip_blocklist_extra_source_urls(&[String::new()]).is_err());
+/// ```
+pub fn validate_ip_blocklist_extra_source_urls(urls: &[String]) -> Result<(), String> {
+    if urls.len() > IP_BLOCKLIST_EXTRA_SOURCES_MAX {
         return Err(format!(
-            "ip_blocklist_source_url too long (> {IP_BLOCKLIST_SOURCE_URL_MAX_LEN} chars)"
+            "ip_blocklist_extra_source_urls holds more than {IP_BLOCKLIST_EXTRA_SOURCES_MAX} \
+             sources; merge lists on a host of yours to go further"
         ));
     }
-    let parsed = url::Url::parse(url)
-        .map_err(|refused| format!("ip_blocklist_source_url is not a URL: {refused}"))?;
+    urls.iter()
+        .try_for_each(|url| validate_blocklist_url(url, "ip_blocklist_extra_source_urls"))
+}
+
+fn validate_blocklist_url(url: &str, field: &str) -> Result<(), String> {
+    if url.len() > IP_BLOCKLIST_SOURCE_URL_MAX_LEN {
+        return Err(format!(
+            "{field} too long (> {IP_BLOCKLIST_SOURCE_URL_MAX_LEN} chars)"
+        ));
+    }
+    let parsed =
+        url::Url::parse(url).map_err(|refused| format!("{field} is not a URL: {refused}"))?;
     if !IP_BLOCKLIST_SOURCE_SCHEMES.contains(&parsed.scheme()) {
         return Err(format!(
-            "ip_blocklist_source_url must use one of {IP_BLOCKLIST_SOURCE_SCHEMES:?}, not {:?}",
+            "{field} must use one of {IP_BLOCKLIST_SOURCE_SCHEMES:?}, not {:?}",
             parsed.scheme()
         ));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
-        return Err("ip_blocklist_source_url must name a host".into());
+        return Err(format!("{field} must name a host"));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(
-            "ip_blocklist_source_url must not carry credentials (user:password@); serve the \
-             list from a URL that needs none"
-                .into(),
-        );
+        return Err(format!(
+            "{field} must not carry credentials (user:password@); serve the list from a URL \
+             that needs none"
+        ));
     }
     Ok(())
 }
@@ -829,6 +866,7 @@ pub fn validate_settings(settings: &GlobalSettings) -> Result<(), String> {
     {
         validate_ip_blocklist_source_url(source)?;
     }
+    validate_ip_blocklist_extra_source_urls(&settings.ip_blocklist_extra_source_urls)?;
     for (path, label) in [
         (&settings.geoip_db_path, "geoip_db_path"),
         (&settings.asn_db_path, "asn_db_path"),
@@ -1141,6 +1179,37 @@ mod tests {
         validate_settings(&with_source("  ")).expect("empty is the built-in feed");
         validate_ip_blocklist_source_url(GlobalSettings::DEFAULT_IP_BLOCKLIST_SOURCE_URL)
             .expect("the built-in feed passes its own rule");
+    }
+
+    #[test]
+    fn the_extra_blocklist_sources_are_counted_and_each_held_to_the_source_rule() {
+        let with_extra = |urls: Vec<String>| GlobalSettings {
+            ip_blocklist_extra_source_urls: urls,
+            ..GlobalSettings::default()
+        };
+        let numbered = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|n| format!("https://lists.example.com/{n}.txt"))
+                .collect()
+        };
+        validate_settings(&with_extra(numbered(IP_BLOCKLIST_EXTRA_SOURCES_MAX)))
+            .expect("at the bound");
+        let mut refused = vec![numbered(IP_BLOCKLIST_EXTRA_SOURCES_MAX + 1)];
+        for url in [
+            "",
+            "ftp://lists.example.com/v4.txt",
+            "https://user:secret@lists.example.com/v4.txt",
+        ] {
+            refused.push(vec![numbered(1).remove(0), url.to_string()]);
+        }
+        for urls in refused {
+            let reason = validate_settings(&with_extra(urls.clone())).expect_err("refused");
+            assert!(
+                reason.contains("ip_blocklist_extra_source_urls"),
+                "{urls:?}: {reason}"
+            );
+            assert!(!reason.contains("secret"), "{reason}");
+        }
     }
 
     #[test]

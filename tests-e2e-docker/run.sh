@@ -6,6 +6,7 @@
 #                 [--skip-cluster] [--skip-capture] [--skip-capture-workers]
 #                 [--skip-mcp] [--skip-adcs] [--skip-l4] [--skip-perf]
 #                 [--only-l4] [--only-perf] [--perf-advisory]
+#                 [--group=plain|feature-builds]
 #   --build             Force rebuild all images
 #   --keep              Don't tear down containers after tests
 #   --skip-workers      Skip worker isolation tests (faster)
@@ -31,6 +32,12 @@
 #   --only-perf         Run the performance phase alone: every other phase,
 #                       Phase 1 and the L4 phase included, is skipped
 #   --perf-advisory     Report the performance verdicts without gating (CI)
+#   --group=plain, --group=feature-builds
+#                       Run one of the two halves of the pre-existing phases
+#                       (CI, one job each): the phases on the default build
+#                       of Lorica, or those on a build with a cargo feature
+#                       (LORICA_FEATURES in docker-compose.yml). Each builds
+#                       only the images it runs
 #
 # Every run is teed to results/e2e-<UTC timestamp>.log. After the last
 # phase, test-runner/l4/report.py checks the log against the L4 scenario
@@ -90,6 +97,7 @@ SKIP_PERF=false
 ONLY_L4=false
 ONLY_PERF=false
 PERF_ADVISORY=false
+GROUP=""
 STRICT_REPORT=true
 
 for arg in "$@"; do
@@ -116,9 +124,10 @@ for arg in "$@"; do
         --only-l4)           ONLY_L4=true ;;
         --only-perf)         ONLY_PERF=true ;;
         --perf-advisory)     PERF_ADVISORY=true ;;
+        --group=*)           GROUP="${arg#--group=}" ;;
     esac
     case "$arg" in
-        --skip-*|--only-*) STRICT_REPORT=false ;;
+        --skip-*|--only-*|--group=*) STRICT_REPORT=false ;;
     esac
 done
 
@@ -131,6 +140,7 @@ fi
 # --only-perf skips them and the L4 phase. A new phase gets its SKIP_
 # variable set here too.
 RUN_PHASE_1=true
+RUN_PHASE_2=true
 if [ "$ONLY_L4" = true ]; then
     SKIP_PERF=true
 fi
@@ -155,6 +165,37 @@ if [ "$ONLY_L4" = true ] || [ "$ONLY_PERF" = true ]; then
     SKIP_MCP=true
     SKIP_ADCS=true
 fi
+
+# The two halves of the pre-existing phases. Compiling Lorica is what a
+# run waits for first, so the cut is by build: the features half compiles
+# the variants no other phase uses, and the plain half none of them. A new
+# phase that is listed in neither runs in both until it is.
+case "$GROUP" in
+    "") ;;
+    plain)
+        SKIP_HOT_UPGRADE=true
+        SKIP_LOG_SINKS=true
+        SKIP_LOG_SINKS_WORKERS=true
+        SKIP_CAPTURE=true
+        SKIP_CAPTURE_WORKERS=true ;;
+    feature-builds)
+        # Not SKIP_WORKERS, which also skips the worker variants of the
+        # phases this half runs.
+        RUN_PHASE_1=false
+        RUN_PHASE_2=false
+        SKIP_GEOIP=true
+        SKIP_CERT_EXPORT=true
+        SKIP_AI_BOT=true
+        SKIP_RBAC=true
+        SKIP_AUDIT=true
+        SKIP_ACME=true
+        SKIP_CLUSTER=true
+        SKIP_MCP=true
+        SKIP_ADCS=true ;;
+    *)
+        echo "run.sh: --group is plain or feature-builds, not '${GROUP}'" >&2
+        exit 2 ;;
+esac
 
 # The L4 project's name, subnets and image tag, from L4_LANE and
 # L4_IMAGE_TAG (l4/lib.sh is their one derivation). A lane runs the L4
@@ -233,7 +274,27 @@ ALL_PROFILES="--profile bot --profile bot-workers --profile cert-export --profil
 # (perf/run-perf.sh --build); the Lorica one is cached by then.
 if [ -n "$BUILD_FLAG" ] && [ "$ONLY_PERF" = false ]; then
     if [ "$ONLY_L4" = false ]; then
-        docker compose $ALL_PROFILES build
+        case "$GROUP" in
+            plain)
+                # Without the profiles on a feature build, the otel smokes
+                # (run by hand) included.
+                plain_profiles="$ALL_PROFILES "
+                for profile in hot-upgrade log-sinks log-sinks-workers capture capture-workers otel otel-workers; do
+                    plain_profiles="${plain_profiles/--profile $profile /}"
+                done
+                docker compose $plain_profiles build ;;
+            feature-builds)
+                # By name: a build of the profiles alone would compile the
+                # default Lorica as well, for the services of no profile.
+                # What they share with the others (backend1) is built when
+                # a phase starts it.
+                feature_profiles="--profile hot-upgrade --profile log-sinks --profile log-sinks-workers --profile capture --profile capture-workers"
+                feature_services=$(comm -13 <(docker compose config --services | sort) \
+                    <(docker compose $feature_profiles config --services | sort))
+                docker compose $feature_profiles build $feature_services ;;
+            *)
+                docker compose $ALL_PROFILES build ;;
+        esac
     fi
     if [ "$SKIP_L4" = false ]; then
         $L4_COMPOSE $L4_ALL_PROFILES build
@@ -269,7 +330,7 @@ if [ "$RUN_PHASE_1" = true ]; then
 fi
 
 # ---- Phase 2: Worker isolation tests ----
-if [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
+if [ "$RUN_PHASE_2" = true ] && [ "$SKIP_WORKERS" = false ] && [ "$EXIT_CODE" = "0" ]; then
     echo ""
     echo "=== Lorica E2E Tests (worker isolation) ==="
     echo ""

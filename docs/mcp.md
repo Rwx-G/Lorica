@@ -1039,7 +1039,7 @@ the story that built the tier names every field:
   the operator's decision; neither direction is harmless, and the
   switch replicates to every node.
 - **The IP blocklist family** (`ip_blocklist_*`, since 1.11.2): its
-  source is a URL every process of every node fetches, which a model
+  sources are URLs every node fetches, which a model
   reading attacker-authored text must not be able to point anywhere,
   and its interval is how often that fetch runs. Held out by prefix, so
   a later blocklist setting stays out under any name.

@@ -1585,6 +1585,10 @@ control-plane outage. Already-configured traffic keeps flowing on the
 refused followers; they simply stop receiving changes until they are
 upgraded.
 
+1.12.5 moves the schema version for a setting alone
+(`ip_blocklist_extra_source_urls`), so the order applies to it too,
+whether or not the setting is used.
+
 Followers ahead are admitted, but a field the control plane's build
 does not know reaches them as absent. A 1.11.3 follower under a control
 plane rolled back to 1.11.2 reads every certificate as having no issuer

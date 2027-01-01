@@ -56,6 +56,7 @@
     excluded_count: 0,
     source: '',
     source_plaintext: false,
+    sources: [],
     default_source: '',
     refresh_interval_s: 0,
     last_error: null,
@@ -66,6 +67,10 @@
   let blocklistLoading = $state(false);
   /** The source field: empty stands for the built-in feed. */
   let blocklistSourceDraft = $state('');
+  /** The extra sources, one URL per line. */
+  let blocklistExtraDraft = $state('');
+  /** How many extra sources the settings schema allows. */
+  let blocklistExtraMax: number | null = $state(null);
   let blocklistIntervalDraft: number | null = $state(null);
   /** The interval's bounds and default, as the settings schema publishes them. */
   let blocklistIntervalSchema: SettingsFieldSchema | null = $state(null);
@@ -417,14 +422,31 @@
     return status.source === null || status.source === status.default_source ? '' : status.source;
   }
 
+  /** What the extra sources field shows for `status`: every source after the first. */
+  function extraDraftOf(status: BlocklistStatus): string {
+    return status.sources
+      .slice(1)
+      .flatMap(({ url }) => (url === null ? [] : [url]))
+      .join('\n');
+  }
+
+  function extraUrls(draft: string): string[] {
+    return draft
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line !== '');
+  }
+
   let blocklistDirty = $derived(
     blocklistRead &&
       (blocklistSourceDraft.trim() !== sourceDraftOf(blocklist) ||
+        extraUrls(blocklistExtraDraft).join('\n') !== extraDraftOf(blocklist) ||
         blocklistIntervalDraft !== blocklist.refresh_interval_s),
   );
 
   function syncBlocklistDrafts() {
     blocklistSourceDraft = sourceDraftOf(blocklist);
+    blocklistExtraDraft = extraDraftOf(blocklist);
     blocklistIntervalDraft = blocklist.refresh_interval_s;
   }
 
@@ -454,12 +476,17 @@
         if (field && typeof field === 'object' && !Array.isArray(field)) {
           blocklistIntervalSchema = field;
         }
+        const extra = res.data?.ip_blocklist_extra_source_urls;
+        if (extra && typeof extra === 'object' && 'max_items' in extra && typeof extra.max_items === 'number') {
+          blocklistExtraMax = extra.max_items;
+        }
       });
     }
   });
 
   function resetBlocklistSource() {
     blocklistSourceDraft = '';
+    blocklistExtraDraft = '';
     const fallback = blocklistIntervalSchema?.default;
     if (typeof fallback === 'number') blocklistIntervalDraft = fallback;
   }
@@ -468,6 +495,7 @@
     blocklistSaving = true;
     const res = await api.updateSettings({
       ip_blocklist_source_url: blocklistSourceDraft.trim(),
+      ip_blocklist_extra_source_urls: extraUrls(blocklistExtraDraft),
       ...(blocklistIntervalDraft !== null ? { ip_blocklist_refresh_interval_s: blocklistIntervalDraft } : {}),
     });
     blocklistSaving = false;
@@ -477,6 +505,10 @@
     }
     showToast('Blocklist source saved. Every node applies it on the reload it triggers.', 'success');
     await refreshBlocklistStatus();
+  }
+
+  function failedSourcesText(count: number): string {
+    return `${count} ${count === 1 ? 'source' : 'sources'} could not be loaded`;
   }
 
   async function toggleBlocklist(input: HTMLInputElement) {
@@ -495,6 +527,8 @@
       // failed leaves it on and empty, which the operator must know.
       if (res.data.load_error) {
         showToast(`Blocklist enabled, but the list could not be loaded: ${res.data.load_error}`, 'warning', 8000);
+      } else if (res.data.failed_sources) {
+        showToast(`Blocklist enabled, but ${failedSourcesText(res.data.failed_sources)}`, 'warning', 8000);
       } else {
         showToast(`Blocklist ${newState ? 'enabled' : 'disabled'}`, 'success');
       }
@@ -572,7 +606,11 @@
     blocklistLoading = false;
     if (res.data) {
       blocklist = { ...blocklist, ip_count: res.data.ip_count };
-      showToast('Blocklist reloaded', 'success');
+      if (res.data.failed_sources) {
+        showToast(`Blocklist reloaded, but ${failedSourcesText(res.data.failed_sources)}`, 'warning', 8000);
+      } else {
+        showToast('Blocklist reloaded', 'success');
+      }
     } else if (res.error) {
       showToast(`Blocklist not reloaded: ${res.error.message}`, 'error');
     }
@@ -997,7 +1035,7 @@
             <p class="text-muted">
               Blocks known malicious IP addresses from accessing the proxy.
               {#if blocklist.refresh_interval_s}
-                Fetched from {blocklist.source === blocklist.default_source ? 'the Data-Shield feed' : 'the configured source'}
+                Fetched from {blocklist.sources.length > 1 ? `${blocklist.sources.length} sources` : blocklist.source === blocklist.default_source ? 'the Data-Shield feed' : 'the configured source'}
                 every {formatInterval(blocklist.refresh_interval_s)}.
               {/if}
             </p>
@@ -1025,27 +1063,35 @@
           {/if}
         </div>
 
-        <div class="blocklist-source">
-          <span class="source-label">Source:</span>
-          {#if blocklist.source === null}
-            <span class="text-muted">a configured source, shown to operators and administrators</span>
-          {:else}
-            <a href={blocklist.source} target="_blank" rel="noopener noreferrer" class="mono">{blocklist.source}</a>
-            {#if blocklist.source === blocklist.default_source}
-              <span class="text-muted">(default)</span>
+        {#each blocklist.sources as source, rank (rank)}
+          <div class="blocklist-source">
+            <span class="source-label">{blocklist.sources.length > 1 ? `Source ${rank + 1}:` : 'Source:'}</span>
+            {#if source.url === null}
+              <span class="text-muted">a configured source, shown to operators and administrators</span>
+            {:else}
+              <a href={source.url} target="_blank" rel="noopener noreferrer" class="mono">{source.url}</a>
+              {#if source.url === blocklist.default_source}
+                <span class="text-muted">(default)</span>
+              {/if}
             {/if}
+            {#if blocklist.enabled}
+              <span class="text-muted">
+                {source.last_refreshed_at
+                  ? `${source.ip_count.toLocaleString()} addresses, loaded ${new Date(source.last_refreshed_at).toLocaleString()}`
+                  : 'never loaded'}
+              </span>
+            {/if}
+          </div>
+          {#if source.last_error}
+            <div class="error-banner blocklist-error" role="alert">
+              Last fetch failed ({source.last_error.class}): {source.last_error.message}.{source.last_refreshed_at ? ' The list in place stays.' : ''}
+            </div>
           {/if}
-        </div>
+        {/each}
 
         {#if blocklist.source_plaintext}
           <div class="error-banner blocklist-error" role="alert">
-            The source is fetched over plaintext HTTP: anyone on the path can rewrite the list and choose who this node blocks. Use an https URL.
-          </div>
-        {/if}
-
-        {#if blocklist.last_error}
-          <div class="error-banner blocklist-error" role="alert">
-            Last fetch failed ({blocklist.last_error.class}): {blocklist.last_error.message}. The list in place stays.
+            {blocklist.sources.length > 1 ? 'A source' : 'The source'} is fetched over plaintext HTTP: anyone on the path can rewrite the list and choose who this node blocks. Use an https URL.
           </div>
         {/if}
 
@@ -1068,6 +1114,20 @@
               network, so every node must reach this URL. No redirect is followed, the answer is capped in size and in
               addresses, and nothing it returns is ever shown. The URL is stored and shown to operators and
               administrators, so it is not a place for a secret. Leave empty for the default feed.
+            </p>
+            <label class="blocklist-field">
+              <span class="source-label">More sources</span>
+              <textarea
+                class="mono"
+                rows="3"
+                bind:value={blocklistExtraDraft}
+                aria-describedby="blocklist-extra-hint"
+                disabled={blocklistSaving}
+              ></textarea>
+            </label>
+            <p id="blocklist-extra-hint" class="text-muted blocklist-hint">
+              {blocklistExtraMax === null ? 'One URL per line' : `At most ${blocklistExtraMax}, one URL per line`}, under
+              the same rules. An address is blocked as soon as one source lists it, so add only lists you trust.
             </p>
             <label class="blocklist-field">
               <span class="source-label">Refresh interval (seconds)</span>
@@ -1739,6 +1799,7 @@
 
   .blocklist-source {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-2);
     margin-bottom: var(--space-5);
@@ -1774,7 +1835,8 @@
     gap: var(--space-1);
   }
 
-  .blocklist-field input {
+  .blocklist-field input,
+  .blocklist-field textarea {
     width: 100%;
   }
 

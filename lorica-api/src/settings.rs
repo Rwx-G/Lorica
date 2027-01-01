@@ -37,7 +37,9 @@ use lorica_config::validation::settings::{SettingBound, SETTING_BOUNDS};
 ///
 /// `ip_blocklist_source_url` is published as a `string` whose
 /// `default` is the source an unset value fetches, with its
-/// `max_length` and the `schemes` it may use; `otlp_service_name` as a
+/// `max_length` and the `schemes` it may use, and
+/// `ip_blocklist_extra_source_urls` as a `list` of the same with its
+/// `max_items`; `otlp_service_name` as a
 /// `string` with its `default` and its `max_length` in bytes.
 ///
 /// Two more keys describe the document rather than a field:
@@ -99,6 +101,13 @@ pub fn settings_schema() -> serde_json::Value {
         "ip_blocklist_source_url": {
             "type": "string",
             "default": d.ip_blocklist_source(),
+            "max_length": IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
+            "schemes": IP_BLOCKLIST_SOURCE_SCHEMES,
+        },
+        "ip_blocklist_extra_source_urls": {
+            "type": "list",
+            "default": d.ip_blocklist_extra_source_urls,
+            "max_items": IP_BLOCKLIST_EXTRA_SOURCES_MAX,
             "max_length": IP_BLOCKLIST_SOURCE_URL_MAX_LEN,
             "schemes": IP_BLOCKLIST_SOURCE_SCHEMES,
         },
@@ -205,6 +214,7 @@ pub async fn get_settings(
 /// reads `null`, as for the built-in feed.
 fn withhold_blocklist_source(settings: &mut lorica_config::models::GlobalSettings) {
     settings.ip_blocklist_source_url = None;
+    settings.ip_blocklist_extra_source_urls.clear();
 }
 
 /// Blank the log pipeline's topology for a Viewer (Epic 9 close,
@@ -521,6 +531,11 @@ pub struct UpdateSettingsRequest {
     /// it on the reload it signals, when the blocklist is on. Shown to
     /// Operators and above, withheld from a Viewer.
     pub ip_blocklist_source_url: Option<String>,
+    /// Issue #88. More sources fetched beside `ip_blocklist_source_url`,
+    /// each under its rule, at most the schema's `max_items`; the node
+    /// enforces the union. The list given replaces the stored one, `[]`
+    /// clears it. Blank entries and repeats are dropped.
+    pub ip_blocklist_extra_source_urls: Option<Vec<String>>,
     /// Issue #74. Seconds between two blocklist fetches by one node.
     /// Bounds: the schema's `ip_blocklist_refresh_interval_s`. Applied on
     /// the reload the write signals, without a restart.
@@ -1089,6 +1104,10 @@ pub(crate) async fn update_settings_as(
         apply_ip_blocklist_source_url(
             body.ip_blocklist_source_url,
             &mut settings.ip_blocklist_source_url,
+        )?;
+        apply_ip_blocklist_extra_source_urls(
+            body.ip_blocklist_extra_source_urls,
+            &mut settings.ip_blocklist_extra_source_urls,
         )?;
         apply_ranged(
             body.ip_blocklist_refresh_interval_s,
@@ -1665,13 +1684,43 @@ fn apply_ip_blocklist_source_url(
     }
     lorica_config::validation::settings::validate_ip_blocklist_source_url(trimmed)
         .map_err(ApiError::BadRequest)?;
-    if lorica_config::validation::settings::ip_blocklist_source_is_plaintext(trimmed) {
+    warn_on_plaintext_blocklist_source(trimmed);
+    *target = Some(trimmed.to_string());
+    Ok(())
+}
+
+fn warn_on_plaintext_blocklist_source(url: &str) {
+    if lorica_config::validation::settings::ip_blocklist_source_is_plaintext(url) {
         tracing::warn!(
             "IP blocklist source uses plaintext HTTP; anyone on the path can rewrite \
              the list and choose who this fleet blocks. Use https:// in production."
         );
     }
-    *target = Some(trimmed.to_string());
+}
+
+/// Assign `ip_blocklist_extra_source_urls` when present (issue #88):
+/// trimmed, blanks and repeats dropped, then held to
+/// [`validate_ip_blocklist_extra_source_urls`](lorica_config::validation::settings::validate_ip_blocklist_extra_source_urls)
+/// or the write is a 400.
+fn apply_ip_blocklist_extra_source_urls(
+    value: Option<Vec<String>>,
+    target: &mut Vec<String>,
+) -> Result<(), ApiError> {
+    let Some(urls) = value else {
+        return Ok(());
+    };
+    let mut kept: Vec<String> = Vec::with_capacity(urls.len());
+    for url in urls.iter().map(|url| url.trim()) {
+        if !url.is_empty() && !kept.iter().any(|seen| seen == url) {
+            kept.push(url.to_string());
+        }
+    }
+    lorica_config::validation::settings::validate_ip_blocklist_extra_source_urls(&kept)
+        .map_err(ApiError::BadRequest)?;
+    for url in &kept {
+        warn_on_plaintext_blocklist_source(url);
+    }
+    *target = kept;
     Ok(())
 }
 
@@ -3573,6 +3622,59 @@ mod tests {
             stored_source(&state).await,
             None,
             "empty is the built-in feed"
+        );
+    }
+
+    /// Issue #88: the extra sources are replaced as a list, cleaned of
+    /// blanks and repeats, and refused whole when one breaks the rule.
+    #[tokio::test]
+    async fn the_extra_blocklist_sources_are_cleaned_replaced_and_refused_whole() {
+        let (state, sessions, limiter) = test_state().await;
+        let admin = setup_admin_and_login(&state, &sessions, &limiter).await;
+        let put = |urls: serde_json::Value| {
+            let (state, sessions, admin) = (state.clone(), sessions.clone(), admin.clone());
+            async move {
+                send(
+                    &state,
+                    &sessions,
+                    &crate::middleware::rate_limit::RateLimiter::new(),
+                    "PUT",
+                    "/api/v1/settings",
+                    &admin,
+                    Some(serde_json::json!({ "ip_blocklist_extra_source_urls": urls })),
+                )
+                .await
+            }
+        };
+        let one = "https://lists.example.com/v4.txt";
+        let answer = put(serde_json::json!([format!(" {one} "), "", one])).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(
+            parse_data(answer).await["ip_blocklist_extra_source_urls"],
+            serde_json::json!([one])
+        );
+        let max = super::settings_schema()["ip_blocklist_extra_source_urls"]["max_items"]
+            .as_u64()
+            .expect("the schema publishes the count");
+        let too_many: Vec<String> = (0..=max)
+            .map(|n| format!("https://lists.example.com/{n}.txt"))
+            .collect();
+        for refused in [
+            serde_json::json!([one, "ftp://lists.example.com/v4.txt"]),
+            serde_json::json!(too_many),
+        ] {
+            let answer = put(refused.clone()).await;
+            assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{refused}");
+            let stored = state.store.lock().await.get_global_settings();
+            assert_eq!(
+                stored.expect("settings").ip_blocklist_extra_source_urls,
+                [one]
+            );
+        }
+        let cleared = put(serde_json::json!([])).await;
+        assert_eq!(
+            parse_data(cleared).await["ip_blocklist_extra_source_urls"],
+            serde_json::json!([])
         );
     }
 

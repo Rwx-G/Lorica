@@ -96,6 +96,14 @@ impl ConfigStore {
                         Some(value)
                     };
                 }
+                "ip_blocklist_extra_source_urls" => {
+                    settings.ip_blocklist_extra_source_urls = serde_json::from_str(&value)
+                        .map_err(|e| {
+                            ConfigError::Corrupt(format!(
+                                "invalid ip_blocklist_extra_source_urls JSON: {e}"
+                            ))
+                        })?;
+                }
                 "ip_blocklist_refresh_interval_s" => {
                     settings.ip_blocklist_refresh_interval_s =
                         parsed_or_default(&key, &value, settings.ip_blocklist_refresh_interval_s);
@@ -558,6 +566,16 @@ impl ConfigStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_source_url', ?1)",
             params![settings.ip_blocklist_source_url.as_deref().unwrap_or("")],
+        )?;
+        let blocklist_extra_json = serde_json::to_string(&settings.ip_blocklist_extra_source_urls)
+            .map_err(|e| {
+                ConfigError::Validation(format!(
+                    "failed to serialize ip_blocklist_extra_source_urls: {e}"
+                ))
+            })?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_extra_source_urls', ?1)",
+            params![blocklist_extra_json],
         )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO global_settings (key, value) VALUES ('ip_blocklist_refresh_interval_s', ?1)",
@@ -1133,6 +1151,7 @@ mod blocklist_source_tests {
         let mut updated = settings;
         updated.ip_blocklist_source_url = Some("https://mirror.example.com/v4.txt".into());
         updated.ip_blocklist_refresh_interval_s = 3600;
+        updated.ip_blocklist_extra_source_urls = vec!["https://lists.example.com/v4.txt".into()];
         store.update_global_settings(&updated).expect("write");
         let fetched = store.get_global_settings().expect("settings");
         assert_eq!(
@@ -1140,6 +1159,13 @@ mod blocklist_source_tests {
             Some("https://mirror.example.com/v4.txt")
         );
         assert_eq!(fetched.ip_blocklist_refresh_interval_s, 3600);
+        assert_eq!(
+            fetched.ip_blocklist_sources(),
+            [
+                "https://mirror.example.com/v4.txt",
+                "https://lists.example.com/v4.txt"
+            ]
+        );
 
         // Unset again, the node follows the built-in feed rather than the
         // value it once stored.
